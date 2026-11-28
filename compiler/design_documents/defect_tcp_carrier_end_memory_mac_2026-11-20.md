@@ -1,6 +1,16 @@
-# Open defect: ended (:tcp) carrier memory on a loaded Mac
+# Defect: ended (:tcp) carrier memory on a loaded Mac
 
-Recorded 2026-11-20. Status: **open**. The trial that shows it is skipped on the Mac until this is fixed.
+Recorded 2026-11-20. Status: **fixed 2026-11-28**; the trial runs on the Mac again. The sections below are the record as
+it stood while the defect was open.
+
+## Resolution (2026-11-28)
+
+An ending actor with no supervisor wrote its root-exit note under a process-wide lock before it gave back its stack and
+thread, so ended actors waited on one another whenever the write to standard error was slow, as it is when the trial's
+output file is on a busy disk. An ending actor now records that a note is owed and takes the lock only if it is free; the
+holder writes every owed note. The same change is in the linux_aarch64 and linux_x86_64 runtimes. With standard error
+read slowly, the trial program peaked at 71 threads and 10.5 MB; before the change the same run passed 2,000 threads and
+400 MB.
 
 ## What fails
 

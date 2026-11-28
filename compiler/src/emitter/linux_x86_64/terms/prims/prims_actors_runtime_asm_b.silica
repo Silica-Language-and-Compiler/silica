@@ -866,19 +866,55 @@ L_silica_root_actor_exit:
 # The root-exit note. Written under silica_rt_root_note_lock; the exit drain
 # (silica_rt_report_drain_at_exit) takes that lock last and keeps it, so the process never ends
 # while a note is half written (a torn \"[s\" glued to the next output through a PTY).
+# An ending actor never waits for that lock: it still holds its stack and its thread, and standard
+# error can be slow. It counts its note in silica_rt_root_note_pending and tries the lock once (0 to
+# 1, the uncontended form of silica_rt_lock_lock); the thread that holds the lock writes every
+# counted note (silica_rt_root_note_flush) and looks at the count again after it has let go, so a
+# note counted while the lock was held is never left behind.
 	.globl	silica_rt_root_note_write
 	.p2align	2
 silica_rt_root_note_write:
 	push	rbp
 	mov	rbp, rsp
+	lock inc	QWORD PTR [rip + silica_rt_root_note_pending]
+Lrnw_try:
+	xor	eax, eax
+	mov	r10d, 1
+	lock cmpxchg	DWORD PTR [rip + silica_rt_root_note_lock], r10d
+	jne	Lrnw_ret
+	call	silica_rt_root_note_flush
 	lea	rdi, [rip + silica_rt_root_note_lock]
-	call	silica_rt_lock_lock
+	call	silica_rt_lock_unlock
+	cmp	QWORD PTR [rip + silica_rt_root_note_pending], 0
+	jne	Lrnw_try
+Lrnw_ret:
+	pop	rbp
+	ret
+# The caller holds silica_rt_root_note_lock: takes the count of notes owed and writes that many,
+# until none is owed.
+	.globl	silica_rt_root_note_flush
+	.p2align	2
+silica_rt_root_note_flush:
+	push	rbp
+	mov	rbp, rsp
+	push	rbx
+	sub	rsp, 8
+Lrnf_take:
+	xor	ebx, ebx
+	xchg	QWORD PTR [rip + silica_rt_root_note_pending], rbx
+	test	rbx, rbx
+	jz	Lrnf_ret
+Lrnf_write:
 	mov	edi, 2
 	lea	rsi, [rip + L_silica_root_actor_exit]
 	mov	edx, 43
 	call	write
-	lea	rdi, [rip + silica_rt_root_note_lock]
-	call	silica_rt_lock_unlock
+	dec	rbx
+	jnz	Lrnf_write
+	jmp	Lrnf_take
+Lrnf_ret:
+	add	rsp, 8
+	pop	rbx
 	pop	rbp
 	ret
 # X0 (rdi) out: 1 when a FailureReporter is registered and the note has been written now, 0 when
@@ -922,6 +958,9 @@ Lrrn_ret:
 	.p2align	2
 .globl	silica_rt_root_note_lock
 .comm	silica_rt_root_note_lock,4,4
+# Root-exit notes owed and not yet written (silica_rt_root_note_write).
+.globl	silica_rt_root_note_pending
+.comm	silica_rt_root_note_pending,8,8
 	.text
 	.globl	silica_rt_migrate_actor
 	.p2align	2

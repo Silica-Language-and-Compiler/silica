@@ -3912,23 +3912,66 @@ L_silica_root_actor_exit:
 ; The root-exit note. Written under _silica_rt_root_note_lock; the exit drain
 ; (_silica_rt_report_drain_at_exit) takes that lock last and keeps it, so the process never ends
 ; while a note is half written (a torn \"[s\" glued to the next output through a PTY).
+; An ending actor never waits for that lock: it still holds its stack and its thread, and standard
+; error can be slow. It counts its note in _silica_rt_root_note_pending and tries the lock once; the
+; thread that holds the lock writes every counted note (_silica_rt_root_note_flush) and looks at the
+; count again after it has let go, so a note counted while the lock was held is never left behind.
 	.globl	_silica_rt_root_note_write
 	.p2align	2
 _silica_rt_root_note_write:
-	stp	x29, x30, [sp, #-16]!
+	stp	x29, x30, [sp, #-32]!
 	mov	x29, sp
+	str	x19, [sp, #16]
+	adrp	x19, _silica_rt_root_note_pending@PAGE
+	add	x19, x19, _silica_rt_root_note_pending@PAGEOFF
+Lrnw_count:
+	ldaxr	x10, [x19]
+	add	x10, x10, #1
+	stlxr	w11, x10, [x19]
+	cbnz	w11, Lrnw_count
+Lrnw_try:
 	adrp	x0, _silica_rt_root_note_lock@PAGE
 	add	x0, x0, _silica_rt_root_note_lock@PAGEOFF
-	bl	_os_unfair_lock_lock
+	bl	_os_unfair_lock_trylock
+	tst	w0, #0xff
+	b.eq	Lrnw_ret
+	bl	_silica_rt_root_note_flush
+	adrp	x0, _silica_rt_root_note_lock@PAGE
+	add	x0, x0, _silica_rt_root_note_lock@PAGEOFF
+	bl	_os_unfair_lock_unlock
+	ldar	x10, [x19]
+	cbnz	x10, Lrnw_try
+Lrnw_ret:
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	ret
+; The caller holds _silica_rt_root_note_lock: takes the count of notes owed and writes that many,
+; until none is owed.
+	.globl	_silica_rt_root_note_flush
+	.p2align	2
+_silica_rt_root_note_flush:
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	adrp	x19, _silica_rt_root_note_pending@PAGE
+	add	x19, x19, _silica_rt_root_note_pending@PAGEOFF
+Lrnf_take:
+	ldaxr	x20, [x19]
+	stlxr	w11, xzr, [x19]
+	cbnz	w11, Lrnf_take
+	cbz	x20, Lrnf_ret
+Lrnf_write:
 	mov	w0, #2
 	adrp	x1, L_silica_root_actor_exit@PAGE
 	add	x1, x1, L_silica_root_actor_exit@PAGEOFF
 	mov	w2, #43
 	bl	_write
-	adrp	x0, _silica_rt_root_note_lock@PAGE
-	add	x0, x0, _silica_rt_root_note_lock@PAGEOFF
-	bl	_os_unfair_lock_unlock
-	ldp	x29, x30, [sp], #16
+	subs	x20, x20, #1
+	b.ne	Lrnf_write
+	b	Lrnf_take
+Lrnf_ret:
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #32
 	ret
 ; X0 out: 1 when a FailureReporter is registered and the note has been written now, 0 when the
 ; caller writes it after the report as before. With a reporter the report is printed on the
@@ -3979,6 +4022,10 @@ Lrrn_ret:
 	.p2align	2
 .globl	_silica_rt_root_note_lock
 .comm	_silica_rt_root_note_lock,4,2
+; Root-exit notes owed and not yet written (_silica_rt_root_note_write).
+	.p2align	3
+.globl	_silica_rt_root_note_pending
+.comm	_silica_rt_root_note_pending,8,3
 	.section	__TEXT,__text,regular,pure_instructions
 	.globl	_silica_rt_migrate_actor        ; -- Begin function silica_rt_migrate_actor
 	.p2align	2
@@ -5130,10 +5177,12 @@ Lrd_loop:
 Lrd_unlock:
 	add	x0, x20, #8
 	bl	_os_unfair_lock_unlock
-; Held to the end of the process: a root note being written finishes first, later ones wait.
+; Held to the end of the process: a root note being written finishes first, the notes still owed
+; are written here, later ones are not written.
 	adrp	x0, _silica_rt_root_note_lock@PAGE
 	add	x0, x0, _silica_rt_root_note_lock@PAGEOFF
 	bl	_os_unfair_lock_lock
+	bl	_silica_rt_root_note_flush
 	ldp	x29, x30, [sp, #32]
 	ldp	x20, x19, [sp, #16]
 	ldp	x22, x21, [sp], #48
