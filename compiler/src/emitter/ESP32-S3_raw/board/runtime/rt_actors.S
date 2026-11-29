@@ -460,6 +460,11 @@ silica_rt_sup_error_tag:
     .weak   silica_rt_sup_self_error_atom
 silica_rt_sup_self_error_atom:
     .word   4
+    // :terminate_actor's error reply when no live row holds the reference (rt_supervisors.S
+    // silica_rt_sup_op_error): this build's :not_found (-1 when the program never spells it).
+    .weak   silica_rt_sup_not_found_atom
+silica_rt_sup_not_found_atom:
+    .word   -1
     // the program's atom names for the failure report's reason line (emitter_core
     // xt_runtime_registry_words): none in a hand-written image, so (:explicit, atom) prints :unknown
     .weak   silica_rt_atom_name_count

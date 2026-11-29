@@ -1636,16 +1636,98 @@ silica_rt_supervisor_remove_child:
     ENTRY_RET_X0
     .size   silica_rt_supervisor_terminate_child, . - silica_rt_supervisor_terminate_child
 
+// :terminate_actor is in a section of its own (with its row search), so the link's --gc-sections leaves
+// both out of an image whose program never sends the operation: an image runs from 96 KiB of RAM, and
+// what the runtime occupies is taken from the heap.
+    .section .text.silica_rt_supervisor_terminate_actor, "ax", %progbits
+
+// rt_live_row_by_cid(r0 = sup, r1:r2 = an identity) -> r0 = the live row whose current child has that
+// identity (ROW_CID), or 0. Clobbers r3.
+    LFUNC rt_live_row_by_cid
+    ldr     r0, [r0, #ACB_SB]
+    cmp     r0, #0
+    beq.w   9f
+    ldr     r0, [r0, #SB_CT_HEAD]
+1:  cmp     r0, #0
+    beq.w   9f
+    ldr     r3, [r0, #ROW_CHILD]
+    cmp     r3, #0
+    beq.w   2f
+    ldr     r3, [r0, #ROW_CID]
+    cmp     r3, r1
+    bne.w   2f
+    ldr     r3, [r0, #ROW_CID + 4]
+    cmp     r3, r2
+    beq.w   9f
+2:  ldr     r0, [r0, #ROW_NEXT]
+    b.w     1b
+9:  bx      lr
+    .size   rt_live_row_by_cid, . - rt_live_row_by_cid
+
+// terminate_actor (X0 sup, X1 the child's reference) -> X0 = 0 when the child of the live row that holds
+// this reference (ROW_CID) was stopped, as terminate_child stops the row with an id (spec §15.4.8.3); -3
+// when no live row holds it (the child has ended or been restarted, or the reference names no child of
+// this supervisor) and nothing is stopped; -2 when the running actor is a row child of this supervisor
+// naming itself. The lowering turns -3 into the error reply (tag :error, error :not_found) and -2 into
+// (tag :error, error :language_error). Exits already in the ingress are handled before the rows are read,
+// so a request aimed at an old reference never reaches the replacement.
+    FUNC silica_rt_supervisor_terminate_actor
+    ENTRY_SAVE
+    bl      rt_sup_acb
+    mov     r4, r0
+    bl      rt_ct_enter
+    mov     r0, r4
+    ldr     r1, [sp, #8]                    // X1 = the child's reference
+    ldr     r2, [sp, #12]
+    bl      rt_live_row_by_cid
+    cmp     r0, #0
+    beq.w   1f
+    ldr     r5, [r0, #ROW_CHILD]
+    bl      rt_cur_actor
+    cmp     r5, r0
+    bne.w   1f
+    mvn     r5, #1
+    mvn     r6, #0
+    b.w     9f
+1:  mov     r0, r4
+    bl      silica_rt_supervisor_drain_ingress
+    mov     r0, r4
+    ldr     r1, [sp, #8]
+    ldr     r2, [sp, #12]
+    bl      rt_live_row_by_cid
+    mvn     r5, #2
+    mvn     r6, #0
+    cmp     r0, #0
+    beq.w   9f
+    mov     r5, r0
+    mov     r1, r0
+    mov     r0, r4
+    bl      rt_stop_child
+    mov     r0, r5
+    bl      rt_row_release_child
+    movw    r5, #0
+    movw    r6, #0
+9:  mov     r0, r4
+    bl      rt_ct_leave
+    mov     r0, r5
+    mov     r1, r6
+    ENTRY_RET_X0
+    .size   silica_rt_supervisor_terminate_actor, . - silica_rt_supervisor_terminate_actor
+
+    .section .text.silica_rt_supervisors, "ax", %progbits
+
 // The reply fields of :terminate_child / :remove_child / :restart_child for the -2 answer (the error
 // shape: tag :error, error :language_error, child 0); the atoms are the image's words
 // (silica_rt_sup_error_tag, silica_rt_sup_self_error_atom). Leaves: X1 (r2:r3) is kept.
-// sup_op_tag(X0 answer, X1 the operation's own tag) -> X1, or :error for the -2 answer.
+// sup_op_tag(X0 answer, X1 the operation's own tag) -> X1, or :error for the -2 and -3 answers.
     FUNC silica_rt_sup_op_tag
-    cmn     r0, #2
-    bne.w   1f
     cmn     r1, #1
     bne.w   1f
-    MOV32   r0, silica_rt_sup_error_tag
+    cmn     r0, #2
+    beq.w   2f
+    cmn     r0, #3
+    bne.w   1f
+2:  MOV32   r0, silica_rt_sup_error_tag
     ldr     r0, [r0]
     asr     r1, r0, #31
     bx      lr
@@ -1654,14 +1736,19 @@ silica_rt_supervisor_remove_child:
     bx      lr
     .size   silica_rt_sup_op_tag, . - silica_rt_sup_op_tag
 
-// sup_op_error(X0 answer, X1 the operation's own error atom) -> X1, or :language_error for -2.
+// sup_op_error(X0 answer, X1 the operation's own error atom) -> X1, or :language_error for -2,
+// :not_found (silica_rt_sup_not_found_atom, this build's :not_found or -1) for terminate_actor's -3.
     FUNC silica_rt_sup_op_error
-    cmn     r0, #2
-    bne.w   1f
     cmn     r1, #1
     bne.w   1f
-    MOV32   r0, silica_rt_sup_self_error_atom
-    ldr     r0, [r0]
+    cmn     r0, #2
+    beq.w   2f
+    cmn     r0, #3
+    bne.w   1f
+    MOV32   r0, silica_rt_sup_not_found_atom
+    b.w     3f
+2:  MOV32   r0, silica_rt_sup_self_error_atom
+3:  ldr     r0, [r0]
     asr     r1, r0, #31
     bx      lr
 1:  mov     r0, r2
@@ -1821,3 +1908,6 @@ silica_rt_sup_error_tag:
     .weak   silica_rt_sup_self_error_atom
 silica_rt_sup_self_error_atom:
     .word   ATOM_LANGUAGE_ERROR
+    .weak   silica_rt_sup_not_found_atom
+silica_rt_sup_not_found_atom:
+    .word   -1

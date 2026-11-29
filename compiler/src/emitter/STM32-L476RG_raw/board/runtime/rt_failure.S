@@ -1134,7 +1134,8 @@ rt_end_common:
 
 // silica_rt_report_reason(r0 = acb): the reason line's text (spec §15.4.13, §15.4.6.4): the failure_reason
 // variant the tag names, spelled as a program spells it (:normal, :language_error, :memory_fault,
-// (:explicit, :atom) with the atom's name from the image's silica_rt_atom_names), or :unknown for a tag the
+// (:explicit, :atom) with the atom's name from the image's silica_rt_atom_names: the NUL-terminated
+// lexemes in atom index order, no pointer table, so atom i is found by passing i NULs), or :unknown for a tag the
 // runtime does not give; a language error whose site recorded a detail adds an em dash and the detail.
 // AAPCS.
     FUNC silica_rt_report_reason
@@ -1179,9 +1180,15 @@ rt_end_common:
     ldr     r0, [r0]
     cmp     r5, r0
     bhs.w   9b
-    MOV32   r0, silica_rt_atom_names
-    ldr     r6, [r0, r5, lsl #2]
-    MOV32   r0, silica_rt_rline_explicit_open
+    MOV32   r6, silica_rt_atom_names        // the lexemes one after another: pass r5 of them
+41: cmp     r5, #0
+    beq.w   43f
+42: ldrb    r0, [r6], #1
+    cmp     r0, #0
+    bne.w   42b
+    sub     r5, r5, #1
+    b.w     41b
+43: MOV32   r0, silica_rt_rline_explicit_open
     bl      rt_report_puts
     mov     r0, r6
     bl      rt_report_puts

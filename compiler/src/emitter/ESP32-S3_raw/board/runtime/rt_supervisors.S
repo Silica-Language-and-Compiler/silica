@@ -1822,6 +1822,87 @@ silica_rt_supervisor_remove_child:
     retw
     .size   silica_rt_supervisor_terminate_child, . - silica_rt_supervisor_terminate_child
 
+// silica_rt_live_row_by_cid(sup, a3:a4 = an identity) -> the live row whose current child has that
+// identity (ROW_CID), or 0
+    .align  4
+silica_rt_live_row_by_cid:
+    entry   a1, 32
+    l32i    a5, a2, ACB_SB
+    beqz    a5, 9f
+    l32i    a5, a5, SB_CT_HEAD
+1:  beqz    a5, 9f
+    l32i    a6, a5, ROW_CHILD
+    beqz    a6, 2f
+    l32i    a6, a5, ROW_CID
+    bne     a6, a3, 2f
+    l32i    a6, a5, ROW_CID + 4
+    beq     a6, a4, 8f
+2:  l32i    a5, a5, ROW_NEXT
+    j       1b
+8:  mov     a2, a5
+    movi    a3, 0
+    retw
+9:  movi    a2, 0
+    movi    a3, 0
+    retw
+    .size   silica_rt_live_row_by_cid, . - silica_rt_live_row_by_cid
+
+// silica_rt_supervisor_terminate_actor(X0 the supervisor's reference, X1 the child's reference) -> 0
+// when the child of the live row that holds this reference (ROW_CID) was stopped, as
+// terminate_child stops the row with an id (spec §15.4.8.3, :terminate_actor); -3 when no live row
+// holds it (the child has ended or been restarted: its row is a tombstone or holds the replacement's
+// identity; or the reference names no child of this supervisor) and nothing is stopped; -2 when the
+// running actor is a row child of this supervisor naming itself (as terminate_child above). The
+// lowering turns -3 into the error reply (tag :error, error :not_found) and -2 into (tag :error,
+// error :language_error). Exits already in the ingress are handled before the rows are read, so a
+// request aimed at an old reference never reaches the replacement.
+    .align  4
+    .global silica_rt_supervisor_terminate_actor
+    .type   silica_rt_supervisor_terminate_actor, @function
+silica_rt_supervisor_terminate_actor:
+    entry   a1, 48
+    s32i    a4, a1, 0                   // [0]/[4] the child's reference (§15.1.4)
+    s32i    a5, a1, 4
+    mov     a10, a2                     // X0 = the supervisor's reference (§15.1.4)
+    mov     a11, a3
+    call8   silica_rt_sup_acb
+    mov     a6, a10                     // a6 = the supervisor
+    mov     a10, a6
+    call8   silica_rt_child_table_enter
+    mov     a10, a6
+    l32i    a11, a1, 0
+    l32i    a12, a1, 4
+    call8   silica_rt_live_row_by_cid
+    beqz    a10, 1f
+    mov     a5, a10
+    call8   silica_rt_current_actor
+    l32i    a4, a5, ROW_CHILD
+    bne     a4, a10, 1f
+    movi    a2, -2
+    movi    a3, -1
+    j       9f
+1:  mov     a10, a6
+    call8   silica_rt_supervisor_drain_ingress
+    mov     a10, a6
+    l32i    a11, a1, 0
+    l32i    a12, a1, 4
+    call8   silica_rt_live_row_by_cid
+    movi    a2, -3
+    movi    a3, -1
+    beqz    a10, 9f
+    mov     a5, a10
+    mov     a10, a6
+    mov     a11, a5
+    call8   silica_rt_supervisor_stop_child
+    mov     a10, a5
+    call8   silica_rt_row_release_child
+    movi    a2, 0
+    movi    a3, 0
+9:  mov     a10, a6
+    call8   silica_rt_child_table_leave
+    retw
+    .size   silica_rt_supervisor_terminate_actor, . - silica_rt_supervisor_terminate_actor
+
 // The reply fields of call_supervisor's :terminate_child / :remove_child / :restart_child
 // (terms_actor_lowering build_call_supervisor_op_reply): the operation answers -2 when the asking
 // actor is a row child of the supervisor naming its own row (above and below), and the reply is
@@ -1830,17 +1911,19 @@ silica_rt_supervisor_remove_child:
 // :error or -1; silica_rt_sup_self_error_atom, :language_error), emitted with the registry words
 // (emitter_core.silica xt_runtime_registry_words), so no program's atom table gains an atom.
 // silica_rt_sup_op_tag(X0 = the operation's answer, X1 = the tag or status of the operation's
-// own reply) -> X1, or this build's :error for the -2 answer.
+// own reply) -> X1, or this build's :error for the -2 and -3 answers.
     .align  4
     .global silica_rt_sup_op_tag
     .type   silica_rt_sup_op_tag, @function
 silica_rt_sup_op_tag:
     entry   a1, 32
-    movi    a6, -2
-    bne     a2, a6, 1f
     movi    a6, -1
     bne     a3, a6, 1f
-    movi    a6, silica_rt_sup_error_tag
+    movi    a6, -2
+    beq     a2, a6, 2f
+    movi    a6, -3
+    bne     a2, a6, 1f
+2:  movi    a6, silica_rt_sup_error_tag
     l32i    a4, a6, 0
     srai    a5, a4, 31
 1:  mov     a2, a4
@@ -1849,18 +1932,23 @@ silica_rt_sup_op_tag:
     .size   silica_rt_sup_op_tag, . - silica_rt_sup_op_tag
 
 // silica_rt_sup_op_error(X0 = the answer, X1 = the error atom of the operation's own reply, :ok)
-// -> X1, or :language_error for the -2 answer.
+// -> X1, or :language_error for the -2 answer, :not_found (silica_rt_sup_not_found_atom, this
+// build's :not_found or -1) for the -3 answer of silica_rt_supervisor_terminate_actor.
     .align  4
     .global silica_rt_sup_op_error
     .type   silica_rt_sup_op_error, @function
 silica_rt_sup_op_error:
     entry   a1, 32
-    movi    a6, -2
-    bne     a2, a6, 1f
     movi    a6, -1
     bne     a3, a6, 1f
-    movi    a6, silica_rt_sup_self_error_atom
-    l32i    a4, a6, 0
+    movi    a6, -2
+    beq     a2, a6, 2f
+    movi    a6, -3
+    bne     a2, a6, 1f
+    movi    a6, silica_rt_sup_not_found_atom
+    j       3f
+2:  movi    a6, silica_rt_sup_self_error_atom
+3:  l32i    a4, a6, 0
     srai    a5, a4, 31
 1:  mov     a2, a4
     mov     a3, a5

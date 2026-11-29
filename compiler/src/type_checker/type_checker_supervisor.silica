@@ -32,6 +32,7 @@ export collect_supervisor_impl_types_csv/1;
 export check_init_if_supervisor_impl_phase_e/2;
 export check_supervisor_impl_has_init_phase_b/1;
 export supervisor_walk_validate_child_spec_agent_type_atoms/1;
+export check_call_supervisor_message_op/1;
 export supervisor_walk_validate_child_spec_flavor_atoms/1;
 export supervisor_walk_validate_dangerous_flavor_constraints/2;
 export validate_supervisor_init_body_literal_agent_types_if_needed/2;
@@ -363,6 +364,60 @@ fn supervisor_validate_record_field_agent_type(field_e: { nodes: List[{ kind: in
                 }
             }
         }
+    }
+}
+
+// The operations of SupervisorMessage (spec §15.4.8.3).
+fn supervisor_message_op_is_known(op: string) -> boolean {
+    op == ":add_child" or op == ":remove_child" or op == ":restart_child" or op == ":terminate_child"
+        or op == ":terminate_actor" or op == ":which_children" or op == ":count_children"
+        or op == ":get_child" or op == ":set_report_sink"
+}
+
+// The value of a call_supervisor message's `op:` field: a literal atom that names no operation of
+// SupervisorMessage is rejected (E2243). The lowering (terms_actor_lowering lower_call_supervisor_expr)
+// chooses the operation from this literal; a value that is not a literal atom is left to it.
+fn check_call_supervisor_op_value(op_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(op_e);
+    case node.kind == 5 of {
+        true -> case supervisor_message_op_is_known(node.value) of {
+            true -> type_checker_core@type_check_ok();
+            false -> type_checker_core@type_check_err(
+                "E2243",
+                node.location,
+                concat(concat("unknown supervisor operation ", node.value), "; call_supervisor accepts :add_child, :remove_child, :restart_child, :terminate_child, :terminate_actor, :which_children, :count_children, :get_child and :set_report_sink"),
+                "sect15.4.8.3"
+            )
+        };
+        false -> case node.kind == 2 of {
+            true -> check_call_supervisor_op_value(parser_ast@expr_at(op_e, node.inner));
+            false -> type_checker_core@type_check_ok()
+        }
+    }
+}
+
+fn check_call_supervisor_op_in_record_chain(field_chain: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(field_chain);
+    case node.kind == 21 of {
+        false -> type_checker_core@type_check_ok();
+        true -> case node.name == "op" of {
+            true -> check_call_supervisor_op_value(parser_ast@expr_at(field_chain, node.inner));
+            false -> check_call_supervisor_op_in_record_chain(parser_ast@expr_at(field_chain, node.right_expr))
+        }
+    }
+}
+
+// call_supervisor's message (§15.4.8.3): when it is a record literal, its `op:` atom must name an
+// operation of SupervisorMessage (E2243 UnknownSupervisorOperation). A message that is not a record
+// literal, or whose op is not a literal atom, is not checked here: no operation can be chosen for it
+// when the program is built, and the call answers (tag :error, error :unknown_supervisor_op).
+fn check_call_supervisor_message_op(msg_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(msg_e);
+    // The pair that carries the postfix `impl SupervisorMessage {}` marker (name "" or "[AM]") wraps
+    // the message; a call (a named kind-4 node) is not a literal message.
+    case node.kind == 4 and (node.name == "" or node.name == "[AM]") of {
+        true -> check_call_supervisor_op_in_record_chain(parser_ast@expr_at(msg_e, node.inner));
+        false -> check_call_supervisor_op_in_record_chain(msg_e)
     }
 }
 
