@@ -9213,8 +9213,10 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 **`monitor` rules**:
 
 - Returns a `monitor_ref` immediately.
-- If `target` is already dead when `monitor` is called, a `DOWN` message is delivered to the calling actor's standard mailbox immediately with `failure_reason: :noproc`.
+- If `target` has already ended when `monitor` is called, one `DOWN` message with `failure_reason: :noproc` is delivered to the calling actor's standard mailbox. It is delivered once the runtime has recorded that the actor has ended, which may be shortly after the `monitor` call returns; it is not guaranteed to be in the mailbox when `monitor` returns.
 - When `target` subsequently dies, the runtime delivers a `DOWN` message to the monitoring actor's **standard mailbox** (not the supervision ingress).
+- If the monitoring actor handles only calls (it has no cast handling), the `DOWN` message is delivered through its call handling: the runtime is the caller and discards the reply.
+- There is no internally defined bound on the number of monitors on any target. The number is limited only by available memory; when memory runs out, `monitor` fails the calling actor with `out_of_memory`.
 - Multiple monitors on the same target are independent: each produces its own `DOWN` message and has its own `monitor_ref`.
 
 **`DOWN` message format** (delivered to standard mailbox):
@@ -9232,11 +9234,23 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 
 **`demonitor` rules**:
 
-- Cancels the monitor identified by `ref`; no further `DOWN` messages are delivered for it.
+- Removes the monitor identified by `ref`, so that no `DOWN` message is generated for it afterwards. A `DOWN` message already placed in the watcher's mailbox before `demonitor` ran is not removed and is still received, so a watcher must be prepared to receive a `DOWN` for a reference it has demonitored.
 - Safe to call after the monitored actor has already died (idempotent for already-fired monitors).
 - A `monitor_ref` is non-transferable. Calling `demonitor` with one that the calling actor did not create returns `:ok` and has no effect.
 
+**Implementation status (2026-11-28).** `monitor` and `demonitor` are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trials `monitors_addition/*`). As implemented:
+
+- A monitor fires once and is then gone. It does not follow a supervisor restart of the watched actor: a restarted child is a new actor and the monitor on the old one is not carried over.
+- An actor stopped by `:terminate_child` or `:terminate_actor` (§15.4.8.3) gives `:down` with `failure_reason` `:normal`.
+- Delivery of a `:down` to a watcher that handles only calls through its call handling is not yet implemented: today such a `:down` is dropped. This is in progress.
+- `monitor` called from `main` returns a `monitor_ref` and records nothing, because `main` is not an actor that can receive `:down`.
+- Two `monitor_ref` values cannot currently be compared with `==` (E2003), and the `failure_reason` element of a `:down` message cannot currently be matched by `case`; a behaviour that receives `:down` spells the inline sum type of the message.
+- Bounds: the hosts already have no fixed bound on monitors; a watch is freed when either actor is released. The two boards currently keep watches in fixed tables, 64 entries on the ESP32-S3 and 16 on the NUCLEO-L476RG, and `monitor` fails the calling actor with `out_of_memory` when a table is full; the tables are being replaced.
+- Boards report a foreign fault reason as `:unknown`.
+
 ##### 15.4.8.7 Links vs. Monitors — When to Use Each
+
+**Implementation status (2026-11-28).** Monitors are implemented (§15.4.8.6); `link` and `unlink` are not yet implemented on any target.
 
 | | Link (`link`) | Monitor |
 |---|---|---|
@@ -12753,6 +12767,8 @@ demonitor(ref: monitor_ref) -> :ok          proc[concurrency]
 ```
 
 Monitors are specified in §15.4.8.6 and §15.4.8.7. When the target ends, the monitoring actor receives `(:down, monitor_ref, actor_ref, failure_reason)`.
+
+**Implementation status (2026-11-28).** `monitor` and `demonitor` are implemented on all five targets (details in §15.4.8.6); links (§15.4.8.5) are still open.
 
 ### 20.4 Networking
 

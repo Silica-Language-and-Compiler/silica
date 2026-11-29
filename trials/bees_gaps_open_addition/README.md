@@ -24,18 +24,7 @@ triage scratch directory `bees_triage/<name>`.
 
 | trial | defect | spec | repro | today | expected |
 |---|---|---|---|---|---|
-| `monitor_down_delivered` | an actor that monitors a peer never receives `(:down, monitor_ref, actor_ref, failure_reason)` when the peer dies | §15.4.8.6 (DOWN goes to the standard mailbox) | `s1q2_info`, `s1q2_info2` | **fails every run**: `watching`, `failure report: peer`, `no down message`, status 1 (the ticker's timeout fires; no DOWN ever arrives) | `watching`, `failure report: peer`, `down`, `0` (multiset compare: the report and the DOWN race) |
 | `dangerous_ffi_adapter_tail_call` (+ helper unit `dangerous_tail_adapter`) | an FFI adapter whose guarded foreign call is in tail position (`fn add(l, r) -> int64 { add_raw(l, r) }`) faults: the tail-call path emits the epilogue before the guarded foreign call and clobbers X30 | FFI wrapper spec §3.3 (adapter shape) | `sd17a` (faults), `sd17a2` (works when the result is bound first) | **fails every run**: `[silica] fault at ... in dangerous_tail_adapter_add+0x6c ...`, status 70 | `5`, `done`, `0` (checked against the bound-first control, which prints exactly that) |
-
-`monitor_down_delivered` cannot hang: the failure reporter starts a ticker on the peer's report,
-which casts itself 200,000 times (about 0.4 s on the Mac) and then sends the watcher
-`(:timeout, n)`; the watcher prints `no down message` and ends main with `cast_exit(1)`. A DOWN that
-arrives first ends main with `cast_exit(0)` instead. The ticker casts to itself by name
-(`cast_registered`), because `cast(ref, ...)` as a case arm body was a separate compile defect when
-this trial was written (fixed 2026-10-23; trial `actors_addition/cast_in_case_arm`).
-
-All the units here compile in one batch, so the helper unit `dangerous_tail_adapter.o` is linked
-into both executables; it is harmless in `monitor_down_delivered`.
 
 ## Compile-rejection gaps from the same triage
 
@@ -59,6 +48,6 @@ the referent type, so `lifetime_in_referent_type` was added.
 ## When a defect is fixed
 
 Move the trial (and its helper unit) to the suite matching its topic, with `.ascomp` goldens
-(`actors_addition` or `supervisors_addition` for the monitor trial; `ffi_addition` as an `app_*`
+(`ffi_addition` as an `app_*`
 trial for the FFI ones; `case_addition`; `actors_addition`; `memory_region_addition`), record the
 Linux goldens, and delete the staged copy (and this directory once it is empty).

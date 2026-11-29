@@ -15,6 +15,8 @@ timer that comes after the earlier one (`monitor_watcher_ends_first`), or the pr
 prints them in a fixed order (`monitor_two_watchers_one_target`). The trials without a note
 (`monitor_down_terminate_*`, `monitor_not_followed_across_restart`) are compared in order.
 
+`monitor_down_delivered` (moved here from `bees_gaps_open_addition` once monitors were implemented) is the end-to-end case: a watcher monitors a peer that divides by zero and receives `:down`. Its `failure report: peer` line (from the reporter actor) and its `down` line (from the watcher actor) have no defined order, so it carries a `.scout.multiset` marker; it prints no root-exit note because the reporter handles the peer's failure, as in `monitor_down_division_by_zero`.
+
 `monitor_release_loop_rss` (2,000 iterations, `.max_rss_mb`) is host only (targets/*.skip);
 `monitor_release_loop` is the 60-iteration copy that runs on the boards.
 
