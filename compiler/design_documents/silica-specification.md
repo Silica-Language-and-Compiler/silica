@@ -3375,7 +3375,7 @@ The `supervisor_ref` type is distinct from `actor_ref`. It represents a runtime-
 timer_ref                            // pending timer (primitive type)
 ```
 
-A `timer_ref` is an opaque primitive value returned by `send_after` (§22.14). It identifies one pending timer, and it may be held in variables, state and messages like any other primitive. `==` and `!=` are defined on it. Its only other use is `cancel_timer`.
+A `timer_ref` is an opaque primitive value returned by `send_after` (§22.14). It identifies one pending timer, and it may be held in variables, state and messages like any other primitive. All six comparison operators (`==`, `!=`, `<`, `>`, `<=`, `>=`) are accepted on two `timer_ref` values. `==` and `!=` tell whether two values denote the same timer. The order given by `<`, `>`, `<=` and `>=` is unspecified, but it is consistent within one run. Its only other use is `cancel_timer`.
 
 ### 4.6 Core Affinity Types
 
@@ -9006,7 +9006,7 @@ Rules:
 - Every labeled field appears on its own line with a fixed-width label followed by `:` and two spaces.
 - Each stack frame occupies two lines: the `[N]  module@fn/arity` line and an indented `at file:line` line.
 - The `[runtime dispatch frame]` sentinel marks the boundary between user frames and runtime internals; the runtime frames themselves are not shown.
-- `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown` (`:noproc` appears only in a `DOWN` message, never in a failure report). A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
+- `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown` (`:noproc` appears in a `DOWN` message and as the explicit reason `(:explicit, :noproc)` of an actor whose `link` target had already ended (§15.4.8.5)).. A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
 - `fault_addr` is present only on the trap path; it is omitted (not shown as zero) on the orderly path.
 - `region_dumps` appears only when `FailureReporter.region_dump_limit()` returns a value greater than zero (§15.4.13.4). One entry per region handle the actor held at time of death. Each entry shows up to `region_dump_limit()` bytes. On AArch64 with MTE, the tag for each 16-byte granule is appended as `[tags: N N N ...]` (one nibble per granule, decimal). On x86-64 the tag annotation is absent.
 - The delimiters `=== Silica Actor Failure ===` and `=== End Silica Actor Failure ===` are literal strings, enabling reliable extraction from log streams.
@@ -9196,18 +9196,17 @@ unlink(target: actor_ref) -> :ok  proc[concurrency]
 
 - A link is symmetric: there is one link per pair of actors, whichever of the two asked for it. `link` is idempotent: calling it multiple times between the same pair of actors has the same effect as calling it once. One `unlink`, from either actor, removes it.
 - `unlink` of an actor the caller is not linked to does nothing and answers `:ok`. `link` to oneself does nothing and answers `:ok`.
-- If `target` is already dead when `link` is called, the calling actor receives an exit notification immediately — it does not silently succeed.
-- `link` and `unlink` may only be called from within an actor behavior function (E2091 elsewhere).
+- If `target` has already ended when `link` is called, the calling actor ends at once with `failure_reason` `(:explicit, :noproc)`; it does not silently succeed.
+- `unlink(target)` removes the link between the caller and `target` if there is one, and answers `:ok`. It does nothing if there is none. Either side of a link may call it.
+- `link` and `unlink` may only be called from within an actor behavior function. A call in `main` or in a plain function, even one that only a behavior calls, is a compile error, E2091.
 - Supervisor-owned children are created from `child_spec` rows. Their exit notifications are routed to the owning supervisor's supervision ingress (§15.4.9). Ordinary `link` does not add a child table row and does not make the target supervised by the caller.
 - When a linked actor ends with the reason `:normal`, the other actor is not ended and the link is removed. This includes an actor that its supervisor stopped with `:terminate_child` or `:terminate_actor` (§15.4.8.3), which ends with `:normal`.
 - When a linked actor ends with any other reason, the other actor is ended with that same `failure_reason`. It is ended at its next dispatch boundary, before the user messages already queued for it. It then ends like any actor that failed with that reason: its supervisor is notified and applies its restart policy, monitors on it fire (§15.4.8.6), and its own links are followed.
 - A supervisor is never ended by a link.
 - There is no exit-trapping form of a link for ordinary actors: a link exit is never delivered to a behavior as a message.
 
-**Implementation status (2026-11-29).** `link` and `unlink` are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trials `links_addition/*`). The following points are as implemented and await confirmation; they are not yet rules of the language:
+**Implementation status (2026-11-29).** `link` and `unlink` are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trials `links_addition/*`; the E2091 rule is covered by `error_enforcement_addition/link_in_main_trial`, `link_in_plain_function_trial` and `unlink_in_main_trial`). The following points are as implemented and await confirmation; they are not yet rules of the language:
 
-- `unlink` exists, as stated above.
-- `link` to an actor that has already ended ends the calling actor at once with `failure_reason` `(:explicit, :noproc)`; this is how the rule "the calling actor receives an exit notification immediately" is carried out.
 - `link` called from `main` records nothing and answers `:ok`.
 - The runtime keeps no general-heap memory of its own for links and has no fixed table or built-in bound. The bookkeeping lives in each actor's own state area and is released with the actor or when the link ends; the messages that carry the changes are held the way all messages are. When an actor's memory cannot hold another half, that actor fails with `(:explicit, :reservation_exceeded)` if the program lowered its reservation, otherwise `(:explicit, :out_of_memory)` on the hosts; on the boards it fails with `(:explicit, :out_of_memory)`.
 - A failing actor's link exits are sent before its exit notice and its failure report.
@@ -9256,7 +9255,7 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 - Safe to call after the monitored actor has already died (idempotent for already-fired monitors).
 - A `monitor_ref` is non-transferable. Calling `demonitor` with one that the calling actor did not create returns `:ok` and has no effect.
 
-**Comparison**: two `monitor_ref` values compare with `==` and `!=` only. There is no ordering, no arithmetic and no printing of a `monitor_ref`.
+**Comparison**: two `monitor_ref` values compare with `==` and `!=` only. There is no ordering, no arithmetic and no printing of a `monitor_ref`. Comparing two `monitor_ref` values with any other comparison operator is a compile error, E2003. Comparing a `monitor_ref` with an integer literal is a compile error, E2001.
 
 **Implementation status (2026-11-29).** `monitor` and `demonitor` are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trials `monitors_addition/*`). As implemented:
 
@@ -9271,7 +9270,6 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 - `monitor` answers `:down` with `:noproc` if the runtime message for a live target cannot be allocated.
 - `demonitor`: a target that ends before it has handled the unwatch still sends its `:down`, so a `:down` can arrive after `demonitor` returned. This is consistent with the rule above that a watcher must be prepared for it.
 - When an actor's state area has no room above its edge at the call, its own half is added at its next dispatch boundary.
-- Comparing a `monitor_ref` with an integer literal is rejected with E2001; this awaits confirmation and is not yet a rule of the language.
 - Trials: `monitors_addition`, `monitor_values_addition`, `failure_reason_values_addition`; the memory an ended actor returns is covered by `actor_end_memory_addition` (hosts) and `state_copy_exhaustion_addition` (boards).
 
 **Implementation (monitors and links, §15.4.8.5-§15.4.8.7).** Each actor owns its half of every monitor and link in its own state area. A watcher holds the half "I watch B, reference R"; the target holds the half "watched by A, reference R"; a link is one half in each of the two peers. A half is released when it fires, when `demonitor` or `unlink` removes it, or together with its owner. Nothing is shared between actors, and there is no global lock, no fixed table and no built-in bound: the limit is the owning actor's memory. An actor whose state area cannot take another half fails with the reason its state area reports when it cannot grow: on the hosts `(:explicit, :reservation_exceeded)` when the program lowered the reservation, otherwise `(:explicit, :out_of_memory)`; on the boards `(:explicit, :out_of_memory)`.
@@ -9408,12 +9406,12 @@ The failure reason is an **inline sum type** — a built-in language construct, 
 | `:memory_fault` | Hardware-detected memory fault (MTE tag mismatch, guard page violation) |
 | `:foreign_fault` | A guarded foreign call faulted inside a dangerous actor (§15.4.13.5); the runtime ends that actor with this reason (reason tag 5) and sends the atom in the exit-report record (Lee, 2026-10-24) |
 | `(:explicit, atom)` | Termination with a reason atom: `fail_self(reason)` or `stop_self((:explicit, reason))` (§15.1.2.3). The runtime uses `(:explicit, :killed)` for `kill_abnormal`, `(:explicit, :stack_exhausted)` for a stack that reached the end of a reservation the program lowered and `(:explicit, :stack_reserve_failed)` for a spawn whose reservation could not be made (§15.1.2.2), `(:explicit, :thread_limit)` for a spawn of a dangerous actor whose thread the host refused (§15.4.13.5), `(:explicit, :shutdown)` for a supervisor's orderly shutdown (§15.4.12.2), `(:explicit, :restart_intensity_breach)` for a supervisor that ends because it breached its restart intensity (§15.4.13.2), and `(:explicit, :identity_exhausted)` for exhausted identities (§15.1.4), and, for a runtime check that fails inside an actor (the same checks abort the process only in `main`), `(:explicit, :buf_bounds)` for a buffer index out of bounds, `(:explicit, :buf_invalid)` for an invalid buffer size, `(:explicit, :list_index)` for a list index out of range and `(:explicit, :region_alloc_failed)` for a region growth or raw allocation failure (Lee, 2026-10-22 and 2026-10-23; the access or allocation is never performed). These four are runtime atoms appended after the existing ones. `:thread_limit` is a runtime atom appended after `:restart_intensity_breach`, so no program atom moves. |
-| `:noproc` | Used only in a `DOWN` message: the monitored actor had already ended when `monitor` was called (§15.4.8.6). The `DOWN` arrives once the runtime has recorded that the actor ended, not necessarily before `monitor` returns |
+| `:noproc` | In a `DOWN` message: the monitored actor had already ended when `monitor` was called (§15.4.8.6). The `DOWN` arrives once the runtime has recorded that the actor ended, not necessarily before `monitor` returns. As `(:explicit, :noproc)`: the reason with which an actor ends when it calls `link` on an actor that had already ended (§15.4.8.5) |
 | `:unknown` | Runtime could not determine the reason |
 
-**Using a `failure_reason` value.** A `case` over a value of type `failure_reason` takes atom arms and must end with the typed catch-all arm `_: failure_reason ->` (E2008 otherwise); a reason of the form `(:explicit, atom)` takes the catch-all. `==` and `!=` are defined between a `failure_reason` and an atom, and between two `failure_reason` values. Two explicit reasons are equal when their atoms are equal, and an explicit reason equals no atom. The other comparison operators, and a comparison with a value that is not an atom, are E2003.
+**Using a `failure_reason` value.** A `case` over a value of type `failure_reason` takes atom arms and must end with the typed catch-all arm `_: failure_reason ->` (E2008 otherwise); a reason of the form `(:explicit, atom)` takes the catch-all. The atoms `:normal`, `:language_error`, `:memory_fault`, `:foreign_fault`, `:noproc` and `:unknown` may be written as literals wherever a `failure_reason` is expected. `==` and `!=` are defined between a `failure_reason` and an atom, and between two `failure_reason` values. Two explicit reasons are equal when their atoms are equal, and an explicit reason equals no atom. The other comparison operators, and a comparison with a value that is not an atom, are E2003.
 
-**Implementation status (2026-11-29).** The atom literals `:normal`, `:language_error`, `:memory_fault`, `:foreign_fault`, `:noproc` and `:unknown` are accepted where a `failure_reason` is expected; this awaits confirmation. One difference between this text and the implementation is unchanged by this work: §4.5.2 says `timer_ref` compares with `==` and `!=` only, and the implementation also accepts the ordering operators on `timer_ref`.
+**Implementation status (2026-11-29).** The rules above are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trial `failure_reason_values_addition`).
 
 **Note**: `:oom` is intentionally absent. Actor stacks grow without bound and without a cap (§15.1.2.2); stack growth is not a failure condition and does not produce a supervision notification, and when the machine's memory and swap run out the outcome is the host's, not a reason any actor reports. System-level host memory exhaustion that prevents stack growth fails the containment gate (§15.4.4) and aborts the process rather than delivering a per-actor exit notification.
 
