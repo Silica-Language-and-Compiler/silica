@@ -459,9 +459,11 @@ rt_end_common:
     movw    r6, #0
     movw    r7, #0
     strb    r6, [r4, #ACB_ALIVE]
-    // monitors (spec §15.4.8.6; rt_actors.S "Monitors"): the hook is set by the program's first monitor(),
-    // so an image that never monitors links none of it. The records this actor made are dropped and the
-    // records on it fire their DOWN, while the ACB still carries its identity and reason.
+    // monitors and links (spec §15.4.8.5-8.6; rt_actors.S "Monitors ... and links"): the hook is set by the
+    // program's first monitor() or link(), so an image that uses neither carries none of it. The runtime
+    // nodes still in this actor's mailbox are answered and its halves turned into the messages its
+    // watchers, its targets and the actors linked to it get (silica_rt_watch_exit), before the mailbox is
+    // drained below and while the ACB still carries its identity and reason.
     MOV32   r1, silica_rt_watch_hook
     ldr     r1, [r1]
     cmp     r1, #0

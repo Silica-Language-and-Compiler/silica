@@ -74,14 +74,17 @@
 #define ACB_STATE        0
 #define ACB_BEH          8
 #define ACB_KIND         19
+#define ACB_ALIVE        21
 #define ACB_ACUR         56
 #define ACB_CTX_VSP      68
 #define ACB_ACTIVE_CALL  84
 #define ACB_SDESC        144
+#define ACB_SOLD         148     // the state chain a dispatch end is replacing, 0 otherwise (the high word of ACB_SDESC)
 #define ACB_SFLAGS       152
 #define ACB_SRETAIN      160
 #define ACB_RSLOT        168
 #define ACB_SLOGN        176
+#define ACB_HALVES       180     // the actor's monitor and link halves (rt_actors.S "Monitors ... and links")
 #define ACB_SCHAIN       184
 #define ACB_SCUR         188
 #define ACB_SLOG         192
@@ -130,6 +133,7 @@
 #define CCB_TOTAL        40
 #define CCB_NODES        44
 #define CCB_PASS         48
+#define CCB_BLOCK        52      // the heap block a bump copy fills (a mailbox buffer), 0 none: rt_copy_fail frees it
 #define CCB_SIZE         64
 
 #define TAB_CAP          0
@@ -180,6 +184,7 @@ rt_ccb_reset:
     s32i    a9, a8, CCB_TOTAL
     s32i    a9, a8, CCB_NODES
     s32i    a9, a8, CCB_PASS
+    s32i    a9, a8, CCB_BLOCK
     mov     a2, a8
     retw
     .size   rt_ccb_reset, . - rt_ccb_reset
@@ -242,7 +247,8 @@ rt_tab_put:
     retw
     .size   rt_tab_put, . - rt_tab_put
 
-// rt_tab_new(a2 = capacity, a power of two) -> a2 = a zeroed table.
+// rt_tab_new(a2 = capacity, a power of two) -> a2 = a zeroed table. No memory for it: the copy fails
+// (rt_copy_fail), it does not return.
     .align  4
     .type   rt_tab_new, @function
 rt_tab_new:
@@ -250,8 +256,10 @@ rt_tab_new:
     mov     a3, a2
     slli    a10, a2, 3
     addi    a10, a10, TAB_ENTRIES
-    call8   silica_rt_alloc
-    mov     a2, a10
+    call8   silica_rt_alloc_or_null
+    bnez    a10, 1f
+    call8   rt_copy_fail
+1:  mov     a2, a10
     slli    a11, a3, 3
     addi    a11, a11, TAB_ENTRIES
     call8   silica_rt_zero_block
@@ -387,8 +395,13 @@ silica_rt_state_chain_init:
     movi    a8, 0
     s32i    a8, a2, ACB_SBYTES
 9:  retw
-8:  call8   silica_rt_abort_heap_exhausted
-    j       8b
+8:  // no memory for the first chunk. A live actor (its own dispatch end, or a node it places) ends as an
+    // allocation failure ends it; an actor being spawned (not alive yet) is the program's abort, as before
+    l8ui    a8, a2, ACB_ALIVE
+    beqz    a8, 81f
+    call8   silica_rt_region_alloc_failed
+81: call8   silica_rt_abort_heap_exhausted
+    j       81b
     .size   silica_rt_state_chain_init, . - silica_rt_state_chain_init
 
 // silica_rt_state_hole_pop(a2 = acb, a3 = bytes) -> a2 = a free node of exactly that size, or 0.
@@ -537,9 +550,12 @@ silica_rt_state_contains:
     .type   silica_rt_state_chain_free_all, @function
 silica_rt_state_chain_free_all:
     entry   a1, 32
+    l32i    a10, a2, ACB_SOLD           // the chain a dispatch end was replacing when the actor ended in it
+    call8   rt_schain_free
     l32i    a10, a2, ACB_SCHAIN
     call8   rt_schain_free
     movi    a8, 0
+    s32i    a8, a2, ACB_SOLD
     s32i    a8, a2, ACB_SCHAIN
     s32i    a8, a2, ACB_SCUR
     s32i    a8, a2, ACB_SBYTES
@@ -550,7 +566,7 @@ silica_rt_state_chain_free_all:
     s32i    a8, a2, ACB_SLOG
 1:  movi    a8, 0
     s32i    a8, a2, ACB_SLOGN
-    s32i    a8, a2, ACB_SLOGN + 4
+    s32i    a8, a2, ACB_HALVES          // the monitor and link halves went back with the chain
     retw
     .size   silica_rt_state_chain_free_all, . - silica_rt_state_chain_free_all
 
@@ -638,11 +654,30 @@ rt_place:
     mov     a2, a10
     mov     a3, a10
     retw
-7:  call8   silica_rt_region_alloc_failed
+7:  call8   rt_copy_fail
     j       7b
 8:  call8   silica_rt_abort_copier_overrun
     j       8b
     .size   rt_place, . - rt_place
+
+// rt_copy_fail(): a measure or a copy cannot go on: no memory for a node of the state chain or for the
+// table, or a word the descriptors cannot follow. What the copier itself holds goes back -- the heap
+// block a bump copy was filling (CCB_BLOCK: a mailbox buffer nothing names yet) and the table -- and the
+// running actor ends as an allocation failure ends it, (:explicit, :out_of_memory)
+// (silica_rt_region_alloc_failed; in main the abort of the site). What the actor holds goes back in its
+// exit path: the state chain being built, and the chain a dispatch end was replacing (ACB_SOLD,
+// silica_rt_state_chain_free_all). Never returns.
+    .align  4
+    .type   rt_copy_fail, @function
+rt_copy_fail:
+    entry   a1, 32
+    call8   rt_ccb
+    l32i    a10, a10, CCB_BLOCK
+    call8   silica_rt_free              // (0 is ignored)
+    call8   rt_tab_drop
+1:  call8   silica_rt_region_alloc_failed
+    j       1b
+    .size   rt_copy_fail, . - rt_copy_fail
 
 // rt_slot_enter() / rt_slot_leave(a2 = the saved spine flag): a state copy empties the table before a
 // slot (a ref, list, string, buffer reached through the aggregate spine) and keeps it within the slot.
@@ -786,7 +821,7 @@ rt_sm_val:
     retw
     // KIND 10: a word the descriptors cannot follow, 65536 or more (it may point into the sender's
     // frame or state): the copying actor fails as when the copy cannot be placed
-11: call8   silica_rt_region_alloc_failed
+11: call8   rt_copy_fail
     j       11b
 7:  mov     a10, a2
     call8   rt_is_old
@@ -1109,7 +1144,7 @@ rt_sc_val:
     movi    a3, 0
     retw
     // KIND 10 (see rt_sm_val): the copying actor fails
-11: call8   silica_rt_region_alloc_failed
+11: call8   rt_copy_fail
     j       11b
     // LIST: the handle, then the spine chunk by chunk, each element by the element entry
 7:  mov     a10, a2
@@ -1364,6 +1399,7 @@ silica_rt_message_buffer:
     call8   rt_ccb
     l32i    a8, a1, 16
     s32i    a8, a10, CCB_CUR
+    s32i    a8, a10, CCB_BLOCK          // the copier's until the copy is done (rt_copy_fail frees it)
     l32i    a9, a1, 12
     add     a9, a9, a8
     s32i    a9, a10, CCB_END
@@ -1787,9 +1823,12 @@ silica_rt_state_dispatch_end:
     mov     a10, a2
     call8   silica_rt_state_log_drain
     j       7f
-5:  // the fallback: the whole live state into a fresh chain
+5:  // the fallback: the whole live state into a fresh chain. The old chain stays named by the ACB
+    // (ACB_SOLD) until it goes back below: a copy that runs out of memory ends the actor where it stands
+    // and never comes back here, and the exit path then returns both chains (silica_rt_state_chain_free_all)
     l32i    a8, a2, ACB_SCHAIN
     s32i    a8, a1, 16
+    s32i    a8, a2, ACB_SOLD
     movi    a8, 0
     s32i    a8, a2, ACB_SCHAIN
     s32i    a8, a2, ACB_SCUR
@@ -1809,19 +1848,27 @@ silica_rt_state_dispatch_end:
     call8   rt_copy_root
     s32i    a10, a1, 0
     s32i    a11, a1, 4
-    l32i    a10, a1, 16
+    // the actor's monitor and link halves (rt_actors.S "Monitors ... and links") are nodes of the old
+    // chain that the state root does not reach: the routine each half names (silica_rt_watch_carry)
+    // moves them into the fresh chain before the old one goes back. Only an image that uses monitors or
+    // links has any. (A call through a register: this function's depth is declared above.)
+    l32i    a8, a2, ACB_HALVES
+    beqz    a8, 55f
+    l32i    a8, a8, 20                  // HALF_CARRY
+    mov     a10, a2
+    callx8  a8
+55: l32i    a10, a1, 16
     call8   rt_schain_free
 6:  movi    a8, 0                       // the log is dropped
     s32i    a8, a2, ACB_SLOGN
 7:  movi    a8, 0
     s32i    a8, a2, ACB_SDESC
-    s32i    a8, a2, ACB_SDESC + 4
+    s32i    a8, a2, ACB_SOLD            // (the high word of ACB_SDESC) the old chain went back above
     s32i    a8, a2, ACB_SFLAGS
     s32i    a8, a2, ACB_SFLAGS + 4
     s32i    a8, a2, ACB_SRETAIN
     s32i    a8, a2, ACB_SRETAIN + 4
-    s32i    a8, a2, ACB_SLOGN
-    s32i    a8, a2, ACB_SLOGN + 4
+    s32i    a8, a2, ACB_SLOGN           // (the word after it is ACB_HALVES: kept)
     l32i    a9, a2, ACB_SPOLICY
     movi    a8, ~0x100
     and     a9, a9, a8

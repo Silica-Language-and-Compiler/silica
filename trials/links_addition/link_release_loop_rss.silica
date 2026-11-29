@@ -1,0 +1,142 @@
+// Spec §15.4.8.5 (link) with §15.4.8.6 (monitor): a release loop: 2000 rounds, each spawns two actors, links them, one of them fails, and the driver waits for both :down
+// (a is ended by fail_self(:boom), b through the link) before the next round. Link and monitor records are released with the
+// ended actors, so the loop does not grow (the peak resident set size ceiling is in link_release_loop_rss.max_rss_mb, trials/README.md "Peak memory ceiling", an estimate to be calibrated on a built runtime; host only, targets/*.skip).
+//
+// The golden is a multiset (.scout.multiset): the runtime's note "[silica] root actor exited (no supervisor)" is written from the ending
+// actor's own thread, so its place among the program's lines is not defined. Every other line is printed by
+// one actor (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Each round ends one actor without a note (a, fail_self) and one with it (b, ended through the link), so 2000 notes.
+// Expected output (as a multiset):
+//   link release loop done
+//   [silica] root actor exited (no supervisor)   (2000 times)
+//   0
+
+fn rounds() -> int64 {
+    2000
+}
+
+// Links to its peer (its state), then fails with fail_self(:boom).
+fn node(msg: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- link(state);
+        _: atom <- fail_self(:boom)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn idle(msg: int64, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state + msg)
+}
+
+// Spawns one pair: b (idle) and a (linked to b when it runs).
+fn make_pair() -> { a: actor_ref, b: actor_ref } {
+    sequence proc[concurrency]
+        b: actor_ref <- spawn(0, idle, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        a: actor_ref <- spawn(b, node, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+    produces
+        pure { a: a, b: b }
+    end
+}
+
+// One round: a pair, both monitored, then a is told to link to b and fail. The driver counts the two :down
+// messages of the round (state: rounds left, the pair, the :down seen so far); after the second it starts
+// the next round, or after the last one prints the final line and arms a 60 ms timer (:timeout) that ends
+// the program, so that the last notes are written first.
+fn driver(msg: :start | :timeout | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { left: int64, a: actor_ref, b: actor_ref, downs: int64 }) -> (:no_reply, { left: int64, a: actor_ref, b: actor_ref, downs: int64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                _: monitor_ref <- monitor(state.a);
+                _: monitor_ref <- monitor(state.b);
+                _: boolean <- cast(state.a, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :timeout -> {
+            sequence proc[concurrency]
+                _: boolean <- cast_exit(0)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> case state.downs == 0 of {
+            true -> (:no_reply, { left: state.left, a: state.a, b: state.b, downs: 1 });
+            false -> case state.left == 1 of {
+                true -> {
+                    sequence proc[concurrency, device_io]
+                        println("link release loop done");
+                        _: timer_ref <- send_after(60, self(), :timeout impl ActorMessage {})
+                    produces
+                        pure (:no_reply, state)
+                    end
+                };
+                false -> {
+                    sequence proc[concurrency]
+                        p: { a: actor_ref, b: actor_ref } <- make_pair();
+                        _: monitor_ref <- monitor(p.a);
+                        _: monitor_ref <- monitor(p.b);
+                        _: boolean <- cast(p.a, 0 impl ActorMessage {})
+                    produces
+                        pure (:no_reply, { left: state.left - 1, a: p.a, b: p.b, downs: 0 })
+                    end
+                }
+            }
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        p: { a: actor_ref, b: actor_ref } <- make_pair();
+        d: actor_ref <- spawn({ left: rounds(), a: p.a, b: p.b, downs: 0 }, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type above spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            :noproc -> "explicit noproc";
+            :actor_not_found -> "explicit actor_not_found";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor's death).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

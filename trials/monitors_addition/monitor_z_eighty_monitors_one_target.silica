@@ -1,0 +1,127 @@
+// Spec §15.4.8.6 (monitor): board monitor records are taken from the heap with no fixed bound (they used to be a table of 16 on the Nucleo and 64 on the
+// ESP32-S3): one watcher holds 80 monitors on one target; the target ends with stop_self(:normal) and the watcher counts 80 :down
+// messages. Needs only two actors, so it runs on all five targets. The reporter ends the program with status 70 on any
+// abnormal end.
+//
+// The golden is a multiset (.scout.multiset): the runtime's note "[silica] root actor exited (no supervisor)" is written from the ending
+// actor's own thread, so its place among the program's lines is not defined. Every other line is printed by
+// one actor (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   80 monitors taken
+//   downs received: 80
+//   [silica] root actor exited (no supervisor)   (once)
+//   0
+
+fn leaver(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// One watcher, 80 independent monitors on ONE target: each monitor call is its own watch with its own
+// reference. :start and :more take one monitor per dispatch (the actor messages itself for the next one);
+// after the 80th the target is told to end. Each of the 80 watches then delivers its own :down.
+fn watcher(msg: :start | :more | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { t: actor_ref, taken: int64, downs: int64 }) -> (:no_reply, { t: actor_ref, taken: int64, downs: int64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(self(), :more impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :more -> case state.taken == 79 of {
+            true -> {
+                sequence proc[concurrency, device_io]
+                    _: monitor_ref <- monitor(state.t);
+                    println("80 monitors taken");
+                    _: boolean <- cast(state.t, 0 impl ActorMessage {})
+                produces
+                    pure (:no_reply, { t: state.t, taken: 80, downs: state.downs })
+                end
+            };
+            false -> {
+                sequence proc[concurrency]
+                    _: monitor_ref <- monitor(state.t);
+                    _: boolean <- cast(self(), :more impl ActorMessage {})
+                produces
+                    pure (:no_reply, { t: state.t, taken: state.taken + 1, downs: state.downs })
+                end
+            }
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> case state.downs + 1 == 80 of {
+            true -> {
+                sequence proc[concurrency, device_io]
+                    println("downs received: 80");
+                    _: boolean <- cast_exit(0)
+                produces
+                    pure (:no_reply, { t: state.t, taken: state.taken, downs: 80 })
+                end
+            };
+            false -> (:no_reply, { t: state.t, taken: state.taken, downs: state.downs + 1 })
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t: t, taken: 0, downs: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type above spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            :noproc -> "explicit noproc";
+            :actor_not_found -> "explicit actor_not_found";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes
+// nothing. A report with reason_tag 0 (an actor that ended with :normal) is expected; any other
+// report would be a crash the program did not plan, so it ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

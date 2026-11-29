@@ -1,0 +1,149 @@
+// Spec §15.4.8.6 (monitor, DOWN) with §15.4.11.2 (failure_reason).
+// State policy (chunk15_stack_memory_design.md §4.7, decision 40; spec §15.1.1 for spawn): :keep_state_area (keeps the state area as it is: the unproven behaviour still copies and compacts its whole state at the end of every dispatch, but no pages are returned).
+//
+// W's state is a record { t, n, text }. Every :tick dispatch builds a NEW text string and a new record
+// instead of updating the old one, so the compiler cannot prove the old state dead (W2300: the behaviour
+// is "unproven") and the dispatch end copies the whole live state into a fresh state area (§4.4): a
+// compaction at the end of every dispatch. Under this policy the compactions leave the edge where it is.
+// Four :tick dispatches make four such rounds before the target is told to fail.
+//
+// What it shows: W monitors the target T and then runs four compaction rounds. Only after the last one
+// is T told to fail with fail_self(:boom). W still receives the DOWN, prints the reason, and prints its
+// text, which the compactions must have kept.
+//
+// Order: main casts W :start; W monitors T and casts itself :tick; each :tick casts the next :tick; the
+// fourth :tick (n == 4) casts T. T's failure is the only thing that produces the DOWN. T ends by failing,
+// so the runtime writes no root note for it, and W is still running when cast_exit(0) ends the
+// program: one actor prints every line, so the golden is ordered. The message type spells failure_reason inline (see reason_text).
+//
+// Expected output (in this order):
+//   monitoring
+//   down: explicit boom
+//   state: round-4
+//   0
+
+fn next_state(s: { t: actor_ref, n: int64, text: string }) -> { t: actor_ref, n: int64, text: string } {
+    case s.n == 4 of {
+        true -> s;
+        false -> { t: s.t, n: s.n + 1, text: concat("round-", number_text(s.n + 1)) }
+    }
+}
+
+fn watcher(msg: :start | :tick | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { t: actor_ref, n: int64, text: string }) -> (:no_reply, { t: actor_ref, n: int64, text: string }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state.t);
+                println("monitoring");
+                me: actor_ref <- self();
+                _: boolean <- nudge_self(me)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :tick -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: boolean <- case state.n == 4 of {
+                    true -> fail_it(state.t);
+                    false -> nudge_self(me)
+                }
+            produces
+                pure (:no_reply, next_state(state))
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency, device_io]
+                println(concat("down: ", reason_text(fr)));
+                println(concat("state: ", state.text));
+                _: boolean <- cast_exit(0)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t: actor_ref <- spawn(0, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t: t, n: 0, text: "round-0" }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor's death).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+fn nudge_self(who: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(who, :tick impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn fail_it(who: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(who, 0 impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// A target: any message makes it end with fail_self(:boom).
+fn target(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:boom)
+    produces
+        pure (:no_reply, state)
+    end
+}

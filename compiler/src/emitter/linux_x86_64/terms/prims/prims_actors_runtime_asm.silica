@@ -53,8 +53,9 @@
 // by the epilogue of a behaviour whose state type the descriptors cannot follow to every word,
 // prims_actors@bmv_state_asm; read at LBB1_free_user, LBB1_reply_drain_done, LBBsigpend_active_user
 // and by silica_rt_message_forward; also by silica_rt_report_release and silica_rt_owned_record_release
-// since stage 4e). The implicit heap's words +160..+184 are unused since chunk 15 stage 4e (design §9.1:
-// the heap is gone)): +0..+215 the
+// since stage 4e). The implicit heap's words +160..+176 are unused since chunk 15 stage 4e (design §9.1:
+// the heap is gone); +184 is the supervisor whose restart token the actor holds (silica_rt_sup_restart_try,
+// prims_actors_carrier_asm.silica; 0 none)): +0..+215 the
 // actor runtime's, +216 the supervision block pointer (SB, 144 B, only a supervisor has one; layout at
 // silica_rt_sb_require in prims_actors_runtime_asm_b), +224 started flag, +232 pending exit reason_tag (+384 its atom, or a language error's detail code),
 // +240 active call wrapper, +248/+256/+264 FFI arena base/end/bump (Phase 12), +272..+391 the
@@ -84,10 +85,12 @@
 // reply, [rbp-32] the ingress flag, [rbp-40] the state, [rbp-56] the exit payload, [rbp-64] the
 // carrier) is at a fixed place on a carrier's stack, rbp = the carrier's base - 16, and is saved
 // and restored with a parked actor's context (prims_actors_carrier_asm.silica header).
-// 2026-11-28 +16 for monitors (spec §15.4.8.6; silica_rt_monitor_sweep): #616 the watched-by list (the
-// monitor records to fire when this actor ends; 1 once it has ended and been swept), #624 the watching
-// list (the records this actor made). Control block 632 B now. Links will keep their records in the same
-// two lists (record +56 is the kind).
+// 2026-11-28 +16 for monitors and links (spec §15.4.8.5, §15.4.8.6; the block Monitors and links in
+// prims_actors_runtime_asm_b.silica): #616 the actor's halves (32-byte nodes of its own state area: I watch,
+// watched by, linked to), touched only by the actor's own thread; #624 is unused (it held a list of pending
+// operations until the monitor and link code stopped allocating blocks of its own). Control block 632 B
+// now. #160 / #168 (unused since stage 4e) are the kept gap of a
+// :keep_state_area compaction (prims_actors_state_asm.silica); #176 is unused.
 // spawn_linked Phase A (supervisors_implementation_development_plan): spawn_linked(X0,X1,X2,X3,X4)->X0
 // X0=init X1=beh X2=agent_type (int64) X3=row/core metadata (0 default), X4=optional supervisor trampoline.
 // Offsets: #192 supervisor actor_ref (0 root), #200 agent_type atom, #208 core_id, #216 supervision block (0 for a worker),
@@ -100,7 +103,9 @@
 // A user message's node (chunk 15 phase 4a, design §5.1; the Mac's layout): +8 the message (the root of its
 // copy in the mailbox buffer, or the inline word), +16 needs_reply, +32 owned-payload kind (0 for a user
 // message), +40 the mailbox buffer's bytes and +48 its malloc'd block (both 0 for an inline message; an
-// owned exit report, +32 = 2, uses +40/+48 for its arena snapshot instead). A CALL record (chunk 15 phase
+// owned exit report, +32 = 2, uses +40/+48 for its arena snapshot instead). +64 = 1 marks the DOWN of a
+// monitor (an owned record). A runtime node of the monitors and links has +32 = 3, its op at +8 and
+// +104..+135 the sender's identity, the reference and the exit reason. A CALL record (chunk 15 phase
 // 4c, design §5.3) is 176 B: +40 its message buffer's block (+48 is the parked carrier actor), +56 the
 // caller's ACB, +136 reply_set (0 waiting, 1 replied, 2 target died, 4 the reply did not fit the caller's
 // lowered reservation), +144 the reply, +152 the SP the caller published (its silica_rt_actor_call_acb rsp
@@ -120,9 +125,9 @@
 // ACB #240 = active_call_wrapper (0 unless the currently-running behavior is servicing a call; used to wake callers during actor-death teardown).
 // Scheduler: actor_thread_main dequeues ingress before standard mailbox each message; recv() matches.
 // Phase B trial hook: silica_rt_actor_supervision_ingress_enqueue(X0 actor, X1 int64 payload) → X0 atom :ok.
-// Supervisors Phase G (same plan §4 Phase G; silica-specification §15.4.8.4–8.7): link(X0), monitor(X0), demonitor(X0) —
-// ABI for runtime; full idempotent link graph, dead-target handling, and DOWN → standard mailbox are implemented in the
-// same symbols below (stubs return benign values until runtime fills behavior).
+// Supervisors Phase G (same plan §4 Phase G; silica-specification §15.4.8.4–8.7): link(X0), unlink(X0), monitor(X0), demonitor(X0):
+// the per-actor halves, the runtime nodes that carry every change to another actor, the dead-target handling
+// and the DOWN to the standard mailbox are implemented in prims_actors_runtime_asm_b.silica (Monitors and links).
 // Phase C (§15.4.10–§15.4.11, §16.2.7): structured exit notifications → ingress; dead supervisor drops notification
 // and routes the unwind note to stderr (§15.4.10.4). Payload (32 B heap): [+0]=child_ref, [+8]=reason_tag,
 // [+16]=reason_atom, [+24]=agent_type. Runtime entry: `silica_rt_actor_deliver_exit(X0=child) → X0=0 delivered
@@ -835,6 +840,19 @@ LBB1_process:
 	mov	rdi, QWORD PTR [rbp - 8]
 	add	rdi, 16
 	call	silica_rt_lock_unlock
+# A runtime node of the monitors and links (a standard-mailbox node with +32 = 3; [rbp-24] is the
+# ingress flag) is applied to this actor's halves here, at the dispatch boundary and on this stack,
+# and freed; the behaviour never sees it. It counts as a served message: an EXIT that ended the actor
+# is followed by the exit path at the next pass (silica_rt_watch_node).
+	cmp	QWORD PTR [rbp - 24], 0
+	jne	LBB1_process_message
+	mov	rsi, QWORD PTR [rbp - 16]
+	cmp	DWORD PTR [rsi + 32], 3
+	jne	LBB1_process_message
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_watch_node
+	jmp	LBB1_again
+LBB1_process_message:
 "
 }
 
@@ -894,6 +912,17 @@ LBB1_ingress_reply_result:
 	call	silica_rt_report_begin
 	jmp	LBB1_payload_not_owned
 LBB1_owned_record:
+# The DOWN of a monitor (node +64 = 1; the record's +8 is the monitor reference): this actor's half
+# for that reference, when it still has one, goes first (silica_rt_watch_fired); the message is
+# dispatched in every case. rax = the node, here and at LBB1_owned_record_begin.
+	cmp	QWORD PTR [rax + 64], 0
+	je	LBB1_owned_record_begin
+	mov	rsi, QWORD PTR [rax + 8]
+	mov	rsi, QWORD PTR [rsi + 8]
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_watch_fired
+	mov	rax, QWORD PTR [rbp - 16]
+LBB1_owned_record_begin:
 # An exit report record (§15.4.10.5; node +32 = 2): the arena position at the start of the
 # dispatch is noted in the node for silica_rt_owned_record_release.
 	mov	rdi, rax
@@ -1564,8 +1593,13 @@ LBB3_entry:
 	mov	QWORD PTR [rbp - 32], rsi
 # %bb.2:
 	mov	QWORD PTR [rbp - 8], rdi
+# A call-only target (+432 = 1) takes no cast, except the runtime's own DOWN of a monitor (bit 8 of
+# the owned flag, spec §15.4.8.6): its behaviour is run with the message as for a call whose caller
+# is the runtime, and the reply it returns is discarded (the dispatch reads the result's own tag).
 	cmp	QWORD PTR [rdi + 432], 1
 	jne	LBB3_conv_ok
+	test	QWORD PTR [rbp - 40], 256
+	jnz	LBB3_conv_ok
 	mov	QWORD PTR [rbp - 24], 2
 	jmp	LBB3_7
 LBB3_conv_ok:
@@ -1581,8 +1615,14 @@ LBB3_conv_ok:
 	mov	QWORD PTR [rdi + 8], rax
 	mov	DWORD PTR [rdi + 16], 0
 	mov	DWORD PTR [rdi + 24], 1
+# +32 the owned kind (the low byte of the flag); +64 = 1 for the DOWN of a monitor (bit 8).
 	mov	rax, QWORD PTR [rbp - 40]
+	mov	rcx, rax
+	and	eax, 255
 	mov	DWORD PTR [rdi + 32], eax
+	shr	rcx, 8
+	and	ecx, 1
+	mov	QWORD PTR [rdi + 64], rcx
 	mov	rax, QWORD PTR [rbp - 48]
 	mov	QWORD PTR [rdi + 40], rax
 	mov	rax, QWORD PTR [rbp - 56]
@@ -1687,6 +1727,12 @@ silica_rt_actor_signal_pending_call_deaths:
 	mov	QWORD PTR [rbp - 8], rdi
 	test	rdi, rdi
 	jz	LBBsigpend_done
+# The end of an actor for its monitors and links (the block Monitors and links in
+# prims_actors_runtime_asm_b.silica): the drain below collects the runtime nodes still in its mailbox in
+# [rbp-24]; silica_rt_watch_end answers them and every half once the lock is let go. The reservation is
+# still mapped here on every path but one, which has already had its halves answered
+# (silica_rt_actor_fail_current).
+	mov	QWORD PTR [rbp - 24], 0
 	mov	rax, QWORD PTR [rdi + 240]
 	mov	QWORD PTR [rbp - 16], rax
 	mov	QWORD PTR [rdi + 240], 0
@@ -1738,11 +1784,18 @@ LBBsigpend_loop:
 	mov	QWORD PTR [rbp - 16], rdi
 	test	rdi, rdi
 	jz	LBBsigpend_unlock
+	cmp	DWORD PTR [rdi + 32], 3
+	je	LBBsigpend_runtime_node
 	mov	ebx, DWORD PTR [rdi + 16]
 	test	ebx, ebx
 	jz	LBBsigpend_free_message
 	mov	rdi, QWORD PTR [rbp - 16]
 	call	silica_rt_actor_signal_call_death
+	jmp	LBBsigpend_loop
+LBBsigpend_runtime_node:
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rdi], rax
+	mov	QWORD PTR [rbp - 24], rdi
 	jmp	LBBsigpend_loop
 LBBsigpend_free_message:
 	mov	rdi, QWORD PTR [rbp - 16]
@@ -1767,6 +1820,9 @@ LBBsigpend_unlock:
 	mov	rdi, QWORD PTR [rbp - 8]
 	add	rdi, 16
 	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 24]
+	call	silica_rt_watch_end
 LBBsigpend_done:
 	leave
 	ret

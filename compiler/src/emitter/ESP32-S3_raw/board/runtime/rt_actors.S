@@ -143,7 +143,7 @@
 // actor_ref), cast -> 1, or 0 when the target has ended or is unknown, send -> 0, call -> the reply (an
 // ended or unknown target raises actor_not_found: send and call; so does a call whose target ends before
 // replying), remove_actor / kill_abnormal /
-// link / demonitor / register -> 0, monitor -> a new monitor reference, migrate_actor -> 0 :ok, 1
+// link / unlink / demonitor / register -> 0, monitor -> a new monitor reference, migrate_actor -> 0 :ok, 1
 // :invalid_target, 2 :actor_not_found, 3 :migration_blocked (the emitter maps the code to the
 // program's atom indices). wait_for_exit (spec §15.1.2.5) returns to main the int64 value of the
 // first cast_exit request, or 0 when the console's receive side delivers a line reading "exit"
@@ -206,10 +206,13 @@
 // behaviour epilogue records for the dispatch end. The first five are 8-byte slots emitted code writes
 // (terms/prims/prims_actors.silica acb_sdesc .. acb_slogn: the low word is the value).
 #define ACB_SDESC        144    // the new state's root-word descriptor (0: a scalar or undescribed state)
+#define ACB_SOLD         148    // the state chain a dispatch end is replacing (rt_state.S), 0 otherwise; the high word of ACB_SDESC
 #define ACB_SFLAGS       152    // the state-release proof flag: 0 unproven, 1 proven, 2 proven + drain the log
 #define ACB_SRETAIN      160    // 1: the dispatch's message buffer is kept (an undescribed word may point into it)
 #define ACB_RSLOT        168    // the result slot the dispatch passed in X2 (the epilogue's "is this the dispatch's result")
 #define ACB_SLOGN        176    // the release log's entry count
+#define ACB_HALVES       180    // the actor's monitor and link halves, nodes of its state chain ("Monitors ... and
+                                //   links" below); the high word of ACB_SLOGN, which no count reaches
 #define ACB_SCHAIN       184    // the state chain's first chunk (rt_state.S)
 #define ACB_SCUR         188    // its current chunk
 #define ACB_SLOG         192    // the release log block
@@ -292,6 +295,8 @@
 #define MSG_PLACING      60     // a call node: 1 while the replier copies the reply into the caller's chunks
                                 //   (silica_rt_reply_claim_caller .. silica_rt_reply_place's end); the
                                 //   caller's exit path waits for 0 before its chunks go back
+#define MSG_HANDLER      60     // any other node: 0, or the routine of a runtime node (monitors and links): the
+                                //   scheduler calls it at the actor's boundary (a queued call node holds 0 here)
 #define MSG_SIZE         64
 
 #define CORE_RQ_HEAD     0
@@ -2543,7 +2548,44 @@ silica_rt_sched_loop:
     // kept them, and is entered afresh at the top of its loop
     l32i    a5, a4, ACB_CTX_A1
     bnez    a5, 31f
+    // A runtime node at the head of its mailbox (MSG_HANDLER: a monitor's or a link's, "Monitors ... and
+    // links" below) is handled here, on this stack, by the routine it names (silica_rt_node_run), so
+    // the actor needs no stack for it and its behaviour never sees it. A node of kind 2 is taken off the
+    // mailbox first and that is this dispatch: the boundary follows, or the exit path when the routine
+    // ended the actor where it stood (ST_FAULTED). The DOWN (a cast node with a routine) is handled where
+    // it lies and the mailbox is then served as usual.
+    SCHED_LOCK a8, a9
+    l32i    a5, a4, ACB_MB_HEAD
+    beqz    a5, 37f
+    l32i    a6, a5, MSG_HANDLER
+    beqz    a6, 37f
+    l32i    a6, a5, MSG_KIND
+    bnei    a6, 2, 36f
+    l32i    a6, a5, MSG_NEXT
+    s32i    a6, a4, ACB_MB_HEAD
+    bnez    a6, 38f
+    s32i    a6, a4, ACB_MB_TAIL
+38: SCHED_UNLOCK a8, a9
     mov     a10, a4
+    mov     a11, a5
+    call8   silica_rt_node_run
+    s32i    a2, a3, CORE_CURRENT
+    SCHED_LOCK a8, a9
+    movi    a5, 0
+    s8i     a5, a4, ACB_ON_CPU
+    l8ui    a5, a4, ACB_STATUS
+    movi    a6, ST_FAULTED
+    beq     a5, a6, 6f                  // ended by the routine: its exit path, no root note (lock held)
+    movi    a5, ST_BOUNDARY
+    s8i     a5, a4, ACB_STATUS
+    j       34f
+36: SCHED_UNLOCK a8, a9
+    mov     a10, a4
+    mov     a11, a5
+    call8   silica_rt_node_run
+    j       39f
+37: SCHED_UNLOCK a8, a9
+39: mov     a10, a4
     call8   silica_rt_actor_stacks_prepare
 31: mov     a10, a2
     mov     a11, a4
@@ -2723,6 +2765,8 @@ silica_rt_actor_main:
     j       3f
 2:  l32i    a3, a2, ACB_MB_HEAD
     beqz    a3, 12f
+    l32i    a4, a3, MSG_HANDLER         // a runtime node (it reached the head after the scheduler looked) is
+    bnez    a4, 12f                     // the scheduler's to handle, at the boundary: it stays queued
     l32i    a4, a3, MSG_NEXT
     s32i    a4, a2, ACB_MB_HEAD
     bnez    a4, 3f
@@ -2957,16 +3001,21 @@ silica_rt_run_behaviour:
 // own loop found alive == 0, or a trap inside a behaviour) or on the scheduler's / the killer's.
 
 // silica_rt_watch_run(acb): the exit path's call through silica_rt_watch_hook (0: the program never
-// called monitor, and nothing of "Monitors" below is in the image). The call is through a register, which
-// tools/main_stack_bound.py cannot follow, so the depth is declared: this frame (32), then
-// silica_rt_monitor_sweep (48), silica_rt_monitor_send_down (48), silica_rt_cast_try (48),
-// silica_rt_enqueue_by_id (32), silica_rt_make_ready (32), silica_rt_rq_push (32), silica_guest_wake (32):
-// 304 bytes, the deepest of its chains (the allocation's is shorter); 384 declared.
+// called monitor or link, and nothing of "Monitors ... and links" below is in the image; else
+// silica_rt_watch_exit). The call goes through a register, and silica_rt_watch_exit calls the routines
+// its nodes and halves name through registers too, which tools/main_stack_bound.py cannot follow, so the
+// depth is declared. The deepest chain: this frame (32), silica_rt_watch_exit (32), a node's routine
+// (rt_mon_h_watch or rt_lnk_h_link, 32), rt_mon_fire or rt_lnk_notify (32), rt_mon_send_down or
+// rt_w_send (48), then the deepest of what those call: silica_rt_make_ready (32), silica_rt_rq_push
+// (32) and, in a guest image only, silica_guest_wake (512 declared, rt_guest_start.S); or rt_w_node (32),
+// silica_rt_alloc_or_null (32), silica_rt_heap_take (32). 272 bytes on bare metal, 752 as a guest;
+// 384 and 768 declared. The MEMW orders this read after the store that cleared ACB_ALIVE.
     .align  4
     .global silica_rt_watch_run
     .type   silica_rt_watch_run, @function
 silica_rt_watch_run:
     entry   a1, 32
+    memw
     movi    a4, silica_rt_watch_hook
     l32i    a4, a4, 0
     beqz    a4, 1f
@@ -2974,7 +3023,31 @@ silica_rt_watch_run:
     callx8  a4
 1:  retw
     .size   silica_rt_watch_run, . - silica_rt_watch_run
+#ifdef SILICA_GUEST
+    .set    silica_rt_watch_run__stack_bound, 768
+#else
     .set    silica_rt_watch_run__stack_bound, 384
+#endif
+
+// silica_rt_node_run(acb, node) -> what the node's routine answers: the scheduler's call of a runtime
+// node's routine (MSG_HANDLER) for a live actor at its dispatch boundary (silica_rt_sched_loop), on the
+// scheduler's stack. Through a register, so the depth is declared: this frame (32), the routine (32),
+// rt_w_half_add (32), silica_rt_state_alloc (32), rt_schunk_new (32), silica_rt_alloc_or_null (32),
+// silica_rt_heap_take (32): 224 bytes, the deepest of the routines' chains for a live actor (they send
+// nothing); 320 declared.
+    .align  4
+    .type   silica_rt_node_run, @function
+silica_rt_node_run:
+    entry   a1, 32
+    l32i    a8, a3, MSG_HANDLER
+    mov     a10, a2
+    mov     a11, a3
+    movi    a12, 0                      // a live actor
+    callx8  a8
+    mov     a2, a10
+    retw
+    .size   silica_rt_node_run, . - silica_rt_node_run
+    .set    silica_rt_node_run__stack_bound, 320
 
     .align  4
     .global silica_rt_actor_exit
@@ -3008,9 +3081,11 @@ silica_rt_actor_exit_body:
     movi    a3, 0
     s32i    a3, a1, 4                   // [a1+4] reports queued for this actor as the FailureReporter
     s8i     a3, a2, ACB_ALIVE
-    // monitors (spec §15.4.8.6; "Monitors" below): the hook is set by the program's first monitor(),
-    // so an image that never monitors links none of it. The records this actor made are dropped and
-    // the records on it fire their DOWN, while the ACB still carries its identity and reason.
+    // monitors and links (spec §15.4.8.5-8.6; "Monitors ... and links" below): the hook is set by the
+    // program's first monitor() or link(), so an image that uses neither carries none of it. The
+    // runtime nodes still in this actor's mailbox are answered and its halves turned into the messages
+    // its watchers, its targets and the actors linked to it get (silica_rt_watch_exit), before the
+    // mailbox is drained below and while the ACB still carries its identity and reason.
     mov     a10, a2
     call8   silica_rt_watch_run
     // a supervisor that ends inside its start trampoline (its init failed) is marked: its spawner,
@@ -4669,7 +4744,11 @@ silica_rt_actor_recv:
     j       2f
 1:  l32i    a4, a2, ACB_MB_HEAD
     beqz    a4, 2f
-    l32i    a5, a4, MSG_NEXT
+    l32i    a5, a4, MSG_HANDLER         // a runtime node is never handed out: nothing to receive yet
+    beqz    a5, 4f
+    movi    a4, 0
+    j       2f
+4:  l32i    a5, a4, MSG_NEXT
     s32i    a5, a2, ACB_MB_HEAD
     bnez    a5, 2f
     s32i    a5, a2, ACB_MB_TAIL
@@ -5949,99 +6028,496 @@ silica_rt_cast_exit:
     .size   silica_rt_cast_exit, . - silica_rt_cast_exit
 
 // ---------------------------------------------------------------------------------------------
-// Links (spec §15.4.8.5): the benign return still.
-    .align  4
-    .global silica_rt_actor_link
-    .type   silica_rt_actor_link, @function
-silica_rt_actor_link:
-    entry   a1, 32
-    movi    a2, 0
-    movi    a3, 0
-    retw
-    .size   silica_rt_actor_link, . - silica_rt_actor_link
-
-// ---------------------------------------------------------------------------------------------
-// Monitors (spec §15.4.8.6): monitor, demonitor and the DOWN message.
+// Monitors (spec §15.4.8.6) and links (§15.4.8.5).
 //
-// Everything here is in sections of its own, so the link's --gc-sections leaves the code and the
-// table out of an image whose program never calls monitor or demonitor. The one thing every image
-// carries is the hook word silica_rt_watch_hook (4 bytes) that the exit path reads
-// (silica_rt_actor_exit_body): monitor() stores silica_rt_monitor_sweep there. Links will hang off
-// the same hook and keep their records in the same table (MON_KIND).
+// Each actor owns its half of every monitor and link it takes part in. A half is one 24-byte node of
+// the actor's own state chain (rt_state.S silica_rt_state_alloc), on one list whose head is the ACB
+// word ACB_HALVES: "I watch B with reference R", "A watches me with reference R", "I am linked to P".
+// Only the owner reads or writes its list: inside its own dispatch (monitor, demonitor, link, unlink),
+// at its dispatch boundary (its core's scheduler, handling a runtime node for it while it is that
+// core's current actor) and in its exit path (whichever context runs it: the actor is then on no
+// core, and the scheduler lock it changed hands under orders the memory). There is no record two
+// actors share, no table, no list of all monitors, no lock of their own and no heap block for a half:
+// the halves are released with the actor's state chain, and the only limit is the actor's memory.
 //
-// The table is bounded: MON_COUNT records, each a reference, a kind, the watcher's identity and the
-// target's identity, under silica_rt_monitor_lock (both cores). Everything is matched by identity,
-// never by ACB address (ACBs are recycled). A record is free when its reference is 0. It is freed
-// when it fires (its target's end), when it is demonitored, and when its watcher ends, so nothing
-// outlives either actor. A full table ends the caller of monitor as every allocation failure does
-// (silica_rt_region_alloc_failed: (:explicit, :out_of_memory)). References count up from 1 and are
-// not reused.
+// Whatever concerns the other actor reaches it as a RUNTIME NODE in its mailbox: an ordinary message
+// node whose MSG_HANDLER names the routine that handles it, queued by identity in one critical section
+// of the scheduler lock, as every cast is (rt_w_send). The actor's core's scheduler calls that routine
+// when it is about to dispatch the actor and finds the node at the head of its mailbox
+// (silica_rt_sched_loop, silica_rt_node_run), on the scheduler's stack; the actor's loop never takes
+// such a node (silica_rt_actor_main and silica_rt_actor_recv leave it queued), so a behaviour never
+// sees one, and an actor that only ever receives runtime nodes holds no stack. The nodes:
+//   WATCH(A, R)    to B: B adds "A watches me, R".            (monitor)
+//   UNWATCH(A, R)  to B: B drops that half if it has it.      (demonitor; A's end)
+//   LINK(A)        to B: B adds "linked to A" unless it has it.   (link)
+//   UNLINK(A)      to B: B drops that half if it has it.      (unlink; A's end with :normal)
+//   EXIT(A, why)   to B, at the HEAD of B's mailbox: B drops its half for A; if it had one, the reason
+//                  is not :normal and B is neither a supervisor nor a registry, B's reason is set and
+//                  its alive flag cleared, and B's scheduler runs its exit path at this boundary
+//                  (silica_rt_actor_boundary). No exit path runs inside another.
+//   DOWN           to A: the message (:down, monitor_ref, actor_ref, failure_reason) itself, an
+//                  ordinary cast node with a routine: A's half for the reference is dropped, then the
+//                  node is dispatched to A's behaviour like any message (no filtering against A's halves).
+// The caller's own half is made, or dropped, directly in monitor / link / demonitor / unlink: the
+// state chain is disjoint from every frame on this target, so a node can be taken from it during a
+// dispatch. That gives the two orderings the design asks for: the watcher's half exists before its
+// DOWN can be dispatched (the DOWN is queued behind the dispatch that called monitor), and an unlink
+// that has returned is never followed by the peer's exit ending the caller (the caller's half is gone
+// before the UNLINK is sent, and an EXIT that finds no half is dropped).
 //
-// The DOWN is the tuple (:down, monitor_ref, actor_ref, failure_reason), one 8-byte slot per
-// element, in a 64-byte heap block that is the message's mailbox buffer (the receiver's dispatch
-// frees it), with the pair (:explicit, atom) at +48 when the reason is one: the exit report's
-// layout and rules (rt_supervisors.S silica_rt_sup_exit_report). A watcher that has ended or is
-// call-only gets nothing (silica_rt_cast_try gives the block back).
+// The end of an actor X (silica_rt_watch_exit, through silica_rt_watch_hook from the exit path, with
+// X's alive flag clear so that nothing more is queued for it and its identity and reason final): every
+// runtime node still in its mailbox is answered by its own routine (WATCH: a DOWN with X's reason to
+// the watcher; LINK: EXIT, or UNLINK when X ended :normal; the others: nothing), then every half by
+// its kind's routine ("A watches me": DOWN to A; "I watch B": UNWATCH to B; "linked to P": EXIT to P,
+// or UNLINK when X ended :normal). A send to an actor that has ended is not delivered, and a send that
+// finds no memory for its node or its block is dropped: the exit path never fails.
 //
-// Lock order: the monitor lock, then whatever a cast takes (the scheduler lock, the free lists, the
-// heap). The DOWN is cast with the monitor lock held, so a demonitor that has returned can be
-// followed by no DOWN for its reference. Nothing takes the monitor lock while holding another, and
-// nothing yields while holding it (the cast never waits).
-#define MON_REF         0       // the monitor reference; 0: the record is free
-#define MON_KIND        4       // 0 a monitor
-#define MON_WATCHER     8       // the watcher's identity (8 B)
-#define MON_TARGET      16      // the target's identity (8 B)
-#define MON_SIZE        24
-#define MON_COUNT       64
+// The state chain's rebuild (rt_state.S silica_rt_state_dispatch_end: an unproven dispatch and a
+// compaction request copy the live state into a fresh chain and free the old one) carries the halves
+// across: each half names silica_rt_watch_carry (HALF_CARRY), which that routine calls before the old
+// chain goes back. An actor with no state chain gets a small first chunk for its halves here (the
+// heads and three halves, 608 bytes, instead of the 2 KB a state gets).
+//
+// Memory exhausted while adding a half ends the owning actor as an allocation failure does,
+// (:explicit, :out_of_memory): in monitor / link through silica_rt_region_alloc_failed (the caller is
+// the running actor), in the WATCH and LINK routines by the same reason set on the actor the scheduler
+// is handling the node for (rt_w_fail_oom: the node goes back to the head of its mailbox, so the end
+// answers it).
+//
+// Everything is in sections of its own (the shared part .text.silica_rt_watch, the monitors' and the
+// links'), reached only through words that hold addresses: silica_rt_watch_hook, a node's MSG_HANDLER,
+// a half's HALF_CLASS and HALF_CARRY. An image whose program uses neither carries none of it.
+#define HALF_NEXT       0       // the next half (0: the last)
+#define HALF_CLASS      4       // its kind: the address of the kind's word, which names its routine at the end
+#define HALF_ID         8       // the other actor's identity (8 B)
+#define HALF_REF        16      // the monitor reference (0 for a link)
+#define HALF_CARRY      20      // silica_rt_watch_carry (rt_state.S calls it through this word)
+#define HALF_SIZE       24
+// a runtime node (MSG_KIND 2 with no payload: nothing dispatches it)
+#define CTL_REASON      MSG_REPLY       // the sender's reason: tag in bits 0-7, atom or detail in bits 16-31
+#define CTL_FROM        MSG_PARK_SP     // the sender's identity (8 B), then
+#define CTL_REF         MSG_PARK_CHUNK  //   the monitor reference (0 for a link): laid out as HALF_ID, HALF_REF
 #define ATOM_NOPROC     8       // the fixed prefix (atoms/atom_table.silica), after :unknown
 #define DOWN_SIZE       64
+// the state chain's first chunk (rt_state.S SCH_*)
+#define W_SCH_SIZE      4
+#define W_SCH_CUR       8
+#define W_SCH_END       12
+#define W_SCH_HEADS     16
+#define W_SCH_HEADS_BYTES 520
+#define W_SCH_NODES     536     // where the first chunk's nodes begin
+#define W_SCH_FIRST     608     // a first chunk for halves alone: the header, the heads, three halves
 
-.macro MON_LOCK ra, rb
-    movi    \ra, silica_rt_monitor_lock
-.Lmon_lock_spin\@:
-    movi    \rb, 0
-    wsr     \rb, scompare1
-    movi    \rb, 1
-    s32c1i  \rb, \ra, 0
-    bnez    \rb, .Lmon_lock_spin\@
-.endm
+// silica_rt_failure_reason_key(X0 = a failure_reason word) -> X0 = its key: an atom's index as it is,
+// the address of an (:explicit, atom) pair (65536 or above) as 65536 + the pair's atom. Equal reasons
+// have equal keys: == and != on failure_reason values compare them (spec §15.4.11.2). In a section of
+// its own (only an image that compares failure_reason values carries it).
+    .section .text.silica_rt_failure_reason_key, "ax"
+    .literal_position
+    .align  4
+    .global silica_rt_failure_reason_key
+    .type   silica_rt_failure_reason_key, @function
+silica_rt_failure_reason_key:
+    entry   a1, 32
+    movi    a8, 65536
+    bltu    a2, a8, 1f
+    l32i    a2, a2, 8
+    add     a2, a2, a8
+1:  movi    a3, 0
+    retw
+    .size   silica_rt_failure_reason_key, . - silica_rt_failure_reason_key
 
-.macro MON_UNLOCK ra, rb
-    memw
-    movi    \ra, silica_rt_monitor_lock
-    movi    \rb, 0
-    s32i    \rb, \ra, 0
-    memw
-.endm
+// --- The shared part: halves, runtime nodes, the end of an actor, the carry.
+    .section .text.silica_rt_watch, "ax"
+    .literal_position
 
+// rt_w_install(): the exit path's hook names silica_rt_watch_exit from the first monitor() or link() on
+// (stored under the scheduler lock, before the caller queues its first runtime node).
+    .align  4
+    .type   rt_w_install, @function
+rt_w_install:
+    entry   a1, 32
+    SCHED_LOCK a8, a9
+    movi    a8, silica_rt_watch_hook
+    movi    a9, silica_rt_watch_exit
+    s32i    a9, a8, 0
+    SCHED_UNLOCK a8, a9
+    retw
+    .size   rt_w_install, . - rt_w_install
+
+// rt_w_node() -> a zeroed message node, or 0 when there is no memory for one (silica_rt_alloc_node
+// ends the program instead).
+    .align  4
+    .type   rt_w_node, @function
+rt_w_node:
+    entry   a1, 32
+    FREE_LOCK a8, a9
+    movi    a3, silica_rt_node_free
+    l32i    a2, a3, 0
+    beqz    a2, 1f
+    l32i    a4, a2, MSG_NEXT
+    s32i    a4, a3, 0
+    FREE_UNLOCK a8, a9
+    mov     a10, a2
+    movi    a11, MSG_SIZE
+    call8   silica_rt_zero_block
+    retw
+1:  FREE_UNLOCK a8, a9
+    movi    a10, MSG_SIZE
+    call8   silica_rt_alloc_or_null     // zeroed
+    mov     a2, a10
+    retw
+    .size   rt_w_node, . - rt_w_node
+
+// rt_w_half_add(a2 = acb, a3 = the kind's word, a4:a5 = the other actor's identity, a6 = the reference)
+// -> a2 = the new half, at the head of the actor's list, or 0 when its state chain cannot grow.
+    .align  4
+    .type   rt_w_half_add, @function
+rt_w_half_add:
+    entry   a1, 32
+    l32i    a8, a2, ACB_SCHAIN
+    bnez    a8, 1f
+    movi    a10, W_SCH_FIRST            // no state chain yet: a small first chunk, its heads empty
+    call8   silica_rt_alloc_or_null
+    mov     a7, a10
+    beqz    a7, 9f
+    movi    a8, 0
+    s32i    a8, a7, 0                   // SCH_NEXT
+    movi    a8, W_SCH_FIRST
+    s32i    a8, a7, W_SCH_SIZE
+    add     a8, a8, a7
+    s32i    a8, a7, W_SCH_END
+    movi    a8, W_SCH_NODES
+    add     a8, a8, a7
+    s32i    a8, a7, W_SCH_CUR
+    addi    a10, a7, W_SCH_HEADS
+    movi    a11, W_SCH_HEADS_BYTES
+    call8   silica_rt_zero_block
+    s32i    a7, a2, ACB_SCHAIN
+    s32i    a7, a2, ACB_SCUR
+    movi    a8, 0
+    s32i    a8, a2, ACB_SBYTES
+1:  mov     a10, a2
+    movi    a11, HALF_SIZE
+    call8   silica_rt_state_alloc
+    mov     a7, a10
+    beqz    a7, 9f
+    s32i    a3, a7, HALF_CLASS
+    s32i    a4, a7, HALF_ID
+    s32i    a5, a7, HALF_ID + 4
+    s32i    a6, a7, HALF_REF
+    movi    a8, silica_rt_watch_carry
+    s32i    a8, a7, HALF_CARRY
+    l32i    a8, a2, ACB_HALVES
+    s32i    a8, a7, HALF_NEXT
+    s32i    a7, a2, ACB_HALVES
+9:  mov     a2, a7
+    retw
+    .size   rt_w_half_add, . - rt_w_half_add
+
+// rt_w_find(a2 = acb, a3 = the kind's word, a4:a5 = an identity, a6 = a reference) -> a2 = the actor's
+// half of that kind for that identity and reference, or 0; a3 = the word that points at it. Leaf.
+    .align  4
+    .type   rt_w_find, @function
+rt_w_find:
+    entry   a1, 32
+    movi    a7, ACB_HALVES
+    add     a7, a7, a2
+1:  l32i    a8, a7, 0
+    beqz    a8, 9f
+    l32i    a9, a8, HALF_CLASS
+    bne     a9, a3, 2f
+    l32i    a9, a8, HALF_ID
+    bne     a9, a4, 2f
+    l32i    a9, a8, HALF_ID + 4
+    bne     a9, a5, 2f
+    l32i    a9, a8, HALF_REF
+    beq     a9, a6, 9f
+2:  mov     a7, a8                      // HALF_NEXT is the half's first word
+    j       1b
+9:  mov     a2, a8
+    mov     a3, a7
+    retw
+    .size   rt_w_find, . - rt_w_find
+
+// rt_w_find_ref(a2 = acb, a3 = the kind's word, a4 = a reference) -> as rt_w_find, whatever the
+// identity. Leaf.
+    .align  4
+    .type   rt_w_find_ref, @function
+rt_w_find_ref:
+    entry   a1, 32
+    movi    a7, ACB_HALVES
+    add     a7, a7, a2
+1:  l32i    a8, a7, 0
+    beqz    a8, 9f
+    l32i    a9, a8, HALF_CLASS
+    bne     a9, a3, 2f
+    l32i    a9, a8, HALF_REF
+    beq     a9, a4, 9f
+2:  mov     a7, a8
+    j       1b
+9:  mov     a2, a8
+    mov     a3, a7
+    retw
+    .size   rt_w_find_ref, . - rt_w_find_ref
+
+// rt_w_drop(a2 = acb, a3 = a half of its list, a4 = the word that points at it): out of the list, back
+// to the state chain's free list for its size.
+    .align  4
+    .type   rt_w_drop, @function
+rt_w_drop:
+    entry   a1, 32
+    l32i    a8, a3, HALF_NEXT
+    s32i    a8, a4, 0
+    mov     a10, a2
+    mov     a11, a3
+    movi    a12, HALF_SIZE
+    call8   silica_rt_state_free
+    retw
+    .size   rt_w_drop, . - rt_w_drop
+
+// rt_w_drop_from(a2 = acb, a3 = the kind's word, a4 = the address of an identity and a reference (12 B,
+// as HALF_ID or CTL_FROM)) -> a2 = 1 when the actor had that half (it is dropped), else 0.
+    .align  4
+    .type   rt_w_drop_from, @function
+rt_w_drop_from:
+    entry   a1, 32
+    mov     a10, a2
+    mov     a11, a3
+    l32i    a12, a4, 0
+    l32i    a13, a4, 4
+    l32i    a14, a4, 8
+    call8   rt_w_find
+    beqz    a10, 9f
+    mov     a12, a11                    // the word that points at it
+    mov     a11, a10                    // the half
+    mov     a10, a2
+    call8   rt_w_drop
+    movi    a2, 1
+    retw
+9:  movi    a2, 0
+    retw
+    .size   rt_w_drop_from, . - rt_w_drop_from
+
+// rt_w_send(a2 = the sending actor's ACB, a3 = the node's routine, a4:a5 = the target's identity, a6 =
+// the reference, a7 = 1 for the head of the mailbox, ahead of everything queued, else 0 for its tail)
+// -> a2 = 1 the runtime node is on the mailbox of the live actor with that identity, 0 no live actor
+// has it, 2 no memory for the node. The node carries the sender's identity and its reason as they are
+// now. Resolution, the alive test and the enqueue are one critical section. Frame: [a1+0] the node.
+    .align  4
+    .type   rt_w_send, @function
+rt_w_send:
+    entry   a1, 48
+    call8   rt_w_node
+    beqz    a10, 8f
+    s32i    a10, a1, 0
+    movi    a8, 2
+    s32i    a8, a10, MSG_KIND
+    s32i    a3, a10, MSG_HANDLER
+    l32i    a8, a2, ACB_ID
+    s32i    a8, a10, CTL_FROM
+    l32i    a8, a2, ACB_ID + 4
+    s32i    a8, a10, CTL_FROM + 4
+    s32i    a6, a10, CTL_REF
+    l8ui    a8, a2, ACB_REASON_TAG
+    l16ui   a9, a2, ACB_REASON_ATOM
+    slli    a9, a9, 16
+    or      a8, a8, a9
+    s32i    a8, a10, CTL_REASON
+    SCHED_LOCK a8, a9
+    mov     a10, a4
+    mov     a11, a5
+    call8   silica_rt_idt_find_locked
+    mov     a6, a11                     // a6 = the target
+    beqz    a6, 7f
+    l8ui    a8, a6, ACB_ALIVE
+    beqz    a8, 7f
+    l32i    a3, a1, 0                   // a3 = the node
+    bnez    a7, 2f
+    movi    a8, 0
+    s32i    a8, a3, MSG_NEXT
+    l32i    a8, a6, ACB_MB_TAIL
+    beqz    a8, 3f
+    s32i    a3, a8, MSG_NEXT
+    s32i    a3, a6, ACB_MB_TAIL
+    j       4f
+2:  l32i    a8, a6, ACB_MB_HEAD         // the head: the next node the actor's boundary meets
+    s32i    a8, a3, MSG_NEXT
+    s32i    a3, a6, ACB_MB_HEAD
+    bnez    a8, 4f
+    s32i    a3, a6, ACB_MB_TAIL
+    j       4f
+3:  s32i    a3, a6, ACB_MB_HEAD
+    s32i    a3, a6, ACB_MB_TAIL
+4:  mov     a10, a6
+    call8   silica_rt_make_ready
+    SCHED_UNLOCK a8, a9
+    movi    a2, 1
+    retw
+7:  SCHED_UNLOCK a8, a9
+    l32i    a10, a1, 0
+    call8   silica_rt_free_node
+    movi    a2, 0
+    retw
+8:  movi    a2, 2
+    retw
+    .size   rt_w_send, . - rt_w_send
+
+// rt_w_fail_oom(a2 = acb, a3 = the runtime node its scheduler took off its mailbox): the actor has no
+// memory for the half the node asks for. The node goes back to the head of the mailbox (the end answers
+// it) and the actor ends as an allocation failure ends an actor, (:explicit, :out_of_memory), where it
+// stands (ST_FAULTED: silica_rt_sched_loop runs its exit path, no root note). An actor another core
+// ended meanwhile keeps its own reason and ends at the boundary.
+    .align  4
+    .type   rt_w_fail_oom, @function
+rt_w_fail_oom:
+    entry   a1, 32
+    SCHED_LOCK a8, a9
+    l32i    a8, a2, ACB_MB_HEAD
+    s32i    a8, a3, MSG_NEXT
+    s32i    a3, a2, ACB_MB_HEAD
+    bnez    a8, 1f
+    s32i    a3, a2, ACB_MB_TAIL
+1:  l8ui    a8, a2, ACB_ALIVE
+    beqz    a8, 2f
+    movi    a8, silica_registry_atom_out_of_memory
+    l32i    a8, a8, 0
+    s16i    a8, a2, ACB_REASON_ATOM
+    movi    a8, 4
+    s8i     a8, a2, ACB_REASON_TAG
+    movi    a8, 0
+    s8i     a8, a2, ACB_ALIVE
+    movi    a8, ST_FAULTED
+    s8i     a8, a2, ACB_STATUS
+2:  SCHED_UNLOCK a8, a9
+    retw
+    .size   rt_w_fail_oom, . - rt_w_fail_oom
+
+// silica_rt_watch_exit(a2 = an ending actor's ACB), through silica_rt_watch_hook from the exit path
+// (silica_rt_watch_run), before its mailbox is drained: alive is clear, and once the scheduler lock
+// has been taken and dropped here every enqueue that saw the actor alive is complete and no other can
+// happen, so the mailbox is read without the lock (the routines below send, which takes it). The ACB
+// still carries its identity and its final reason. Every runtime node in the mailbox is answered by
+// its routine (called with a4 = 1: the actor has ended), then every half by its kind's routine. The
+// nodes go back with the mailbox and the halves with the state chain. The calls go through registers:
+// the depth is declared (silica_rt_watch_run, which is its only caller, explains the figure).
+    .align  4
+    .global silica_rt_watch_exit
+    .type   silica_rt_watch_exit, @function
+silica_rt_watch_exit:
+    entry   a1, 32
+    SCHED_LOCK a8, a9
+    SCHED_UNLOCK a8, a9
+    l32i    a3, a2, ACB_MB_HEAD
+1:  beqz    a3, 2f
+    l32i    a8, a3, MSG_HANDLER
+    beqz    a8, 11f
+    mov     a10, a2
+    mov     a11, a3
+    movi    a12, 1
+    callx8  a8
+11: l32i    a3, a3, MSG_NEXT
+    j       1b
+2:  l32i    a3, a2, ACB_HALVES
+3:  beqz    a3, 9f
+    l32i    a8, a3, HALF_CLASS
+    l32i    a8, a8, 0
+    mov     a10, a2
+    mov     a11, a3
+    callx8  a8
+    l32i    a3, a3, HALF_NEXT
+    j       3b
+9:  retw
+    .size   silica_rt_watch_exit, . - silica_rt_watch_exit
+#ifdef SILICA_GUEST
+    .set    silica_rt_watch_exit__stack_bound, 736
+#else
+    .set    silica_rt_watch_exit__stack_bound, 352
+#endif
+
+// silica_rt_watch_carry(a2 = acb), through a half's HALF_CARRY from rt_state.S
+// silica_rt_state_dispatch_end when the state was copied into a fresh chain (ACB_SCHAIN names it) and
+// the old chain is about to go back: every half is copied into a node of the fresh chain and the list
+// is relinked, one half at a time, so the list is whole at every step. No memory for a copy ends the
+// actor, (:explicit, :out_of_memory) (silica_rt_region_alloc_failed: the actor is the running one); its
+// end then reads the list as it stands.
+    .align  4
+    .global silica_rt_watch_carry
+    .type   silica_rt_watch_carry, @function
+silica_rt_watch_carry:
+    entry   a1, 32
+    movi    a3, ACB_HALVES
+    add     a3, a3, a2                  // a3 = the word that points at the half being moved
+1:  l32i    a4, a3, 0
+    beqz    a4, 9f
+    mov     a10, a2
+    movi    a11, HALF_SIZE
+    call8   silica_rt_state_alloc
+    bnez    a10, 2f
+    call8   silica_rt_region_alloc_failed   // does not return in an actor
+    retw
+2:  l32i    a8, a4, HALF_NEXT
+    s32i    a8, a10, HALF_NEXT
+    l32i    a8, a4, HALF_CLASS
+    s32i    a8, a10, HALF_CLASS
+    l32i    a8, a4, HALF_ID
+    s32i    a8, a10, HALF_ID
+    l32i    a8, a4, HALF_ID + 4
+    s32i    a8, a10, HALF_ID + 4
+    l32i    a8, a4, HALF_REF
+    s32i    a8, a10, HALF_REF
+    l32i    a8, a4, HALF_CARRY
+    s32i    a8, a10, HALF_CARRY
+    s32i    a10, a3, 0
+    mov     a3, a10                     // HALF_NEXT is the copy's first word: it names the next old half
+    j       1b
+9:  retw
+    .size   silica_rt_watch_carry, . - silica_rt_watch_carry
+
+// --- Monitors: monitor, demonitor and the DOWN message.
+//
+// Monitor references count up from 1 and are not reused (the counter is read and written under the
+// scheduler lock). The DOWN is the tuple (:down, monitor_ref, actor_ref, failure_reason), one 8-byte
+// slot per element, in a 64-byte heap block that is the message's mailbox buffer (the receiver's
+// dispatch frees it), with the pair (:explicit, atom) at +48 when the reason is one: the exit report's
+// layout and rules (rt_supervisors.S silica_rt_sup_exit_report). A watcher that has ended gets
+// nothing. A watcher whose behaviour is call-only (§16.2.6.4) takes the DOWN too: the node is queued
+// with no caller and no test of the convention, the behaviour is run with it as for a call made by the
+// runtime, and the reply it returns is discarded (silica_rt_run_behaviour reads the result's own tag).
+// Nothing waits for the watcher.
     .section .bss.silica_rt_monitors, "aw", @nobits
-    .balign 8
-silica_rt_monitor_lock:
-    .space  4
+    .balign 4
 silica_rt_monitor_next:                 // the last reference handed out
     .space  4
-silica_rt_monitor_table:
-    .space  MON_SIZE * MON_COUNT
 
 // :down as the build spells it (emitter_core.silica xt_runtime_registry_words); -1 in a hand-written image.
+// Then the two kinds of half a monitor makes: each word names the kind's routine at its owner's end.
     .section .rodata.silica_rt_monitors, "a"
     .balign 4
     .weak   silica_rt_monitor_down_atom
 silica_rt_monitor_down_atom:
     .word   -1
+rt_mon_class_watching:                  // "I watch the actor HALF_ID with reference HALF_REF"
+    .word   rt_mon_x_watching
+rt_mon_class_watched:                   // "the actor HALF_ID watches me with reference HALF_REF"
+    .word   rt_mon_x_watched
 
     .section .text.silica_rt_monitors, "ax"
     .literal_position
 
-// silica_rt_monitor_send_down(a2:a3 = the watcher's identity, a4 = the monitor reference, a5:a6 = the
-// target's identity, a7 = the reason: tag in bits 0-7 (ACB_REASON_TAG's; 6 = :noproc), the atom of tag
-// 4 in bits 16-31): the DOWN is cast to the watcher's mailbox, never waited for.
+// rt_mon_send_down(a2:a3 = the watcher's identity, a4 = the monitor reference, a5:a6 = the target's
+// identity, a7 = the reason: tag in bits 0-7 (ACB_REASON_TAG's; 6 = :noproc), the atom of tag 4 in bits
+// 16-31): the DOWN goes onto the mailbox of the live actor with the watcher's identity, whatever its
+// calling convention, marked with rt_mon_h_down; resolution and enqueue are one critical section. No
+// live watcher, or no memory for the block or the node: nothing is sent. Never waits.
     .align  4
-    .type   silica_rt_monitor_send_down, @function
-silica_rt_monitor_send_down:
+    .type   rt_mon_send_down, @function
+rt_mon_send_down:
     entry   a1, 48
     movi    a10, DOWN_SIZE
-    call8   silica_rt_alloc             // zeroed
+    call8   silica_rt_alloc_or_null     // zeroed
+    beqz    a10, 9f
     movi    a8, silica_rt_monitor_down_atom
     l32i    a8, a8, 0
     s32i    a8, a10, 0                  // :down
@@ -6066,169 +6542,542 @@ silica_rt_monitor_send_down:
     addi    a9, a10, 48
 2:  s32i    a9, a10, 24                 // failure_reason
     mov     a6, a10                     // a6 = the block
-    // the cast: the block is the message's mailbox buffer (X2 its bytes, X3 its block, the caller's
-    // register-block word, kept around the cast)
-    rur     a8, threadptr
-    l32i    a9, a8, 0
-    s32i    a9, a1, 20
-    s32i    a6, a8, 0
+    call8   rt_w_node
+    mov     a7, a10                     // a7 = the node: a cast's (kind 0, no caller, no reply wanted)
+    beqz    a7, 7f
+    s32i    a6, a7, MSG_PAYLOAD
+    s32i    a6, a7, MSG_BUF_BLOCK
+    movi    a8, DOWN_SIZE
+    s32i    a8, a7, MSG_BUF_BYTES
+    movi    a8, 1
+    s32i    a8, a7, MSG_PAYLOAD_OWNED
+    movi    a8, rt_mon_h_down
+    s32i    a8, a7, MSG_HANDLER
+    SCHED_LOCK a8, a9
     mov     a10, a2
     mov     a11, a3
-    mov     a12, a6
-    movi    a13, 0
-    movi    a14, DOWN_SIZE
-    movi    a15, 0
-    call8   silica_rt_cast_try
-    rur     a8, threadptr
-    l32i    a9, a1, 20
-    s32i    a9, a8, 0
+    call8   silica_rt_idt_find_locked
+    mov     a4, a11                     // a4 = the watcher
+    beqz    a4, 8f
+    l8ui    a8, a4, ACB_ALIVE
+    beqz    a8, 8f
+    movi    a8, 0
+    s32i    a8, a7, MSG_NEXT
+    l32i    a8, a4, ACB_MB_TAIL
+    beqz    a8, 4f
+    s32i    a7, a8, MSG_NEXT
+    s32i    a7, a4, ACB_MB_TAIL
+    j       5f
+4:  s32i    a7, a4, ACB_MB_HEAD
+    s32i    a7, a4, ACB_MB_TAIL
+5:  mov     a10, a4
+    call8   silica_rt_make_ready
+    SCHED_UNLOCK a8, a9
     retw
-    .size   silica_rt_monitor_send_down, . - silica_rt_monitor_send_down
+8:  SCHED_UNLOCK a8, a9                 // the watcher has ended: the node and the block go back
+    mov     a10, a7
+    call8   silica_rt_free_node
+7:  mov     a10, a6
+    call8   silica_rt_free
+9:  retw
+    .size   rt_mon_send_down, . - rt_mon_send_down
 
-// silica_rt_monitor_sweep(a2 = an ending actor's ACB), through silica_rt_watch_hook from the exit
-// path, while the ACB still carries its identity and its reason is final. A record this actor made
-// is dropped (no message); a record on this actor fires: it is freed and its watcher gets the DOWN
-// with this actor's reason.
-// a3:a4 = the identity, a5 = the record, a6 = records left, a7 = the reference.
+// rt_mon_fire(a2 = an ending actor's ACB, a3 = the address of a watcher's identity and its reference
+// (12 B: a half's HALF_ID, a WATCH node's CTL_FROM)): the DOWN for that monitor, with this actor's
+// identity and reason.
     .align  4
-    .global silica_rt_monitor_sweep
-    .type   silica_rt_monitor_sweep, @function
-silica_rt_monitor_sweep:
-    entry   a1, 48
-    l32i    a3, a2, ACB_ID
-    l32i    a4, a2, ACB_ID + 4
-    MON_LOCK a8, a9
-    movi    a5, silica_rt_monitor_table
-    movi    a6, MON_COUNT
-1:  l32i    a7, a5, MON_REF
-    beqz    a7, 4f
-    l32i    a8, a5, MON_WATCHER
-    bne     a8, a3, 2f
-    l32i    a8, a5, MON_WATCHER + 4
-    beq     a8, a4, 3f                  // made by this actor: dropped
-2:  l32i    a8, a5, MON_TARGET
-    bne     a8, a3, 4f
-    l32i    a8, a5, MON_TARGET + 4
-    bne     a8, a4, 4f
-    movi    a8, 0                       // on this actor: it fires, once
-    s32i    a8, a5, MON_REF
-    l32i    a10, a5, MON_WATCHER
-    l32i    a11, a5, MON_WATCHER + 4
-    mov     a12, a7
-    mov     a13, a3
-    mov     a14, a4
+    .type   rt_mon_fire, @function
+rt_mon_fire:
+    entry   a1, 32
+    l32i    a10, a3, 0
+    l32i    a11, a3, 4
+    l32i    a12, a3, 8
+    l32i    a13, a2, ACB_ID
+    l32i    a14, a2, ACB_ID + 4
     l8ui    a15, a2, ACB_REASON_TAG
     l16ui   a8, a2, ACB_REASON_ATOM
     slli    a8, a8, 16
     or      a15, a15, a8
-    call8   silica_rt_monitor_send_down
-    j       4f
-3:  movi    a8, 0
-    s32i    a8, a5, MON_REF
-4:  addi    a5, a5, MON_SIZE
-    addi    a6, a6, -1
-    bnez    a6, 1b
-    MON_UNLOCK a8, a9
+    call8   rt_mon_send_down
     retw
-    .size   silica_rt_monitor_sweep, . - silica_rt_monitor_sweep
+    .size   rt_mon_fire, . - rt_mon_fire
+
+// The end of an actor that is watched (a2 = its ACB, a3 = the half): its watcher gets the DOWN.
+    .align  4
+    .type   rt_mon_x_watched, @function
+rt_mon_x_watched:
+    entry   a1, 32
+    mov     a10, a2
+    addi    a11, a3, HALF_ID
+    call8   rt_mon_fire
+    retw
+    .size   rt_mon_x_watched, . - rt_mon_x_watched
+
+// The end of an actor that watches (a2 = its ACB, a3 = the half), and demonitor: UNWATCH to the
+// target, which then drops its half. -> a2 as rt_w_send answers.
+    .align  4
+    .type   rt_mon_x_watching, @function
+rt_mon_x_watching:
+    entry   a1, 32
+    mov     a10, a2
+    movi    a11, rt_mon_h_unwatch
+    l32i    a12, a3, HALF_ID
+    l32i    a13, a3, HALF_ID + 4
+    l32i    a14, a3, HALF_REF
+    movi    a15, 0
+    call8   rt_w_send
+    mov     a2, a10
+    retw
+    .size   rt_mon_x_watching, . - rt_mon_x_watching
+
+// The runtime nodes' routines: (a2 = the actor the node is queued for, a3 = the node, a4 = 0 a live
+// actor at its dispatch boundary, called by its scheduler through silica_rt_node_run with the node
+// off the mailbox (the DOWN: still on it); 1 an actor that has ended, called by silica_rt_watch_exit
+// with the node still queued, the result not read). For a live actor the routine gives the node back
+// (or queues it again, rt_w_fail_oom).
+
+// WATCH(A, R): the actor adds "A watches me, R". Ended: A gets the DOWN with the actor's reason.
+    .align  4
+    .type   rt_mon_h_watch, @function
+rt_mon_h_watch:
+    entry   a1, 32
+    bnez    a4, 5f
+    mov     a10, a2
+    movi    a11, rt_mon_class_watched
+    l32i    a12, a3, CTL_FROM
+    l32i    a13, a3, CTL_FROM + 4
+    l32i    a14, a3, CTL_REF
+    call8   rt_w_half_add
+    beqz    a10, 4f
+    mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 0
+    retw
+4:  mov     a10, a2
+    mov     a11, a3
+    call8   rt_w_fail_oom
+    movi    a2, 0
+    retw
+5:  mov     a10, a2
+    addi    a11, a3, CTL_FROM
+    call8   rt_mon_fire
+    retw
+    .size   rt_mon_h_watch, . - rt_mon_h_watch
+
+// UNWATCH(A, R): the actor drops "A watches me, R" if it has it. Ended: nothing.
+    .align  4
+    .type   rt_mon_h_unwatch, @function
+rt_mon_h_unwatch:
+    entry   a1, 32
+    bnez    a4, 9f
+    mov     a10, a2
+    movi    a11, rt_mon_class_watched
+    addi    a12, a3, CTL_FROM
+    call8   rt_w_drop_from
+    mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 0
+9:  retw
+    .size   rt_mon_h_unwatch, . - rt_mon_h_unwatch
+
+// The DOWN reaching the head of its watcher's mailbox (the node stays there): the watcher's half for
+// the reference is dropped (the monitor has fired), the node is an ordinary message from here on, and
+// the mailbox is served as usual: the behaviour gets it in every case. Ended: nothing.
+    .align  4
+    .type   rt_mon_h_down, @function
+rt_mon_h_down:
+    entry   a1, 32
+    bnez    a4, 9f
+    movi    a8, 0
+    s32i    a8, a3, MSG_HANDLER
+    l32i    a8, a3, MSG_PAYLOAD
+    mov     a10, a2
+    movi    a11, rt_mon_class_watching
+    l32i    a12, a8, 8                  // the DOWN's monitor reference
+    call8   rt_w_find_ref
+    beqz    a10, 9f
+    mov     a12, a11
+    mov     a11, a10
+    mov     a10, a2
+    call8   rt_w_drop
+9:  movi    a2, 1
+    retw
+    .size   rt_mon_h_down, . - rt_mon_h_down
 
 // monitor(X0 = the target's reference) -> X0 = a new monitor reference. The calling actor is the
-// watcher. A live target gets a record; any other reference (an ended actor, an identity nothing
-// has) is answered with a DOWN whose reason is :noproc, cast to the caller at once, and the caller
-// goes on. Called from main (no mailbox) it answers a reference and keeps nothing. A full table
-// ends the caller: (:explicit, :out_of_memory).
-// a2:a3 = the target's identity, a4 = the caller's ACB, a5 = the reference, a6 = a record.
+// watcher: it takes its half ("I watch the target") and the target is sent WATCH. A reference no live
+// actor has (an ended actor, an identity nothing has) is answered with a DOWN whose reason is :noproc,
+// queued for the caller at once, and the caller keeps no half. Called from main (no mailbox) it answers
+// a reference and keeps nothing. No memory for the half or the node ends the caller: (:explicit,
+// :out_of_memory).
+// a2:a3 = the target's identity, a4 = the caller's ACB, a5 = the reference, a6 = what the send answered.
     .align  4
     .global silica_rt_actor_monitor
     .type   silica_rt_actor_monitor, @function
 silica_rt_actor_monitor:
-    entry   a1, 48
-    movi    a8, silica_rt_watch_hook
-    movi    a9, silica_rt_monitor_sweep
-    s32i    a9, a8, 0
-    call8   silica_rt_current_actor
-    mov     a4, a10
-    MON_LOCK a8, a9
+    entry   a1, 32
+    SCHED_LOCK a8, a9
     movi    a8, silica_rt_monitor_next
     l32i    a5, a8, 0
     addi    a5, a5, 1
     bnez    a5, 1f
     movi    a5, 1
 1:  s32i    a5, a8, 0
+    SCHED_UNLOCK a8, a9
+    call8   silica_rt_current_actor
+    mov     a4, a10
     beqz    a4, 8f                      // main: a reference, nothing kept
-    mov     a10, a2
-    mov     a11, a3
-    call8   silica_rt_ref_acb
-    beqz    a10, 5f
-    l8ui    a8, a10, ACB_ALIVE
-    beqz    a8, 5f
-    movi    a6, silica_rt_monitor_table
-    movi    a7, MON_COUNT
-2:  l32i    a8, a6, MON_REF
-    beqz    a8, 3f
-    addi    a6, a6, MON_SIZE
-    addi    a7, a7, -1
-    bnez    a7, 2b
-    MON_UNLOCK a8, a9
-    call8   silica_rt_region_alloc_failed   // the table is full: does not return in an actor
-3:  s32i    a5, a6, MON_REF
-    movi    a8, 0
-    s32i    a8, a6, MON_KIND
-    l32i    a8, a4, ACB_ID
-    s32i    a8, a6, MON_WATCHER
-    l32i    a8, a4, ACB_ID + 4
-    s32i    a8, a6, MON_WATCHER + 4
-    s32i    a2, a6, MON_TARGET
-    s32i    a3, a6, MON_TARGET + 4
-    j       8f
-5:  MON_UNLOCK a8, a9                   // no live target: DOWN with :noproc, now
-    l32i    a10, a4, ACB_ID
+    call8   rt_w_install
+    mov     a10, a4
+    movi    a11, rt_mon_class_watching
+    mov     a12, a2
+    mov     a13, a3
+    mov     a14, a5
+    call8   rt_w_half_add
+    bnez    a10, 2f
+    call8   silica_rt_region_alloc_failed   // no memory: does not return in an actor
+2:  mov     a10, a4
+    movi    a11, rt_mon_h_watch
+    mov     a12, a2
+    mov     a13, a3
+    mov     a14, a5
+    movi    a15, 0
+    call8   rt_w_send
+    beqi    a10, 1, 8f
+    mov     a6, a10
+    mov     a10, a4                     // not sent: the half just made (the list's first) goes back
+    l32i    a11, a4, ACB_HALVES
+    movi    a12, ACB_HALVES
+    add     a12, a12, a4
+    call8   rt_w_drop
+    bnei    a6, 2, 5f
+    call8   silica_rt_region_alloc_failed   // no memory for the node
+5:  l32i    a10, a4, ACB_ID             // no live target: DOWN with :noproc, now
     l32i    a11, a4, ACB_ID + 4
     mov     a12, a5
     mov     a13, a2
     mov     a14, a3
     movi    a15, 6
-    call8   silica_rt_monitor_send_down
-    j       9f
-8:  MON_UNLOCK a8, a9
-9:  mov     a2, a5
+    call8   rt_mon_send_down
+8:  mov     a2, a5
     movi    a3, 0
     retw
     .size   silica_rt_actor_monitor, . - silica_rt_actor_monitor
 
-// demonitor(X0 = a monitor reference) -> X0 = 0 (the emitter answers :ok). The record with this
-// reference that the CALLER made is freed; a reference that has fired, was demonitored already or
-// was made by another actor matches no record of the caller's and nothing happens (§15.4.8.6).
+// demonitor(X0 = a monitor reference) -> X0 = 0 (the emitter answers :ok). The CALLER's half with this
+// reference is dropped and its target is sent UNWATCH: once the target has handled it, it produces no
+// DOWN for the reference. A reference that has fired, was demonitored already or was made by another
+// actor matches no half of the caller's and nothing happens (§15.4.8.6). A DOWN already on the caller's
+// mailbox stays there.
+// a4 = the caller's ACB, a5 = the half, a6 = the word that points at it.
     .align  4
     .global silica_rt_actor_demonitor
     .type   silica_rt_actor_demonitor, @function
 silica_rt_actor_demonitor:
     entry   a1, 32
-    beqz    a2, 9f
     call8   silica_rt_current_actor
+    mov     a4, a10
+    beqz    a4, 9f
+    mov     a10, a4
+    movi    a11, rt_mon_class_watching
+    mov     a12, a2
+    call8   rt_w_find_ref
     beqz    a10, 9f
-    l32i    a4, a10, ACB_ID
-    l32i    a5, a10, ACB_ID + 4
-    MON_LOCK a8, a9
-    movi    a6, silica_rt_monitor_table
-    movi    a7, MON_COUNT
-1:  l32i    a8, a6, MON_REF
-    bne     a8, a2, 2f
-    l32i    a8, a6, MON_WATCHER
-    bne     a8, a4, 2f
-    l32i    a8, a6, MON_WATCHER + 4
-    bne     a8, a5, 2f
-    movi    a8, 0
-    s32i    a8, a6, MON_REF
-    j       3f
-2:  addi    a6, a6, MON_SIZE
-    addi    a7, a7, -1
-    bnez    a7, 1b
-3:  MON_UNLOCK a8, a9
+    mov     a5, a10
+    mov     a6, a11
+    mov     a10, a4
+    mov     a11, a5
+    call8   rt_mon_x_watching           // UNWATCH to its target
+    bnei    a10, 2, 1f
+    call8   silica_rt_region_alloc_failed   // no memory for the node (the half stays: the end sends it again)
+1:  mov     a10, a4
+    mov     a11, a5
+    mov     a12, a6
+    call8   rt_w_drop
 9:  movi    a2, 0
     movi    a3, 0
     retw
     .size   silica_rt_actor_demonitor, . - silica_rt_actor_demonitor
+
+// --- Links: link, unlink and the end of a linked actor.
+//
+// A link is two halves, "linked to P" in each of its two actors; links are symmetric and there is one
+// per pair: a second link of the same pair, from either side, adds nothing (the caller finds its own
+// half; the LINK routine adds only when the half is absent). When an actor ends, each actor it is
+// linked to is sent EXIT with its reason, or UNLINK when it ended :normal (an actor a supervisor
+// stopped with :terminate_child or :terminate_actor ended :normal). EXIT ends the receiver with the same
+// reason at its next dispatch boundary, before the messages already queued for it (rt_lnk_h_exit); it
+// then ends as any actor with that reason does: its supervisor has the notice, its monitors fire, its
+// own links are followed. A supervisor (ACB_SB) and a registry actor are never ended by a link. Linking
+// to an actor that has ended fails the caller with (:explicit, :noproc).
+    .section .rodata.silica_rt_links, "a"
+    .balign 4
+rt_lnk_class:                           // "I am linked to the actor HALF_ID"
+    .word   rt_lnk_x
+
+    .section .text.silica_rt_links, "ax"
+    .literal_position
+
+// rt_lnk_notify(a2 = an ending actor's ACB, a3 = the address of the identity of an actor linked to
+// it): EXIT with this actor's reason, at the head of that actor's mailbox; UNLINK, at its tail, when the
+// reason is :normal.
+    .align  4
+    .type   rt_lnk_notify, @function
+rt_lnk_notify:
+    entry   a1, 32
+    mov     a10, a2
+    l32i    a12, a3, 0
+    l32i    a13, a3, 4
+    movi    a14, 0
+    movi    a11, rt_lnk_h_unlink
+    movi    a15, 0
+    l8ui    a8, a2, ACB_REASON_TAG
+    beqz    a8, 1f
+    movi    a11, rt_lnk_h_exit
+    movi    a15, 1
+1:  call8   rt_w_send
+    retw
+    .size   rt_lnk_notify, . - rt_lnk_notify
+
+// The end of a linked actor (a2 = its ACB, a3 = the half).
+    .align  4
+    .type   rt_lnk_x, @function
+rt_lnk_x:
+    entry   a1, 32
+    mov     a10, a2
+    addi    a11, a3, HALF_ID
+    call8   rt_lnk_notify
+    retw
+    .size   rt_lnk_x, . - rt_lnk_x
+
+// The links' runtime nodes (the routines' convention is above, at the monitors').
+
+// LINK(A): the actor adds "linked to A" unless it has it. Ended: A is answered as a linked actor is.
+    .align  4
+    .type   rt_lnk_h_link, @function
+rt_lnk_h_link:
+    entry   a1, 32
+    bnez    a4, 5f
+    mov     a10, a2
+    movi    a11, rt_lnk_class
+    l32i    a12, a3, CTL_FROM
+    l32i    a13, a3, CTL_FROM + 4
+    movi    a14, 0
+    call8   rt_w_find
+    bnez    a10, 2f
+    mov     a10, a2
+    movi    a11, rt_lnk_class
+    l32i    a12, a3, CTL_FROM
+    l32i    a13, a3, CTL_FROM + 4
+    movi    a14, 0
+    call8   rt_w_half_add
+    beqz    a10, 4f
+2:  mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 0
+    retw
+4:  mov     a10, a2
+    mov     a11, a3
+    call8   rt_w_fail_oom
+    movi    a2, 0
+    retw
+5:  mov     a10, a2
+    addi    a11, a3, CTL_FROM
+    call8   rt_lnk_notify
+    retw
+    .size   rt_lnk_h_link, . - rt_lnk_h_link
+
+// UNLINK(A): the actor drops "linked to A" if it has it. Ended: nothing.
+    .align  4
+    .type   rt_lnk_h_unlink, @function
+rt_lnk_h_unlink:
+    entry   a1, 32
+    bnez    a4, 9f
+    mov     a10, a2
+    movi    a11, rt_lnk_class
+    addi    a12, a3, CTL_FROM
+    call8   rt_w_drop_from
+    mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 0
+9:  retw
+    .size   rt_lnk_h_unlink, . - rt_lnk_h_unlink
+
+// rt_lnk_pending(a2 = acb, a3 = an EXIT node taken off its mailbox) -> a2 = 1 when a LINK from the same
+// actor is still queued, else 0. EXIT is put ahead of everything queued, so it overtakes the LINK of an
+// actor that linked and then ended before this actor reached its boundary: that LINK is the link the
+// EXIT is about. It is taken out of the mailbox, under the scheduler lock, and given back.
+// a4:a5 = the sender, a6 = the LINK routine, a7 = the node before the one looked at (0: none).
+    .align  4
+    .type   rt_lnk_pending, @function
+rt_lnk_pending:
+    entry   a1, 32
+    l32i    a4, a3, CTL_FROM
+    l32i    a5, a3, CTL_FROM + 4
+    movi    a6, rt_lnk_h_link
+    movi    a7, 0
+    SCHED_LOCK a8, a9
+    l32i    a3, a2, ACB_MB_HEAD
+1:  beqz    a3, 8f
+    l32i    a8, a3, MSG_HANDLER
+    bne     a8, a6, 2f
+    l32i    a8, a3, CTL_FROM
+    bne     a8, a4, 2f
+    l32i    a8, a3, CTL_FROM + 4
+    beq     a8, a5, 3f
+2:  mov     a7, a3
+    l32i    a3, a3, MSG_NEXT
+    j       1b
+3:  l32i    a8, a3, MSG_NEXT
+    beqz    a7, 4f
+    s32i    a8, a7, MSG_NEXT
+    j       5f
+4:  s32i    a8, a2, ACB_MB_HEAD
+5:  bnez    a8, 6f
+    s32i    a7, a2, ACB_MB_TAIL
+6:  SCHED_UNLOCK a8, a9
+    mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 1
+    retw
+8:  SCHED_UNLOCK a8, a9
+    movi    a2, 0
+    retw
+    .size   rt_lnk_pending, . - rt_lnk_pending
+
+// EXIT(A, why): the actor drops "linked to A" (or the LINK from A it has not handled yet,
+// rt_lnk_pending). When it had one of the two, the reason is not :normal and it is neither a supervisor
+// nor a registry, it is ended with the same reason: under the scheduler lock its reason is set and its
+// alive flag cleared (an actor another core ended meanwhile keeps its own reason), and its scheduler,
+// which called this routine, finds it at a boundary with alive clear and runs its exit path
+// (silica_rt_actor_boundary). Neither (unlinked meanwhile): nothing. Ended: nothing.
+    .align  4
+    .type   rt_lnk_h_exit, @function
+rt_lnk_h_exit:
+    entry   a1, 32
+    bnez    a4, 9f
+    mov     a10, a2
+    movi    a11, rt_lnk_class
+    addi    a12, a3, CTL_FROM
+    call8   rt_w_drop_from
+    bnez    a10, 3f
+    mov     a10, a2
+    mov     a11, a3
+    call8   rt_lnk_pending
+    beqz    a10, 2f
+3:  l32i    a5, a3, CTL_REASON
+    extui   a6, a5, 0, 8
+    beqz    a6, 2f                      // :normal ends nobody
+    l32i    a8, a2, ACB_SB
+    bnez    a8, 2f                      // a supervisor is never ended by a link
+    mov     a10, a2
+    call8   silica_rt_is_registry_acb
+    bnez    a10, 2f
+    SCHED_LOCK a8, a9
+    l8ui    a8, a2, ACB_ALIVE
+    beqz    a8, 1f
+    s8i     a6, a2, ACB_REASON_TAG      // the same reason
+    extui   a8, a5, 16, 16
+    s16i    a8, a2, ACB_REASON_ATOM
+    movi    a8, 0
+    s8i     a8, a2, ACB_ALIVE
+1:  SCHED_UNLOCK a8, a9
+2:  mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 0
+9:  retw
+    .size   rt_lnk_h_exit, . - rt_lnk_h_exit
+
+// link(X0 = the target's reference) -> X0 = 0 (the emitter answers :ok). Called from main, or naming
+// the caller itself, it does nothing. A pair already linked (the caller has its half) is left as it
+// is. Else the caller takes its half and the target is sent LINK; a target that has ended (or an
+// identity nothing has) fails the caller with (:explicit, :noproc), its half dropped first. No memory
+// for the half or the node ends the caller: (:explicit, :out_of_memory).
+// a2:a3 = the target's identity, a4 = the caller's ACB, a6 = what the send answered.
+    .align  4
+    .global silica_rt_actor_link
+    .type   silica_rt_actor_link, @function
+silica_rt_actor_link:
+    entry   a1, 32
+    call8   silica_rt_current_actor
+    mov     a4, a10
+    beqz    a4, 9f
+    l32i    a5, a4, ACB_ID
+    bne     a5, a2, 1f
+    l32i    a5, a4, ACB_ID + 4
+    beq     a5, a3, 9f
+1:  call8   rt_w_install
+    mov     a10, a4
+    movi    a11, rt_lnk_class
+    mov     a12, a2
+    mov     a13, a3
+    movi    a14, 0
+    call8   rt_w_find
+    bnez    a10, 9f                     // linked already
+    mov     a10, a4
+    movi    a11, rt_lnk_class
+    mov     a12, a2
+    mov     a13, a3
+    movi    a14, 0
+    call8   rt_w_half_add
+    bnez    a10, 2f
+    call8   silica_rt_region_alloc_failed   // no memory: does not return in an actor
+2:  mov     a10, a4
+    movi    a11, rt_lnk_h_link
+    mov     a12, a2
+    mov     a13, a3
+    movi    a14, 0
+    movi    a15, 0
+    call8   rt_w_send
+    beqi    a10, 1, 9f
+    mov     a6, a10
+    mov     a10, a4                     // not sent: the half just made (the list's first) goes back
+    l32i    a11, a4, ACB_HALVES
+    movi    a12, ACB_HALVES
+    add     a12, a12, a4
+    call8   rt_w_drop
+    bnei    a6, 2, 3f
+    call8   silica_rt_region_alloc_failed   // no memory for the node
+3:  movi    a10, ATOM_NOPROC
+    call8   silica_rt_actor_trap_explicit   // never returns
+9:  movi    a2, 0
+    movi    a3, 0
+    retw
+    .size   silica_rt_actor_link, . - silica_rt_actor_link
+
+// unlink(X0 = an actor's reference) -> X0 = 0 (the emitter answers :ok). The caller's half of its link
+// with that actor is dropped, then the actor is sent UNLINK (it drops its own half when it handles it;
+// until then an EXIT it sends finds no half here and ends nobody). No link is no error.
+    .align  4
+    .global silica_rt_actor_unlink
+    .type   silica_rt_actor_unlink, @function
+silica_rt_actor_unlink:
+    entry   a1, 32
+    call8   silica_rt_current_actor
+    mov     a4, a10
+    beqz    a4, 9f
+    mov     a10, a4
+    movi    a11, rt_lnk_class
+    mov     a12, a2
+    mov     a13, a3
+    movi    a14, 0
+    call8   rt_w_find
+    beqz    a10, 9f
+    mov     a12, a11
+    mov     a11, a10
+    mov     a10, a4
+    call8   rt_w_drop
+    mov     a10, a4
+    movi    a11, rt_lnk_h_unlink
+    mov     a12, a2
+    mov     a13, a3
+    movi    a14, 0
+    movi    a15, 0
+    call8   rt_w_send
+9:  movi    a2, 0
+    movi    a3, 0
+    retw
+    .size   silica_rt_actor_unlink, . - silica_rt_actor_unlink
 
     .section .text.silica_rt_actors, "ax"
     .literal_position
@@ -7332,7 +8181,7 @@ silica_rt_get_actor_memory_usage:
     .section .bss.silica_rt_actors, "aw", @nobits
     .balign 8
     .global silica_rt_watch_hook
-silica_rt_watch_hook:                   // 0, or silica_rt_monitor_sweep once the program has called monitor
+silica_rt_watch_hook:                   // 0, or silica_rt_watch_exit once the program has called monitor or link
     .space  4
 silica_rt_timer_lock:
     .space  4

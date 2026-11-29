@@ -1,0 +1,163 @@
+// Spec §15.4.11.2: two failure_reason values compare with == and !=; two (:explicit, a) reasons are equal
+// exactly when their atoms are equal.
+// (a) Within one dispatch, through a helper same_reason(a, b): same_reason(fr, fr) is true, for an
+//     explicit reason (fail_self(:boom), seen by the first watcher, w2) and for atom reasons (seen by w1).
+// (b) Across two :down messages, for plain atom reasons only: this trial keeps only atom reasons in state.
+//     The watcher w1 sees three ends one after the other (:normal, :normal, :language_error) and keeps
+//     each reason in its state after comparing it with the one kept before:
+//       the first :down has nothing to compare with (the state starts with a placeholder :normal);
+//       the second (:normal) equals the first (:normal): true;
+//       the third (:language_error) does not equal the second: false.
+// The explicit end is seen by w2, which keeps no reason; w2 then starts w1.
+//
+// The two :normal targets are root actors that end with stop_self(:normal): two notes
+// "[silica] root actor exited (no supervisor)", so the golden is a multiset. The two failed targets are
+// handled by the registered reporter, which keeps their reports to itself: no note.
+//
+// The notes are listed last only because a multiset has no order: where the runtime writes them (from the
+// ending actor's own thread) among the other lines is not defined. Every other line is printed by one actor
+// (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   monitoring the explicit target
+//   explicit reason equals itself: true
+//   monitoring the atom targets
+//   reason equals itself: true
+//   first reason kept
+//   reason equals itself: true
+//   equals the previous reason: true
+//   reason equals itself: true
+//   equals the previous reason: false
+//   [silica] root actor exited (no supervisor)   (twice)
+//   0
+
+fn leaver(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Divides its state by the message: 0 is a division by zero, a language failure.
+fn divider(msg: int64, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state / msg)
+}
+
+// fail_self(:boom) on message 0 ends the actor with (:explicit, :boom) (spec §15.1.2.3).
+fn failer(msg: int64, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        0 -> {
+            sequence proc[concurrency]
+                _: atom <- fail_self(:boom)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        _: int64 -> (:no_reply, state + msg)
+    }
+}
+
+fn same_reason(a: failure_reason, b: failure_reason) -> boolean {
+    a == b
+}
+
+fn bool_text(b: boolean) -> string {
+    case b of {
+        true -> "true";
+        false -> "false"
+    }
+}
+
+// w2: sees the explicit end, compares the reason with itself, then starts w1. Keeps no reason.
+fn explicit_watcher(msg: :start | (:down, monitor_ref, actor_ref, failure_reason), state: { d: actor_ref, w1: actor_ref }) -> (:no_reply, { d: actor_ref, w1: actor_ref }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state.d);
+                println("monitoring the explicit target");
+                _: boolean <- cast(state.d, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, _: actor_ref, fr: failure_reason) -> {
+            sequence proc[concurrency, device_io]
+                println(concat("explicit reason equals itself: ", bool_text(same_reason(fr, fr))));
+                _: boolean <- cast(state.w1, :start impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+// w1: keeps the previous reason (an atom reason each time) and compares the next one with it.
+fn atom_watcher(msg: :start | (:down, monitor_ref, actor_ref, failure_reason), state: { ta: actor_ref, tb: actor_ref, tc: actor_ref, n: int64, kept: failure_reason }) -> (:no_reply, { ta: actor_ref, tb: actor_ref, tc: actor_ref, n: int64, kept: failure_reason }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state.ta);
+                _: monitor_ref <- monitor(state.tb);
+                _: monitor_ref <- monitor(state.tc);
+                println("monitoring the atom targets");
+                _: boolean <- cast(state.ta, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, _: actor_ref, fr: failure_reason) -> {
+            sequence proc[concurrency, device_io]
+                println(concat("reason equals itself: ", bool_text(same_reason(fr, fr))));
+                same: boolean <- same_reason(state.kept, fr);
+                _: atom <- case state.n of {
+                    0 -> println("first reason kept");
+                    _: int64 -> println(concat("equals the previous reason: ", bool_text(same)))
+                };
+                _: boolean <- case state.n of {
+                    0 -> cast(state.tb, 0 impl ActorMessage {});
+                    1 -> cast(state.tc, 0 impl ActorMessage {});
+                    _: int64 -> cast_exit(0)
+                }
+            produces
+                pure (:no_reply, { ta: state.ta, tb: state.tb, tc: state.tc, n: state.n + 1, kept: fr })
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        ta: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        tb: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        tc: actor_ref <- spawn(10, divider, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(10, failer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w1: actor_ref <- spawn({ ta: ta, tb: tb, tc: tc, n: 0, kept: :normal }, atom_watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w2: actor_ref <- spawn({ d: d, w1: w1 }, explicit_watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w2, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor that ends with :normal).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

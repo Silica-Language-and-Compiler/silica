@@ -24,7 +24,9 @@
 // free-list heads after its header (head i for nodes of 8 * (i + 1) bytes, i = 0..127; head 128 for
 // every size above 1,024, the node's size in its word at +4). Every node has an exact size, a multiple
 // of 8, known from its descriptor; nodes never move once placed (decision 21) except by a compaction,
-// which builds a fresh chain. ACB_SBYTES counts the bytes allocated and not freed. The release log
+// which builds a fresh chain (the actor's monitor and link halves, nodes of the chain that the state
+// root does not reach, are carried into it: ACB_HALVES, silica_rt_state_dispatch_end). ACB_SBYTES counts
+// the bytes allocated and not freed. The release log
 // (ACB_SLOG: [0] capacity, (node, bytes) entries from +8, ACB_SLOGN the count) starts at SLOG_FIRST
 // entries and doubles.
 //
@@ -90,6 +92,7 @@
 #define CCB_TOTAL        40
 #define CCB_NODES        44
 #define CCB_PASS         48
+#define CCB_BLOCK        52      /* the heap block a bump copy fills (a mailbox buffer), 0 none: rt_copy_fail frees it */
 #define CCB_SIZE         64
 
 #define SCH_NEXT         0
@@ -159,7 +162,12 @@ silica_rt_ccb_block:
     movw    r1, #0
     str     r1, [r4, #ACB_SBYTES]
 9:  pop     {r4, pc}
-8:  bl      silica_rt_abort_heap_exhausted
+8:  // no memory for the first chunk. A live actor (its own dispatch end, or a node it places) ends as an
+    // allocation failure ends it; an actor being spawned (not alive yet) is the program's abort, as before
+    ldrb    r0, [r4, #ACB_ALIVE]
+    cbz     r0, 81f
+    bl      silica_rt_region_alloc_failed
+81: bl      silica_rt_abort_heap_exhausted
     .size   silica_rt_state_chain_init, . - silica_rt_state_chain_init
 
 // silica_rt_state_hole_pop(r0 = acb, r1 = bytes) -> r0 = a free node of exactly that size, or 0. Leaf.
@@ -296,9 +304,12 @@ silica_rt_ccb_block:
     FUNC silica_rt_state_chain_free_all
     push    {r4, lr}
     mov     r4, r0
+    ldr     r0, [r4, #ACB_SOLD]             // the chain a dispatch end was replacing when the actor ended in it
+    bl      rt_schain_free
     ldr     r0, [r4, #ACB_SCHAIN]
     bl      rt_schain_free
     movw    r0, #0
+    str     r0, [r4, #ACB_SOLD]
     str     r0, [r4, #ACB_SCHAIN]
     str     r0, [r4, #ACB_SCUR]
     str     r0, [r4, #ACB_SBYTES]
@@ -310,7 +321,7 @@ silica_rt_ccb_block:
     str     r0, [r4, #ACB_SLOG]
 1:  movw    r0, #0
     str     r0, [r4, #ACB_SLOGN]
-    str     r0, [r4, #ACB_SLOGN + 4]
+    str     r0, [r4, #ACB_HALVES]           // the monitor and link halves went back with the chain
     pop     {r4, pc}
     .size   silica_rt_state_chain_free_all, . - silica_rt_state_chain_free_all
 
@@ -348,6 +359,7 @@ silica_rt_ccb_block:
     str     r0, [r12, #CCB_TOTAL]
     str     r0, [r12, #CCB_NODES]
     str     r0, [r12, #CCB_PASS]
+    str     r0, [r12, #CCB_BLOCK]
     mov     r0, r12
     bx      lr
     .size   rt_ccb_reset, . - rt_ccb_reset
@@ -402,20 +414,18 @@ silica_rt_ccb_block:
     bx      lr
     .size   rt_tab_insert, . - rt_tab_insert
 
-// rt_tab_new(r0 = capacity, a power of two) -> r0 = a zeroed table (a heap block).
+// rt_tab_new(r0 = capacity, a power of two) -> r0 = a zeroed table (a heap block; the heap hands blocks
+// out zeroed). No memory for it: the copy fails (rt_copy_fail), it does not return.
     LFUNC rt_tab_new
-    push    {r4, r5, lr}
+    push    {r4, lr}
     mov     r4, r0
-    lsl     r5, r4, #3
-    add     r5, r5, #TAB_ENTRIES
-    mov     r0, r5
-    bl      silica_rt_alloc
-    mov     r1, r5
-    mov     r5, r0
-    bl      silica_rt_zero_block
-    str     r4, [r5, #TAB_CAP]
-    mov     r0, r5
-    pop     {r4, r5, pc}
+    lsl     r0, r4, #3
+    add     r0, r0, #TAB_ENTRIES
+    bl      silica_rt_alloc_or_null
+    cbz     r0, 8f
+    str     r4, [r0, #TAB_CAP]
+    pop     {r4, pc}
+8:  bl      rt_copy_fail
     .size   rt_tab_new, . - rt_tab_new
 
 // rt_tab_grow(r0 = table) -> r0 = a table of twice the capacity holding the same entries; the old freed.
@@ -568,10 +578,25 @@ silica_rt_ccb_block:
     beq.w   7f
     mov     r1, r0
     pop     {r4, pc}
-7:  bl      silica_rt_region_alloc_failed
+7:  bl      rt_copy_fail
 8:  push    {lr}
     bl      silica_rt_abort_copier_overrun
     .size   rt_place, . - rt_place
+
+// rt_copy_fail(): a measure or a copy cannot go on: no memory for a node of the state chain or for the
+// table, or a word the descriptors cannot follow. What the copier itself holds goes back -- the heap block
+// a bump copy was filling (CCB_BLOCK: a mailbox buffer nothing names yet) and the table -- and the running
+// actor ends as an allocation failure ends it, (:explicit, :out_of_memory) (silica_rt_region_alloc_failed;
+// in main the abort of the site). What the actor holds goes back in its exit path: the state chain being
+// built, and the chain a dispatch end was replacing (ACB_SOLD, silica_rt_state_chain_free_all). Never
+// returns.
+    LFUNC rt_copy_fail
+    MOV32   r4, silica_rt_ccb_block
+    ldr     r0, [r4, #CCB_BLOCK]
+    bl      silica_rt_free                  // (0 is ignored)
+    bl      rt_tab_drop
+    bl      silica_rt_region_alloc_failed
+    .size   rt_copy_fail, . - rt_copy_fail
 
 // rt_slot_enter() -> r0 = the saved spine flag / rt_slot_leave(r0 = that flag): a state copy empties
 // the table before a slot (a ref, list, string, buffer reached through the aggregate spine) and keeps
@@ -779,7 +804,7 @@ silica_rt_ccb_block:
     b.w     68b
     // KIND 10: a word the descriptors cannot follow, 65536 or more (it may point into the sender's
     // frame or state): the copying actor fails as when the copy cannot be placed
-12: bl      silica_rt_region_alloc_failed
+12: bl      rt_copy_fail
     b.w     12b
     // LIST: the handle, then the spine chunk by chunk, each element by the element entry
 7:  mov     r0, r4
@@ -1037,7 +1062,7 @@ silica_rt_ccb_block:
     add     r0, r0, #8                      // the elements
     b.w     29b
     // KIND 10 (see rt_sm_val): the copying actor fails
-12: bl      silica_rt_region_alloc_failed
+12: bl      rt_copy_fail
     b.w     12b
     // LIST: the handle, then the spine chunk by chunk, each element by the element entry
 7:  mov     r0, r4
@@ -1348,6 +1373,7 @@ silica_rt_ccb_block:
     str     r0, [sp, #4]
     MOV32   r12, silica_rt_ccb_block
     str     r0, [r12, #CCB_CUR]
+    str     r0, [r12, #CCB_BLOCK]           // the copier's until the copy is done (rt_copy_fail frees it)
     ldr     r1, [sp, #0]
     add     r1, r1, r0
     str     r1, [r12, #CCB_END]
@@ -1636,8 +1662,11 @@ silica_rt_ccb_block:
     mov     r0, r4
     bl      silica_rt_state_log_drain
     b.w     7f
-5:  // the fallback: the whole live state into a fresh chain
+5:  // the fallback: the whole live state into a fresh chain. The old chain stays named by the ACB
+    // (ACB_SOLD) until it goes back below: a copy that runs out of memory ends the actor where it stands
+    // and never comes back here, and the exit path then returns both chains (silica_rt_state_chain_free_all)
     ldr     r8, [r4, #ACB_SCHAIN]
+    str     r8, [r4, #ACB_SOLD]
     movw    r0, #0
     str     r0, [r4, #ACB_SCHAIN]
     str     r0, [r4, #ACB_SCUR]
@@ -1657,19 +1686,26 @@ silica_rt_ccb_block:
     bl      rt_copy_root
     mov     r5, r0
     mov     r6, r1
-    mov     r0, r8
+    // the actor's monitor and link halves (rt_actors.S "Monitors ... and links") are nodes of the old
+    // chain that the state root does not reach: the routine each half names moves them into the fresh
+    // chain before the old one goes back (only an image that uses monitors or links has any)
+    ldr     r0, [r4, #ACB_HALVES]
+    cbz     r0, 55f
+    ldr     r2, [r0, #20]                   // HALF_CARRY
+    mov     r0, r4
+    blx     r2
+55: mov     r0, r8
     bl      rt_schain_free
 6:  movw    r0, #0                          // the log is dropped
     str     r0, [r4, #ACB_SLOGN]
 7:  movw    r0, #0
     str     r0, [r4, #ACB_SDESC]
-    str     r0, [r4, #ACB_SDESC + 4]
+    str     r0, [r4, #ACB_SOLD]             // (the high word of ACB_SDESC) the old chain went back above
     str     r0, [r4, #ACB_SFLAGS]
     str     r0, [r4, #ACB_SFLAGS + 4]
     str     r0, [r4, #ACB_SRETAIN]
     str     r0, [r4, #ACB_SRETAIN + 4]
-    str     r0, [r4, #ACB_SLOGN]
-    str     r0, [r4, #ACB_SLOGN + 4]
+    str     r0, [r4, #ACB_SLOGN]            // (the word after it is ACB_HALVES: kept)
     ldr     r0, [r4, #ACB_SPOLICY]
     bic     r0, r0, #0x100
     str     r0, [r4, #ACB_SPOLICY]

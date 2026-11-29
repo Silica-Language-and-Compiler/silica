@@ -1,0 +1,124 @@
+// Spec §15.4.8.6 and §15.4.11.2 (monitor_ref equality): two monitor_ref values compare with == and !=,
+// and the answer is a boolean. The watcher takes two monitors (one on each of two targets), keeps both
+// references in its state, and when each :down arrives compares the reference in the message with the two
+// it kept to say which monitor fired. The targets end in a fixed order: :start ends only the first, and
+// the second is ended by the first :down. monitor is only legal inside a behaviour, so the watcher's state
+// starts as :init; the :start message carries the two targets, the behaviour takes both monitors and moves
+// the state to (:ready, second target, first reference, second reference, count).
+//
+// Both targets are root actors that end with stop_self(:normal): two notes
+// "[silica] root actor exited (no supervisor)", so the golden is a multiset.
+//
+// The notes are listed last only because a multiset has no order: where the runtime writes them (from the
+// ending actor's own thread) among the other lines is not defined. Every other line is printed by one actor
+// (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   monitoring two targets
+//   down: first
+//   matches first: true, differs from second: true
+//   down: second
+//   matches first: false, differs from second: false
+//   [silica] root actor exited (no supervisor)   (twice)
+//   0
+
+fn leaver(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Which kept monitor the reference in a :down message is.
+fn which(mr: monitor_ref, m1: monitor_ref, m2: monitor_ref) -> string {
+    case mr == m1 of {
+        true -> "first";
+        false -> case mr == m2 of {
+            true -> "second";
+            false -> "unknown"
+        }
+    }
+}
+
+// One :down message while ready: report which monitor fired, then end the second target (first :down)
+// or the whole program (second :down). Returns the new state with the count raised.
+fn on_down(mr: monitor_ref, t2: actor_ref, m1: monitor_ref, m2: monitor_ref, n: int64) -> :init | (:ready, actor_ref, monitor_ref, monitor_ref, int64) {
+    sequence proc[concurrency, device_io]
+        print("down: ");
+        println(which(mr, m1, m2));
+        print("matches first: ");
+        print_boolean(mr == m1);
+        print(", differs from second: ");
+        print_boolean(mr != m2);
+        println("");
+        _: boolean <- case n of {
+            0 -> cast(t2, 0 impl ActorMessage {});
+            _: int64 -> cast_exit(0)
+        }
+    produces
+        pure (:ready, t2, m1, m2, n + 1)
+    end
+}
+
+fn handle_down(mr: monitor_ref, state: :init | (:ready, actor_ref, monitor_ref, monitor_ref, int64)) -> :init | (:ready, actor_ref, monitor_ref, monitor_ref, int64) {
+    case state of {
+        :init -> :init;
+        (:ready, t2: actor_ref, m1: monitor_ref, m2: monitor_ref, n: int64) -> on_down(mr, t2, m1, m2, n)
+    }
+}
+
+fn watcher(msg: (:start, actor_ref, actor_ref) | (:down, monitor_ref, actor_ref, failure_reason), state: :init | (:ready, actor_ref, monitor_ref, monitor_ref, int64)) -> (:no_reply, :init | (:ready, actor_ref, monitor_ref, monitor_ref, int64)) {
+    case msg of {
+        (:start, t1: actor_ref, t2: actor_ref) -> {
+            sequence proc[concurrency, device_io]
+                a: monitor_ref <- monitor(t1);
+                b: monitor_ref <- monitor(t2);
+                println("monitoring two targets");
+                _: boolean <- cast(t1, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, (:ready, t2, a, b, 0))
+            end
+        };
+        (:down, mr: monitor_ref, _: actor_ref, _: failure_reason) -> {
+            sequence
+                next: :init | (:ready, actor_ref, monitor_ref, monitor_ref, int64) <- handle_down(mr, state)
+            produces
+                pure (:no_reply, next)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t1: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t2: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn(:init, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, (:start, t1, t2) impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor that ends with :normal).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
