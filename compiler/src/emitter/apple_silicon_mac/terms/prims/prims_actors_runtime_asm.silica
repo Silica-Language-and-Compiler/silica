@@ -67,6 +67,10 @@
 // 0 low, 1 normal, 2 high; every actor starts at normal, stored right after both callocs below, and
 // _silica_rt_set_actor_priority changes it; a carrier actor's level is the run queue it is pushed to
 // and its weight class, _silica_rt_rq_push). Control block 608 B.
+// 2026-11-28 +16 for monitors (spec §15.4.8.6; _silica_rt_monitor_sweep): #608 the watched-by list (the
+// monitor records to fire when this actor ends; 1 once it has ended and been swept), #616 the watching
+// list (the records this actor made). Control block 624 B now. Links will keep their records in the same
+// two lists (record +56 is the kind).
 // spawn_linked Phase A (supervisors_implementation_development_plan): spawn_linked(X0,X1,X2,X3,X4)->X0
 // X0=init X1=beh X2=agent_type (int64) X3=row/core metadata (0 default), X4=optional supervisor trampoline.
 // Offsets: #192 supervisor actor_ref (0 root), #200 agent_type atom, #208 core_id (the row pointer of a
@@ -177,7 +181,7 @@ Lsp_entry:
 	mov	x21, x0
 	mov	w22, #1                         ; =0x1
 	mov	w0, #1                          ; =0x1
-	mov	w1, #608
+	mov	w1, #624
 	bl	_calloc
 	mov	x19, x0
 	cbz	x0, LBB0_4
@@ -387,7 +391,7 @@ LBBsl_common:
 	mov	x20, x1
 	mov	x21, x0
 	mov	w0, #1
-	mov	w1, #608
+	mov	w1, #624
 	bl	_calloc
 	mov	x19, x0
 	cbz	x0, LBBsl_4
@@ -4463,22 +4467,333 @@ _silica_rt_actor_link:                  ; @silica_rt_actor_link
 	ret
 	.cfi_endproc
                                         ; -- End function
-	.globl	_silica_rt_actor_monitor        ; Phase G — §15.4.8.6
+; ---- Monitors (spec §15.4.8.6) ----
+; A monitor is one 64-byte record, in two lists at once, both guarded by _silica_rt_monitor_lock:
+; the TARGET's watched-by list (ACB #608: the records to fire when this actor ends) and the WATCHER's
+; watching list (ACB #616: the records this actor made, for demonitor and for its own end).
+;   +0  next in the target's list      +8  the address of the word that points at this record there
+;   +16 next in the watcher's list     +24 the address of the word that points at this record there
+;   +32 the monitor reference (a process-wide count, never reused, never 0)
+;   +40 the watcher's identity         +48 the target's identity        +56 kind (0 = monitor)
+; Either list is unlinked in O(1) through the back word, whichever actor ends first. A record is
+; freed when it fires (the target's end), when it is demonitored, or when its watcher ends; no
+; record outlives either actor. An ended actor's #608 is 1 (swept): monitor() of it is :noproc.
+; Everything is matched by identity: the DOWN is cast to the watcher's identity through
+; _silica_rt_ref_call, never through a kept control-block address. The DOWN is cast with the lock
+; held, so a demonitor that has returned can be followed by no DOWN for its reference.
+; Lock order: the monitor lock, then the identity table's or a mailbox's. Nothing takes the monitor
+; lock while holding either.
+	.section	__DATA,__data
+	.p2align	3
+	.globl	_silica_rt_monitor_lock
+_silica_rt_monitor_lock:
+	.quad	0
+	.globl	_silica_rt_monitor_next
+_silica_rt_monitor_next:
+	.quad	0
+	.section	__TEXT,__text,regular,pure_instructions
+; _silica_rt_monitor_send_down(X0 = the watcher's identity, X1 = the monitor reference, X2 = the
+; target's identity, X3 = the exit reason tag (#232's: 0 :normal, 2 :language_error, 3 :memory_fault,
+; 4 (:explicit, atom), 5 :foreign_fault; 6 = :noproc; anything else :unknown), X4 = the reason atom
+; of tag 4): builds (:down, monitor_ref, actor_ref, failure_reason), four words, in one 64-byte
+; block with the pair (:explicit, atom) at +48 (the layout _silica_rt_owned_record_release frees:
+; node +32 = 2), and casts it to the watcher's ordinary mailbox. A watcher that has ended or is
+; call-only gets nothing and the block goes back here.
+	.globl	_silica_rt_monitor_send_down
 	.p2align	2
-_silica_rt_actor_monitor:               ; @silica_rt_actor_monitor
-	.cfi_startproc
-; X0=target -> X0=monitor_ref. Real runtime: DOWN `(:down, ref, target, reason)` to standard mailbox only, not ingress.
+_silica_rt_monitor_send_down:
+	stp	x24, x23, [sp, #-64]!
+	stp	x22, x21, [sp, #16]
+	stp	x20, x19, [sp, #32]
+	stp	x29, x30, [sp, #48]
+	add	x29, sp, #48
+	mov	x19, x0
+	mov	x20, x1
+	mov	x21, x2
+	mov	x22, x3
+	mov	x23, x4
+	mov	x0, #64
+	bl	_malloc
+	cbz	x0, Lmsd_done
+	adrp	x24, _silica_rt_exit_report_words@PAGE
+	add	x24, x24, _silica_rt_exit_report_words@PAGEOFF
+	cbz	x22, Lmsd_normal
+	cmp	x22, #2
+	b.eq	Lmsd_language_error
+	cmp	x22, #3
+	b.eq	Lmsd_memory_fault
+	cmp	x22, #5
+	b.eq	Lmsd_foreign_fault
+	cmp	x22, #4
+	b.eq	Lmsd_explicit
+	cmp	x22, #6
+	b.eq	Lmsd_noproc
+	ldr	x9, [x24, #40]
+	b	Lmsd_reason_done
+Lmsd_normal:
+	ldr	x9, [x24, #8]
+	b	Lmsd_reason_done
+Lmsd_language_error:
+	ldr	x9, [x24, #16]
+	b	Lmsd_reason_done
+Lmsd_memory_fault:
+	ldr	x9, [x24, #24]
+	b	Lmsd_reason_done
+Lmsd_foreign_fault:
+	ldr	x9, [x24, #48]
+	b	Lmsd_reason_done
+Lmsd_noproc:
+	adrp	x9, _silica_rt_monitor_noproc_atom@PAGE
+	add	x9, x9, _silica_rt_monitor_noproc_atom@PAGEOFF
+	ldr	x9, [x9]
+	b	Lmsd_reason_done
+Lmsd_explicit:
+	ldr	x9, [x24, #32]
+	stp	x9, x23, [x0, #48]
+	add	x9, x0, #48
+Lmsd_reason_done:
+	adrp	x8, _silica_rt_monitor_down_atom@PAGE
+	add	x8, x8, _silica_rt_monitor_down_atom@PAGEOFF
+	ldr	x8, [x8]
+	str	x8, [x0]
+	str	x20, [x0, #8]
+	str	x21, [x0, #16]
+	str	x9, [x0, #24]
+	mov	x21, x0
+	mov	x1, x0
+	mov	x0, x19
+	mov	x2, #2
+	adrp	x9, _silica_rt_actor_cast_flagged@PAGE
+	add	x9, x9, _silica_rt_actor_cast_flagged@PAGEOFF
+	bl	_silica_rt_ref_call
+	cmp	x0, #1
+	b.eq	Lmsd_done
+	mov	x0, x21
+	bl	_free
+Lmsd_done:
+	ldp	x29, x30, [sp, #48]
+	ldp	x20, x19, [sp, #32]
+	ldp	x22, x21, [sp, #16]
+	ldp	x24, x23, [sp], #64
 	ret
-	.cfi_endproc
-                                        ; -- End function
-	.globl	_silica_rt_actor_demonitor      ; Phase G — §15.4.8.6–8.7
+; _silica_rt_monitor_sweep(X0 = an ended actor's ACB), from _silica_rt_actor_final_release, the
+; one place every exit path ends in, while the identity still resolves and the reason (#232, #384)
+; is final. First the records this actor made go (unlinked from their targets, freed, no message);
+; then every record on it fires: a DOWN with this actor's reason to each watcher, and the record is
+; freed. #608 is left 1, so the sweep runs once and a later monitor() of this actor is :noproc.
+	.globl	_silica_rt_monitor_sweep
 	.p2align	2
-_silica_rt_actor_demonitor:             ; @silica_rt_actor_demonitor
-	.cfi_startproc
-; X0=monitor_ref -> X0=0; the emitter answers :ok
+_silica_rt_monitor_sweep:
+	ldr	x9, [x0, #608]
+	cmp	x9, #1
+	b.eq	Lmsw_ret
+	stp	x24, x23, [sp, #-64]!
+	stp	x22, x21, [sp, #16]
+	stp	x20, x19, [sp, #32]
+	stp	x29, x30, [sp, #48]
+	add	x29, sp, #48
+	mov	x19, x0
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_lock
+	ldr	x20, [x19, #616]
+	str	xzr, [x19, #616]
+Lmsw_watching:
+	cbz	x20, Lmsw_watched
+	ldr	x21, [x20, #16]
+	ldp	x9, x10, [x20]
+	str	x9, [x10]
+	cbz	x9, Lmsw_w_free
+	str	x10, [x9, #8]
+Lmsw_w_free:
+	mov	x0, x20
+	bl	_free
+	mov	x20, x21
+	b	Lmsw_watching
+Lmsw_watched:
+	ldr	x20, [x19, #608]
+	mov	x9, #1
+	str	x9, [x19, #608]
+	ldr	x22, [x19, #232]
+	ldr	x23, [x19, #384]
+	ldr	x24, [x19, #408]
+Lmsw_fire:
+	cbz	x20, Lmsw_unlock
+	ldr	x21, [x20]
+	ldp	x9, x10, [x20, #16]
+	str	x9, [x10]
+	cbz	x9, Lmsw_send
+	str	x10, [x9, #24]
+Lmsw_send:
+	ldr	x0, [x20, #40]
+	ldr	x1, [x20, #32]
+	mov	x2, x24
+	mov	x3, x22
+	mov	x4, x23
+	bl	_silica_rt_monitor_send_down
+	mov	x0, x20
+	bl	_free
+	mov	x20, x21
+	b	Lmsw_fire
+Lmsw_unlock:
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_unlock
+	ldp	x29, x30, [sp, #48]
+	ldp	x20, x19, [sp, #32]
+	ldp	x22, x21, [sp, #16]
+	ldp	x24, x23, [sp], #64
+Lmsw_ret:
+	ret
+	.globl	_silica_rt_actor_monitor
+	.p2align	2
+_silica_rt_actor_monitor:
+; X0 = the target's reference -> X0 = a new monitor reference. The calling actor is the watcher.
+; A target that still resolves and has not been swept gets the record; any other reference (an
+; ended actor, an identity nothing has) is answered with a DOWN whose reason is :noproc, cast to
+; the caller at once, and the caller goes on. Called from main (no actor, no mailbox) it answers a
+; reference and keeps nothing. No memory for the record ends the caller as any failed allocation
+; does (_silica_rt_region_alloc_failed).
+; X19 the target's identity, X20 the caller, X21 the reference, X22 the target, X23 the record.
+	stp	x24, x23, [sp, #-64]!
+	stp	x22, x21, [sp, #16]
+	stp	x20, x19, [sp, #32]
+	stp	x29, x30, [sp, #48]
+	add	x29, sp, #48
+	mov	x19, x0
+	bl	_silica_rt_tls_current_actor_get
+	mov	x20, x0
+	mov	x0, #64
+	bl	_malloc
+	mov	x23, x0
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_lock
+	adrp	x9, _silica_rt_monitor_next@PAGE
+	add	x9, x9, _silica_rt_monitor_next@PAGEOFF
+	ldr	x21, [x9]
+	add	x21, x21, #1
+	str	x21, [x9]
+	mov	x22, xzr
+	cbz	x20, Lmon_drop
+	cbz	x23, Lmon_drop
+	mov	x0, x19
+	bl	_silica_rt_ref_hold
+	mov	x22, x0
+	cbz	x22, Lmon_dead
+	ldr	x9, [x22, #608]
+	cmp	x9, #1
+	b.eq	Lmon_dead
+	str	x21, [x23, #32]
+	ldr	x10, [x20, #408]
+	str	x10, [x23, #40]
+	str	x19, [x23, #48]
+	str	xzr, [x23, #56]
+	add	x10, x22, #608
+	stp	x9, x10, [x23]
+	cbz	x9, Lmon_t_head
+	str	x23, [x9, #8]
+Lmon_t_head:
+	str	x23, [x22, #608]
+	ldr	x9, [x20, #616]
+	add	x10, x20, #616
+	stp	x9, x10, [x23, #16]
+	cbz	x9, Lmon_w_head
+	add	x11, x23, #16
+	str	x11, [x9, #24]
+Lmon_w_head:
+	str	x23, [x20, #616]
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_unlock
+	mov	x0, x22
+	bl	_silica_rt_acb_release
+	b	Lmon_ret
+Lmon_dead:
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_unlock
+	mov	x0, x22
+	bl	_silica_rt_acb_release
+	mov	x0, x23
+	bl	_free
+	ldr	x0, [x20, #408]
+	mov	x1, x21
+	mov	x2, x19
+	mov	x3, #6
+	mov	x4, xzr
+	bl	_silica_rt_monitor_send_down
+	b	Lmon_ret
+Lmon_drop:
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_unlock
+	cbz	x20, Lmon_drop_free
+	cbz	x23, Lmon_no_memory
+Lmon_drop_free:
+	mov	x0, x23
+	bl	_free
+Lmon_ret:
+	mov	x0, x21
+	ldp	x29, x30, [sp, #48]
+	ldp	x20, x19, [sp, #32]
+	ldp	x22, x21, [sp, #16]
+	ldp	x24, x23, [sp], #64
+	ret
+Lmon_no_memory:
+	ldp	x29, x30, [sp, #48]
+	ldp	x20, x19, [sp, #32]
+	ldp	x22, x21, [sp, #16]
+	ldp	x24, x23, [sp], #64
+	b	_silica_rt_region_alloc_failed
+	.globl	_silica_rt_actor_demonitor
+	.p2align	2
+_silica_rt_actor_demonitor:
+; X0 = a monitor reference -> X0 = 0 (the emitter answers :ok). The record with this reference in
+; the CALLER's watching list is unlinked from both lists and freed; a reference that has fired, was
+; demonitored already, or was made by another actor is in no list of the caller's and nothing
+; happens (§15.4.8.6: a reference is valid only in the actor that created it).
+	stp	x22, x21, [sp, #-48]!
+	stp	x20, x19, [sp, #16]
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mov	x19, x0
+	bl	_silica_rt_tls_current_actor_get
+	mov	x20, x0
+	cbz	x20, Ldmon_ret
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_lock
+	ldr	x21, [x20, #616]
+Ldmon_find:
+	cbz	x21, Ldmon_unlock
+	ldr	x9, [x21, #32]
+	cmp	x9, x19
+	b.eq	Ldmon_found
+	ldr	x21, [x21, #16]
+	b	Ldmon_find
+Ldmon_found:
+	ldp	x9, x10, [x21]
+	str	x9, [x10]
+	cbz	x9, Ldmon_w
+	str	x10, [x9, #8]
+Ldmon_w:
+	ldp	x9, x10, [x21, #16]
+	str	x9, [x10]
+	cbz	x9, Ldmon_unlock
+	str	x10, [x9, #24]
+Ldmon_unlock:
+	adrp	x0, _silica_rt_monitor_lock@PAGE
+	add	x0, x0, _silica_rt_monitor_lock@PAGEOFF
+	bl	_os_unfair_lock_unlock
+	mov	x0, x21
+	bl	_free
+Ldmon_ret:
 	mov	x0, #0
+	ldp	x29, x30, [sp, #32]
+	ldp	x20, x19, [sp, #16]
+	ldp	x22, x21, [sp], #48
 	ret
-	.cfi_endproc
                                         ; -- End function
 "
 }
@@ -5595,6 +5910,10 @@ fn actor_rt_pid_registry_chunk(table: { is_empty: boolean, index_map: { root: re
     // :terminate_actor's error reply when no live row holds the reference (§15.4.8.3): :not_found as
     // this build spells it (-1 when the program never spells it: no arm of its can name it).
     sup_not_found_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":not_found"));
+    // The DOWN message of a monitor (§15.4.8.6): :down as this build spells it (-1 when the program
+    // never spells it: no behaviour of its can take the message) and :noproc (the fixed prefix).
+    monitor_down_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":down"));
+    monitor_noproc_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":noproc"));
     p0: string <- "
 ; The registry slot count of this image: one slot per atom of the build (atoms/atom_table.silica
 ; build_runtime_atom_table; actor_memory_budget_plan.md item J). Atoms are interned when the program
@@ -5625,7 +5944,14 @@ _silica_rt_sup_self_error_atom:
 	.globl	_silica_rt_sup_not_found_atom
 _silica_rt_sup_not_found_atom:
 	.quad	"), sup_not_found_atom);
-    p0c: string <- concat(p0b3, "
+    p0b4: string <- concat(concat(concat(concat(p0b3, "
+	.globl	_silica_rt_monitor_down_atom
+_silica_rt_monitor_down_atom:
+	.quad	"), monitor_down_atom), "
+	.globl	_silica_rt_monitor_noproc_atom
+_silica_rt_monitor_noproc_atom:
+	.quad	"), monitor_noproc_atom);
+    p0c: string <- concat(p0b4, "
 	.section	__TEXT,__text,regular,pure_instructions
 ; The reply fields of call_supervisor's :terminate_child / :remove_child / :restart_child
 ; (terms_actor_lowering): the operation answers -2 when the asking actor is a row child of the
@@ -7012,6 +7338,10 @@ _silica_rt_actor_final_release:
 	stp	x29, x30, [sp, #32]
 	add	x29, sp, #32
 	mov	x19, x0
+; The monitors go while the identity still resolves: the records this actor made are dropped and
+; every record on it fires its DOWN (_silica_rt_monitor_sweep).
+	bl	_silica_rt_monitor_sweep
+	mov	x0, x19
 	bl	_silica_rt_idt_remove
 	mov	x0, x19
 	ldr	x21, [x0, #408]
@@ -7083,6 +7413,7 @@ _silica_rt_dead_acb:
 	.quad	0, 0
 	.quad	0, 0
 	.quad	0, 0
+	.quad	1, 0
 	.section	__TEXT,__text,regular,pure_instructions
 ; _silica_rt_registry_name_taken: a registered name was already held by a live actor or supervisor
 ; (spec §20.3.1: spawn_registered, spawn_registered_supervisor, a supervised child id). Ends the current

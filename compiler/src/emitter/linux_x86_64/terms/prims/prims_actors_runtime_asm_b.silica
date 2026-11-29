@@ -1391,20 +1391,338 @@ silica_rt_actor_link:
 	xor	edi, edi
 	ret
 # -- End function
+# ---- Monitors (spec §15.4.8.6) ----
+# A monitor is one 64-byte record, in two lists at once, both guarded by silica_rt_monitor_lock:
+# the TARGET's watched-by list (ACB +616: the records to fire when this actor ends) and the WATCHER's
+# watching list (ACB +624: the records this actor made, for demonitor and for its own end).
+#   +0  next in the target's list      +8  the address of the word that points at this record there
+#   +16 next in the watcher's list     +24 the address of the word that points at this record there
+#   +32 the monitor reference (a process-wide count, never reused, never 0)
+#   +40 the watcher's identity         +48 the target's identity        +56 kind (0 = monitor)
+# Either list is unlinked in O(1) through the back word, whichever actor ends first. A record is
+# freed when it fires (the target's end), when it is demonitored, or when its watcher ends; no
+# record outlives either actor. An ended actor's +616 is 1 (swept): monitor() of it is :noproc.
+# Everything is matched by identity: the DOWN is cast to the watcher's identity through
+# silica_rt_ref_call, never through a kept control-block address. The DOWN is cast with the lock
+# held, so a demonitor that has returned can be followed by no DOWN for its reference.
+# Lock order: the monitor lock, then the identity table's or a mailbox's. Nothing takes the monitor
+# lock while holding either.
+	.data
+	.p2align	3
+	.globl	silica_rt_monitor_lock
+silica_rt_monitor_lock:
+	.quad	0
+	.globl	silica_rt_monitor_next
+silica_rt_monitor_next:
+	.quad	0
+	.text
+# silica_rt_monitor_send_down(rdi = the watcher's identity, rsi = the monitor reference, rdx = the
+# target's identity, rcx = the exit reason tag (+232's: 0 :normal, 2 :language_error, 3 :memory_fault,
+# 4 (:explicit, atom), 5 :foreign_fault; 6 = :noproc; anything else :unknown), r8 = the reason atom
+# of tag 4): builds (:down, monitor_ref, actor_ref, failure_reason), four words, in one 64-byte
+# block with the pair (:explicit, atom) at +48 (the layout silica_rt_owned_record_release frees:
+# node +32 = 2), and casts it to the watcher's ordinary mailbox. A watcher that has ended or is
+# call-only gets nothing and the block goes back here.
+# [rbp-8] watcher, [rbp-16] reference, [rbp-24] target, [rbp-32] tag, [rbp-40] atom, [rbp-56] block.
+	.globl	silica_rt_monitor_send_down
+	.p2align	4
+silica_rt_monitor_send_down:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 64
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	QWORD PTR [rbp - 40], r8
+	mov	edi, 64
+	call	malloc
+	test	rax, rax
+	jz	Lmsd_done
+	mov	QWORD PTR [rbp - 56], rax
+	lea	r11, [rip + silica_rt_exit_report_words]
+	mov	rcx, QWORD PTR [rbp - 32]
+	test	rcx, rcx
+	jz	Lmsd_normal
+	cmp	rcx, 2
+	je	Lmsd_language_error
+	cmp	rcx, 3
+	je	Lmsd_memory_fault
+	cmp	rcx, 5
+	je	Lmsd_foreign_fault
+	cmp	rcx, 4
+	je	Lmsd_explicit
+	cmp	rcx, 6
+	je	Lmsd_noproc
+	mov	r9, QWORD PTR [r11 + 40]
+	jmp	Lmsd_reason_done
+Lmsd_normal:
+	mov	r9, QWORD PTR [r11 + 8]
+	jmp	Lmsd_reason_done
+Lmsd_language_error:
+	mov	r9, QWORD PTR [r11 + 16]
+	jmp	Lmsd_reason_done
+Lmsd_memory_fault:
+	mov	r9, QWORD PTR [r11 + 24]
+	jmp	Lmsd_reason_done
+Lmsd_foreign_fault:
+	mov	r9, QWORD PTR [r11 + 48]
+	jmp	Lmsd_reason_done
+Lmsd_noproc:
+	mov	r9, QWORD PTR [rip + silica_rt_monitor_noproc_atom]
+	jmp	Lmsd_reason_done
+Lmsd_explicit:
+	mov	r9, QWORD PTR [r11 + 32]
+	mov	QWORD PTR [rax + 48], r9
+	mov	r10, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax + 56], r10
+	lea	r9, [rax + 48]
+Lmsd_reason_done:
+	mov	r8, QWORD PTR [rip + silica_rt_monitor_down_atom]
+	mov	QWORD PTR [rax], r8
+	mov	r8, QWORD PTR [rbp - 16]
+	mov	QWORD PTR [rax + 8], r8
+	mov	r8, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 16], r8
+	mov	QWORD PTR [rax + 24], r9
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, rax
+	mov	edx, 2
+	lea	r10, [rip + silica_rt_actor_cast_flagged]
+	call	silica_rt_ref_call
+	cmp	rdi, 1
+	je	Lmsd_done
+	mov	rdi, QWORD PTR [rbp - 56]
+	call	free
+Lmsd_done:
+	leave
+	ret
+# silica_rt_monitor_sweep(rdi = an ended actor's ACB), from silica_rt_actor_final_release, the one
+# place every exit path ends in, while the identity still resolves and the reason (+232, +384) is
+# final. First the records this actor made go (unlinked from their targets, freed, no message);
+# then every record on it fires: a DOWN with this actor's reason to each watcher, and the record is
+# freed. +616 is left 1, so the sweep runs once and a later monitor() of this actor is :noproc.
+# [rbp-8] the ACB, [rbp-16] the next record, [rbp-24] the record in hand.
+	.globl	silica_rt_monitor_sweep
+	.p2align	4
+silica_rt_monitor_sweep:
+	cmp	QWORD PTR [rdi + 616], 1
+	je	Lmsw_ret
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 48
+	mov	QWORD PTR [rbp - 8], rdi
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rax + 624]
+	mov	QWORD PTR [rax + 624], 0
+	mov	QWORD PTR [rbp - 16], rcx
+Lmsw_watching:
+	mov	rdi, QWORD PTR [rbp - 16]
+	test	rdi, rdi
+	jz	Lmsw_watched
+	mov	rax, QWORD PTR [rdi + 16]
+	mov	QWORD PTR [rbp - 16], rax
+	mov	rax, QWORD PTR [rdi]
+	mov	rcx, QWORD PTR [rdi + 8]
+	mov	QWORD PTR [rcx], rax
+	test	rax, rax
+	jz	Lmsw_w_free
+	mov	QWORD PTR [rax + 8], rcx
+Lmsw_w_free:
+	call	free
+	jmp	Lmsw_watching
+Lmsw_watched:
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rax + 616]
+	mov	QWORD PTR [rax + 616], 1
+	mov	QWORD PTR [rbp - 16], rcx
+Lmsw_fire:
+	mov	rdi, QWORD PTR [rbp - 16]
+	test	rdi, rdi
+	jz	Lmsw_unlock
+	mov	QWORD PTR [rbp - 24], rdi
+	mov	rax, QWORD PTR [rdi]
+	mov	QWORD PTR [rbp - 16], rax
+	mov	rax, QWORD PTR [rdi + 16]
+	mov	rcx, QWORD PTR [rdi + 24]
+	mov	QWORD PTR [rcx], rax
+	test	rax, rax
+	jz	Lmsw_send
+	mov	QWORD PTR [rax + 24], rcx
+Lmsw_send:
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rdi + 32]
+	mov	rdx, QWORD PTR [rax + 408]
+	mov	rcx, QWORD PTR [rax + 232]
+	mov	r8, QWORD PTR [rax + 384]
+	mov	rdi, QWORD PTR [rdi + 40]
+	call	silica_rt_monitor_send_down
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	free
+	jmp	Lmsw_fire
+Lmsw_unlock:
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_unlock
+	leave
+Lmsw_ret:
+	ret
 	.globl	silica_rt_actor_monitor
-	.p2align	2
-# Phase G: spec 15.4.8.6
+	.p2align	4
 silica_rt_actor_monitor:
-# rdi=target -> rdi=monitor_ref. Real runtime: DOWN (:down, ref, target, reason) to standard mailbox only, not ingress.
+# rdi = the target's reference -> rdi = a new monitor reference. The calling actor is the watcher.
+# A target that still resolves and has not been swept gets the record; any other reference (an
+# ended actor, an identity nothing has) is answered with a DOWN whose reason is :noproc, cast to
+# the caller at once, and the caller goes on. Called from main (no actor, no mailbox) it answers a
+# reference and keeps nothing. No memory for the record ends the caller as any failed allocation
+# does (silica_rt_region_alloc_failed).
+# [rbp-8] the target's identity, [rbp-16] the caller, [rbp-24] the record, [rbp-32] the reference,
+# [rbp-40] the target.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 48
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 40], 0
+	call	silica_rt_tls_current_actor_get
+	mov	QWORD PTR [rbp - 16], rdi
+	mov	edi, 64
+	call	malloc
+	mov	QWORD PTR [rbp - 24], rax
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_lock
+	lea	rax, [rip + silica_rt_monitor_next]
+	mov	rcx, QWORD PTR [rax]
+	add	rcx, 1
+	mov	QWORD PTR [rax], rcx
+	mov	QWORD PTR [rbp - 32], rcx
+	cmp	QWORD PTR [rbp - 16], 0
+	je	Lmon_drop
+	cmp	QWORD PTR [rbp - 24], 0
+	je	Lmon_drop
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_ref_hold
+	mov	QWORD PTR [rbp - 40], rdi
+	test	rdi, rdi
+	jz	Lmon_dead
+	mov	rax, QWORD PTR [rdi + 616]
+	cmp	rax, 1
+	je	Lmon_dead
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rdx + 32], rcx
+	mov	rsi, QWORD PTR [rbp - 16]
+	mov	rcx, QWORD PTR [rsi + 408]
+	mov	QWORD PTR [rdx + 40], rcx
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rdx + 48], rcx
+	mov	QWORD PTR [rdx + 56], 0
+	mov	QWORD PTR [rdx], rax
+	lea	rcx, [rdi + 616]
+	mov	QWORD PTR [rdx + 8], rcx
+	test	rax, rax
+	jz	Lmon_t_head
+	mov	QWORD PTR [rax + 8], rdx
+Lmon_t_head:
+	mov	QWORD PTR [rdi + 616], rdx
+	mov	rax, QWORD PTR [rsi + 624]
+	mov	QWORD PTR [rdx + 16], rax
+	lea	rcx, [rsi + 624]
+	mov	QWORD PTR [rdx + 24], rcx
+	test	rax, rax
+	jz	Lmon_w_head
+	lea	rcx, [rdx + 16]
+	mov	QWORD PTR [rax + 24], rcx
+Lmon_w_head:
+	mov	QWORD PTR [rsi + 624], rdx
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 40]
+	call	silica_rt_acb_release
+	jmp	Lmon_ret
+Lmon_dead:
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 40]
+	call	silica_rt_acb_release
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	free
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	rdi, QWORD PTR [rax + 408]
+	mov	rsi, QWORD PTR [rbp - 32]
+	mov	rdx, QWORD PTR [rbp - 8]
+	mov	ecx, 6
+	xor	r8d, r8d
+	call	silica_rt_monitor_send_down
+	jmp	Lmon_ret
+Lmon_drop:
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_unlock
+	cmp	QWORD PTR [rbp - 16], 0
+	je	Lmon_drop_free
+	cmp	QWORD PTR [rbp - 24], 0
+	je	Lmon_no_memory
+Lmon_drop_free:
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	free
+Lmon_ret:
+	mov	rdi, QWORD PTR [rbp - 32]
+	leave
 	ret
-# -- End function
+Lmon_no_memory:
+	leave
+	jmp	silica_rt_region_alloc_failed
 	.globl	silica_rt_actor_demonitor
-	.p2align	2
-# Phase G: spec 15.4.8.6-8.7
+	.p2align	4
 silica_rt_actor_demonitor:
-# rdi=monitor_ref -> rdi=0; the emitter answers :ok
+# rdi = a monitor reference -> rdi = 0 (the emitter answers :ok). The record with this reference in
+# the CALLER's watching list is unlinked from both lists and freed; a reference that has fired, was
+# demonitored already, or was made by another actor is in no list of the caller's and nothing
+# happens (§15.4.8.6: a reference is valid only in the actor that created it).
+# [rbp-8] the reference, [rbp-16] the caller, [rbp-24] the record found (0 none).
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 32
+	mov	QWORD PTR [rbp - 8], rdi
+	call	silica_rt_tls_current_actor_get
+	mov	QWORD PTR [rbp - 16], rdi
+	test	rdi, rdi
+	jz	Ldmon_ret
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rax + 624]
+	mov	rcx, QWORD PTR [rbp - 8]
+Ldmon_find:
+	test	rdx, rdx
+	jz	Ldmon_unlock
+	cmp	QWORD PTR [rdx + 32], rcx
+	je	Ldmon_found
+	mov	rdx, QWORD PTR [rdx + 16]
+	jmp	Ldmon_find
+Ldmon_found:
+	mov	rax, QWORD PTR [rdx]
+	mov	rcx, QWORD PTR [rdx + 8]
+	mov	QWORD PTR [rcx], rax
+	test	rax, rax
+	jz	Ldmon_w
+	mov	QWORD PTR [rax + 8], rcx
+Ldmon_w:
+	mov	rax, QWORD PTR [rdx + 16]
+	mov	rcx, QWORD PTR [rdx + 24]
+	mov	QWORD PTR [rcx], rax
+	test	rax, rax
+	jz	Ldmon_unlock
+	mov	QWORD PTR [rax + 24], rcx
+Ldmon_unlock:
+	mov	QWORD PTR [rbp - 24], rdx
+	lea	rdi, [rip + silica_rt_monitor_lock]
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	free
+Ldmon_ret:
 	xor	edi, edi
+	leave
 	ret
-# -- End function
 "
 }

@@ -1,0 +1,155 @@
+// Spec 15.4.8.6: one actor monitors eight targets (eight live monitors) and each :down names the target
+// that ended. The watcher's state holds the eight references and two counters. :start takes the eight
+// monitors and ends the targets one after the other; each :down is matched to its target by comparing
+// actor_ref with == against the eight (mask_of answers a different power of two for each, 1 to 128, and
+// 0 for none), and the watcher adds the mask to `seen` and counts the :down. The :down may come in any
+// order, so only the totals are printed: after the eighth :down, `seen` is 255 exactly when each target was
+// matched once, and the count is 8. The eight targets are root actors: eight notes
+// "[silica] root actor exited (no supervisor)", so the golden is a multiset.
+//
+// The notes are listed last only because a multiset has no order: where the runtime writes them (from the
+// ending actor's own thread) among the other lines is not defined. Every other line is printed by one actor
+// (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   monitoring eight targets
+//   downs: 8, targets matched: 255
+//   [silica] root actor exited (no supervisor)   (eight times)
+//   0
+
+fn leaver(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// A single bit: w when the condition holds, else 0.
+fn bit(b: boolean, w: int64) -> int64 {
+    case b of {
+        true -> w;
+        false -> 0
+    }
+}
+
+// Which of the eight targets `who` is: 1 << index, or 0 when none.
+fn mask_of(who: actor_ref, s: { t0: actor_ref, t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, t5: actor_ref, t6: actor_ref, t7: actor_ref, seen: int64, n: int64 }) -> int64 {
+    bit(who == s.t0, 1) + bit(who == s.t1, 2) + bit(who == s.t2, 4) + bit(who == s.t3, 8) + bit(who == s.t4, 16) + bit(who == s.t5, 32) + bit(who == s.t6, 64) + bit(who == s.t7, 128)
+}
+
+// The state after one more :down: its mask added to `seen`, the count raised.
+fn bumped(who: actor_ref, state: { t0: actor_ref, t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, t5: actor_ref, t6: actor_ref, t7: actor_ref, seen: int64, n: int64 }) -> { t0: actor_ref, t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, t5: actor_ref, t6: actor_ref, t7: actor_ref, seen: int64, n: int64 } {
+    { t0: state.t0, t1: state.t1, t2: state.t2, t3: state.t3, t4: state.t4, t5: state.t5, t6: state.t6, t7: state.t7, seen: state.seen + mask_of(who, state), n: state.n + 1 }
+}
+
+// The eighth :down: the totals, and the end of the program.
+fn last_down(who: actor_ref, state: { t0: actor_ref, t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, t5: actor_ref, t6: actor_ref, t7: actor_ref, seen: int64, n: int64 }) -> (:no_reply, { t0: actor_ref, t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, t5: actor_ref, t6: actor_ref, t7: actor_ref, seen: int64, n: int64 }) {
+    sequence proc[concurrency, device_io]
+        print("downs: ");
+        print_int64(state.n + 1);
+        print(", targets matched: ");
+        print_int64(state.seen + mask_of(who, state));
+        println("");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, bumped(who, state))
+    end
+}
+
+fn watcher(msg: :start | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { t0: actor_ref, t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, t5: actor_ref, t6: actor_ref, t7: actor_ref, seen: int64, n: int64 }) -> (:no_reply, { t0: actor_ref, t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, t5: actor_ref, t6: actor_ref, t7: actor_ref, seen: int64, n: int64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state.t0);
+                _: monitor_ref <- monitor(state.t1);
+                _: monitor_ref <- monitor(state.t2);
+                _: monitor_ref <- monitor(state.t3);
+                _: monitor_ref <- monitor(state.t4);
+                _: monitor_ref <- monitor(state.t5);
+                _: monitor_ref <- monitor(state.t6);
+                _: monitor_ref <- monitor(state.t7);
+                println("monitoring eight targets");
+                _: boolean <- cast(state.t0, 0 impl ActorMessage {});
+                _: boolean <- cast(state.t1, 0 impl ActorMessage {});
+                _: boolean <- cast(state.t2, 0 impl ActorMessage {});
+                _: boolean <- cast(state.t3, 0 impl ActorMessage {});
+                _: boolean <- cast(state.t4, 0 impl ActorMessage {});
+                _: boolean <- cast(state.t5, 0 impl ActorMessage {});
+                _: boolean <- cast(state.t6, 0 impl ActorMessage {});
+                _: boolean <- cast(state.t7, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> case state.n + 1 == 8 of {
+            true -> last_down(who, state);
+            false -> (:no_reply, bumped(who, state))
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t0: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t1: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t2: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t3: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t4: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t5: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t6: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t7: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t0: t0, t1: t1, t2: t2, t3: t3, t4: t4, t5: t5, t6: t6, t7: t7, seen: 0, n: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type below spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes
+// nothing. A report with reason_tag 0 (an actor that ended with :normal) is expected; any other
+// report would be a crash the program did not plan, so it ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

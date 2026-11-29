@@ -1,0 +1,210 @@
+// Spec 15.4.8.6: two actors monitor the same target; both get their own :down. The target counts the
+// casts it receives (state 0, then 1) and ends with stop_self(:normal) on the second one; each watcher
+// casts it once, right after taking its monitor, so the target ends only when both monitors exist. The
+// watchers print nothing: each is told its index (1 or 2) in its start message and, on its :down, casts
+// a report (index, reason code, whether the actor_ref in the :down equals the monitored ref) to ONE
+// collector actor. Only the collector prints. The two reports arrive in either order, so it keeps the first
+// and, when the second arrives, prints both lines in watcher order (1, then 2) and ends main's wait_for_exit
+// with cast_exit(0): the output does not depend on which :down came first. The target is a root actor: one note
+// "[silica] root actor exited (no supervisor)", so the golden is a multiset.
+//
+// The notes are listed last only because a multiset has no order: where the runtime writes them (from the
+// ending actor's own thread) among the other lines is not defined. Every other line is printed by one actor
+// (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   watcher 1: down normal, names the target: true
+//   watcher 2: down normal, names the target: true
+//   [silica] root actor exited (no supervisor)
+//   0
+
+fn target(msg: int64, state: int64) -> (:no_reply, int64) {
+    case state of {
+        0 -> (:no_reply, 1);
+        _: int64 -> {
+            sequence proc[concurrency]
+                _: atom <- stop_self(:normal)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+// 1 when the condition holds, else 0.
+fn flag(b: boolean) -> int64 {
+    case b of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+fn reason_code(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> int64 {
+    case fr of {
+        :normal -> 1;
+        :language_error -> 0;
+        :memory_fault -> 0;
+        :noproc -> 0;
+        :foreign_fault -> 0;
+        :unknown -> 0;
+        (:explicit, a: atom) -> 0
+    }
+}
+
+fn index_text(i: int64) -> string {
+    case i of {
+        1 -> "watcher 1";
+        2 -> "watcher 2";
+        _: int64 -> "watcher ?"
+    }
+}
+
+fn code_text(r: int64) -> string {
+    case r of {
+        1 -> "normal";
+        _: int64 -> "not normal"
+    }
+}
+
+fn flag_text(e: int64) -> string {
+    case e of {
+        1 -> "true";
+        _: int64 -> "false"
+    }
+}
+
+// The whole output line of one report, as one string.
+fn report_line(i: int64, r: int64, e: int64) -> string {
+    concat(concat(concat(index_text(i), ": down "), code_text(r)), concat(", names the target: ", flag_text(e)))
+}
+
+// A report packed into one number: index * 4 + reason code * 2 + equality flag (the index is 1 or 2).
+fn pack(i: int64, r: int64, e: int64) -> int64 {
+    i * 4 + r * 2 + e
+}
+
+// The output line of a packed report.
+fn line_of(p: int64) -> string {
+    report_line(p / 4, p / 2 - (p / 4) * 2, p - (p / 2) * 2)
+}
+
+// Of two packed reports, the one with the lower watcher index (first_of) and the other (second_of).
+fn first_of(a: int64, b: int64) -> int64 {
+    case a / 4 < b / 4 of {
+        true -> a;
+        false -> b
+    }
+}
+
+fn second_of(a: int64, b: int64) -> int64 {
+    case a / 4 < b / 4 of {
+        true -> b;
+        false -> a
+    }
+}
+
+// Both lines, watcher 1's first, then the end of the program.
+fn print_both(a: int64, b: int64) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(line_of(first_of(a, b)));
+        println(line_of(second_of(a, b)));
+        _: boolean <- cast_exit(0)
+    produces
+        pure true
+    end
+}
+
+// The only printer. The two reports arrive in either order, so the first one is only kept (state: the
+// number of reports taken and the packed first report); the second one prints both lines in watcher
+// order, which makes the output the same on every run, and ends the program.
+fn collector(msg: (:report, int64, int64, int64), state: { n: int64, kept: int64 }) -> (:no_reply, { n: int64, kept: int64 }) {
+    case msg of {
+        (:report, i: int64, r: int64, e: int64) -> case state.n == 0 of {
+            true -> (:no_reply, { n: 1, kept: pack(i, r, e) });
+            false -> case print_both(state.kept, pack(i, r, e)) of {
+                _: boolean -> (:no_reply, { n: 2, kept: 0 })
+            }
+        }
+    }
+}
+
+fn watcher(msg: (:start, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { t: actor_ref, c: actor_ref, id: int64 }) -> (:no_reply, { t: actor_ref, c: actor_ref, id: int64 }) {
+    case msg of {
+        (:start, n: int64) -> {
+            sequence proc[concurrency]
+                _: monitor_ref <- monitor(state.t);
+                _: boolean <- cast(state.t, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, { t: state.t, c: state.c, id: n })
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.c, (:report, state.id, reason_code(fr), flag(who == state.t)) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t: actor_ref <- spawn(0, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        c: actor_ref <- spawn({ n: 0, kept: 0 }, collector, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w1: actor_ref <- spawn({ t: t, c: c, id: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w2: actor_ref <- spawn({ t: t, c: c, id: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w1, (:start, 1) impl ActorMessage {});
+        _: boolean <- cast(w2, (:start, 2) impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type below spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes
+// nothing. A report with reason_tag 0 (an actor that ended with :normal) is expected; any other
+// report would be a crash the program did not plan, so it ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

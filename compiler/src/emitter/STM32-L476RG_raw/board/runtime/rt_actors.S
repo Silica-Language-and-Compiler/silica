@@ -34,7 +34,8 @@
 // timer_prepare over the SysTick millisecond, three ready queues and the four policies of the ESP32-S3.
 // Group 6 (2026-11-10): the stack release policies at the dispatch boundary and the :release_when_idle
 // scan, get_actor_memory_usage, get_cpu_topology / get_core_capabilities / get_performance_cores.
-// Not here yet: links and monitors beyond the benign returns (supervision itself is rt_supervisors.S),
+// Monitors (2026-11-28, spec §15.4.8.6): "Monitors" below, in sections of their own.
+// Not here yet: links beyond the benign return (supervision itself is rt_supervisors.S),
 // the enforcement of a lowered stack reservation (stack_policy(n, ...) with n > 0 is recorded and
 // reported, chunks grow until the heap is exhausted).
 // Identities (2026-11-10, spec §15.1.4): an actor_ref is the actor's 64-bit identity, position << 32 |
@@ -134,6 +135,9 @@
     .global silica_rt_cores
 silica_rt_cores:
     .space  CORE_SIZE
+    .global silica_rt_watch_hook
+silica_rt_watch_hook:                       // 0, or silica_rt_monitor_sweep once the program has called monitor
+    .space  4
     .global silica_rt_main_acb
 silica_rt_main_acb:
     .space  ACB_SIZE
@@ -3281,12 +3285,268 @@ silica_rt_timer_head:                       // the earliest pending timer, 0 non
     RETURN_ZERO silica_rt_migrate_actor
     RETURN_ZERO silica_rt_get_efficiency_cores     // none: nil
     RETURN_ZERO silica_rt_actor_link
-    RETURN_ZERO silica_rt_actor_demonitor
 
-// monitor(X0) -> its argument.
+// ---------------------------------------------------------------------------------------------
+// Monitors (spec §15.4.8.6): monitor, demonitor and the DOWN message.
+//
+// Everything here is in sections of its own, so the link's --gc-sections leaves the code and the table
+// out of an image whose program never calls monitor or demonitor: an image runs from 96 KiB of RAM, and
+// what the runtime occupies is taken from the heap. The one thing every image carries is the hook word
+// silica_rt_watch_hook (4 bytes) that the exit path reads (rt_failure.S silica_rt_actor_exit_body): the
+// first monitor() stores silica_rt_monitor_sweep there. Links will hang off the same hook and keep
+// their records in the same table (MON_KIND).
+//
+// The table is bounded: MON_COUNT records, each a reference, a kind, the watcher's identity and the
+// target's identity. Everything is matched by identity, never by ACB address (ACBs are recycled). A
+// record is free when its reference is 0. It is freed when it fires (its target's end), when it is
+// demonitored, and when its watcher ends, so nothing outlives either actor. A full table ends the
+// caller of monitor as every allocation failure does (silica_rt_region_alloc_failed: (:explicit,
+// :out_of_memory)). References count up from 1 and are not reused.
+//
+// The DOWN is the tuple (:down, monitor_ref, actor_ref, failure_reason), one 8-byte slot per element,
+// in a 64-byte heap block that is the message's mailbox buffer (the receiver's dispatch frees it), with
+// the pair (:explicit, atom) at +48 when the reason is one: the exit report's layout and rules
+// (rt_supervisors.S silica_rt_sup_exit_report). A watcher that has ended or is call-only gets nothing.
+#define MON_REF         0       // the monitor reference; 0: the record is free
+#define MON_KIND        4       // 0 a monitor
+#define MON_WATCHER     8       // the watcher's identity (8 B)
+#define MON_TARGET      16      // the target's identity (8 B)
+#define MON_SIZE        24
+#define MON_COUNT       16
+#define ATOM_NOPROC     8       // the fixed prefix (atoms/atom_table.silica), after :unknown
+#define DOWN_SIZE       64
+
+    .section .bss.silica_rt_monitors, "aw", %nobits
+    .balign 4
+silica_rt_monitor_next:                     // the last reference handed out
+    .space  4
+silica_rt_monitor_table:
+    .space  MON_SIZE * MON_COUNT
+
+// :down as the build spells it (emitter_core.silica xt_runtime_registry_words); -1 in a hand-written image.
+    .section .rodata.silica_rt_monitors, "a", %progbits
+    .balign 4
+    .weak   silica_rt_monitor_down_atom
+silica_rt_monitor_down_atom:
+    .word   -1
+
+    .section .text.silica_rt_monitors, "ax", %progbits
+
+// rt_monitor_send_down(r0 = the watcher's ACB (live), r1 = the monitor reference, r2:r3 = the target's
+// identity, r12 = the reason: tag in bits 0-7 (ACB_REASON_TAG's; 6 = :noproc), the atom of tag 4 in bits
+// 16-31): the DOWN goes onto the watcher's mailbox. No back-pressure: an exit path never waits. AAPCS.
+    LFUNC rt_monitor_send_down
+    push    {r4-r8, lr}
+    mov     r4, r0
+    mov     r5, r1
+    mov     r6, r2
+    mov     r7, r3
+    mov     r8, r12
+    ldr     r1, [r4, #ACB_CONV]
+    and     r1, r1, #3
+    cmp     r1, #1
+    beq.w   9f                              // call-only (§16.2.6.4)
+    movw    r0, #DOWN_SIZE
+    bl      silica_rt_alloc                 // zeroed
+    MOV32   r1, silica_rt_monitor_down_atom
+    ldr     r1, [r1]
+    str     r1, [r0, #0]                    // :down
+    str     r5, [r0, #8]                    // monitor_ref
+    str     r6, [r0, #16]                   // actor_ref
+    str     r7, [r0, #20]
+    and     r1, r8, #0xff                   // the reason tag -> the failure_reason word
+    movw    r2, #ATOM_NORMAL
+    cmp     r1, #0
+    beq.w   2f
+    movw    r2, #ATOM_LANGUAGE_ERROR
+    cmp     r1, #2
+    beq.w   2f
+    movw    r2, #ATOM_MEMORY_FAULT
+    cmp     r1, #3
+    beq.w   2f
+    movw    r2, #ATOM_NOPROC
+    cmp     r1, #6
+    beq.w   2f
+    movw    r2, #ATOM_UNKNOWN
+    cmp     r1, #4
+    bne.w   2f
+    movw    r2, #ATOM_EXPLICIT              // (:explicit, atom): the pair at +48
+    str     r2, [r0, #48]
+    lsr     r2, r8, #16
+    str     r2, [r0, #56]
+    add     r2, r0, #48
+2:  str     r2, [r0, #24]                   // failure_reason
+    mov     r8, r0                          // r8 = the block
+    bl      silica_rt_alloc_node
+    str     r8, [r0, #MSG_PAYLOAD]
+    movw    r1, #0
+    str     r1, [r0, #MSG_PAYLOAD + 4]
+    str     r1, [r0, #MSG_KIND]
+    str     r1, [r0, #MSG_NEXT]
+    str     r8, [r0, #MSG_BUF_BLOCK]
+    movw    r1, #DOWN_SIZE
+    str     r1, [r0, #MSG_BUF_BYTES]
+    movw    r1, #1
+    str     r1, [r0, #MSG_PAYLOAD_OWNED]
+    ldr     r1, [r4, #ACB_MB_TAIL]
+    cmp     r1, #0
+    beq.w   4f
+    str     r0, [r1, #MSG_NEXT]
+    str     r0, [r4, #ACB_MB_TAIL]
+    b.w     5f
+4:  str     r0, [r4, #ACB_MB_HEAD]
+    str     r0, [r4, #ACB_MB_TAIL]
+5:  mov     r0, r4
+    bl      silica_rt_make_ready
+9:  pop     {r4-r8, pc}
+    .size   rt_monitor_send_down, . - rt_monitor_send_down
+
+// silica_rt_monitor_sweep(r0 = an ending actor's ACB), through silica_rt_watch_hook from the exit path,
+// while the ACB still carries its identity and its reason is final. A record this actor made is
+// dropped (no message); a record on this actor fires: it is freed, and its watcher, when it is still
+// alive, gets the DOWN with this actor's reason. AAPCS.
+// r4 = acb, r5:r6 = its identity, r7 = the record, r8 = records left, r10 = the reference.
+    FUNC silica_rt_monitor_sweep
+    push    {r4-r8, r10, r11, lr}
+    mov     r4, r0
+    ldr     r5, [r4, #ACB_ID]
+    ldr     r6, [r4, #ACB_ID + 4]
+    MOV32   r7, silica_rt_monitor_table
+    movw    r8, #MON_COUNT
+1:  ldr     r10, [r7, #MON_REF]
+    cmp     r10, #0
+    beq.w   4f
+    ldr     r0, [r7, #MON_WATCHER]
+    cmp     r0, r5
+    bne.w   2f
+    ldr     r0, [r7, #MON_WATCHER + 4]
+    cmp     r0, r6
+    beq.w   3f                              // made by this actor: dropped
+2:  ldr     r0, [r7, #MON_TARGET]
+    cmp     r0, r5
+    bne.w   4f
+    ldr     r0, [r7, #MON_TARGET + 4]
+    cmp     r0, r6
+    bne.w   4f
+    movw    r0, #0                          // on this actor: it fires, once
+    str     r0, [r7, #MON_REF]
+    ldr     r0, [r7, #MON_WATCHER]
+    ldr     r1, [r7, #MON_WATCHER + 4]
+    bl      silica_rt_ref_acb
+    cmp     r0, #0
+    beq.w   4f                              // the watcher has ended
+    mov     r1, r10
+    mov     r2, r5
+    mov     r3, r6
+    ldrb    r12, [r4, #ACB_REASON_TAG]
+    ldrh    r11, [r4, #ACB_REASON_ATOM]
+    orr     r12, r12, r11, lsl #16
+    bl      rt_monitor_send_down
+    b.w     4f
+3:  movw    r0, #0
+    str     r0, [r7, #MON_REF]
+4:  add     r7, r7, #MON_SIZE
+    subs    r8, r8, #1
+    bne.w   1b
+    pop     {r4-r8, r10, r11, pc}
+    .size   silica_rt_monitor_sweep, . - silica_rt_monitor_sweep
+
+// monitor(X0 = the target's reference) -> X0 = a new monitor reference. The calling actor is the
+// watcher. A live target gets a record; any other reference (an ended actor, an identity nothing has)
+// is answered with a DOWN whose reason is :noproc, put on the caller's mailbox at once, and the caller
+// goes on. Called from main (no mailbox) it answers a reference and keeps nothing. A full table ends
+// the caller: (:explicit, :out_of_memory).
+// r4:r5 = the target's identity, r6 = the reference, r7 = the caller's ACB.
     FUNC silica_rt_actor_monitor
-    bx      lr
+    ENTRY_SAVE
+    mov     r4, r0
+    mov     r5, r1
+    MOV32   r0, silica_rt_watch_hook
+    MOV32   r1, silica_rt_monitor_sweep
+    str     r1, [r0]
+    MOV32   r0, silica_rt_monitor_next
+    ldr     r6, [r0]
+    adds    r6, r6, #1
+    it      eq
+    moveq   r6, #1
+    str     r6, [r0]
+    bl      silica_rt_current
+    ldrb    r1, [r0, #ACB_KIND]
+    cmp     r1, #KIND_ACTOR
+    bne.w   8f
+    mov     r7, r0
+    mov     r0, r4
+    mov     r1, r5
+    bl      silica_rt_ref_acb
+    cmp     r0, #0
+    beq.w   5f
+    MOV32   r0, silica_rt_monitor_table
+    movw    r1, #MON_COUNT
+1:  ldr     r2, [r0, #MON_REF]
+    cmp     r2, #0
+    beq.w   2f
+    add     r0, r0, #MON_SIZE
+    subs    r1, r1, #1
+    bne.w   1b
+    bl      silica_rt_region_alloc_failed   // the table is full: does not return in an actor
+2:  str     r6, [r0, #MON_REF]
+    movw    r2, #0
+    str     r2, [r0, #MON_KIND]
+    ldr     r2, [r7, #ACB_ID]
+    str     r2, [r0, #MON_WATCHER]
+    ldr     r2, [r7, #ACB_ID + 4]
+    str     r2, [r0, #MON_WATCHER + 4]
+    str     r4, [r0, #MON_TARGET]
+    str     r5, [r0, #MON_TARGET + 4]
+    b.w     8f
+5:  mov     r0, r7                          // no live target: DOWN with :noproc, now
+    mov     r1, r6
+    mov     r2, r4
+    mov     r3, r5
+    movw    r12, #6
+    bl      rt_monitor_send_down
+8:  mov     r0, r6
+    movw    r1, #0
+    ENTRY_RET_X0
     .size   silica_rt_actor_monitor, . - silica_rt_actor_monitor
+
+// demonitor(X0 = a monitor reference) -> X0 = 0 (the emitter answers :ok). The record with this
+// reference that the CALLER made is freed; a reference that has fired, was demonitored already or was
+// made by another actor matches no record of the caller's and nothing happens (§15.4.8.6).
+    FUNC silica_rt_actor_demonitor
+    ENTRY_SAVE
+    mov     r4, r0
+    cmp     r4, #0
+    beq.w   9f
+    bl      silica_rt_current
+    ldrb    r1, [r0, #ACB_KIND]
+    cmp     r1, #KIND_ACTOR
+    bne.w   9f
+    ldr     r5, [r0, #ACB_ID]
+    ldr     r6, [r0, #ACB_ID + 4]
+    MOV32   r7, silica_rt_monitor_table
+    movw    r8, #MON_COUNT
+1:  ldr     r0, [r7, #MON_REF]
+    cmp     r0, r4
+    bne.w   2f
+    ldr     r0, [r7, #MON_WATCHER]
+    cmp     r0, r5
+    bne.w   2f
+    ldr     r0, [r7, #MON_WATCHER + 4]
+    cmp     r0, r6
+    bne.w   2f
+    movw    r0, #0
+    str     r0, [r7, #MON_REF]
+    b.w     9f
+2:  add     r7, r7, #MON_SIZE
+    subs    r8, r8, #1
+    bne.w   1b
+9:  movw    r0, #0
+    movw    r1, #0
+    ENTRY_RET_X0
+    .size   silica_rt_actor_demonitor, . - silica_rt_actor_demonitor
+
+    .section .text.silica_rt_actors, "ax", %progbits
 
 // ---------------------------------------------------------------------------------------------
 // Topology queries (spec §22.10) and get_actor_memory_usage (§15.1.2.2). The records and lists are built

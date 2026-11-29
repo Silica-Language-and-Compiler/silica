@@ -459,7 +459,16 @@ rt_end_common:
     movw    r6, #0
     movw    r7, #0
     strb    r6, [r4, #ACB_ALIVE]
-    // a supervisor that ends inside its start trampoline (its init failed) is marked
+    // monitors (spec §15.4.8.6; rt_actors.S "Monitors"): the hook is set by the program's first monitor(),
+    // so an image that never monitors links none of it. The records this actor made are dropped and the
+    // records on it fire their DOWN, while the ACB still carries its identity and reason.
+    MOV32   r1, silica_rt_watch_hook
+    ldr     r1, [r1]
+    cmp     r1, #0
+    beq.w   0f
+    mov     r0, r4
+    blx     r1
+0:  // a supervisor that ends inside its start trampoline (its init failed) is marked
     ldr     r0, [r4, #ACB_SB]
     cmp     r0, #0
     beq.w   1f
