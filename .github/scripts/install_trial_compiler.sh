@@ -7,7 +7,8 @@
 # (binaries/silica-compiler-STM32-L476RG_raw). The workflow installs the STM32 one only when it is
 # released (released_compiler_exists.sh).
 #
-# This is the latest release, not a compiler built from this commit.
+# This is the latest release, not a compiler built from this commit. The workflow runs it on main only;
+# on any other ref it runs use_branch_compiler.sh, which uses the compilers committed in that branch's binaries/.
 
 set -euo pipefail
 
