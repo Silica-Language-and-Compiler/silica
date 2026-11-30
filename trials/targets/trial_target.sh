@@ -25,6 +25,7 @@
 #   trial_target.sh choose                            menu on the terminal; prints a selection (see below)
 #   trial_target.sh normalize <selection>             print `host` or the canonical target list; exit 1 on an unknown name
 #   trial_target.sh run <selection> <dir> <make>      run the trials of <dir> (trials/ or one suite) there
+#   trial_target.sh boards <target>                   list the boards a board target would use (--list of run_trials_all_platforms.sh)
 #
 # A selection is host, a board target (a <name>.conf here), a remote hosted machine (linux_aarch64,
 # linux_x86_64: a line of .silica_build_hosts), `all` (host + the remotes + the boards), `both`
@@ -324,13 +325,37 @@ apply_emulator_settings() {
     [ -z "$TARGET_EMULATOR_TOOLS" ] || TARGET_DESCRIPTION="$TARGET_DESCRIPTION, emulated in QEMU (SILICA_BOARD_EMULATOR=qemu)"
 }
 
+# The ports other board targets (and every alias port of a board) claim in their confs: TARGET_PORTS,
+# TARGET_PORT_DEFAULT and TARGET_PORT_ALIASES. Port auto-detection never picks one of these for another
+# target: the second ESP32-S3, the first one's native USB connector and the Nucleo all appear as
+# /dev/cu.usbmodem*. $1 = the target choosing (its own ports are not excluded).
+claimed_ports() {
+    local f t
+    for f in "$here"/*.conf; do
+        [ -f "$f" ] || continue
+        t=$(basename "$f" .conf)
+        ( TARGET_PORTS=""; TARGET_PORT_DEFAULT=""; TARGET_PORT_ALIASES=""
+          # shellcheck disable=SC1090
+          . "$f"
+          if [ "$t" != "$1" ]; then printf '%s\n' $TARGET_PORTS $TARGET_PORT_DEFAULT $TARGET_PORT_ALIASES; fi
+          # an alias port of this target's own board is never a board of its own
+          if [ "$t" = "$1" ]; then printf '%s\n' $TARGET_PORT_ALIASES; fi )
+    done | awk 'NF && !seen[$0]++'
+}
+
 # Board port: $BOARD_PORT, else the target's TARGET_PORT_DEFAULT when that exists, else the single
-# candidate; with several, ask (terminal) or fail. $3 is TARGET_PORT_DEFAULT (may be empty).
+# candidate; with several, ask (terminal) or fail. $3 is TARGET_PORT_DEFAULT (may be empty), $4 the target
+# (ports claimed by other targets are not candidates).
 choose_port() {
-    local py=$1 runner=$2 default=${3:-} ports=() p i answer
+    local py=$1 runner=$2 default=${3:-} ports=() p i answer claimed
     if [ -n "${BOARD_PORT:-}" ]; then echo "$BOARD_PORT"; return 0; fi
     if [ -n "$default" ] && [ -e "$default" ]; then echo "$default"; return 0; fi
-    while IFS= read -r p; do [ -n "$p" ] && ports+=("$p"); done < <("$py" "$runner" --list-ports)
+    claimed=$(claimed_ports "${4:-}")
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        printf '%s\n' "$claimed" | grep -qxF "$p" && continue
+        ports+=("$p")
+    done < <("$py" "$runner" --list-ports)
     if [ "${#ports[@]}" -eq 0 ]; then
         pdie "no board found: no USB serial port. Is the board plugged in and switched on? (Or set BOARD_PORT.)"
     fi
@@ -379,6 +404,52 @@ suites_of() {
     echo "$rel"
 }
 
+# --- several boards -------------------------------------------------------------------------------
+# A board target may list several boards: TARGET_PORTS in its conf (BOARD_PORTS overrides it, BOARD_PORT=<one>
+# means that board alone), TARGET_PORT_MACS ("<port>=<mac> ...", BOARD_PORT_MACS overrides) for the identity
+# check of each, TARGET_PORT_ALIASES for other ports of the same boards (the native USB connector of a board
+# whose UART bridge is listed). The run then drives every attached board that answers (board_pool.sh).
+
+# The ports a run of $1 would use: BOARD_PORT, else BOARD_PORTS, else TARGET_PORTS ("" = no list: the single-port rules).
+board_port_list() {
+    local list=${BOARD_PORT:-}
+    [ -n "$list" ] || list=${BOARD_PORTS:-$TARGET_PORTS}
+    list=${list//,/ }
+    printf '%s\n' $list
+}
+
+# The MAC the board on port $1 must have, "" for none. $2 = number of listed ports (BOARD_MAC only for one).
+mac_for_port() {
+    local tok maps=${BOARD_PORT_MACS:-$TARGET_PORT_MACS}
+    maps=${maps//,/ }
+    for tok in $maps; do
+        if [ "${tok%%=*}" = "$1" ]; then echo "${tok#*=}"; return 0; fi
+    done
+    if [ "${2:-1}" -le 1 ] && [ -n "${BOARD_MAC:-}" ]; then echo "$BOARD_MAC"; fi
+    return 0
+}
+
+# board_id <port>: the name a board goes by in reports and file names (/dev/cu.usbserial-120 -> usbserial-120).
+board_id() { local i=${1#/dev/}; echo "${i#cu.}"; }
+
+cmd_boards() {  # boards <target>: print the boards a run of the target would use, with their state
+    local target=${1:-} p n=0 conf
+    conf="$here/$target.conf"
+    [ -f "$conf" ] || die "unknown trial target '$target'"
+    TARGET_PORTS=""; TARGET_PORT_DEFAULT=""; TARGET_PORT_MACS=""
+    # shellcheck disable=SC1090
+    . "$conf"
+    if [ -z "${BOARD_PORT:-}${BOARD_PORTS:-}${TARGET_PORTS}" ]; then
+        printf '%s (one board: %s)\n' "$target" "${TARGET_PORT_DEFAULT:-the single USB serial port}"
+        return 0
+    fi
+    for p in $(board_port_list); do
+        n=$((n + 1))
+        if [ -e "$p" ]; then printf '%s board %d: %s (attached)\n' "$target" "$n" "$p"
+        else printf '%s board %d: %s (not attached; skipped)\n' "$target" "$n" "$p"; fi
+    done
+}
+
 run_board() {
     local target=$1 dir=$2 make=$3
     local conf="$here/$target.conf"
@@ -387,6 +458,7 @@ run_board() {
     TARGET_IMAGE_EXT="bin"; TARGET_PORT_DEFAULT=""; TARGET_PY_MODULES="esptool serial"; TARGET_TOOLS=""
     TARGET_COMPILER=""; TARGET_GOLDENS=""; TARGET_RUN_SLOTS=1
     TARGET_EMULATOR_PYTHON=""; TARGET_EMULATOR_PY_MODULES=""; TARGET_EMULATOR_TOOLS=""; TARGET_EMULATOR_RUN_SLOTS=""
+    TARGET_PORTS=""; TARGET_PORT_MACS=""; TARGET_PORT_ALIASES=""
     # shellcheck disable=SC1090
     . "$conf"
     apply_emulator_settings
@@ -415,7 +487,7 @@ run_board() {
     local suites=() s
     while IFS= read -r s; do [ -n "$s" ] && suites+=("$s"); done < <(suites_of "$dir")
 
-    local port probe
+    local port probe multi=0 notes=() uports=() uprobes=() umacs=() k i
     # CI runs the ESP32-S3 image in QEMU. There is no serial port to probe; run_on_board.py
     # reads SILICA_BOARD_EMULATOR and boots each image itself. STM32-L476RG_raw does the same
     # (its runner checks qemu-system-arm and the machine on --probe).
@@ -433,10 +505,37 @@ run_board() {
             || pdie "SILICA_QEMU does not start ($SILICA_QEMU): $(printf '%s' "$probe" | head -n 5)"
         port=qemu
         probe="qemu ESP32-S3 (Espressif QEMU, no board; $(printf '%s' "$probe" | head -n 1))"
-    else
-        port=$(choose_port "$py" "$tools/run_on_board.py" "$TARGET_PORT_DEFAULT") || exit $?
+    elif [ -n "${BOARD_PORT:-}" ] || { [ -z "${BOARD_PORTS:-}" ] && [ -z "$TARGET_PORTS" ]; }; then
+        # One board: BOARD_PORT, or a conf with no port list (the single-port rules, as ever).
+        port=$(choose_port "$py" "$tools/run_on_board.py" "$TARGET_PORT_DEFAULT" "$target") || exit $?
         probe=$("$py" "$tools/run_on_board.py" --probe --port "$port" ${BOARD_MAC:+--expect-mac "$BOARD_MAC"} 2>&1) \
             || pdie "board check failed: ${probe#run_on_board: }"
+    else
+        # The listed boards: each attached one is probed (and identity-checked); an absent or failing one is
+        # left out with one line; two ports reporting one MAC are one board, used once.
+        local cand=() p want mac pr q ncand
+        while IFS= read -r p; do [ -n "$p" ] && cand+=("$p"); done < <(board_port_list)
+        ncand=${#cand[@]}
+        if [ "$ncand" -gt 1 ] && [ -n "${BOARD_MAC:-}" ]; then
+            pdie "BOARD_MAC names one board but ${ncand} ports are listed; use BOARD_PORT_MACS=\"<port>=<mac> ...\" or BOARD_PORT=<port>."
+        fi
+        for p in "${cand[@]}"; do
+            if [ ! -e "$p" ]; then notes+=("board $p: not attached, skipped"); continue; fi
+            want=$(mac_for_port "$p" "$ncand")
+            if ! pr=$("$py" "$tools/run_on_board.py" --probe --port "$p" ${want:+--expect-mac "$want"} 2>&1); then
+                notes+=("board $p: dropped, the check failed: ${pr#run_on_board: }"); continue
+            fi
+            mac=${pr##* }
+            q=""
+            for i in "${!umacs[@]}"; do [ "${umacs[$i]}" = "$mac" ] && q=${uports[$i]}; done
+            if [ -n "$q" ]; then notes+=("board $p: dropped, it is the board on $q (same MAC $mac); a board is used once"); continue; fi
+            uports+=("$p"); uprobes+=("$pr"); umacs+=("$mac")
+        done
+        if [ "${#uports[@]}" -eq 0 ]; then
+            pdie "no board found among ${cand[*]}: $(printf '%s; ' "${notes[@]}")Is the board plugged in and switched on? (Or set BOARD_PORT.)"
+        fi
+        port=${uports[0]}; probe=${uprobes[0]}
+        [ "${#uports[@]}" -le 1 ] || multi=1
     fi
 
     rm -rf "$mirror"
@@ -444,6 +543,18 @@ run_board() {
     sh "$tools/build_image.sh" -r "$mirror/.rt" --prepare > "$mirror/.rt.log" 2>&1 \
         || pdie "cannot assemble the board runtime (is the target's toolchain installed? see $reqs):
 $(head -5 "$mirror/.rt.log")"
+
+    # Several boards: the run's board list and each board's own directory (lock, lost marker, runtime cache).
+    if [ "$multi" = 1 ]; then
+        local bid
+        : > "$mirror/.boards"
+        for k in "${!uports[@]}"; do
+            bid=$(board_id "${uports[$k]}")
+            printf '%s\t%s\n' "$bid" "${uports[$k]}" >> "$mirror/.boards"
+            mkdir -p "$mirror/.board/$bid"
+            cp -R "$mirror/.rt" "$mirror/.board/$bid/rt"
+        done
+    fi
 
     # TARGET_GOLDENS: a target whose <trial>.<target>.scout goldens and skip list this one shares; its
     # own goldens and its own skip list come first.
@@ -495,6 +606,16 @@ $(head -5 "$mirror/.rt.log")"
             } > "$mirror/$s/Makefile"
         fi
     done
+    # Several boards: the suites are handed out longest first by the elapsed times of the last run over
+    # several boards (trials/.target/<target>.suite_times), unknown suites after them in the usual order.
+    if [ "$multi" = 1 ]; then
+        local times="$trials_root/.target/$target.suite_times" t0
+        for s in $(printf '%s\n' "${run_suites[@]:-}" | awk '$0 == "error_enforcement_addition"') \
+                 $(printf '%s\n' "${run_suites[@]:-}" | awk '$0 != "error_enforcement_addition"'); do
+            t0=$(awk -F'\t' -v s="$s" '$1 == s { print $2; exit }' "$times" 2>/dev/null)
+            printf '%s\t%s\n' "${t0:--1}" "$s"
+        done | sort -s -t "$(printf '\t')" -k1,1nr | cut -f2 > "$mirror/.board_order"
+    fi
     {
         printf '# Generated by trials/targets/trial_target.sh for one %s trial run; do not edit.\n' "$target"
         printf 'TRIAL_MIRROR := 1\nTRIAL_TARGET := %s\n' "$target"
@@ -506,7 +627,13 @@ $(head -5 "$mirror/.rt.log")"
 
     printf 'Trial target %s: %s\n' "$target" "$TARGET_DESCRIPTION"
     printf '  compiler: %s -> %s\n' "$compiler" "$(readlink "$compiler" 2>/dev/null || echo "$compiler")"
-    printf '  board:    %s\n' "$probe"
+    if [ "$multi" = 1 ]; then
+        printf '  boards:   %d, one whole suite at a time on each, the next unstarted suite to whichever frees up\n' "${#uports[@]}"
+        for k in "${!uports[@]}"; do printf '  board:    %s\n' "${uprobes[$k]}"; done
+    else
+        printf '  board:    %s\n' "$probe"
+    fi
+    for k in ${notes[@]+"${!notes[@]}"}; do printf '  note:     %s\n' "${notes[$k]}"; done
     printf '  suites:   %d to run, %d skipped (%s)\n' "${#run_suites[@]}" "${#skipped_suites[@]}" "targets/$target.skip"
     printf '  outputs:  <suite>/<trial>.%s.sout next to each trial; report: trials/.integrate_report.%s\n' "$target" "$target"
     if [ "${#run_suites[@]}" -gt 1 ]; then
@@ -531,6 +658,16 @@ $(head -5 "$mirror/.rt.log")"
         "$make" --no-print-directory -C "$mirror" integrate TRIAL_TARGET="$target"
     fi
     st=$?
+    # Several boards: which board ran each suite and each board's time, in the report and on the terminal.
+    if [ "$multi" = 1 ] && [ -s "$mirror/.board_assign" ]; then
+        bash "$here/board_pool.sh" report "$mirror" > "$mirror/.boards_report"
+        bash "$here/board_pool.sh" times "$mirror" "$trials_root/.target/$target.suite_times"
+        cat "$mirror/.boards_report"
+        if [ -f "$mirror/.integrate_report" ]; then
+            awk -v f="$mirror/.boards_report" 'BEGIN { while ((getline l < f) > 0) b = b l "\n" } /^log: / { printf "%s", b } { print }' \
+                "$mirror/.integrate_report" > "$mirror/.integrate_report.new" && mv "$mirror/.integrate_report.new" "$mirror/.integrate_report"
+        fi
+    fi
     if [ -f "$mirror/.integrate_report" ]; then
         cp "$mirror/.integrate_report" "$trials_root/.integrate_report.$target"
         [ "$dir" != "$trials_root" ] && cp "$mirror/.integrate_report" "$dir/.integrate_report.$target"
@@ -728,5 +865,6 @@ case "${1:-}" in
     choose)    cmd_choose ;;
     normalize) shift; cmd_normalize "$@" ;;
     run)       shift; cmd_run "$@" ;;
-    *) echo "usage: trial_target.sh check|lock|unlock|status|hostbusy|choose|normalize|run ..." >&2; exit 2 ;;
+    boards)    shift; cmd_boards "$@" ;;
+    *) echo "usage: trial_target.sh check|lock|unlock|status|hostbusy|choose|normalize|run|boards ..." >&2; exit 2 ;;
 esac

@@ -88,12 +88,31 @@ trap 'exit 130' INT TERM
 for t in $TARGET_TOOLS; do command -v "$t" > /dev/null 2>&1 || die "$t not found on PATH"; done
 [ -f "$tools/run_on_board.py" ] && [ -f "$tools/build_image.sh" ] || die "board tools missing under $tools"
 
-# Port, as trial_target.sh chooses it (without the interactive menu); the emulator's is "qemu".
+# Port, as trial_target.sh chooses it (without the interactive menu); the emulator's is "qemu". A target with a
+# port list (TARGET_PORTS, or BOARD_PORTS) and no BOARD_PORT: the first listed board that is attached and answers
+# (the run lock this script holds means no run of the target is using any of them).
+TARGET_PORTS=""; TARGET_PORT_MACS=""
+# shellcheck disable=SC1090
+. "$conf"       # again, for the port list (the settings above are unchanged)
 port=${BOARD_PORT:-}
 [ "$emulated" = 0 ] || port=qemu
+if [ -z "$port" ] && [ -n "${BOARD_PORTS:-$TARGET_PORTS}" ]; then
+    maps=${BOARD_PORT_MACS:-$TARGET_PORT_MACS}; maps=${maps//,/ }
+    for p in $(echo "${BOARD_PORTS:-$TARGET_PORTS}" | tr ',' ' '); do
+        [ -e "$p" ] || continue
+        want=""; for tok in $maps; do [ "${tok%%=*}" = "$p" ] && want=${tok#*=}; done
+        if "$py" "$tools/run_on_board.py" --probe --port "$p" ${want:+--expect-mac "$want"} > /dev/null 2>&1; then port=$p; break; fi
+    done
+    [ -n "$port" ] || die "no board answers on any of: ${BOARD_PORTS:-$TARGET_PORTS}"
+fi
 if [ -z "$port" ] && [ -n "$TARGET_PORT_DEFAULT" ] && [ -e "$TARGET_PORT_DEFAULT" ]; then port=$TARGET_PORT_DEFAULT; fi
 if [ -z "$port" ]; then
     ports=$("$py" "$tools/run_on_board.py" --list-ports)
+    # ports other targets (or other ports of a listed board) claim are not candidates
+    claimed=$(cd "$here" && for f in *.conf; do
+        t=${f%.conf}; ( TARGET_PORTS=""; TARGET_PORT_DEFAULT=""; TARGET_PORT_ALIASES=""; . "./$f"
+            [ "$t" = "$target" ] && printf '%s\n' $TARGET_PORT_ALIASES || printf '%s\n' $TARGET_PORTS $TARGET_PORT_DEFAULT $TARGET_PORT_ALIASES ); done)
+    ports=$(printf '%s\n' "$ports" | grep -vxFf <(printf '%s\n' "$claimed" | grep .) || true)
     case "$ports" in
         "") die "no board found: no USB serial port" ;;
         *$'\n'*) die "several serial ports ($(echo $ports)); set BOARD_PORT" ;;

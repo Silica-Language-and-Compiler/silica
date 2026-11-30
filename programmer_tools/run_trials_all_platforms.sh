@@ -313,7 +313,11 @@ fi
 
 if [ "$LIST_ONLY" = 1 ]; then
     [ "$RUN_NATIVE" = 1 ] && echo "  $HOST_TARGET: make integrate TRIAL_TARGET=host, here; compiler $(compiler_label "$HOST_TARGET")$(compiler_of "$HOST_TARGET" >/dev/null && echo "  [SILICA_COMPILER on the make command line]")"
-    for t in $RUN_RAW; do echo "  $t: make integrate TRIAL_TARGET=$t, here, on the attached board; compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")"; done
+    for t in $RUN_RAW; do
+        echo "  $t: make integrate TRIAL_TARGET=$t, here, on the attached board(s); compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")"
+        # every configured board and whether it is attached (a target with several boards runs a suite on each, in parallel)
+        bash "$REPO/trials/targets/trial_target.sh" boards "$t" 2>/dev/null | sed 's/^/      /'
+    done
     for t in $RUN_REMOTE; do echo "  $t: make integrate TRIAL_TARGET=host on $(conn_of "$t"); compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [SILICA_COMPILER on the remote make command line]")"; done
     exit 0
 fi
