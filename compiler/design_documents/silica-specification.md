@@ -7432,6 +7432,7 @@ fail_self(reason: atom) -> !  proc[concurrency]
 link(target: actor_ref) -> :ok  proc[concurrency]
 monitor(target: actor_ref) -> monitor_ref  proc[concurrency]
 demonitor(ref: monitor_ref) -> :ok  proc[concurrency]
+set_actor_watch_limit(target: actor_ref, limit: int64) -> :ok  proc[concurrency]
 ```
 
 `spawn` creates an ordinary anonymous actor. Its behavior function must not contain `external_danger` sequences or call `dangerous_*` module functions; use `spawn_dangerous` for FFI worker actors (see [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4). It must not contain `register_rwr` sequences or poke prims; use `spawn_device` for device worker actors (see [silica_device_actor_specification.md](silica_device_actor_specification.md)).
@@ -7672,7 +7673,7 @@ stack_policy(reserve: int64, release: atom) -> stack_policy
 
 **Implementation status (2026-10-21).** The observable stack rules of this section hold on every target; the mechanics differ from the reservation model above.
 - **Hosted targets** (Apple silicon macOS, Linux AArch64, Linux x86-64) make the reservation, the chunked commit and the release as specified. Actors are not threads: hosted carriers are the only execution model, with one carrier thread per logical core by default (`SILICA_CARRIER_COUNT` overrides it; §15.1.2), and many actors share a carrier, each running on its own reserved stack. Only a dangerous actor (§15.4.13.5) is an operating-system thread of its own, so only dangerous actors are bounded by the number of threads the host allows. On a hosted target `migrate_actor` transfers the actor between carriers (§15.1.2), and `actor_carrier_index` (§22.10) reports which carrier an actor is bound to.
-- **ESP32-S3** (raw, two cores) has no address-space reservation. An actor holds no stack until its first dispatch; its machine stack and its auxiliary stack are then chains of heap chunks (the ESP32-S3 keeps the heap until chunk 15 phase 9) that grow on demand (twice the previous chunk, up to 16 KB machine and 4 KB auxiliary) and are released by the actor's release algorithm. A lowered `reserve` caps what an actor's chunks may hold together; reaching it ends the actor with `(:explicit, :stack_exhausted)`. With the default `reserve` the limit is the heap: heap exhaustion by growth is a runtime abort, status 71. `main` has two fixed stacks, sized per image from a static bound, and crossing one is a fatal fault, status 70. The target is sized for 1,000 actors and supervisors resident with heap left for the program ([actor_memory_budget_plan.md](actor_memory_budget_plan.md)).
+- **ESP32-S3** (raw, two cores) has no address-space reservation. An actor holds no stack until its first dispatch; its machine stack and its auxiliary stack are then chains of heap chunks (the ESP32-S3 keeps the heap until chunk 15 phase 9) that grow on demand (twice the previous chunk, up to 16 KB machine and 4 KB auxiliary) and are released by the actor's release algorithm. A lowered `reserve` caps what an actor's chunks may hold together; reaching it ends the actor with `(:explicit, :stack_exhausted)`. With the default `reserve` the limit is the heap: when the heap has no block for a stack chunk, the actor that needed it ends with `(:explicit, :out_of_memory)` (for the first chunks, the actor about to run). Allocations inside an exit path (the exit notice, a failure report to a reporter, a supervisor exit report), a timer that fires, and the registry tables at start remain a runtime abort, status 71. `main` has two fixed stacks, sized per image from a static bound, and crossing one is a fatal fault, status 70. The target is sized for 1,000 actors and supervisors resident with heap left for the program ([actor_memory_budget_plan.md](actor_memory_budget_plan.md)).
 
 **Observing a Stack**:
 
@@ -9006,7 +9007,7 @@ Rules:
 - Every labeled field appears on its own line with a fixed-width label followed by `:` and two spaces.
 - Each stack frame occupies two lines: the `[N]  module@fn/arity` line and an indented `at file:line` line.
 - The `[runtime dispatch frame]` sentinel marks the boundary between user frames and runtime internals; the runtime frames themselves are not shown.
-- `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown` (`:noproc` appears in a `DOWN` message and as the explicit reason `(:explicit, :noproc)` of an actor whose `link` target had already ended (§15.4.8.5)).. A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
+- `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown` (`:limit_reached` appears in a `DOWN` message when the target is at its watch limit (§15.4.8.7); `:noproc` appears in a `DOWN` message and as the explicit reason `(:explicit, :noproc)` of an actor whose `link` target had already ended (§15.4.8.5)).. A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
 - `fault_addr` is present only on the trap path; it is omitted (not shown as zero) on the orderly path.
 - `region_dumps` appears only when `FailureReporter.region_dump_limit()` returns a value greater than zero (§15.4.13.4). One entry per region handle the actor held at time of death. Each entry shows up to `region_dump_limit()` bytes. On AArch64 with MTE, the tag for each 16-byte granule is appended as `[tags: N N N ...]` (one nibble per granule, decimal). On x86-64 the tag annotation is absent.
 - The delimiters `=== Silica Actor Failure ===` and `=== End Silica Actor Failure ===` are literal strings, enabling reliable extraction from log streams.
@@ -9207,9 +9208,10 @@ unlink(target: actor_ref) -> :ok  proc[concurrency]
 
 **Implementation status (2026-11-29).** `link` and `unlink` are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trials `links_addition/*`; the E2091 rule is covered by `error_enforcement_addition/link_in_main_trial`, `link_in_plain_function_trial` and `unlink_in_main_trial`). The following points are as implemented and await confirmation; they are not yet rules of the language:
 
-- `link` called from `main` records nothing and answers `:ok`.
+- `link` called from `main` (or from a plain function that is not an actor behaviour) is rejected at compile time with E2091 ("link may only be called from within an actor behavior function").
 - The runtime keeps no general-heap memory of its own for links and has no fixed table or built-in bound. The bookkeeping lives in each actor's own state area and is released with the actor or when the link ends; the messages that carry the changes are held the way all messages are. When an actor's memory cannot hold another half, that actor fails with `(:explicit, :reservation_exceeded)` if the program lowered its reservation, otherwise `(:explicit, :out_of_memory)` on the hosts; on the boards it fails with `(:explicit, :out_of_memory)`.
 - A failing actor's link exits are sent before its exit notice and its failure report.
+- A `link` to a target at its watch limit (§15.4.8.7) is refused: no link exists, the caller is not ended, and it receives `(:link_refused, actor_ref, :limit_reached)` in its mailbox.
 - A linked peer ends when it takes the exit message at its next dispatch boundary; casts to it succeed until then.
 - `state_area_bytes()` includes the actor's halves.
 - When an actor's state area has no room above its edge at the call, its own half is added at its next dispatch boundary.
@@ -9261,9 +9263,10 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 
 - A monitor fires once and is then gone. It does not follow a supervisor restart of the watched actor: a restarted child is a new actor and the monitor on the old one is not carried over.
 - An actor stopped by `:terminate_child` or `:terminate_actor` (§15.4.8.3) gives `:down` with `failure_reason` `:normal`.
-- `monitor` called from `main` returns a `monitor_ref` and records nothing, because `main` is not an actor that can receive `:down`.
+- `monitor` called from `main` (or from a plain function that is not an actor behaviour) is rejected at compile time with E2091 ("monitor may only be called from within an actor behavior function"), because `main` is not an actor that can receive `:down`.
 - Boards report a foreign fault reason as `:unknown`.
 - The runtime keeps no general-heap memory of its own for monitors and has no fixed table or built-in bound. The bookkeeping lives in each actor's own state area and is released with the actor or when the watch ends; the messages that carry the changes are held the way all messages are. When an actor's memory cannot hold another half, that actor fails with `(:explicit, :reservation_exceeded)` if the program lowered its reservation, otherwise `(:explicit, :out_of_memory)` on the hosts; on the boards it fails with `(:explicit, :out_of_memory)`.
+- A `monitor` on a target at its watch limit (§15.4.8.7) keeps nothing on the target; the watcher receives `(:down, monitor_ref, actor_ref, :limit_reached)` at once.
 - A failing actor's `:down` messages are sent before its exit notice and its failure report.
 - A `:down` for a call-only watcher is delivered through the watcher's call handling (see the `monitor` rules above).
 - `state_area_bytes()` includes the actor's halves.
@@ -9272,11 +9275,30 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 - When an actor's state area has no room above its edge at the call, its own half is added at its next dispatch boundary.
 - Trials: `monitors_addition`, `monitor_values_addition`, `failure_reason_values_addition`; the memory an ended actor returns is covered by `actor_end_memory_addition` (hosts) and `state_copy_exhaustion_addition` (boards).
 
-**Implementation (monitors and links, §15.4.8.5-§15.4.8.7).** Each actor owns its half of every monitor and link in its own state area. A watcher holds the half "I watch B, reference R"; the target holds the half "watched by A, reference R"; a link is one half in each of the two peers. A half is released when it fires, when `demonitor` or `unlink` removes it, or together with its owner. Nothing is shared between actors, and there is no global lock, no fixed table and no built-in bound: the limit is the owning actor's memory. An actor whose state area cannot take another half fails with the reason its state area reports when it cannot grow: on the hosts `(:explicit, :reservation_exceeded)` when the program lowered the reservation, otherwise `(:explicit, :out_of_memory)`; on the boards `(:explicit, :out_of_memory)`.
+**Implementation (monitors and links, §15.4.8.5-§15.4.8.8).** Each actor owns its half of every monitor and link in its own state area. A watcher holds the half "I watch B, reference R"; the target holds the half "watched by A, reference R"; a link is one half in each of the two peers. A half is released when it fires, when `demonitor` or `unlink` removes it, or together with its owner. Nothing is shared between actors, and there is no global lock, no fixed table and no built-in bound: the limit is the owning actor's memory. An actor whose state area cannot take another half fails with the reason its state area reports when it cannot grow: on the hosts `(:explicit, :reservation_exceeded)` when the program lowered the reservation, otherwise `(:explicit, :out_of_memory)`; on the boards `(:explicit, :out_of_memory)`.
 
 Every change that reaches another actor (a watch, an unwatch, a link, an unlink, and an actor's end) travels as a runtime message through the other actor's mailbox. The receiving actor's runtime handles it at a dispatch boundary and never shows it to the behaviour. A link exit is placed at the head of the peer's mailbox, so it is the next message the peer takes. The halves survive state compaction under every state policy (`:keep_state_area`, `:shrink_after_compaction`, `:compact_on_request`). Trials: `trials/links_addition`, `trials/monitors_addition`, `trials/monitor_values_addition`, `trials/failure_reason_values_addition`.
 
-##### 15.4.8.7 Links vs. Monitors — When to Use Each
+##### 15.4.8.7 Watch Limit (`set_actor_watch_limit`)
+
+> **Open decisions:** who may call `set_actor_watch_limit`; the shape of a refused link, `(:link_refused, actor_ref, :limit_reached)`; the scope of a limit (one incarnation of an actor). Implemented on all five targets.
+
+```
+set_actor_watch_limit(target: actor_ref, limit: int64) -> :ok  proc[concurrency]
+```
+
+An actor keeps its half of every monitor on it and of every link it is part of in its own state area (§15.4.8.5, §15.4.8.6). `set_actor_watch_limit` bounds how many of those halves other actors may place on `target`. It is an ordinary builtin (not a keyword); it needs `proc[concurrency]`, may be called from `main` and from an actor, and is checked as `(target: actor_ref, limit: int64)`: a wrong argument count is E2005 ("set_actor_watch_limit expects 2 arguments: (target: actor_ref, limit: int64)"), an argument of the wrong type is a type error.
+
+- **Counted.** The halves placed by others: the monitors watching `target` plus the links `target` is part of (a link `target` itself asked for with `link` counts too). `target`'s own `link` and `monitor` calls are never refused by its own limit.
+- **No limit until the builtin is called.** `limit >= 0` allows at most that many halves; `0` refuses every new monitor and link; a negative `limit` removes the limit. Lowering the limit below the current count removes nothing; it only refuses new requests.
+- **Scope.** A limit belongs to one incarnation of an actor: a restarted child has none. Calling the builtin on an ended actor does nothing and answers `:ok`.
+- **Order.** The setting travels to `target` as a runtime message and takes effect when `target` reaches it in its mailbox. A monitor or link that the same actor sends after the call arrives after it; from different actors there is no order.
+- **A monitor at the limit.** `target` keeps nothing. The watcher receives `(:down, monitor_ref, actor_ref, :limit_reached)` at once, and its own half is dropped when it takes that message, as for every `DOWN`.
+- **A link at the limit.** No link exists and the caller is not ended. It receives `(:link_refused, actor_ref, :limit_reached)` (the atom, the target's reference, the reason) in its ordinary mailbox (a call-only actor takes it as it takes a `DOWN`) and keeps running.
+- **Atoms.** `:limit_reached` and `:link_refused` join a program's atom table when it calls the builtin.
+- **Effect.** A target with a limit keeps nothing for a refused request, so a flood of monitors and links does not grow its state area; trial `watch_limit_addition/flood_does_not_grow_state_area`.
+
+##### 15.4.8.8 Links vs. Monitors — When to Use Each
 
 **Implementation status (2026-11-29).** Monitors (§15.4.8.6) and links (§15.4.8.5) are implemented on all five targets.
 
@@ -9396,7 +9418,7 @@ Every failure notification delivered to a supervisor's supervision ingress carri
 The failure reason is an **inline sum type** — a built-in language construct, not defined in any module. It is written inline wherever it appears in a type signature:
 
 ```
-:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown
+:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown
 ```
 
 | Variant | Meaning |
@@ -9407,6 +9429,7 @@ The failure reason is an **inline sum type** — a built-in language construct, 
 | `:foreign_fault` | A guarded foreign call faulted inside a dangerous actor (§15.4.13.5); the runtime ends that actor with this reason (reason tag 5) and sends the atom in the exit-report record (Lee, 2026-10-24) |
 | `(:explicit, atom)` | Termination with a reason atom: `fail_self(reason)` or `stop_self((:explicit, reason))` (§15.1.2.3). The runtime uses `(:explicit, :killed)` for `kill_abnormal`, `(:explicit, :stack_exhausted)` for a stack that reached the end of a reservation the program lowered and `(:explicit, :stack_reserve_failed)` for a spawn whose reservation could not be made (§15.1.2.2), `(:explicit, :thread_limit)` for a spawn of a dangerous actor whose thread the host refused (§15.4.13.5), `(:explicit, :shutdown)` for a supervisor's orderly shutdown (§15.4.12.2), `(:explicit, :restart_intensity_breach)` for a supervisor that ends because it breached its restart intensity (§15.4.13.2), and `(:explicit, :identity_exhausted)` for exhausted identities (§15.1.4), and, for a runtime check that fails inside an actor (the same checks abort the process only in `main`), `(:explicit, :buf_bounds)` for a buffer index out of bounds, `(:explicit, :buf_invalid)` for an invalid buffer size, `(:explicit, :list_index)` for a list index out of range and `(:explicit, :region_alloc_failed)` for a region growth or raw allocation failure (Lee, 2026-10-22 and 2026-10-23; the access or allocation is never performed). These four are runtime atoms appended after the existing ones. `:thread_limit` is a runtime atom appended after `:restart_intensity_breach`, so no program atom moves. |
 | `:noproc` | In a `DOWN` message: the monitored actor had already ended when `monitor` was called (§15.4.8.6). The `DOWN` arrives once the runtime has recorded that the actor ended, not necessarily before `monitor` returns. As `(:explicit, :noproc)`: the reason with which an actor ends when it calls `link` on an actor that had already ended (§15.4.8.5) |
+| `:limit_reached` | In a `DOWN` message: the monitored actor had reached its watch limit (§15.4.8.7), so it kept no monitor and the `DOWN` was sent at once. Not an exit reason of any actor. |
 | `:unknown` | Runtime could not determine the reason |
 
 **Using a `failure_reason` value.** A `case` over a value of type `failure_reason` takes atom arms and must end with the typed catch-all arm `_: failure_reason ->` (E2008 otherwise); a reason of the form `(:explicit, atom)` takes the catch-all. The atoms `:normal`, `:language_error`, `:memory_fault`, `:foreign_fault`, `:noproc` and `:unknown` may be written as literals wherever a `failure_reason` is expected. `==` and `!=` are defined between a `failure_reason` and an atom, and between two `failure_reason` values. Two explicit reasons are equal when their atoms are equal, and an explicit reason equals no atom. The other comparison operators, and a comparison with a value that is not an atom, are E2003.
@@ -12798,7 +12821,7 @@ monitor(target: actor_ref) -> monitor_ref   proc[concurrency]
 demonitor(ref: monitor_ref) -> :ok          proc[concurrency]
 ```
 
-Monitors are specified in §15.4.8.6 and §15.4.8.7. When the target ends, the monitoring actor receives `(:down, monitor_ref, actor_ref, failure_reason)`. Links (`link`, `unlink`) are specified in §15.4.8.5.
+Monitors are specified in §15.4.8.6, §15.4.8.7 and §15.4.8.8. When the target ends, the monitoring actor receives `(:down, monitor_ref, actor_ref, failure_reason)`. Links (`link`, `unlink`) are specified in §15.4.8.5.
 
 **Implementation status (2026-11-29).** `monitor`, `demonitor`, `link` and `unlink` are implemented on all five targets (details in §15.4.8.5 and §15.4.8.6).
 

@@ -286,7 +286,7 @@ silica_rt_duplicate_child_id_msg:
     push    {r4, lr}
     mov     r4, r0
     movw    r0, #ROW_SIZE
-    bl      silica_rt_alloc
+    bl      silica_rt_alloc_actor           // no memory: the running actor (the supervisor) ends
     ldr     r1, [r4, #ACB_SB]
     ldr     r2, [r1, #SB_CT_HEAD]
     cmp     r2, #0
@@ -1282,7 +1282,9 @@ rt_handle_notice:
     cmp     r0, #0
     beq.w   9f
     mov     r4, r0
-    bl      silica_rt_alloc_node
+    bl      silica_rt_alloc_node_or_null
+    cmp     r0, #0
+    beq.w   silica_rt_alloc_failed          // no memory for the node: the caller ends
     mov     r5, r0
     movw    r1, #2
     str     r1, [r5, #MSG_KIND]

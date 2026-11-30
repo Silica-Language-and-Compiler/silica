@@ -1,0 +1,138 @@
+// A dangerous actor that ends through fail_self(reason) gives back its signal alternate stack (apple_silicon_mac;
+// the reservation was already returned on this path). Before the fix (HEAD 419c133e2f) the thread, standing
+// on its 64 KiB alternate stack for the delivering phase, ended with pthread_exit and the alternate stack
+// stayed mapped.
+//
+// Only the alternate stack is at stake, and only the pages the thread touched on it count: the thread moves
+// to the top of the alternate stack, so at least its top page (16 KiB on Apple silicon) is touched by the
+// delivering phase (frames of the exit path and of the report, 400+ bytes of the report builder alone, plus
+// libsystem calls), typically one page, possibly two. So the loop is long: 20,000 workers leak at least
+// 20,000 x 16 KiB = 312 MiB without the fix (baseline 10-25 MiB on top), against a ceiling of 24 MiB
+// (.max_rss_mb): a correct run is 2-4x below the ceiling, a leaking run at least 2.3x above it. This is the
+// weakest of the five in margin: if the old compiler stays under 24 MiB, the touched part
+// of the alternate stack is smaller than estimated and the ceiling cannot see this defect (README).
+//
+// Expected output:
+//   20000 dangerous actors ended, 6000 with the expected reason
+//   0
+
+module dangerous_fail_self_returns_stack;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_legacy_math_add_int64"
+fn add_raw(left: int64, right: int64) -> int64;
+
+
+fn fail_now(reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:badarg)
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+// The worker: an external_danger sequence (E4045) that adds 2 and 3 through the wrapper, then ends with fail_self(:badarg).
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger]
+        _: int64 <- add_raw(2, 3);
+        out: (:no_reply, actor_ref) <- fail_now(reply_to)
+    produces
+        pure out
+    end
+}
+
+fn rounds() -> int64 {
+    20000
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+// The driver: starts one dangerous worker, waits for the FailureReporter to say that worker's report
+// arrived, then starts the next, so at most two workers are alive at once (the one that is ending and
+// the one just started) and the thread cap (4,096 on macOS) is never near.
+fn launch(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, ffi_worker, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, { started: state.started + 1, ended: state.ended, matched: state.matched })
+    end
+}
+
+fn finish(state: { started: int64, ended: int64, matched: int64 }) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(concat(concat(concat(number_text(state.ended), " dangerous actors ended, "), number_text(state.matched)), " with the expected reason"));
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn advance(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case state.ended == rounds() of {
+        true -> case finish(state) of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn driver(msg: :start | (:ended, int64), state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case msg of {
+        :start -> launch(state);
+        (:ended, ok: int64) -> advance({ started: state.started, ended: state.ended + 1, matched: state.matched + ok })
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered({ started: 0, ended: 0, matched: 0 }, driver, :dgr_fail_self_driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes nothing: each
+// report of a worker becomes one (:ended, ok) message to the driver, ok = 1 when the report names the
+// expected reason ((:explicit, :badarg)).
+fn matched(report: string) -> int64 {
+    case contains(report, "badarg") of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:dgr_fail_self_driver, (:ended, matched(report)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

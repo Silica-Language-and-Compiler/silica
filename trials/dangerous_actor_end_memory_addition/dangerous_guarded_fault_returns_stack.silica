@@ -1,0 +1,129 @@
+// A dangerous actor whose guarded foreign call faults gives back its signal alternate stack
+// (apple_silicon_mac; ends :foreign_fault, reason_tag 5). The call is the ffi_addition fixture
+// silica_ffi_null_deref (the same worker as ffi_addition/app_guarded_fault_trials
+// dangerous_guarded_null_deref_fault, which runs on all three hosts). Before the fix (HEAD 419c133e2f)
+// the thread ended with pthread_exit while standing on the alternate stack the fault signal and the
+// delivering phase had used, and it stayed mapped.
+//
+// The signal frame (about 5 KiB of register state on arm64) and the exit path run on the top of the 64 KiB
+// alternate stack: at least one 16 KiB page, usually one or two. 20,000 workers: at least 312 MiB leaked
+// without the fix (baseline 10-25 MiB on top) against a ceiling of 24 MiB (.max_rss_mb). Same caveat as
+// dangerous_fail_self_returns_stack: if the old compiler stays under the ceiling the page count is smaller
+// than estimated.
+//
+// Expected output:
+//   20000 dangerous actors ended, 6000 with the expected reason
+//   0
+
+module dangerous_guarded_fault_returns_stack;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_null_deref"
+fn null_deref_raw() -> int64;
+
+
+// The worker: the guarded foreign call faults (null dereference); the guard turns it into :foreign_fault.
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency]
+        _: int64 <- null_deref_raw();
+        _: boolean <- cast(reply_to, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn rounds() -> int64 {
+    20000
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+// The driver: starts one dangerous worker, waits for the FailureReporter to say that worker's report
+// arrived, then starts the next, so at most two workers are alive at once (the one that is ending and
+// the one just started) and the thread cap (4,096 on macOS) is never near.
+fn launch(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, ffi_worker, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, { started: state.started + 1, ended: state.ended, matched: state.matched })
+    end
+}
+
+fn finish(state: { started: int64, ended: int64, matched: int64 }) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(concat(concat(concat(number_text(state.ended), " dangerous actors ended, "), number_text(state.matched)), " with the expected reason"));
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn advance(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case state.ended == rounds() of {
+        true -> case finish(state) of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn driver(msg: :start | (:ended, int64), state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case msg of {
+        :start -> launch(state);
+        (:ended, ok: int64) -> advance({ started: state.started, ended: state.ended + 1, matched: state.matched + ok })
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered({ started: 0, ended: 0, matched: 0 }, driver, :dgr_guarded_driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes nothing: each
+// report of a worker becomes one (:ended, ok) message to the driver, ok = 1 when the report names the
+// expected reason (:foreign_fault).
+fn matched(report: string) -> int64 {
+    case contains(report, ":foreign_fault") of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:dgr_guarded_driver, (:ended, matched(report)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

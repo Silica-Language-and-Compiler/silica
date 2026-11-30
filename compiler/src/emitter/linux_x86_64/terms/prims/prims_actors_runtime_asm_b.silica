@@ -863,58 +863,168 @@ fn actor_rt_asm_chunk_12() -> string {
 	.p2align	2
 L_silica_root_actor_exit:
 	.asciz	\"[silica] root actor exited (no supervisor)\\n\"
+	.p2align	2
+L_silica_exit_oom_msg:
+	.asciz	\"[silica] unwind report: malloc failed\\n\"
 	.text
-# The root-exit note. Written under silica_rt_root_note_lock; the exit drain
+# What an ending actor owes standard error: its failure report when no FailureReporter takes it,
+# the line that stands for a report that could not be allocated, and a root actor's exit note. All
+# of it is written under silica_rt_root_note_lock; the exit drain
 # (silica_rt_report_drain_at_exit) takes that lock last and keeps it, so the process never ends
-# while a note is half written (a torn \"[s\" glued to the next output through a PTY).
-# An ending actor never waits for that lock: it still holds its stack and its thread, and standard
-# error can be slow. It counts its note in silica_rt_root_note_pending and tries the lock once (0 to
-# 1, the uncontended form of silica_rt_lock_lock); the thread that holds the lock writes every
-# counted note (silica_rt_root_note_flush) and looks at the count again after it has let go, so a
-# note counted while the lock was held is never left behind.
+# while a line is half written (a torn \"[s\" glued to the next output through a PTY).
+# An ending actor never waits for that lock or for standard error: it still holds its stack and its
+# thread, and standard error can be slow. It records what it owes (a note or a lost report is
+# counted; a report's text block is linked at silica_rt_exit_text_owed) and tries the lock once (0
+# to 1, the uncontended form of silica_rt_lock_lock); the thread that holds the lock writes
+# everything owed (silica_rt_root_note_flush) and looks again after it has let go, so nothing
+# recorded while the lock was held is left behind. An actor that finds the lock free writes its own
+# report itself, after what was owed before it. An actor's report is always written before its own
+# note: the report is recorded first, and the flush takes the note count before it takes the
+# reports.
 	.globl	silica_rt_root_note_write
 	.p2align	2
 silica_rt_root_note_write:
+	lock inc	QWORD PTR [rip + silica_rt_root_note_pending]
+	jmp	silica_rt_exit_out_drive
+# The line for a failure report whose text could not be allocated: counted and written as a note is.
+	.globl	silica_rt_exit_oom_write
+	.p2align	2
+silica_rt_exit_oom_write:
+	lock inc	QWORD PTR [rip + silica_rt_exit_oom_owed]
+	jmp	silica_rt_exit_out_drive
+# While anything is owed: takes the lock if it is free, writes what is owed, lets go, looks again.
+# Returns at once when the lock is held: its holder looks again after it lets go.
+	.globl	silica_rt_exit_out_drive
+	.p2align	2
+silica_rt_exit_out_drive:
 	push	rbp
 	mov	rbp, rsp
-	lock inc	QWORD PTR [rip + silica_rt_root_note_pending]
-Lrnw_try:
+Leod_check:
+	mov	rax, QWORD PTR [rip + silica_rt_root_note_pending]
+	or	rax, QWORD PTR [rip + silica_rt_exit_text_owed]
+	or	rax, QWORD PTR [rip + silica_rt_exit_oom_owed]
+	jz	Leod_ret
 	xor	eax, eax
 	mov	r10d, 1
 	lock cmpxchg	DWORD PTR [rip + silica_rt_root_note_lock], r10d
-	jne	Lrnw_ret
+	jne	Leod_ret
 	call	silica_rt_root_note_flush
 	lea	rdi, [rip + silica_rt_root_note_lock]
 	call	silica_rt_lock_unlock
-	cmp	QWORD PTR [rip + silica_rt_root_note_pending], 0
-	jne	Lrnw_try
-Lrnw_ret:
+	jmp	Leod_check
+Leod_ret:
 	pop	rbp
 	ret
-# The caller holds silica_rt_root_note_lock: takes the count of notes owed and writes that many,
-# until none is owed.
+# rdi = a failure report's text block for standard error, from malloc: +0 a link word, +8 the
+# text's byte count, +16 the text. The block is taken: written and freed here when the lock is free,
+# otherwise cut down to its text and linked for the lock's holder to write and free.
+	.globl	silica_rt_exit_text_write
+	.p2align	2
+silica_rt_exit_text_write:
+	push	rbp
+	mov	rbp, rsp
+	push	rbx
+	sub	rsp, 8
+	mov	rbx, rdi
+	xor	eax, eax
+	mov	r10d, 1
+	lock cmpxchg	DWORD PTR [rip + silica_rt_root_note_lock], r10d
+	jne	Letw_owe
+	call	silica_rt_root_note_flush
+	mov	edi, 2
+	lea	rsi, [rbx + 16]
+	mov	rdx, QWORD PTR [rbx + 8]
+	call	write
+	mov	rdi, rbx
+	call	free
+	lea	rdi, [rip + silica_rt_root_note_lock]
+	call	silica_rt_lock_unlock
+	jmp	Letw_drive
+Letw_owe:
+	mov	rdi, rbx
+	mov	rsi, QWORD PTR [rbx + 8]
+	add	rsi, 16
+	call	realloc
+	test	rax, rax
+	jz	Letw_link
+	mov	rbx, rax
+Letw_link:
+	mov	rax, QWORD PTR [rip + silica_rt_exit_text_owed]
+Letw_link_cas:
+	mov	QWORD PTR [rbx], rax
+	lock cmpxchg	QWORD PTR [rip + silica_rt_exit_text_owed], rbx
+	jne	Letw_link_cas
+Letw_drive:
+	add	rsp, 8
+	pop	rbx
+	pop	rbp
+	jmp	silica_rt_exit_out_drive
+# The caller holds silica_rt_root_note_lock: takes what is owed (the note count first, then the
+# reports, then the lost-report count) and writes it (the reports oldest first, then the
+# lost-report lines, then the notes), until nothing is owed.
 	.globl	silica_rt_root_note_flush
 	.p2align	2
 silica_rt_root_note_flush:
 	push	rbp
 	mov	rbp, rsp
 	push	rbx
-	sub	rsp, 8
+	push	r12
+	push	r13
+	push	r14
 Lrnf_take:
-	xor	ebx, ebx
-	xchg	QWORD PTR [rip + silica_rt_root_note_pending], rbx
-	test	rbx, rbx
+	xor	r12d, r12d
+	xchg	QWORD PTR [rip + silica_rt_root_note_pending], r12
+	xor	r13d, r13d
+	xchg	QWORD PTR [rip + silica_rt_exit_text_owed], r13
+	xor	r14d, r14d
+	xchg	QWORD PTR [rip + silica_rt_exit_oom_owed], r14
+	mov	rax, r12
+	or	rax, r13
+	or	rax, r14
 	jz	Lrnf_ret
-Lrnf_write:
+# The reports were linked newest first: turned round, then written and freed oldest first.
+	xor	ebx, ebx
+Lrnf_turn:
+	test	r13, r13
+	jz	Lrnf_texts
+	mov	rax, QWORD PTR [r13]
+	mov	QWORD PTR [r13], rbx
+	mov	rbx, r13
+	mov	r13, rax
+	jmp	Lrnf_turn
+Lrnf_texts:
+	test	rbx, rbx
+	jz	Lrnf_ooms
+	mov	edi, 2
+	lea	rsi, [rbx + 16]
+	mov	rdx, QWORD PTR [rbx + 8]
+	call	write
+	mov	rdi, rbx
+	mov	rbx, QWORD PTR [rbx]
+	call	free
+	jmp	Lrnf_texts
+Lrnf_ooms:
+	test	r14, r14
+	jz	Lrnf_notes
+	mov	edi, 2
+	lea	rsi, [rip + L_silica_exit_oom_msg]
+	mov	edx, 38
+	call	write
+	dec	r14
+	jmp	Lrnf_ooms
+Lrnf_notes:
+	test	r12, r12
+	jz	Lrnf_take
 	mov	edi, 2
 	lea	rsi, [rip + L_silica_root_actor_exit]
 	mov	edx, 43
 	call	write
-	dec	rbx
-	jnz	Lrnf_write
-	jmp	Lrnf_take
+	dec	r12
+	jmp	Lrnf_notes
 Lrnf_ret:
-	add	rsp, 8
+	pop	r14
+	pop	r13
+	pop	r12
 	pop	rbx
 	pop	rbp
 	ret
@@ -962,6 +1072,12 @@ Lrrn_ret:
 # Root-exit notes owed and not yet written (silica_rt_root_note_write).
 .globl	silica_rt_root_note_pending
 .comm	silica_rt_root_note_pending,8,8
+# Failure reports owed to standard error and not yet written, newest first (silica_rt_exit_text_write).
+.globl	silica_rt_exit_text_owed
+.comm	silica_rt_exit_text_owed,8,8
+# Lines owed for failure reports that could not be allocated (silica_rt_exit_oom_write).
+.globl	silica_rt_exit_oom_owed
+.comm	silica_rt_exit_oom_owed,8,8
 	.text
 	.globl	silica_rt_migrate_actor
 	.p2align	2
@@ -1468,6 +1584,19 @@ fn actor_rt_asm_watch_chunk_a() -> string {
 # unlink(B): the caller's half (3, B) and every LINK(B) / SELF_LINK(B) waiting in its own mailbox are
 #     removed, then UNLINK goes to B; an EXIT from B that arrives later finds neither and is dropped.
 # Called from main (no actor) nothing is recorded or sent.
+# The WATCH LIMIT (spec §15.4.8.7; set_actor_watch_limit(target, limit)): how many halves other actors
+# may place on an actor. There is none until the builtin is called. It is one more 32-byte node on the
+# actor's own list, kind 4, +16 the limit, +24 zero; every walker of the list takes only the kinds it
+# names, so the node is carried by a rebuild and ignored everywhere else. The builtin sends
+#   op 8 SET_LIMIT(limit) (the limit in the node's reference word): the receiver stores the limit in its
+#        kind-4 node, adding the node the first time; a negative limit removes the node.
+# A WATCH or a LINK that reaches an actor whose halves of kind 2 and 3 already number the limit or
+# more is refused and costs the actor nothing: no half is added. The watcher gets its DOWN at once with
+# the reason :limit_reached (silica_rt_monitor_send_down, tag 7), and takes its own half back when its
+# dispatch takes that DOWN, as for every DOWN. The actor that asked for the link gets UNLINK (it drops
+# the half it added for itself) and then the message (:link_refused, actor_ref, :limit_reached)
+# (silica_rt_monitor_send_down, tag 8), and goes on running. Lowering the limit removes nothing. An
+# actor's own link() is never refused by its own limit (SELF_LINK and the half added at the call).
 # The END of an actor. Every exit path clears the alive flag under the actor's lock (so nothing more can
 # be enqueued), has +232 / +384 / +408 final, and calls silica_rt_actor_signal_pending_call_deaths once,
 # whose mailbox drain hands every runtime node to silica_rt_watch_end, which answers the nodes and the
@@ -1529,7 +1658,14 @@ silica_rt_monitor_send_down:
 	je	Lmsd_explicit
 	cmp	rcx, 6
 	je	Lmsd_noproc
+	cmp	rcx, 7
+	je	Lmsd_limit_reached
+	cmp	rcx, 8
+	je	Lmsd_limit_reached
 	mov	r9, QWORD PTR [r11 + 40]
+	jmp	Lmsd_reason_done
+Lmsd_limit_reached:
+	mov	r9, QWORD PTR [rip + silica_rt_monitor_limit_reached_atom]
 	jmp	Lmsd_reason_done
 Lmsd_normal:
 	mov	r9, QWORD PTR [r11 + 8]
@@ -1553,6 +1689,8 @@ Lmsd_explicit:
 	mov	QWORD PTR [rax + 56], r10
 	lea	r9, [rax + 48]
 Lmsd_reason_done:
+	cmp	QWORD PTR [rbp - 32], 8
+	je	Lmsd_link_refused
 	mov	r8, QWORD PTR [rip + silica_rt_monitor_down_atom]
 	mov	QWORD PTR [rax], r8
 	mov	r8, QWORD PTR [rbp - 16]
@@ -1560,9 +1698,22 @@ Lmsd_reason_done:
 	mov	r8, QWORD PTR [rbp - 24]
 	mov	QWORD PTR [rax + 16], r8
 	mov	QWORD PTR [rax + 24], r9
+	mov	edx, 258
+	jmp	Lmsd_cast
+Lmsd_link_refused:
+# Tag 8: (:link_refused, actor_ref, :limit_reached), three words in the same block. It is cast as the
+# DOWN is (a call-only actor takes it as a call from the runtime: bit 8) but is not a DOWN (bit 9: the
+# node's +64 stays 0, so its second word is never read as a monitor reference).
+	mov	r8, QWORD PTR [rip + silica_rt_link_refused_atom]
+	mov	QWORD PTR [rax], r8
+	mov	r8, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 8], r8
+	mov	QWORD PTR [rax + 16], r9
+	mov	QWORD PTR [rax + 24], 0
+	mov	edx, 770
+Lmsd_cast:
 	mov	rdi, QWORD PTR [rbp - 8]
 	mov	rsi, rax
-	mov	edx, 258
 	lea	r10, [rip + silica_rt_actor_cast_flagged]
 	call	silica_rt_ref_call
 	cmp	rdi, 1
@@ -1655,7 +1806,56 @@ Lwsn_none:
 Lwsn_ret:
 	leave
 	ret
-# Lwh_find(rdi = ACB, rsi = kind (1, 2 or 3), rdx = the other actor's identity (-1: any), rcx = the
+# silica_rt_set_actor_watch_limit(rdi = the target's reference, rsi = the limit) -> rdi = 0 (:ok):
+# SET_LIMIT to the target. An actor that has ended gets nothing; the answer is the same.
+	.globl	silica_rt_set_actor_watch_limit
+	.p2align	4
+silica_rt_set_actor_watch_limit:
+	push	rbp
+	mov	rbp, rsp
+	mov	rdx, rsi
+	mov	esi, 8
+	xor	ecx, ecx
+	xor	r8d, r8d
+	xor	r9d, r9d
+	call	silica_rt_watch_send
+	xor	edi, edi
+	pop	rbp
+	ret
+# Lwh_at_limit(rdi = ACB) -> rdi = 1 when the actor has a watch limit (a kind-4 node) and its halves of
+# kind 2 (watched by) and 3 (link) number that limit or more; else 0. Leaf: rax, rcx, rdx, r10, r11.
+Lwh_at_limit:
+	lea	r10, [rdi + 616]
+	xor	ecx, ecx
+	mov	rdx, -1
+Lwh_at_limit_loop:
+	mov	rax, QWORD PTR [r10]
+	test	rax, rax
+	jz	Lwh_at_limit_done
+	mov	r11, QWORD PTR [rax + 8]
+	and	r11, 255
+	cmp	r11, 4
+	jne	Lwh_at_limit_count
+	mov	rdx, QWORD PTR [rax + 16]
+	jmp	Lwh_at_limit_next
+Lwh_at_limit_count:
+	sub	r11, 2
+	cmp	r11, 1
+	ja	Lwh_at_limit_next
+	inc	rcx
+Lwh_at_limit_next:
+	mov	r10, rax
+	jmp	Lwh_at_limit_loop
+Lwh_at_limit_done:
+	xor	edi, edi
+	test	rdx, rdx
+	js	Lwh_at_limit_ret
+	cmp	rcx, rdx
+	jl	Lwh_at_limit_ret
+	mov	edi, 1
+Lwh_at_limit_ret:
+	ret
+# Lwh_find(rdi = ACB, rsi = kind (1, 2 or 3; 4 the watch limit's node), rdx = the other actor's identity (-1: any), rcx = the
 # reference) -> rdi = the half or 0, rsi = the word that links it (the head word or the previous half).
 # Leaf: rax, r10, r11; rdx and rcx are kept.
 Lwh_find:
@@ -1928,8 +2128,24 @@ silica_rt_watch_node:
 	je	Lwn_self_watch
 	cmp	rax, 7
 	je	Lwn_link
+	cmp	rax, 8
+	je	Lwn_set_limit
 	jmp	Lwn_free
 Lwn_watch:
+# At the limit: no half; the watcher has its DOWN with :limit_reached at once.
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	Lwh_at_limit
+	test	rdi, rdi
+	jz	Lwn_watch_add
+	mov	rdi, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdx, QWORD PTR [rax + 408]
+	mov	ecx, 7
+	xor	r8d, r8d
+	call	silica_rt_monitor_send_down
+	jmp	Lwn_free
+Lwn_watch_add:
 	mov	rdi, QWORD PTR [rbp - 8]
 	mov	esi, 2
 	mov	rdx, QWORD PTR [rbp - 32]
@@ -1962,6 +2178,31 @@ Lwn_link:
 	call	Lwh_find
 	test	rdi, rdi
 	jnz	Lwn_free
+# A LINK from another actor (op 3; not this actor's own SELF_LINK) at the limit: no half; the other
+# actor drops its own (UNLINK) and is told (:link_refused, this actor, :limit_reached).
+	cmp	QWORD PTR [rbp - 24], 3
+	jne	Lwn_link_add
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	Lwh_at_limit
+	test	rdi, rdi
+	jz	Lwn_link_add
+	mov	rdi, QWORD PTR [rbp - 32]
+	mov	esi, 4
+	xor	edx, edx
+	xor	ecx, ecx
+	xor	r8d, r8d
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	r9, QWORD PTR [rax + 408]
+	call	silica_rt_watch_send
+	mov	rdi, QWORD PTR [rbp - 32]
+	xor	esi, esi
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdx, QWORD PTR [rax + 408]
+	mov	ecx, 8
+	xor	r8d, r8d
+	call	silica_rt_monitor_send_down
+	jmp	Lwn_free
+Lwn_link_add:
 	mov	rdi, QWORD PTR [rbp - 8]
 	mov	esi, 3
 	mov	rdx, QWORD PTR [rbp - 32]
@@ -1969,6 +2210,39 @@ Lwn_link:
 	call	Lwh_add
 	test	rdi, rdi
 	jz	Lwn_no_memory
+	jmp	Lwn_free
+Lwn_set_limit:
+# SET_LIMIT: [rbp-40] = the limit. The kind-4 node is updated, added the first time, or removed for a
+# negative limit.
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	mov	rdx, -1
+	xor	ecx, ecx
+	call	Lwh_find
+	mov	rax, QWORD PTR [rbp - 40]
+	test	rax, rax
+	js	Lwn_limit_remove
+	test	rdi, rdi
+	jz	Lwn_limit_add
+	mov	QWORD PTR [rdi + 16], rax
+	jmp	Lwn_free
+Lwn_limit_add:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	mov	rdx, QWORD PTR [rbp - 40]
+	xor	ecx, ecx
+	call	Lwh_add
+	test	rdi, rdi
+	jz	Lwn_no_memory
+	jmp	Lwn_free
+Lwn_limit_remove:
+	test	rdi, rdi
+	jz	Lwn_free
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	mov	rdx, -1
+	xor	ecx, ecx
+	call	Lwh_drop
 	jmp	Lwn_free
 Lwn_unlink:
 	mov	rdi, QWORD PTR [rbp - 8]

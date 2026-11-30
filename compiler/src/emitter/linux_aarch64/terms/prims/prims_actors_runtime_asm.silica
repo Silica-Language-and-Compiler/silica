@@ -1497,10 +1497,13 @@ LBB3_conv_ok:
 	str	wzr, [x0, #16]
 	mov	w9, #1
 	str	w9, [x0, #24]
-// +32 the owned kind (the low byte of the flag); +64 = 1 for the DOWN of a monitor (bit 8).
+// +32 the owned kind (the low byte of the flag); +64 = 1 for the DOWN of a monitor (bit 8 without
+// bit 9; bit 9 marks the runtime's other message that a call-only actor takes, the refusal of a link).
 	and	w9, w21, #0xff
 	str	w9, [x0, #32]
 	ubfx	x9, x21, #8, #1
+	ubfx	x10, x21, #9, #1
+	bic	x9, x9, x10
 	str	x9, [x0, #64]
 	str	x23, [x0, #40]
 	str	x24, [x0, #48]
@@ -3996,75 +3999,215 @@ fn actor_rt_asm_chunk_12() -> string {
 	.p2align	2
 L_silica_root_actor_exit:
 	.asciz	\"[silica] root actor exited (no supervisor)\\n\"
+	.p2align	2
+L_silica_exit_oom_msg:
+	.asciz	\"[silica] unwind report: malloc failed\\n\"
 	.text
-// The root-exit note. Written under silica_rt_root_note_lock; the exit drain
+// What an ending actor owes standard error: its failure report when no FailureReporter takes it,
+// the line that stands for a report that could not be allocated, and a root actor's exit note. All
+// of it is written under silica_rt_root_note_lock; the exit drain
 // (silica_rt_report_drain_at_exit) takes that lock last and keeps it, so the process never ends
-// while a note is half written (a torn \"[s\" glued to the next output through a PTY).
-// An ending actor never waits for that lock: it still holds its stack and its thread, and standard
-// error can be slow. It counts its note in silica_rt_root_note_pending and tries the lock once (0 to
-// 1, the uncontended form of silica_rt_lock_lock); the thread that holds the lock writes every
-// counted note (silica_rt_root_note_flush) and looks at the count again after it has let go, so a
-// note counted while the lock was held is never left behind.
+// while a line is half written (a torn \"[s\" glued to the next output through a PTY).
+// An ending actor never waits for that lock or for standard error: it still holds its stack and its
+// thread, and standard error can be slow. It records what it owes (a note or a lost report is
+// counted; a report's text block is linked at silica_rt_exit_text_owed) and tries the lock once (0
+// to 1, the uncontended form of silica_rt_lock_lock); the thread that holds the lock writes
+// everything owed (silica_rt_root_note_flush) and looks again after it has let go, so nothing
+// recorded while the lock was held is left behind. An actor that finds the lock free writes its own
+// report itself, after what was owed before it. An actor's report is always written before its own
+// note: the report is recorded first, and the flush takes the note count before it takes the
+// reports.
 	.globl	silica_rt_root_note_write
 	.p2align	2
 silica_rt_root_note_write:
+	adrp	x9, silica_rt_root_note_pending
+	add	x9, x9, :lo12:silica_rt_root_note_pending
+Lrnw_count:
+	ldaxr	x10, [x9]
+	add	x10, x10, #1
+	stlxr	w11, x10, [x9]
+	cbnz	w11, Lrnw_count
+	b	silica_rt_exit_out_drive
+// The line for a failure report whose text could not be allocated: counted and written as a note is.
+	.globl	silica_rt_exit_oom_write
+	.p2align	2
+silica_rt_exit_oom_write:
+	adrp	x9, silica_rt_exit_oom_owed
+	add	x9, x9, :lo12:silica_rt_exit_oom_owed
+Leow_count:
+	ldaxr	x10, [x9]
+	add	x10, x10, #1
+	stlxr	w11, x10, [x9]
+	cbnz	w11, Leow_count
+	b	silica_rt_exit_out_drive
+// While anything is owed: takes the lock if it is free, writes what is owed, lets go, looks again.
+// Returns at once when the lock is held: its holder looks again after it lets go.
+	.globl	silica_rt_exit_out_drive
+	.p2align	2
+silica_rt_exit_out_drive:
+	stp	x29, x30, [sp, #-16]!
+	mov	x29, sp
+Leod_check:
+	adrp	x9, silica_rt_root_note_pending
+	add	x9, x9, :lo12:silica_rt_root_note_pending
+	ldar	x10, [x9]
+	adrp	x9, silica_rt_exit_text_owed
+	add	x9, x9, :lo12:silica_rt_exit_text_owed
+	ldar	x11, [x9]
+	orr	x10, x10, x11
+	adrp	x9, silica_rt_exit_oom_owed
+	add	x9, x9, :lo12:silica_rt_exit_oom_owed
+	ldar	x11, [x9]
+	orr	x10, x10, x11
+	cbz	x10, Leod_ret
+	adrp	x0, silica_rt_root_note_lock
+	add	x0, x0, :lo12:silica_rt_root_note_lock
+Leod_try:
+	ldaxr	w9, [x0]
+	cbnz	w9, Leod_busy
+	mov	w10, #1
+	stlxr	w11, w10, [x0]
+	cbnz	w11, Leod_try
+	bl	silica_rt_root_note_flush
+	adrp	x0, silica_rt_root_note_lock
+	add	x0, x0, :lo12:silica_rt_root_note_lock
+	bl	silica_rt_lock_unlock
+	b	Leod_check
+Leod_busy:
+	clrex
+Leod_ret:
+	ldp	x29, x30, [sp], #16
+	ret
+// X0 = a failure report's text block for standard error, from malloc: #0 a link word, #8 the
+// text's byte count, #16 the text. The block is taken: written and freed here when the lock is free,
+// otherwise cut down to its text and linked for the lock's holder to write and free.
+	.globl	silica_rt_exit_text_write
+	.p2align	2
+silica_rt_exit_text_write:
 	stp	x29, x30, [sp, #-32]!
 	mov	x29, sp
-	stp	x19, x20, [sp, #16]
-	adrp	x19, silica_rt_root_note_pending
-	add	x19, x19, :lo12:silica_rt_root_note_pending
-	adrp	x20, silica_rt_root_note_lock
-	add	x20, x20, :lo12:silica_rt_root_note_lock
-Lrnw_count:
-	ldaxr	x10, [x19]
-	add	x10, x10, #1
-	stlxr	w11, x10, [x19]
-	cbnz	w11, Lrnw_count
-Lrnw_try:
-	ldaxr	w9, [x20]
-	cbnz	w9, Lrnw_busy
+	str	x19, [sp, #16]
+	mov	x19, x0
+	adrp	x0, silica_rt_root_note_lock
+	add	x0, x0, :lo12:silica_rt_root_note_lock
+Letw_try:
+	ldaxr	w9, [x0]
+	cbnz	w9, Letw_busy
 	mov	w10, #1
-	stlxr	w11, w10, [x20]
-	cbnz	w11, Lrnw_try
+	stlxr	w11, w10, [x0]
+	cbnz	w11, Letw_try
 	bl	silica_rt_root_note_flush
-	mov	x0, x20
+	mov	w0, #2
+	add	x1, x19, #16
+	ldr	x2, [x19, #8]
+	bl	write
+	mov	x0, x19
+	bl	free
+	adrp	x0, silica_rt_root_note_lock
+	add	x0, x0, :lo12:silica_rt_root_note_lock
 	bl	silica_rt_lock_unlock
-	ldar	x10, [x19]
-	cbnz	x10, Lrnw_try
-	b	Lrnw_ret
-Lrnw_busy:
+	b	Letw_drive
+Letw_busy:
 	clrex
-Lrnw_ret:
-	ldp	x19, x20, [sp, #16]
+	mov	x0, x19
+	ldr	x1, [x19, #8]
+	add	x1, x1, #16
+	bl	realloc
+	cbz	x0, Letw_link
+	mov	x19, x0
+Letw_link:
+	adrp	x9, silica_rt_exit_text_owed
+	add	x9, x9, :lo12:silica_rt_exit_text_owed
+Letw_link_again:
+	ldar	x10, [x9]
+	str	x10, [x19]
+Letw_link_cas:
+	ldaxr	x12, [x9]
+	cmp	x12, x10
+	b.ne	Letw_link_lost
+	stlxr	w11, x19, [x9]
+	cbnz	w11, Letw_link_cas
+	b	Letw_drive
+Letw_link_lost:
+	clrex
+	b	Letw_link_again
+Letw_drive:
+	ldr	x19, [sp, #16]
 	ldp	x29, x30, [sp], #32
-	ret
-// The caller holds silica_rt_root_note_lock: takes the count of notes owed and writes that many,
-// until none is owed.
+	b	silica_rt_exit_out_drive
+// The caller holds silica_rt_root_note_lock: takes what is owed (the note count first, then the
+// reports, then the lost-report count) and writes it (the reports oldest first, then the
+// lost-report lines, then the notes), until nothing is owed.
 	.globl	silica_rt_root_note_flush
 	.p2align	2
 silica_rt_root_note_flush:
-	stp	x29, x30, [sp, #-32]!
+	stp	x29, x30, [sp, #-48]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
-	adrp	x19, silica_rt_root_note_pending
-	add	x19, x19, :lo12:silica_rt_root_note_pending
+	stp	x21, x22, [sp, #32]
 Lrnf_take:
-	ldaxr	x20, [x19]
-	stlxr	w11, xzr, [x19]
-	cbnz	w11, Lrnf_take
-	cbz	x20, Lrnf_ret
-Lrnf_write:
+	adrp	x9, silica_rt_root_note_pending
+	add	x9, x9, :lo12:silica_rt_root_note_pending
+Lrnf_take_notes:
+	ldaxr	x20, [x9]
+	stlxr	w11, xzr, [x9]
+	cbnz	w11, Lrnf_take_notes
+	adrp	x9, silica_rt_exit_text_owed
+	add	x9, x9, :lo12:silica_rt_exit_text_owed
+Lrnf_take_texts:
+	ldaxr	x21, [x9]
+	stlxr	w11, xzr, [x9]
+	cbnz	w11, Lrnf_take_texts
+	adrp	x9, silica_rt_exit_oom_owed
+	add	x9, x9, :lo12:silica_rt_exit_oom_owed
+Lrnf_take_ooms:
+	ldaxr	x22, [x9]
+	stlxr	w11, xzr, [x9]
+	cbnz	w11, Lrnf_take_ooms
+	orr	x10, x20, x21
+	orr	x10, x10, x22
+	cbz	x10, Lrnf_ret
+// The reports were linked newest first: turned round, then written and freed oldest first.
+	mov	x19, xzr
+Lrnf_turn:
+	cbz	x21, Lrnf_texts
+	ldr	x10, [x21]
+	str	x19, [x21]
+	mov	x19, x21
+	mov	x21, x10
+	b	Lrnf_turn
+Lrnf_texts:
+	cbz	x19, Lrnf_ooms
+	mov	w0, #2
+	add	x1, x19, #16
+	ldr	x2, [x19, #8]
+	bl	write
+	mov	x0, x19
+	ldr	x19, [x19]
+	bl	free
+	b	Lrnf_texts
+Lrnf_ooms:
+	cbz	x22, Lrnf_notes
+	mov	w0, #2
+	adrp	x1, L_silica_exit_oom_msg
+	add	x1, x1, :lo12:L_silica_exit_oom_msg
+	mov	w2, #38
+	bl	write
+	sub	x22, x22, #1
+	b	Lrnf_ooms
+Lrnf_notes:
+	cbz	x20, Lrnf_take
 	mov	w0, #2
 	adrp	x1, L_silica_root_actor_exit
 	add	x1, x1, :lo12:L_silica_root_actor_exit
 	mov	w2, #43
 	bl	write
-	subs	x20, x20, #1
-	b.ne	Lrnf_write
-	b	Lrnf_take
+	sub	x20, x20, #1
+	b	Lrnf_notes
 Lrnf_ret:
+	ldp	x21, x22, [sp, #32]
 	ldp	x19, x20, [sp, #16]
-	ldp	x29, x30, [sp], #32
+	ldp	x29, x30, [sp], #48
 	ret
 // X0 out: 1 when a FailureReporter is registered and the note has been written now, 0 when the
 // caller writes it after the report as before. With a reporter the report is printed on the
@@ -4118,6 +4261,12 @@ Lrrn_ret:
 // Root-exit notes owed and not yet written (silica_rt_root_note_write).
 .globl	silica_rt_root_note_pending
 .comm	silica_rt_root_note_pending,8,8
+// Failure reports owed to standard error and not yet written, newest first (silica_rt_exit_text_write).
+.globl	silica_rt_exit_text_owed
+.comm	silica_rt_exit_text_owed,8,8
+// Lines owed for failure reports that could not be allocated (silica_rt_exit_oom_write).
+.globl	silica_rt_exit_oom_owed
+.comm	silica_rt_exit_oom_owed,8,8
 	.text
 	.globl	silica_rt_migrate_actor // -- Begin function silica_rt_migrate_actor
 	.p2align	2
@@ -4627,6 +4776,19 @@ fn actor_rt_asm_watch_chunk_a() -> string {
 // unlink(B): the caller's half (3, B) and every LINK(B) / SELF_LINK(B) waiting in its own mailbox are
 //     removed, then UNLINK goes to B; an EXIT from B that arrives later finds neither and is dropped.
 // Called from main (no actor) nothing is recorded or sent.
+// The WATCH LIMIT (spec §15.4.8.7; set_actor_watch_limit(target, limit)): how many halves other actors
+// may place on an actor. There is none until the builtin is called. It is one more 32-byte node on the
+// actor's own list, kind 4, +16 the limit, +24 zero; every walker of the list takes only the kinds it
+// names, so the node is carried by a rebuild and ignored everywhere else. The builtin sends
+//   op 8 SET_LIMIT(limit) (the limit in the node's reference word): the receiver stores the limit in its
+//        kind-4 node, adding the node the first time; a negative limit removes the node.
+// A WATCH or a LINK that reaches an actor whose halves of kind 2 and 3 already number the limit or
+// more is refused and costs the actor nothing: no half is added. The watcher gets its DOWN at once with
+// the reason :limit_reached (silica_rt_monitor_send_down, tag 7), and takes its own half back when its
+// dispatch takes that DOWN, as for every DOWN. The actor that asked for the link gets UNLINK (it drops
+// the half it added for itself) and then the message (:link_refused, actor_ref, :limit_reached)
+// (silica_rt_monitor_send_down, tag 8), and goes on running. Lowering the limit removes nothing. An
+// actor's own link() is never refused by its own limit (SELF_LINK and the half added at the call).
 // The END of an actor. Every exit path clears the alive flag under the actor's lock (so nothing more can
 // be enqueued), has #232 / #384 / #408 final, and calls silica_rt_actor_signal_pending_call_deaths once,
 // whose mailbox drain hands every runtime node to silica_rt_watch_end, which answers the nodes and the
@@ -4686,7 +4848,16 @@ silica_rt_monitor_send_down:
 	b.eq	Lmsd_explicit
 	cmp	x22, #6
 	b.eq	Lmsd_noproc
+	cmp	x22, #7
+	b.eq	Lmsd_limit_reached
+	cmp	x22, #8
+	b.eq	Lmsd_limit_reached
 	ldr	x9, [x24, #40]
+	b	Lmsd_reason_done
+Lmsd_limit_reached:
+	adrp	x9, silica_rt_monitor_limit_reached_atom
+	add	x9, x9, :lo12:silica_rt_monitor_limit_reached_atom
+	ldr	x9, [x9]
 	b	Lmsd_reason_done
 Lmsd_normal:
 	ldr	x9, [x24, #8]
@@ -4710,6 +4881,8 @@ Lmsd_explicit:
 	stp	x9, x23, [x0, #48]
 	add	x9, x0, #48
 Lmsd_reason_done:
+	cmp	x22, #8
+	b.eq	Lmsd_link_refused
 	adrp	x8, silica_rt_monitor_down_atom
 	add	x8, x8, :lo12:silica_rt_monitor_down_atom
 	ldr	x8, [x8]
@@ -4717,10 +4890,24 @@ Lmsd_reason_done:
 	str	x20, [x0, #8]
 	str	x21, [x0, #16]
 	str	x9, [x0, #24]
+	mov	x2, #258
+	b	Lmsd_cast
+Lmsd_link_refused:
+// Tag 8: (:link_refused, actor_ref, :limit_reached), three words in the same block. It is cast as the
+// DOWN is (a call-only actor takes it as a call from the runtime: bit 8) but is not a DOWN (bit 9: the
+// node's +64 stays 0, so its second word is never read as a monitor reference).
+	adrp	x8, silica_rt_link_refused_atom
+	add	x8, x8, :lo12:silica_rt_link_refused_atom
+	ldr	x8, [x8]
+	str	x8, [x0]
+	str	x21, [x0, #8]
+	str	x9, [x0, #16]
+	str	xzr, [x0, #24]
+	mov	x2, #770
+Lmsd_cast:
 	mov	x21, x0
 	mov	x1, x0
 	mov	x0, x19
-	mov	x2, #258
 	adrp	x9, silica_rt_actor_cast_flagged
 	add	x9, x9, :lo12:silica_rt_actor_cast_flagged
 	bl	silica_rt_ref_call
@@ -4810,7 +4997,53 @@ Lwsn_ret:
 	ldp	x20, x19, [sp, #16]
 	ldp	x22, x21, [sp], #48
 	ret
-// Lwh_find(X0 = ACB, X1 = kind (1, 2 or 3), X2 = the other actor's identity (-1: any), X3 = the
+// silica_rt_set_actor_watch_limit(X0 = the target's reference, X1 = the limit) -> X0 = 0 (:ok): SET_LIMIT
+// to the target. An actor that has ended gets nothing; the answer is the same.
+	.globl	silica_rt_set_actor_watch_limit
+	.p2align	2
+silica_rt_set_actor_watch_limit:
+	stp	x29, x30, [sp, #-16]!
+	mov	x29, sp
+	mov	x2, x1
+	mov	x1, #8
+	mov	x3, xzr
+	mov	x4, xzr
+	mov	x5, xzr
+	bl	silica_rt_watch_send
+	mov	x0, xzr
+	ldp	x29, x30, [sp], #16
+	ret
+// Lwh_at_limit(X0 = ACB) -> X0 = 1 when the actor has a watch limit (a kind-4 node) and its halves of
+// kind 2 (watched by) and 3 (link) number that limit or more; else 0. Leaf: x9-x13.
+Lwh_at_limit:
+	add	x9, x0, #616
+	mov	x12, xzr
+	mov	x13, #-1
+Lwh_at_limit_loop:
+	ldr	x10, [x9]
+	cbz	x10, Lwh_at_limit_done
+	ldr	x11, [x10, #8]
+	and	x11, x11, #0xff
+	cmp	x11, #4
+	b.ne	Lwh_at_limit_count
+	ldr	x13, [x10, #16]
+	b	Lwh_at_limit_next
+Lwh_at_limit_count:
+	sub	x11, x11, #2
+	cmp	x11, #1
+	b.hi	Lwh_at_limit_next
+	add	x12, x12, #1
+Lwh_at_limit_next:
+	mov	x9, x10
+	b	Lwh_at_limit_loop
+Lwh_at_limit_done:
+	mov	x0, xzr
+	tbnz	x13, #63, Lwh_at_limit_ret
+	cmp	x12, x13
+	cset	x0, ge
+Lwh_at_limit_ret:
+	ret
+// Lwh_find(X0 = ACB, X1 = kind (1, 2 or 3; 4 the watch limit's node), X2 = the other actor's identity (-1: any), X3 = the
 // reference) -> X0 = the half or 0, X1 = the word that links it (the head word or the previous half).
 // Leaf: x9-x11.
 Lwh_find:
@@ -5064,8 +5297,22 @@ silica_rt_watch_node:
 	b.eq	Lwn_self_watch
 	cmp	x21, #7
 	b.eq	Lwn_link
+	cmp	x21, #8
+	b.eq	Lwn_set_limit
 	b	Lwn_free
 Lwn_watch:
+// At the limit: no half; the watcher has its DOWN with :limit_reached at once.
+	mov	x0, x19
+	bl	Lwh_at_limit
+	cbz	x0, Lwn_watch_add
+	mov	x0, x22
+	mov	x1, x23
+	ldr	x2, [x19, #408]
+	mov	x3, #7
+	mov	x4, xzr
+	bl	silica_rt_monitor_send_down
+	b	Lwn_free
+Lwn_watch_add:
 	mov	x0, x19
 	mov	x1, #2
 	mov	x2, x22
@@ -5095,12 +5342,62 @@ Lwn_link:
 	mov	x3, xzr
 	bl	Lwh_find
 	cbnz	x0, Lwn_free
+// A LINK from another actor (op 3; not this actor's own SELF_LINK) at the limit: no half; the other
+// actor drops its own (UNLINK) and is told (:link_refused, this actor, :limit_reached).
+	cmp	x21, #3
+	b.ne	Lwn_link_add
+	mov	x0, x19
+	bl	Lwh_at_limit
+	cbz	x0, Lwn_link_add
+	mov	x0, x22
+	mov	x1, #4
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	ldr	x5, [x19, #408]
+	bl	silica_rt_watch_send
+	mov	x0, x22
+	mov	x1, xzr
+	ldr	x2, [x19, #408]
+	mov	x3, #8
+	mov	x4, xzr
+	bl	silica_rt_monitor_send_down
+	b	Lwn_free
+Lwn_link_add:
 	mov	x0, x19
 	mov	x1, #3
 	mov	x2, x22
 	mov	x3, xzr
 	bl	Lwh_add
 	cbz	x0, Lwn_no_memory
+	b	Lwn_free
+Lwn_set_limit:
+// SET_LIMIT: X23 = the limit. The kind-4 node is updated, added the first time, or removed for a
+// negative limit.
+	mov	x0, x19
+	mov	x1, #4
+	mov	x2, #-1
+	mov	x3, xzr
+	bl	Lwh_find
+	tbnz	x23, #63, Lwn_limit_remove
+	cbz	x0, Lwn_limit_add
+	str	x23, [x0, #16]
+	b	Lwn_free
+Lwn_limit_add:
+	mov	x0, x19
+	mov	x1, #4
+	mov	x2, x23
+	mov	x3, xzr
+	bl	Lwh_add
+	cbz	x0, Lwn_no_memory
+	b	Lwn_free
+Lwn_limit_remove:
+	cbz	x0, Lwn_free
+	mov	x0, x19
+	mov	x1, #4
+	mov	x2, #-1
+	mov	x3, xzr
+	bl	Lwh_drop
 	b	Lwn_free
 Lwn_unlink:
 	mov	x0, x19
@@ -6079,7 +6376,9 @@ Lrr_free:
 Lrr_keep:
 	ret
 // Pending reports: handed to the reporter (cast) and not yet taken by its dispatch. A list node is
-// 16 B: #0 next, #8 the report string. silica_rt_report_list: #0 head (oldest first), #8 lock.
+// 16 B: #0 next, #8 the report string. silica_rt_report_list: #0 head (oldest first), #8 lock,
+// #16 the newest node (read only when the head is not 0), so an ending actor adds its report without
+// walking the reports before it while it still holds its stack.
 	.globl	silica_rt_report_list_add
 	.p2align	2
 silica_rt_report_list_add:
@@ -6100,13 +6399,15 @@ silica_rt_report_list_add:
 	bl	silica_rt_lock_lock
 	adrp	x10, silica_rt_report_list
 	add	x10, x10, :lo12:silica_rt_report_list
-Lrla_walk:
 	ldr	x11, [x10]
 	cbz	x11, Lrla_link
-	mov	x10, x11
-	b	Lrla_walk
+	ldr	x11, [x10, #16]
+	str	x20, [x11]
+	b	Lrla_newest
 Lrla_link:
 	str	x20, [x10]
+Lrla_newest:
+	str	x20, [x10, #16]
 	adrp	x0, silica_rt_report_list
 	add	x0, x0, :lo12:silica_rt_report_list
 	add	x0, x0, #8
@@ -6144,6 +6445,14 @@ Lrlt_found:
 	ldr	x12, [x11]
 	str	x12, [x10]
 	mov	x20, x11
+// The newest node taken: the one before it (X10 is its link word, its first) is the newest now; with
+// none before it the list is empty and the word is not read.
+	adrp	x13, silica_rt_report_list
+	add	x13, x13, :lo12:silica_rt_report_list
+	ldr	x12, [x13, #16]
+	cmp	x12, x11
+	b.ne	Lrlt_unlock
+	str	x10, [x13, #16]
 Lrlt_unlock:
 	adrp	x0, silica_rt_report_list
 	add	x0, x0, :lo12:silica_rt_report_list
@@ -6251,14 +6560,11 @@ Lrd_unlock:
 	.bss
 	.p2align	3
 .globl	silica_rt_report_list
-.comm	silica_rt_report_list,16,8
+.comm	silica_rt_report_list,24,8
 // Deaths between silica_rt_actor_deliver_exit and their listed or written failure report.
 .globl	silica_rt_report_inflight
 .comm	silica_rt_report_inflight,8,8
 	.section .rodata
-	.p2align	2
-Ldup_oom_msg:
-	.asciz	\"[silica] unwind report: malloc failed\\n\"
 	.p2align	2
 L_phase_f_unwind_fmt:
 	.asciz	\"\\n=== Silica Actor Failure ===\\nactor_id:        %llu\\nagent_type_atom: %lld\\nreason:          %s\\nreason_tag:      %lld\\nsupervisor_acb:  %p\\n\"
@@ -6352,7 +6658,7 @@ silica_rt_actor_deliver_unwind_report:
 	.cfi_startproc
 // X0=dying actor_ptr. Formats header + call stack (via dladdr on ACB[+8] behavior fn ptr).
 // Delivers to root FailureReporter via cast (transport string), or falls back to stderr.
-// Frame: 128 B -- x27=total_buf_size, x28 reserved for future dumps-list construction.
+// Frame: 128 B -- x27=text size, x28=text block.
 	stp	x28, x27, [sp, #-128]!
 	stp	x26, x25, [sp, #16]
 	stp	x24, x23, [sp, #32]
@@ -6366,10 +6672,13 @@ silica_rt_actor_deliver_unwind_report:
 	mov	x21, x0
 	mov	x22, xzr
 	mov	x27, #0x800
-	mov	x0, #0x800
+// X28 = the text block, X19 = the text: 16 B before the text hold a link word and the text's byte
+// count when the block goes to standard error (silica_rt_exit_text_write).
+	mov	x0, #0x810
 	bl	malloc
 	cbz	x0, Ldup_malloc_fail
-	mov	x19, x0
+	mov	x28, x0
+	add	x19, x0, #16
 	ldr	x23, [x21, #200]
 	ldr	x24, [x21, #232]
 	ldr	x25, [x21, #192]
@@ -6579,23 +6888,20 @@ Ldup_cast_failed:
 Ldup_stderr_path:
 	cmp	w26, #1
 	b.lt	Ldup_std_free_only
-	mov	w0, #2
-	mov	x1, x19
-	sxtw	x2, w26
-	bl	write
+// The ending actor still holds its stack and its thread: it does not wait for standard error. The
+// block is written now when no other ending actor is writing, and is left for that one otherwise.
+	sxtw	x9, w26
+	str	x9, [x28, #8]
+	mov	x0, x28
+	bl	silica_rt_exit_text_write
+	b	Ldup_ep_ret
 Ldup_std_free_only:
-	mov	x0, x19
+	mov	x0, x28
 	bl	free
 	b	Ldup_ep_ret
 Ldup_malloc_fail:
 // F5: always surface *something* on stderr when unwind text cannot be allocated (independent of ingress).
-	mov	w0, #2
-	Ldup_oom_a:
-	adrp	x1, Ldup_oom_msg
-Ldup_oom_b:
-	add	x1, x1, :lo12:Ldup_oom_msg
-	mov	w2, #38
-	bl	write
+	bl	silica_rt_exit_oom_write
 	b	Ldup_ep_ret
 Ldup_ep_ret:
 	mov	x0, x22
@@ -6650,6 +6956,10 @@ fn actor_rt_pid_registry_chunk(table: { is_empty: boolean, index_map: { root: re
     // never spells it: no behaviour of its can take the message) and :noproc (the fixed prefix).
     monitor_down_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":down"));
     monitor_noproc_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":noproc"));
+    // The watch limit's atoms are in the table only when the program calls set_actor_watch_limit
+    // (atoms/atom_table.silica); without it no limit exists and the words are never read.
+    monitor_limit_reached_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":limit_reached"));
+    link_refused_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":link_refused"));
     p0: string <- "
 // The registry slot count of this image: one slot per atom of the build (atoms/atom_table.silica
 // build_runtime_atom_table; actor_memory_budget_plan.md item J). Atoms are interned when the program
@@ -6680,13 +6990,19 @@ silica_rt_sup_self_error_atom:
 	.globl	silica_rt_sup_not_found_atom
 silica_rt_sup_not_found_atom:
 	.quad	"), sup_not_found_atom);
-    p0b4: string <- concat(concat(concat(concat(p0b3, "
+    p0b4: string <- concat(concat(concat(concat(concat(concat(concat(concat(p0b3, "
 	.globl	silica_rt_monitor_down_atom
 silica_rt_monitor_down_atom:
 	.quad	"), monitor_down_atom), "
 	.globl	silica_rt_monitor_noproc_atom
 silica_rt_monitor_noproc_atom:
-	.quad	"), monitor_noproc_atom);
+	.quad	"), monitor_noproc_atom), "
+	.globl	silica_rt_monitor_limit_reached_atom
+silica_rt_monitor_limit_reached_atom:
+	.quad	"), monitor_limit_reached_atom), "
+	.globl	silica_rt_link_refused_atom
+silica_rt_link_refused_atom:
+	.quad	"), link_refused_atom);
     p0c: string <- concat(p0b4, "
 	.text
 // The reply fields of call_supervisor's :terminate_child / :remove_child / :restart_child

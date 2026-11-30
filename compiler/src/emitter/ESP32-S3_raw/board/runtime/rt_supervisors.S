@@ -373,7 +373,7 @@ silica_rt_row_release_child:
 silica_rt_child_table_append_row:
     entry   a1, 32
     movi    a10, ROW_SIZE
-    call8   silica_rt_alloc
+    call8   silica_rt_alloc_actor       // no memory: the running actor (the supervisor) ends
     l32i    a5, a2, ACB_SB              // the caller made the block (silica_rt_sb_require)
     l32i    a3, a5, SB_CT_HEAD
     bnez    a3, 1f

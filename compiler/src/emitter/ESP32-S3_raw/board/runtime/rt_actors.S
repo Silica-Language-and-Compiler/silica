@@ -954,7 +954,7 @@ silica_rt_alloc_acb:
     retw
 1:  FREE_UNLOCK a8, a9
     movi    a10, ACB_SIZE
-    call8   silica_rt_alloc
+    call8   silica_rt_alloc_actor       // no memory: the spawner ends (in main the abort)
     mov     a2, a10
     FREE_LOCK a8, a9                    // a fresh ACB joins the chain
     movi    a3, silica_rt_acb_all
@@ -1072,7 +1072,10 @@ silica_rt_exit_payload_free:
     .align  4
     .global silica_rt_alloc_node
 silica_rt_alloc_node:
-    entry   a1, 32
+    entry   a1, 48                      // (48: [a1+0] is a local, clear of the windows' save area)
+    movi    a8, 0
+    s32i    a8, a1, 0
+silica_rt_alloc_node_body:
     FREE_LOCK a8, a9
     movi    a3, silica_rt_node_free
     l32i    a2, a3, 0
@@ -1086,10 +1089,25 @@ silica_rt_alloc_node:
     retw
 1:  FREE_UNLOCK a8, a9
     movi    a10, MSG_SIZE
-    call8   silica_rt_alloc
+    call8   silica_rt_alloc_or_null
     mov     a2, a10
-    retw
+    bnez    a2, 2f
+    l32i    a8, a1, 0                   // [a1+0]: 1 when the caller takes 0 for an answer
+    bnez    a8, 2f
+    call8   silica_rt_abort_heap_exhausted
+2:  retw
     .size   silica_rt_alloc_node, . - silica_rt_alloc_node
+
+// silica_rt_alloc_node_or_null() -> the node or 0, for a sender: it gives back the message's buffer and
+// ends through silica_rt_alloc_failed (rt_heap.S). silica_rt_alloc_node's callers cannot name an actor
+// to end (an exit path's notice, report and exit report, a timer that fires): the program's abort.
+    .align  4
+    .global silica_rt_alloc_node_or_null
+silica_rt_alloc_node_or_null:
+    entry   a1, 48
+    movi    a8, 1
+    s32i    a8, a1, 0
+    j       silica_rt_alloc_node_body
 
 // silica_rt_free_node(node)
     .align  4
@@ -1135,7 +1153,7 @@ silica_rt_sb_require:
     l32i    a3, a2, ACB_SB
     bnez    a3, 1f
     movi    a10, SB_SIZE
-    call8   silica_rt_alloc
+    call8   silica_rt_alloc_actor       // no memory: the running actor ends (in main the abort)
     mov     a3, a10
     s32i    a3, a2, ACB_SB
 1:  mov     a2, a3
@@ -1228,6 +1246,38 @@ silica_rt_free_stack:
     FREE_UNLOCK a8, a9
 1:  retw
     .size   silica_rt_free_stack, . - silica_rt_free_stack
+
+// silica_rt_pools_to_heap() -> non-zero when anything went back. The node free list keeps the nodes
+// of delivered and dropped messages for the next message, so that a send costs no heap search; what
+// it holds is free memory that only a node can use. When the heap cannot serve a request (rt_heap.S
+// silica_rt_heap_take) the list is emptied into it (silica_rt_free merges neighbours), so memory an
+// actor gave back as message nodes serves any block: without this, an actor that ended with
+// thousands of messages queued left the heap as full as it was, and the blocks its own end needs
+// (the :down of a monitor, its exit notice, its failure report) found no memory
+// (allocation_failure_ends_actor_addition/cast_out_of_memory_ends_sender). The other two lists stay:
+// the stack free list holds the chunks live actors take for their next dispatch (emptying it would
+// end an idle actor at its next message because another actor filled the heap), and the ACB free
+// list's blocks keep their place in the all-ACB chain. Called with no heap or free-list lock held
+// (the scheduler lock may be: the free-list lock is taken inside it everywhere).
+    .align  4
+    .global silica_rt_pools_to_heap
+    .type   silica_rt_pools_to_heap, @function
+silica_rt_pools_to_heap:
+    entry   a1, 32
+    FREE_LOCK a8, a9
+    movi    a6, 0
+    movi    a3, silica_rt_node_free
+    l32i    a4, a3, 0                   // a4 = the nodes
+    s32i    a6, a3, 0
+    FREE_UNLOCK a8, a9
+    mov     a2, a4
+1:  beqz    a4, 3f
+    mov     a10, a4
+    l32i    a4, a4, MSG_NEXT
+    call8   silica_rt_free
+    j       1b
+3:  retw
+    .size   silica_rt_pools_to_heap, . - silica_rt_pools_to_heap
 
 // ---------------------------------------------------------------------------------------------
 // Ready queues (caller holds the lock)
@@ -2123,8 +2173,9 @@ silica_rt_actor_stacks_prepare:
     l32i    a12, a3, CH_TOP
     l32i    a13, a4, CH_TOP
     call8   silica_rt_ctx_prepare
+    movi    a2, 0
     retw
-7:  call8   silica_rt_abort_heap_exhausted
+7:  movi    a2, 1                       // no memory for a first chunk: the scheduler ends the actor
     retw
     .size   silica_rt_actor_stacks_prepare, . - silica_rt_actor_stacks_prepare
 
@@ -2587,6 +2638,22 @@ silica_rt_sched_loop:
 37: SCHED_UNLOCK a8, a9
 39: mov     a10, a4
     call8   silica_rt_actor_stacks_prepare
+    beqz    a10, 31f
+    // no memory for its first chunks: the actor ends with (:explicit, :out_of_memory) before it runs
+    // (set here: it is not the running context); its exit path follows as for one a runtime node's
+    // routine ended (label 6, entered with the lock held)
+    movi    a5, silica_registry_atom_out_of_memory
+    l32i    a5, a5, 0
+    s16i    a5, a4, ACB_REASON_ATOM
+    movi    a5, 4
+    s8i     a5, a4, ACB_REASON_TAG
+    SCHED_LOCK a8, a9
+    movi    a5, 0
+    s8i     a5, a4, ACB_ALIVE
+    s8i     a5, a4, ACB_ON_CPU
+    movi    a5, ST_FAULTED
+    s8i     a5, a4, ACB_STATUS
+    j       6f
 31: mov     a10, a2
     mov     a11, a4
     call8   silica_rt_ctx_switch
@@ -3081,6 +3148,61 @@ silica_rt_actor_exit_body:
     movi    a3, 0
     s32i    a3, a1, 4                   // [a1+4] reports queued for this actor as the FailureReporter
     s8i     a3, a2, ACB_ALIVE
+    // A child this actor was spawning when it ended (this core's silica_rt_spawn_child,
+    // silica_rt_spawn_common: an ACB nothing else names, never scheduled; the word is set only between
+    // points where nothing else runs on the core, so an exit that finds it set is the spawner's own)
+    // goes back first: its state chain as far as it was built, then the block with its usage ring.
+    THIS_CORE a4
+    movi    a5, silica_rt_spawn_child
+    addx4   a4, a4, a5
+    l32i    a5, a4, 0
+    beqz    a5, 98f
+    movi    a6, 0
+    s32i    a6, a4, 0
+    s8i     a6, a5, ACB_ALIVE
+    mov     a10, a5
+    call8   silica_rt_state_chain_free_all
+    mov     a10, a5
+    call8   silica_rt_free_acb
+98:
+    // What the ending actor itself holds and its end does not need goes back before anything below
+    // allocates (the :down of each monitor, the exit notice, the failure report): an actor that ended
+    // because the heap was full would otherwise find no memory for them, and a :down that cannot be
+    // allocated is dropped, so its watcher would wait for ever. First its stack chunks, when this path
+    // does not stand on them (the scheduler runs it for a context that will never run again; a trap
+    // runs it on the actor's own stack, where they stay until the recycle); then the plain casts still
+    // queued for it, which its end drops anyway. Calls (their callers get the death result below),
+    // runtime nodes (answered by the hook below) and reports queued for a FailureReporter (written
+    // below) stay. The lock is taken once: every enqueue that saw the actor alive is complete.
+    // (An actor suspended in a call keeps its chunks until the step at 20: below: its replier, on the
+    // other core, may be placing the reply into them.)
+    THIS_CORE_BLOCK a4, a5
+    l32i    a4, a4, CORE_CURRENT
+    beq     a4, a2, 97f
+    l32i    a4, a2, ACB_WAIT_NODE
+    bnez    a4, 97f
+    mov     a10, a2
+    call8   silica_rt_actor_recycle_stacks
+97: SCHED_LOCK a8, a9
+    addi    a4, a2, ACB_MB_HEAD         // a4 = the word that links the node examined
+96: l32i    a5, a4, 0
+    beqz    a5, 94f
+    l32i    a6, a5, MSG_KIND
+    bnez    a6, 95f
+    l32i    a6, a5, MSG_HANDLER
+    bnez    a6, 95f
+    l32i    a6, a5, MSG_PAYLOAD_OWNED
+    beqi    a6, 2, 95f
+    l32i    a6, a5, MSG_NEXT
+    s32i    a6, a4, 0
+    mov     a10, a5
+    call8   silica_rt_node_release_payload
+    mov     a10, a5
+    call8   silica_rt_free_node
+    j       96b
+95: addi    a4, a5, MSG_NEXT
+    j       96b
+94: SCHED_UNLOCK a8, a9
     // monitors and links (spec §15.4.8.5-8.6; "Monitors ... and links" below): the hook is set by the
     // program's first monitor() or link(), so an image that uses neither carries none of it. The
     // runtime nodes still in this actor's mailbox are answered and its halves turned into the messages
@@ -3640,6 +3762,14 @@ silica_rt_spawn_common:
     call8   silica_rt_actors_init
     call8   silica_rt_alloc_acb
     mov     a2, a10                     // a2 = acb
+    // Until the child is complete only this routine names it. A spawner that ends in here -- no memory
+    // for the child's first state, its usage ring or its supervision block, or no identity left -- never
+    // comes back, so the block and what hangs from it are named for its end (silica_rt_actor_exit_body),
+    // in this core's word: nothing between here and the clearing below yields or changes core.
+    THIS_CORE a3
+    movi    a4, silica_rt_spawn_child
+    addx4   a3, a3, a4
+    s32i    a2, a3, 0
     l32i    a3, a1, 0
     s32i    a3, a2, ACB_STATE
     l32i    a3, a1, 4
@@ -3730,7 +3860,9 @@ silica_rt_spawn_common:
     mov     a10, a2
     call8   silica_rt_ident_assign
     beqz    a10, 62f
-    call8   silica_rt_identity_exhausted
+    bnei    a10, 2, 66f
+    call8   silica_rt_alloc_failed      // no memory for the identity table: the spawner ends (no lock held)
+66: call8   silica_rt_identity_exhausted
 62: l32i    a3, a2, ACB_ID
     s32i    a3, a1, 24
     l32i    a3, a2, ACB_ID + 4
@@ -3772,16 +3904,21 @@ silica_rt_spawn_common:
     movi    a4, 3
     bne     a3, a4, 4f
     movi    a10, RING_SIZE
-    call8   silica_rt_alloc
+    call8   silica_rt_alloc_actor
     s32i    a10, a2, ACB_RING
 4:  // a supervisor: its supervision block holds the trampoline, and the trampoline must have
     // run before spawn returns: schedule the actor now and suspend the spawner until the actor's
     // first schedule wakes it. The spawner holds the ACB (TR_SPAWNER) until it lets go.
     l32i    a3, a7, 0
-    beqz    a3, 7f
+    beqz    a3, 70f
     mov     a10, a2
     call8   silica_rt_sb_require
     mov     a6, a10                     // a6 = the supervision block
+    THIS_CORE a4                        // the child is complete
+    movi    a5, silica_rt_spawn_child
+    addx4   a4, a4, a5
+    movi    a5, 0
+    s32i    a5, a4, 0
     // a child supervisor inherits its supervisor's report sink (spec §15.4.10.5) until it names its own
     l32i    a4, a7, 16                  // X5 = the supervisor (0: a root supervisor)
     beqz    a4, 41f
@@ -3830,6 +3967,13 @@ silica_rt_spawn_common:
     call8   silica_rt_tramp_release
     bbci    a5, TR_INIT_DEAD_BIT, 7f
     movi    a2, silica_rt_dead_acb
+    j       7f
+70:
+    THIS_CORE a4                        // the child is complete
+    movi    a5, silica_rt_spawn_child
+    addx4   a4, a4, a5
+    movi    a5, 0
+    s32i    a5, a4, 0
 7:  l32i    a4, a1, 24                  // a4:a5 (the caller's a12:a13) = the identity
     l32i    a5, a1, 28
     retw
@@ -3877,6 +4021,10 @@ silica_rt_main_spawner:                 // position + 1 = 1, set by silica_rt_ac
     .global silica_rt_runtime_spawner
 silica_rt_runtime_spawner:              // position 0xFFFFFFFE, set by silica_rt_actors_init
     .space  8
+    .global silica_rt_spawn_child
+silica_rt_spawn_child:                  // per core: the ACB silica_rt_spawn_common is building there (0
+    .space  4 * NCORES_MAX              // none); nothing else names it yet, so a spawner that ends inside
+                                        // the spawn frees it (silica_rt_actor_exit_body)
     .global silica_rt_spawn_rec_override
 silica_rt_spawn_rec_override:
     .space  4
@@ -3914,8 +4062,8 @@ silica_rt_idt_find_locked:
     retw
     .size   silica_rt_idt_find_locked, . - silica_rt_idt_find_locked
 
-// silica_rt_idt_grow_locked(): twice the capacity (64 the first time). Scheduler lock held; the
-// heap has its own leaf lock.
+// silica_rt_idt_grow_locked() -> 0: twice the capacity (64 the first time); 1: no memory for the new
+// table (the old one stays as it is). Scheduler lock held; the heap has its own leaf lock.
     .align  4
 silica_rt_idt_grow_locked:
     entry   a1, 32
@@ -3927,8 +4075,11 @@ silica_rt_idt_grow_locked:
     addi    a5, a4, 1
     slli    a5, a5, 1                   // a5 = new capacity
 61: slli    a10, a5, 2
-    call8   silica_rt_alloc
-    mov     a6, a10
+    call8   silica_rt_alloc_or_null
+    bnez    a10, 60f
+    movi    a2, 1
+    retw
+60: mov     a6, a10
     slli    a11, a5, 2
     call8   silica_rt_zero_block
     movi    a2, silica_rt_idt
@@ -3948,10 +4099,12 @@ silica_rt_idt_grow_locked:
     bgeu    a4, a7, 62b
     mov     a10, a3
     call8   silica_rt_free
-69: retw
+69: movi    a2, 0
+    retw
     .size   silica_rt_idt_grow_locked, . - silica_rt_idt_grow_locked
 
-// silica_rt_idt_insert_locked(acb): its ACB_ID resolves from now on. Scheduler lock held.
+// silica_rt_idt_insert_locked(acb) -> 0: its ACB_ID resolves from now on; 1: the table had to grow and
+// there was no memory (nothing entered). Scheduler lock held.
     .align  4
 silica_rt_idt_insert_locked:
     entry   a1, 32
@@ -3965,6 +4118,9 @@ silica_rt_idt_insert_locked:
     addi    a11, a11, 1
     bgeu    a11, a10, 62f
 61: call8   silica_rt_idt_grow_locked
+    beqz    a10, 62f
+    movi    a2, 1
+    retw
 62: l32i    a10, a2, ACB_ID
     l32i    a11, a2, ACB_ID + 4
     call8   silica_rt_idt_find_locked
@@ -3973,6 +4129,7 @@ silica_rt_idt_insert_locked:
     l32i    a9, a8, 8
     addi    a9, a9, 1
     s32i    a9, a8, 8
+    movi    a2, 0
     retw
     .size   silica_rt_idt_insert_locked, . - silica_rt_idt_insert_locked
 
@@ -4126,7 +4283,8 @@ silica_rt_spawner_position:
     .size   silica_rt_spawner_position, . - silica_rt_spawner_position
 
 // silica_rt_ident_assign(acb, rec) -> 0 (ACB_ID set, in the table), 1 the spawner's numbers are
-// exhausted.
+// exhausted, 2 no memory to grow the identity table (the ACB has no identity again; the child number
+// is spent).
     .align  4
     .global silica_rt_ident_assign
 silica_rt_ident_assign:
@@ -4145,11 +4303,18 @@ silica_rt_ident_assign:
     s32i    a4, a2, ACB_ID + 4
     mov     a10, a2
     call8   silica_rt_idt_insert_locked
+    bnez    a10, 68f
     SCHED_UNLOCK a8, a9
     movi    a2, 0
     retw
 67: SCHED_UNLOCK a8, a9
     movi    a2, 1
+    retw
+68: movi    a6, -1
+    s32i    a6, a2, ACB_ID
+    s32i    a6, a2, ACB_ID + 4
+    SCHED_UNLOCK a8, a9
+    movi    a2, 2
     retw
     .size   silica_rt_ident_assign, . - silica_rt_ident_assign
 
@@ -4239,8 +4404,14 @@ silica_rt_cast_try_body:
     call8   silica_rt_report_escape_check
     rur     a8, threadptr
     l32i    a7, a8, 0                   // X3 = the mailbox buffer's block (chunk 15 phase 4a), X2 its bytes
-    call8   silica_rt_alloc_node
-    mov     a8, a10                     // a8 = node
+    call8   silica_rt_alloc_node_or_null
+    bnez    a10, 77f
+    // no memory for the node: the sender ends with (:explicit, :out_of_memory); the message's buffer,
+    // which nothing else names, goes back first (no lock is held here)
+    mov     a10, a7
+    call8   silica_rt_free              // (0 is ignored)
+    call8   silica_rt_alloc_failed
+77: mov     a8, a10                     // a8 = node
     s32i    a4, a8, MSG_PAYLOAD
     s32i    a5, a8, MSG_PAYLOAD + 4
     s32i    a7, a8, MSG_BUF_BLOCK
@@ -4499,8 +4670,14 @@ silica_rt_actor_call:
     rur     a8, threadptr
     l32i    a9, a8, 0                   // X3 = its block
     s32i    a9, a1, 12
-    call8   silica_rt_alloc_node
-    mov     a6, a10                     // a6 = node
+    call8   silica_rt_alloc_node_or_null
+    bnez    a10, 77f
+    // no memory for the node: the caller ends with (:explicit, :out_of_memory); the message's buffer,
+    // which nothing else names, goes back first (no lock is held here)
+    l32i    a10, a1, 12
+    call8   silica_rt_free              // (0 is ignored)
+    call8   silica_rt_alloc_failed
+77: mov     a6, a10                     // a6 = node
     movi    a7, 1
     s32i    a7, a6, MSG_KIND
     s32i    a4, a6, MSG_PAYLOAD
@@ -6394,6 +6571,48 @@ rt_w_fail_oom:
     retw
     .size   rt_w_fail_oom, . - rt_w_fail_oom
 
+// rt_w_at_limit(a2 = acb) -> a2 = 1 when the actor has a watch limit (set_actor_watch_limit, spec
+// §15.4.8.7: a half of the limit's kind, the limit in its HALF_ID) and the halves other actors placed on
+// it ("A watches me", "linked to P") number that limit or more; else 0. Each kind's descriptor carries a
+// second word for this: 0 not counted, 1 counted, 2 the limit itself. Leaf.
+    .align  4
+    .type   rt_w_at_limit, @function
+rt_w_at_limit:
+    entry   a1, 32
+    movi    a7, ACB_HALVES
+    add     a7, a7, a2
+    l32i    a8, a7, 0
+    movi    a9, 0
+    movi    a10, -1
+1:  beqz    a8, 3f
+    l32i    a11, a8, HALF_CLASS
+    l32i    a11, a11, 4
+    bnei    a11, 1, 2f
+    addi    a9, a9, 1
+2:  bnei    a11, 2, 4f
+    l32i    a10, a8, HALF_ID
+4:  l32i    a8, a8, HALF_NEXT
+    j       1b
+3:  movi    a2, 0
+    bltz    a10, 5f
+    blt     a9, a10, 5f
+    movi    a2, 1
+5:  retw
+    .size   rt_w_at_limit, . - rt_w_at_limit
+
+// The atoms of a refusal at the watch limit, as the build spells them (emitter_core.silica
+// xt_runtime_registry_words); -1 in an image whose program never calls set_actor_watch_limit.
+    .section .rodata.silica_rt_watch_limit_atoms, "a"
+    .balign 4
+    .weak   silica_rt_monitor_limit_reached_atom
+silica_rt_monitor_limit_reached_atom:
+    .word   -1
+    .weak   silica_rt_link_refused_atom
+silica_rt_link_refused_atom:
+    .word   -1
+    .section .text.silica_rt_watch, "ax"
+    .literal_position
+
 // silica_rt_watch_exit(a2 = an ending actor's ACB), through silica_rt_watch_hook from the exit path
 // (silica_rt_watch_run), before its mailbox is drained: alive is clear, and once the scheduler lock
 // has been taken and dropped here every enqueue that saw the actor alive is complete and no other can
@@ -6499,9 +6718,9 @@ silica_rt_monitor_next:                 // the last reference handed out
 silica_rt_monitor_down_atom:
     .word   -1
 rt_mon_class_watching:                  // "I watch the actor HALF_ID with reference HALF_REF"
-    .word   rt_mon_x_watching
+    .word   rt_mon_x_watching, 0        // (the second word: not counted against a watch limit)
 rt_mon_class_watched:                   // "the actor HALF_ID watches me with reference HALF_REF"
-    .word   rt_mon_x_watched
+    .word   rt_mon_x_watched, 1         // (counted: another actor placed it)
 
     .section .text.silica_rt_monitors, "ax"
     .literal_position
@@ -6533,7 +6752,11 @@ rt_mon_send_down:
     beqi    a8, 3, 2f
     movi    a9, ATOM_NOPROC
     beqi    a8, 6, 2f
-    movi    a9, ATOM_UNKNOWN
+    bnei    a8, 7, 15f                  // 7: refused at the target's watch limit, :limit_reached
+    movi    a9, silica_rt_monitor_limit_reached_atom
+    l32i    a9, a9, 0
+    j       2f
+15: movi    a9, ATOM_UNKNOWN
     bnei    a8, 4, 2f
     movi    a9, ATOM_EXPLICIT           // (:explicit, atom): the pair at +48
     s32i    a9, a10, 48
@@ -6642,7 +6865,22 @@ rt_mon_x_watching:
 rt_mon_h_watch:
     entry   a1, 32
     bnez    a4, 5f
+    // at the actor's watch limit: no half; the watcher has its DOWN with :limit_reached at once
     mov     a10, a2
+    call8   rt_w_at_limit
+    beqz    a10, 3f
+    l32i    a10, a3, CTL_FROM
+    l32i    a11, a3, CTL_FROM + 4
+    l32i    a12, a3, CTL_REF
+    l32i    a13, a2, ACB_ID
+    l32i    a14, a2, ACB_ID + 4
+    movi    a15, 7
+    call8   rt_mon_send_down
+    mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 0
+    retw
+3:  mov     a10, a2
     movi    a11, rt_mon_class_watched
     l32i    a12, a3, CTL_FROM
     l32i    a13, a3, CTL_FROM + 4
@@ -6813,7 +7051,7 @@ silica_rt_actor_demonitor:
     .section .rodata.silica_rt_links, "a"
     .balign 4
 rt_lnk_class:                           // "I am linked to the actor HALF_ID"
-    .word   rt_lnk_x
+    .word   rt_lnk_x, 1                 // (the second word: counted against a watch limit)
 
     .section .text.silica_rt_links, "ax"
     .literal_position
@@ -6865,7 +7103,23 @@ rt_lnk_h_link:
     movi    a14, 0
     call8   rt_w_find
     bnez    a10, 2f
+    // at the actor's watch limit: no half; the other actor drops its own (UNLINK) and is told
+    // (:link_refused, this actor, :limit_reached)
     mov     a10, a2
+    call8   rt_w_at_limit
+    beqz    a10, 3f
+    mov     a10, a2
+    movi    a11, rt_lnk_h_unlink
+    l32i    a12, a3, CTL_FROM
+    l32i    a13, a3, CTL_FROM + 4
+    movi    a14, 0
+    movi    a15, 0
+    call8   rt_w_send
+    mov     a10, a2
+    addi    a11, a3, CTL_FROM
+    call8   rt_lnk_send_refused
+    j       2f
+3:  mov     a10, a2
     movi    a11, rt_lnk_class
     l32i    a12, a3, CTL_FROM
     l32i    a13, a3, CTL_FROM + 4
@@ -6886,6 +7140,84 @@ rt_lnk_h_link:
     call8   rt_lnk_notify
     retw
     .size   rt_lnk_h_link, . - rt_lnk_h_link
+
+// rt_lnk_send_refused(a2 = this actor's ACB, a3 = the address of the identity of the actor whose LINK it
+// refused at its watch limit): the message (:link_refused, actor_ref, :limit_reached) goes onto that
+// actor's mailbox as a DOWN does (one block the node owns, whatever the actor's calling convention:
+// rt_lnk_h_refused); resolution and enqueue are one critical section. No live actor, or no memory for
+// the block or the node: nothing is sent.
+    .align  4
+    .type   rt_lnk_send_refused, @function
+rt_lnk_send_refused:
+    entry   a1, 48
+    movi    a10, DOWN_SIZE
+    call8   silica_rt_alloc_or_null     // zeroed
+    beqz    a10, 19f
+    mov     a6, a10                     // a6 = the block
+    movi    a8, silica_rt_link_refused_atom
+    l32i    a8, a8, 0
+    s32i    a8, a6, 0                   // :link_refused
+    l32i    a8, a2, ACB_ID              // actor_ref: this actor
+    s32i    a8, a6, 8
+    l32i    a8, a2, ACB_ID + 4
+    s32i    a8, a6, 12
+    movi    a8, silica_rt_monitor_limit_reached_atom
+    l32i    a8, a8, 0
+    s32i    a8, a6, 16                  // :limit_reached
+    l32i    a5, a3, 0                   // a5:a3 = the other actor's identity
+    l32i    a3, a3, 4
+    call8   rt_w_node
+    mov     a7, a10                     // a7 = the node: a cast's (kind 0, no caller, no reply wanted)
+    beqz    a7, 17f
+    s32i    a6, a7, MSG_PAYLOAD
+    s32i    a6, a7, MSG_BUF_BLOCK
+    movi    a8, DOWN_SIZE
+    s32i    a8, a7, MSG_BUF_BYTES
+    movi    a8, 1
+    s32i    a8, a7, MSG_PAYLOAD_OWNED
+    movi    a8, rt_lnk_h_refused
+    s32i    a8, a7, MSG_HANDLER
+    SCHED_LOCK a8, a9
+    mov     a10, a5
+    mov     a11, a3
+    call8   silica_rt_idt_find_locked
+    mov     a4, a11                     // a4 = the other actor
+    beqz    a4, 18f
+    l8ui    a8, a4, ACB_ALIVE
+    beqz    a8, 18f
+    movi    a8, 0
+    s32i    a8, a7, MSG_NEXT
+    l32i    a8, a4, ACB_MB_TAIL
+    beqz    a8, 14f
+    s32i    a7, a8, MSG_NEXT
+    s32i    a7, a4, ACB_MB_TAIL
+    j       15f
+14: s32i    a7, a4, ACB_MB_HEAD
+    s32i    a7, a4, ACB_MB_TAIL
+15: mov     a10, a4
+    call8   silica_rt_make_ready
+    SCHED_UNLOCK a8, a9
+    retw
+18: SCHED_UNLOCK a8, a9                 // the actor has ended: the node and the block go back
+    mov     a10, a7
+    call8   silica_rt_free_node
+17: mov     a10, a6
+    call8   silica_rt_free
+19: retw
+    .size   rt_lnk_send_refused, . - rt_lnk_send_refused
+
+// The refusal reaching the head of its mailbox (the node stays there): an ordinary message from here on
+// (a2 = 1: the mailbox is served as usual, so the behaviour gets it in every case). Ended: nothing.
+    .align  4
+    .type   rt_lnk_h_refused, @function
+rt_lnk_h_refused:
+    entry   a1, 32
+    bnez    a4, 9f
+    movi    a8, 0
+    s32i    a8, a3, MSG_HANDLER
+9:  movi    a2, 1
+    retw
+    .size   rt_lnk_h_refused, . - rt_lnk_h_refused
 
 // UNLINK(A): the actor drops "linked to A" if it has it. Ended: nothing.
     .align  4
@@ -7079,6 +7411,92 @@ silica_rt_actor_unlink:
     retw
     .size   silica_rt_actor_unlink, . - silica_rt_actor_unlink
 
+// --- The watch limit (spec §15.4.8.7), in sections of its own: an image whose program never calls
+// set_actor_watch_limit carries none of it (rt_w_at_limit, above, finds no limit half).
+// The limit is a half of the actor's own list like the others: its kind's end routine does nothing, the
+// second word of its descriptor is 2, and HALF_ID holds the limit.
+    .section .rodata.silica_rt_watch_limit, "a"
+    .balign 4
+rt_wl_class:
+    .word   rt_wl_x, 2
+
+    .section .text.silica_rt_watch_limit, "ax"
+    .literal_position
+
+// The end of an actor that has a limit (a2 = its ACB, a3 = the half): nothing to tell anyone.
+    .align  4
+    .type   rt_wl_x, @function
+rt_wl_x:
+    entry   a1, 32
+    retw
+    .size   rt_wl_x, . - rt_wl_x
+
+// SET_LIMIT(limit in CTL_REF): the actor stores the limit in its limit half, adding the half the first
+// time; a negative limit removes the half. The routines' convention is at the monitors'. Ended: nothing.
+    .align  4
+    .type   rt_wl_h_set, @function
+rt_wl_h_set:
+    entry   a1, 32
+    bnez    a4, 9f
+    l32i    a6, a3, CTL_REF
+    mov     a10, a2
+    movi    a11, rt_wl_class
+    movi    a12, 0
+    call8   rt_w_find_ref
+    bltz    a6, 3f
+    beqz    a10, 2f
+    s32i    a6, a10, HALF_ID
+    j       8f
+2:  mov     a10, a2
+    movi    a11, rt_wl_class
+    mov     a12, a6
+    movi    a13, 0
+    movi    a14, 0
+    call8   rt_w_half_add
+    bnez    a10, 8f
+    mov     a10, a2
+    mov     a11, a3
+    call8   rt_w_fail_oom
+    movi    a2, 0
+    retw
+3:  beqz    a10, 8f
+    mov     a12, a11
+    mov     a11, a10
+    mov     a10, a2
+    call8   rt_w_drop
+8:  mov     a10, a3
+    call8   silica_rt_free_node
+    movi    a2, 0
+9:  retw
+    .size   rt_wl_h_set, . - rt_wl_h_set
+
+// set_actor_watch_limit(X0 = the target's reference, X1 = the limit) -> X0 = 0 (:ok): SET_LIMIT to the
+// target; an actor that has ended gets nothing. The limit travels in one word: a negative limit as -1,
+// one above 2^31 - 1 as 2^31 - 1.
+    .align  4
+    .global silica_rt_set_actor_watch_limit
+    .type   silica_rt_set_actor_watch_limit, @function
+silica_rt_set_actor_watch_limit:
+    entry   a1, 32
+    mov     a6, a4
+    bltz    a5, 1f
+    bnez    a5, 2f
+    bgez    a4, 3f
+2:  movi    a6, 0x7fffffff
+    j       3f
+1:  movi    a6, -1
+3:  call8   silica_rt_current
+    movi    a11, rt_wl_h_set
+    mov     a12, a2
+    mov     a13, a3
+    mov     a14, a6
+    movi    a15, 0
+    call8   rt_w_send
+    movi    a2, 0
+    movi    a3, 0
+    retw
+    .size   silica_rt_set_actor_watch_limit, . - silica_rt_set_actor_watch_limit
+
     .section .text.silica_rt_actors, "ax"
     .literal_position
 
@@ -7204,8 +7622,10 @@ silica_rt_actor_supervision_ingress_enqueue:
     mov     a2, a10
     movi    a3, 0
     beqz    a2, 9f
-    call8   silica_rt_alloc_node
-    movi    a8, 2
+    call8   silica_rt_alloc_node_or_null
+    bnez    a10, 77f
+    call8   silica_rt_alloc_failed      // no memory for the node: the caller ends
+77: movi    a8, 2
     s32i    a8, a10, MSG_KIND
     movi    a8, 1
     s32i    a8, a10, MSG_INGRESS_KIND
@@ -8319,8 +8739,15 @@ silica_rt_current_time:
 silica_rt_timer_prepare:
     entry   a1, 32
     movi    a10, TMR_SIZE
-    call8   silica_rt_alloc
-    mov     a8, a10
+    call8   silica_rt_alloc_or_null
+    bnez    a10, 77f
+    // no memory for the record: the caller ends with (:explicit, :out_of_memory); the message's buffer,
+    // which nothing else names, goes back first
+    rur     a9, threadptr
+    l32i    a10, a9, 0
+    call8   silica_rt_free              // (0 is ignored)
+    call8   silica_rt_alloc_failed
+77: mov     a8, a10
     movi    a9, 0
     s32i    a9, a8, TMR_NEXT
     s32i    a9, a8, TMR_ID

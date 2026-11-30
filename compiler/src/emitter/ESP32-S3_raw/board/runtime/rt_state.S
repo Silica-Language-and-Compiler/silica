@@ -395,13 +395,11 @@ silica_rt_state_chain_init:
     movi    a8, 0
     s32i    a8, a2, ACB_SBYTES
 9:  retw
-8:  // no memory for the first chunk. A live actor (its own dispatch end, or a node it places) ends as an
-    // allocation failure ends it; an actor being spawned (not alive yet) is the program's abort, as before
-    l8ui    a8, a2, ACB_ALIVE
-    beqz    a8, 81f
-    call8   silica_rt_region_alloc_failed
-81: call8   silica_rt_abort_heap_exhausted
-    j       81b
+8:  // no memory for the first chunk: the running actor ends as an allocation failure ends it -- its own
+    // dispatch end, a node it places, or the first state of a child it is spawning (the child goes back
+    // with it, rt_actors.S silica_rt_actor_exit_body); in main and the scheduler the program's abort
+    call8   silica_rt_alloc_failed
+81: j       81b
     .size   silica_rt_state_chain_init, . - silica_rt_state_chain_init
 
 // silica_rt_state_hole_pop(a2 = acb, a3 = bytes) -> a2 = a free node of exactly that size, or 0.
@@ -1902,7 +1900,7 @@ silica_rt_state_retire:
     l32i    a7, a5, ACB_SLOGN
     bnez    a6, 1f
     movi    a10, SLOG_FIRST * 8 + 8
-    call8   silica_rt_alloc
+    call8   silica_rt_alloc_actor       // no memory: the actor (the running one, checked above) ends
     mov     a6, a10
     movi    a8, SLOG_FIRST
     s32i    a8, a6, 0
@@ -1911,7 +1909,7 @@ silica_rt_state_retire:
     bltu    a7, a8, 2f
     slli    a10, a8, 4
     addi    a10, a10, 8
-    call8   silica_rt_alloc
+    call8   silica_rt_alloc_actor       // (the full log stays the actor's: its end frees it)
     l32i    a8, a6, 0
     slli    a8, a8, 1
     s32i    a8, a10, 0

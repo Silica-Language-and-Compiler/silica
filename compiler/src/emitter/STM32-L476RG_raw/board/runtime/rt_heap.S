@@ -170,15 +170,52 @@ silica_rt_arenas:
     .size   rt_arena_alloc, . - rt_arena_alloc
 
 // silica_rt_alloc_or_null(r0 = payload bytes) -> r0 = payload or 0 (arena 0, SRAM1).
+// An arena that has no block is asked again once the message nodes that sit on the node free list
+// (rt_actors.S silica_rt_node_free) are back in it: rt_pools_to_heap below.
     FUNC silica_rt_alloc_or_null
+    push    {r4, lr}
+    mov     r4, r0
+1:  mov     r0, r4
     MOV32   r1, silica_rt_arenas
-    b.w     rt_arena_alloc
+    bl      rt_arena_alloc
+    cmp     r0, #0
+    bne.w   9f
+    bl      rt_pools_to_heap
+    cmp     r0, #0
+    bne.w   1b
+9:  pop     {r4, pc}
     .size   silica_rt_alloc_or_null, . - silica_rt_alloc_or_null
+
+// rt_pools_to_heap() -> r0 = non-zero when anything went back. The node free list keeps the nodes of
+// delivered and dropped messages for the next message, so that a send costs no heap search; what it
+// holds is free memory that only a node can use. When an arena cannot serve a request the list is
+// emptied into the heap (silica_rt_free merges neighbours), so memory an actor gave back as message
+// nodes serves any block: without this, an actor that ended with thousands of messages queued left
+// the heap as full as it was, and the blocks its own end needs (the :down of a monitor, its failure
+// report) found no memory (allocation_failure_ends_actor_addition/cast_out_of_memory_ends_sender).
+// One core, cooperative, and the tick handler touches neither list: no masking. AAPCS.
+    LFUNC rt_pools_to_heap
+    push    {r4, r5, r6, lr}
+    MOV32   r1, silica_rt_node_free
+    ldr     r4, [r1]
+    movw    r0, #0
+    str     r0, [r1]
+    mov     r5, r4
+1:  cmp     r4, #0
+    beq.w   2f
+    mov     r0, r4
+    ldr     r4, [r4, #MSG_NEXT]
+    bl      silica_rt_free
+    b.w     1b
+2:  mov     r0, r5
+    pop     {r4, r5, r6, pc}
+    .size   rt_pools_to_heap, . - rt_pools_to_heap
 
 // silica_rt_alloc_chunk_or_null(r0 = payload bytes) -> r0 = payload or 0: arena 1 (SRAM2) first.
     FUNC silica_rt_alloc_chunk_or_null
     push    {r4, lr}
     mov     r4, r0
+1:  mov     r0, r4
     MOV32   r1, silica_rt_arenas + AR_SIZE
     bl      rt_arena_alloc
     cmp     r0, #0
@@ -186,6 +223,11 @@ silica_rt_arenas:
     mov     r0, r4
     MOV32   r1, silica_rt_arenas
     bl      rt_arena_alloc
+    cmp     r0, #0
+    bne.w   9f
+    bl      rt_pools_to_heap                // the pooled message nodes go back, then both again
+    cmp     r0, #0
+    bne.w   1b
 9:  pop     {r4, pc}
     .size   silica_rt_alloc_chunk_or_null, . - silica_rt_alloc_chunk_or_null
 
@@ -197,6 +239,29 @@ silica_rt_arenas:
     pop     {r4, pc}
 1:  bl      silica_rt_abort_heap_exhausted
     .size   silica_rt_alloc, . - silica_rt_alloc
+
+// silica_rt_alloc_actor(r0 = payload bytes) -> r0 = payload (zeroed), for a block the running actor asked
+// for. No memory: silica_rt_alloc_failed, which does not return.
+    FUNC silica_rt_alloc_actor
+    push    {r4, lr}
+    bl      silica_rt_alloc_or_null
+    cmp     r0, #0
+    beq.w   silica_rt_alloc_failed
+    pop     {r4, pc}
+    .size   silica_rt_alloc_actor, . - silica_rt_alloc_actor
+
+// silica_rt_alloc_failed(): the heap has no block for the running context. An actor ends with
+// (:explicit, :out_of_memory) (silica_rt_region_alloc_failed; what it holds goes back in its exit path,
+// and a child it was spawning with it: rt_failure.S silica_rt_actor_exit_body); main and the scheduler
+// have no actor to end: the program's abort, as silica_rt_alloc. Never returns.
+    FUNC silica_rt_alloc_failed
+    MOV32   r0, silica_rt_cores
+    ldr     r0, [r0, #CORE_CURRENT]
+    ldrb    r0, [r0, #ACB_KIND]
+    cmp     r0, #KIND_ACTOR
+    bne.w   silica_rt_abort_heap_exhausted
+    bl      silica_rt_region_alloc_failed
+    .size   silica_rt_alloc_failed, . - silica_rt_alloc_failed
 
 // silica_rt_free(r0 = payload).
     FUNC silica_rt_free

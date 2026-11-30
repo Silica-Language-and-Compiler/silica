@@ -162,12 +162,10 @@ silica_rt_ccb_block:
     movw    r1, #0
     str     r1, [r4, #ACB_SBYTES]
 9:  pop     {r4, pc}
-8:  // no memory for the first chunk. A live actor (its own dispatch end, or a node it places) ends as an
-    // allocation failure ends it; an actor being spawned (not alive yet) is the program's abort, as before
-    ldrb    r0, [r4, #ACB_ALIVE]
-    cbz     r0, 81f
-    bl      silica_rt_region_alloc_failed
-81: bl      silica_rt_abort_heap_exhausted
+8:  // no memory for the first chunk: the running actor ends as an allocation failure ends it -- its own
+    // dispatch end, a node it places, or the first state of a child it is spawning (the child goes back
+    // with it, rt_failure.S silica_rt_actor_exit_body); in main and the scheduler the program's abort
+    bl      silica_rt_alloc_failed
     .size   silica_rt_state_chain_init, . - silica_rt_state_chain_init
 
 // silica_rt_state_hole_pop(r0 = acb, r1 = bytes) -> r0 = a free node of exactly that size, or 0. Leaf.
@@ -1740,7 +1738,7 @@ silica_rt_ccb_block:
     cmp     r4, #0
     bne.w   1f
     movw    r0, #(SLOG_FIRST * 8 + 8)
-    bl      silica_rt_alloc
+    bl      silica_rt_alloc_actor           // no memory: the actor (the running one, checked above) ends
     mov     r4, r0
     movw    r1, #SLOG_FIRST
     str     r1, [r4, #0]
@@ -1750,7 +1748,7 @@ silica_rt_ccb_block:
     blo.w   2f
     lsl     r0, r1, #4                      // twice the capacity: 2 * cap * 8 + 8
     add     r0, r0, #8
-    bl      silica_rt_alloc
+    bl      silica_rt_alloc_actor           // (the full log stays the actor's: its end frees it)
     ldr     r1, [r4, #0]
     lsl     r1, r1, #1
     str     r1, [r0, #0]

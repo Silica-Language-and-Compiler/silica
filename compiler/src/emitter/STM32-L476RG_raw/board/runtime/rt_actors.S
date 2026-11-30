@@ -178,7 +178,8 @@ silica_rt_region_dump_limit:
     .space  8
 silica_rt_acb_free:
     .space  4
-silica_rt_node_free:
+    .global silica_rt_node_free            // emptied into the heap when an arena has no block
+silica_rt_node_free:                        // (rt_heap.S rt_pools_to_heap)
     .space  4
     .global silica_rt_registry_acb         // read by rt_failure.S (silica_rt_is_registry_acb)
 silica_rt_registry_acb:                     // the plain registry's actor, made on first request
@@ -195,6 +196,10 @@ silica_rt_next_position:                    // set to 1 by silica_rt_actors_init
     .global silica_rt_spawn_rec_override
 silica_rt_spawn_rec_override:               // a spawner record that numbers the next spawn instead (0 none)
     .space  4
+    .global silica_rt_spawn_child
+silica_rt_spawn_child:                      // the ACB silica_rt_spawn_common is building (0 none): nothing
+    .space  4                               // else names it yet, so a spawner that ends inside the spawn
+                                            // frees it (rt_failure.S silica_rt_actor_exit_body)
     .global silica_rt_main_spawner
 silica_rt_main_spawner:                     // position + 1 = 1, set by silica_rt_actors_init
     .space  8
@@ -381,7 +386,7 @@ silica_rt_wall_clock:
     str     r5, [r0, #ACB_ALL_NEXT]
     b.w     2f
 1:  movw    r0, #ACB_SIZE
-    bl      silica_rt_alloc
+    bl      silica_rt_alloc_actor           // no memory: the spawner ends (in main the abort)
     MOV32   r1, silica_rt_acb_all
     ldr     r2, [r1]
     str     r2, [r0, #ACB_ALL_NEXT]
@@ -461,7 +466,19 @@ silica_rt_wall_clock:
 9:  bx      lr
     .size   silica_rt_tramp_release, . - silica_rt_tramp_release
 
+// silica_rt_alloc_node() -> a zeroed message node; no memory is the program's abort (the callers that
+// cannot name an actor to end: an exit path's notice, report and exit report, a timer that fires).
+// silica_rt_alloc_node_or_null() -> the node or 0, for a sender: it gives back the message's buffer and
+// ends through silica_rt_alloc_failed (rt_heap.S).
     FUNC silica_rt_alloc_node
+    push    {r4, lr}
+    bl      silica_rt_alloc_node_or_null
+    cmp     r0, #0
+    beq.w   silica_rt_abort_heap_exhausted
+    pop     {r4, pc}
+    .size   silica_rt_alloc_node, . - silica_rt_alloc_node
+
+    FUNC silica_rt_alloc_node_or_null
     push    {r4, lr}
     MOV32   r4, silica_rt_node_free
     ldr     r0, [r4]
@@ -473,9 +490,9 @@ silica_rt_wall_clock:
     bl      silica_rt_zero_block
     pop     {r4, pc}
 1:  movw    r0, #MSG_SIZE
-    bl      silica_rt_alloc
+    bl      silica_rt_alloc_or_null
     pop     {r4, pc}
-    .size   silica_rt_alloc_node, . - silica_rt_alloc_node
+    .size   silica_rt_alloc_node_or_null, . - silica_rt_alloc_node_or_null
 
     FUNC silica_rt_free_node
     MOV32   r1, silica_rt_node_free
@@ -539,7 +556,7 @@ rt_complete_death:
     cmp     r0, #0
     bne.w   1f
     movw    r0, #SB_SIZE
-    bl      silica_rt_alloc
+    bl      silica_rt_alloc_actor           // no memory: the running actor ends (in main the abort)
     str     r0, [r4, #ACB_SB]
 1:  pop     {r4, pc}
     .size   silica_rt_sb_require, . - silica_rt_sb_require
@@ -876,6 +893,19 @@ rt_publish_context:
     cbz     r0, 41f
 35: mov     r0, r5
     bl      silica_rt_actor_stacks_prepare
+    cbz     r0, 4f
+    // no memory for its first chunks: the actor ends with (:explicit, :out_of_memory) before it runs
+    // (set here: it is not the running context); its exit path follows as for a trap
+    MOV32   r0, silica_registry_atom_out_of_memory
+    ldr     r0, [r0]
+    strh    r0, [r5, #ACB_REASON_ATOM]
+    movw    r0, #4
+    strb    r0, [r5, #ACB_REASON_TAG]
+    movw    r0, #0
+    strb    r0, [r5, #ACB_ALIVE]
+    movw    r0, #ST_FAULTED
+    strb    r0, [r5, #ACB_STATUS]
+    b.w     41f
 4:  MOV32   r0, silica_rt_sched_acb
     mov     r1, r5
     bl      silica_rt_ctx_switch
@@ -1523,8 +1553,10 @@ rt_publish_context:
     ldr     r2, [r4, #ACB_MCUR]
     ldr     r2, [r2, #CH_TOP]
     bl      silica_rt_ctx_prepare
+    movw    r0, #0
     pop     {r4, r5, pc}
-8:  bl      silica_rt_abort_heap_exhausted
+8:  movw    r0, #1                          // no memory for a first chunk: the scheduler ends the actor
+    pop     {r4, r5, pc}
     .size   silica_rt_actor_stacks_prepare, . - silica_rt_actor_stacks_prepare
 
 // ---------------------------------------------------------------------------------------------
@@ -1799,6 +1831,12 @@ rt_publish_context:
     bl      silica_rt_actors_init
     bl      silica_rt_alloc_acb
     mov     r5, r0                          // r5 = acb
+    // Until the child is complete only this routine names it. A spawner that ends in here -- no memory
+    // for the child's first state, its usage ring or its supervision block, or no identity left -- never
+    // comes back, so the block and what hangs from it are named for its end (rt_end_where_it_stands).
+    // Nothing between here and the clearing below yields, so one word serves.
+    MOV32   r0, silica_rt_spawn_child
+    str     r5, [r0]
     ldr     r0, [r4, #EXTRA_INIT]
     str     r0, [r5, #ACB_STATE]
     ldr     r0, [r4, #EXTRA_INIT + 4]
@@ -1908,15 +1946,18 @@ rt_publish_context:
     cmp     r0, #ALG_TRACK_RECENT_PEAK
     bne.w   21f
     movw    r0, #RING_SIZE
-    bl      silica_rt_alloc
+    bl      silica_rt_alloc_actor
     str     r0, [r5, #ACB_RING]
 21: // a supervisor: its block holds the trampoline; schedule it and wait until the trampoline ran
     ldr     r6, [r4, #EXTRA_TRAMP]
     cmp     r6, #0
-    beq.w   9f
+    beq.w   90f
     mov     r0, r5
     bl      silica_rt_sb_require
     mov     r7, r0
+    MOV32   r0, silica_rt_spawn_child       // the child is complete
+    movw    r1, #0
+    str     r1, [r0]
     str     r6, [r7, #SB_TRAMP]
     ldr     r0, [r4, #EXTRA_SUP]
     cmp     r0, #0
@@ -1964,6 +2005,10 @@ rt_publish_context:
     beq.w   91f
     MOV32   r5, silica_rt_dead_acb          // its identity, returned with it, is dead
     b.w     91f
+90: MOV32   r0, silica_rt_spawn_child       // the child is complete
+    movw    r1, #0
+    str     r1, [r0]
+    b.w     9f
 4:  mov     r0, r5
     bl      silica_rt_make_ready
 9:  ldr     r7, [r5, #ACB_ID]
@@ -2195,9 +2240,16 @@ silica_rt_identity_exhausted_msg:
     mov     r6, r2
     mov     r7, r3
     push    {r12}
-    bl      silica_rt_alloc_node
+    bl      silica_rt_alloc_node_or_null
     pop     {r12}
-    str     r5, [r0, #MSG_PAYLOAD]
+    cmp     r0, #0
+    bne.w   77f
+    // no memory for the node: the sender ends with (:explicit, :out_of_memory); the message's buffer,
+    // which nothing else names, goes back first
+    mov     r0, r12
+    bl      silica_rt_free                  // (0 is ignored)
+    bl      silica_rt_alloc_failed
+77: str     r5, [r0, #MSG_PAYLOAD]
     str     r6, [r0, #MSG_PAYLOAD + 4]
     str     r7, [r0, #MSG_BUF_BYTES]
     str     r12, [r0, #MSG_BUF_BLOCK]
@@ -2355,8 +2407,15 @@ silica_rt_identity_exhausted_msg:
     and     r0, r0, #3
     cmp     r0, #2
     beq.w   6f
-    bl      silica_rt_alloc_node
-    mov     r6, r0
+    bl      silica_rt_alloc_node_or_null
+    cmp     r0, #0
+    bne.w   77f
+    // no memory for the node: the caller ends with (:explicit, :out_of_memory); the message's buffer,
+    // which nothing else names, goes back first
+    mov     r0, r4
+    bl      silica_rt_free                  // (0 is ignored)
+    bl      silica_rt_alloc_failed
+77: mov     r6, r0
     movw    r1, #1
     str     r1, [r6, #MSG_KIND]
     ldr     r1, [sp, #8]
@@ -3006,8 +3065,15 @@ silica_rt_timer_head:                       // the earliest pending timer, 0 non
     FUNC silica_rt_timer_prepare
     ENTRY_SAVE
     movw    r0, #TMR_SIZE
-    bl      silica_rt_alloc                 // zeroed (next, number)
-    ldr     r1, [sp, #0]
+    bl      silica_rt_alloc_or_null         // zeroed (next, number)
+    cmp     r0, #0
+    bne.w   77f
+    // no memory for the record: the caller ends with (:explicit, :out_of_memory); the message's buffer,
+    // which nothing else names, goes back first
+    ldr     r0, [r9, #0]
+    bl      silica_rt_free                  // (0 is ignored)
+    bl      silica_rt_alloc_failed
+77: ldr     r1, [sp, #0]
     str     r1, [r0, #TMR_TGT]
     ldr     r1, [sp, #4]
     str     r1, [r0, #TMR_TGT + 4]
@@ -3651,6 +3717,47 @@ rt_w_send_body:
     bx      lr
     .size   rt_w_fail_oom, . - rt_w_fail_oom
 
+// rt_w_at_limit(r0 = acb) -> r0 = 1 when the actor has a watch limit (set_actor_watch_limit, spec
+// §15.4.8.7: a half of the limit's kind, the limit in its HALF_ID) and the halves other actors placed on
+// it ("A watches me", "linked to P") number that limit or more; else 0. Each kind's descriptor carries a
+// second word for this: 0 not counted, 1 counted, 2 the limit itself. Leaf: r0-r3.
+    LFUNC rt_w_at_limit
+    ldr     r0, [r0, #ACB_HALVES]
+    movw    r1, #0
+    mvn     r2, #0
+1:  cmp     r0, #0
+    beq.w   3f
+    ldr     r3, [r0, #HALF_CLASS]
+    ldr     r3, [r3, #4]
+    cmp     r3, #1
+    it      eq
+    addeq   r1, r1, #1
+    cmp     r3, #2
+    it      eq
+    ldreq   r2, [r0, #HALF_ID]
+    ldr     r0, [r0, #HALF_NEXT]
+    b.w     1b
+3:  movw    r0, #0
+    cmp     r2, #0
+    blt.w   9f
+    cmp     r1, r2
+    it      ge
+    movge   r0, #1
+9:  bx      lr
+    .size   rt_w_at_limit, . - rt_w_at_limit
+
+// The atoms of a refusal at the watch limit, as the build spells them (emitter_core.silica
+// xt_runtime_registry_words); -1 in an image whose program never calls set_actor_watch_limit.
+    .section .rodata.silica_rt_watch_limit_atoms, "a", %progbits
+    .balign 4
+    .weak   silica_rt_monitor_limit_reached_atom
+silica_rt_monitor_limit_reached_atom:
+    .word   -1
+    .weak   silica_rt_link_refused_atom
+silica_rt_link_refused_atom:
+    .word   -1
+    .section .text.silica_rt_watch, "ax", %progbits
+
 // silica_rt_watch_exit(r0 = an ending actor's ACB), through silica_rt_watch_hook from the exit path
 // (rt_failure.S silica_rt_actor_exit_body), before its mailbox is drained: alive is clear, so nothing is
 // queued for it any more, and the ACB still carries its identity and its final reason. Every runtime
@@ -3737,9 +3844,9 @@ silica_rt_monitor_next:                     // the last reference handed out
 silica_rt_monitor_down_atom:
     .word   -1
 rt_mon_class_watching:                      // "I watch the actor HALF_ID with reference HALF_REF"
-    .word   rt_mon_x_watching
+    .word   rt_mon_x_watching, 0            // (the second word: not counted against a watch limit)
 rt_mon_class_watched:                       // "the actor HALF_ID watches me with reference HALF_REF"
-    .word   rt_mon_x_watched
+    .word   rt_mon_x_watched, 1             // (counted: another actor placed it)
 
     .section .text.silica_rt_monitors, "ax", %progbits
 
@@ -3780,7 +3887,12 @@ rt_mon_class_watched:                       // "the actor HALF_ID watches me wit
     movw    r2, #ATOM_NOPROC
     cmp     r1, #6
     beq.w   2f
-    movw    r2, #ATOM_UNKNOWN
+    cmp     r1, #7                          // 7: refused at the target's watch limit, :limit_reached
+    bne.w   15f
+    MOV32   r2, silica_rt_monitor_limit_reached_atom
+    ldr     r2, [r2]
+    b.w     2f
+15: movw    r2, #ATOM_UNKNOWN
     cmp     r1, #4
     bne.w   2f
     movw    r2, #ATOM_EXPLICIT              // (:explicit, atom): the pair at +48
@@ -3871,6 +3983,24 @@ rt_mon_class_watched:                       // "the actor HALF_ID watches me wit
     ldrb    r2, [r4, #ACB_ALIVE]
     cmp     r2, #0
     beq.w   5f
+    // at the actor's watch limit: no half; the watcher has its DOWN with :limit_reached at once
+    bl      rt_w_at_limit
+    cmp     r0, #0
+    beq.w   3f
+    ldr     r2, [r4, #ACB_ID]
+    ldr     r3, [r4, #ACB_ID + 4]
+    push    {r2, r3}                        // [sp], [sp + 4] = this actor's identity
+    ldr     r0, [r5, #CTL_FROM]
+    ldr     r1, [r5, #CTL_FROM + 4]
+    ldr     r2, [r5, #CTL_REF]
+    movw    r3, #7
+    bl      rt_mon_send_down
+    add     sp, sp, #8
+    mov     r0, r4
+    mov     r1, r5
+    pop     {r4, r5, lr}
+    b.w     rt_w_done
+3:  mov     r0, r4
     MOV32   r1, rt_mon_class_watched
     ldr     r2, [r5, #CTL_FROM]
     ldr     r3, [r5, #CTL_FROM + 4]
@@ -4044,7 +4174,7 @@ rt_mon_class_watched:                       // "the actor HALF_ID watches me wit
     .section .rodata.silica_rt_links, "a", %progbits
     .balign 4
 rt_lnk_class:                               // "I am linked to the actor HALF_ID"
-    .word   rt_lnk_x
+    .word   rt_lnk_x, 1                     // (the second word: counted against a watch limit)
 
     .section .text.silica_rt_links, "ax", %progbits
 
@@ -4086,7 +4216,23 @@ rt_lnk_class:                               // "I am linked to the actor HALF_ID
     bl      rt_w_find
     cmp     r0, #0
     bne.w   2f
+    // at the actor's watch limit: no half; the other actor drops its own (UNLINK) and is told
+    // (:link_refused, this actor, :limit_reached)
     mov     r0, r4
+    bl      rt_w_at_limit
+    cmp     r0, #0
+    beq.w   3f
+    mov     r0, r4
+    MOV32   r1, rt_lnk_h_unlink
+    ldr     r2, [r5, #CTL_FROM]
+    ldr     r3, [r5, #CTL_FROM + 4]
+    movw    r12, #0
+    bl      rt_w_send
+    mov     r0, r4
+    add     r1, r5, #CTL_FROM
+    bl      rt_lnk_send_refused
+    b.w     2f
+3:  mov     r0, r4
     MOV32   r1, rt_lnk_class
     ldr     r2, [r5, #CTL_FROM]
     ldr     r3, [r5, #CTL_FROM + 4]
@@ -4106,6 +4252,77 @@ rt_lnk_class:                               // "I am linked to the actor HALF_ID
     pop     {r4, r5, lr}
     b.w     rt_lnk_notify
     .size   rt_lnk_h_link, . - rt_lnk_h_link
+
+// rt_lnk_send_refused(r0 = this actor's ACB, r1 = the address of the identity of the actor whose LINK it
+// refused at its watch limit): the message (:link_refused, actor_ref, :limit_reached) goes onto that
+// actor's mailbox as a DOWN does (one block the node owns, whatever the actor's calling convention:
+// rt_lnk_h_refused). No live actor, or no memory for the block or the node: nothing is sent. AAPCS.
+    LFUNC rt_lnk_send_refused
+    push    {r4-r8, lr}
+    mov     r4, r0
+    ldr     r5, [r1, #0]
+    ldr     r6, [r1, #4]
+    movw    r0, #DOWN_SIZE
+    bl      silica_rt_alloc_or_null         // zeroed
+    cmp     r0, #0
+    beq.w   9f
+    mov     r8, r0                          // r8 = the block
+    MOV32   r1, silica_rt_link_refused_atom
+    ldr     r1, [r1]
+    str     r1, [r8, #0]                    // :link_refused
+    ldr     r1, [r4, #ACB_ID]               // actor_ref: this actor
+    str     r1, [r8, #8]
+    ldr     r1, [r4, #ACB_ID + 4]
+    str     r1, [r8, #12]
+    MOV32   r1, silica_rt_monitor_limit_reached_atom
+    ldr     r1, [r1]
+    str     r1, [r8, #16]                   // :limit_reached
+    bl      rt_w_node
+    cmp     r0, #0
+    beq.w   8f
+    mov     r7, r0                          // r7 = the node: a cast's (kind 0, no caller)
+    str     r8, [r7, #MSG_PAYLOAD]
+    str     r8, [r7, #MSG_BUF_BLOCK]
+    movw    r1, #DOWN_SIZE
+    str     r1, [r7, #MSG_BUF_BYTES]
+    movw    r1, #1
+    str     r1, [r7, #MSG_PAYLOAD_OWNED]
+    MOV32   r1, rt_lnk_h_refused
+    orr     r1, r1, #1
+    str     r1, [r7, #MSG_HANDLER]
+    mov     r0, r5
+    mov     r1, r6
+    bl      silica_rt_ref_acb
+    cmp     r0, #0
+    beq.w   7f
+    ldr     r1, [r0, #ACB_MB_TAIL]
+    cmp     r1, #0
+    beq.w   4f
+    str     r7, [r1, #MSG_NEXT]
+    str     r7, [r0, #ACB_MB_TAIL]
+    b.w     5f
+4:  str     r7, [r0, #ACB_MB_HEAD]
+    str     r7, [r0, #ACB_MB_TAIL]
+5:  bl      silica_rt_make_ready
+    pop     {r4-r8, pc}
+7:  mov     r0, r7                          // the actor has ended: the node and the block go back
+    bl      silica_rt_free_node
+8:  mov     r0, r8
+    bl      silica_rt_free
+9:  pop     {r4-r8, pc}
+    .size   rt_lnk_send_refused, . - rt_lnk_send_refused
+
+// The refusal reaching the head of its mailbox: an ordinary message from here on (r0 = 1: the mailbox is
+// served as usual, so the behaviour gets it in every case). Ended: nothing.
+    LFUNC rt_lnk_h_refused
+    ldrb    r2, [r0, #ACB_ALIVE]
+    cmp     r2, #0
+    beq.w   9f
+    movw    r2, #0
+    str     r2, [r1, #MSG_HANDLER]
+9:  movw    r0, #1
+    bx      lr
+    .size   rt_lnk_h_refused, . - rt_lnk_h_refused
 
 // UNLINK(A): the actor drops "linked to A" if it has it. Ended: nothing.
     LFUNC rt_lnk_h_unlink
@@ -4301,6 +4518,93 @@ rt_lnk_class:                               // "I am linked to the actor HALF_ID
     movw    r1, #0
     ENTRY_RET_X0
     .size   silica_rt_actor_unlink, . - silica_rt_actor_unlink
+
+// --- The watch limit (spec §15.4.8.7), in sections of its own: an image whose program never calls
+// set_actor_watch_limit carries none of it (rt_w_at_limit, above, finds no limit half).
+// The limit is a half of the actor's own list like the others: its kind's end routine does nothing, the
+// second word of its descriptor is 2, and HALF_ID holds the limit.
+    .section .rodata.silica_rt_watch_limit, "a", %progbits
+    .balign 4
+rt_wl_class:
+    .word   rt_wl_x, 2
+
+    .section .text.silica_rt_watch_limit, "ax", %progbits
+
+// The end of an actor that has a limit (r0 = its ACB, r1 = the half): nothing to tell anyone.
+    LFUNC rt_wl_x
+    bx      lr
+    .size   rt_wl_x, . - rt_wl_x
+
+// SET_LIMIT(limit in CTL_REF): the actor stores the limit in its limit half, adding the half the first
+// time; a negative limit removes the half. The routines' convention is at the monitors'. Ended: nothing.
+    LFUNC rt_wl_h_set
+    push    {r4-r6, lr}
+    mov     r4, r0
+    mov     r5, r1
+    ldrb    r2, [r4, #ACB_ALIVE]
+    cmp     r2, #0
+    beq.w   9f
+    ldr     r6, [r5, #CTL_REF]
+    MOV32   r1, rt_wl_class
+    movw    r2, #0
+    bl      rt_w_find_ref
+    cmp     r6, #0
+    blt.w   3f
+    cmp     r0, #0
+    beq.w   2f
+    str     r6, [r0, #HALF_ID]
+    b.w     8f
+2:  mov     r0, r4
+    MOV32   r1, rt_wl_class
+    mov     r2, r6
+    movw    r3, #0
+    movw    r12, #0
+    bl      rt_w_half_add
+    cmp     r0, #0
+    bne.w   8f
+    mov     r0, r4
+    pop     {r4-r6, lr}
+    b.w     rt_w_fail_oom
+3:  cmp     r0, #0
+    beq.w   8f
+    mov     r2, r1
+    mov     r1, r0
+    mov     r0, r4
+    bl      rt_w_drop
+8:  mov     r0, r4
+    mov     r1, r5
+    pop     {r4-r6, lr}
+    b.w     rt_w_done
+9:  pop     {r4-r6, pc}
+    .size   rt_wl_h_set, . - rt_wl_h_set
+
+// set_actor_watch_limit(X0 = the target's reference, X1 = the limit) -> X0 = 0 (:ok): SET_LIMIT to the
+// target; an actor that has ended gets nothing. The limit travels in one word: a negative limit as -1,
+// one above 2^31 - 1 as 2^31 - 1.
+    FUNC silica_rt_set_actor_watch_limit
+    ENTRY_SAVE
+    mov     r6, r0
+    mov     r7, r1
+    ldr     r4, [sp, #8]
+    ldr     r5, [sp, #12]
+    cmp     r5, #0
+    blt.w   1f
+    bne.w   2f
+    cmp     r4, #0
+    bge.w   3f
+2:  mvn     r4, #0x80000000
+    b.w     3f
+1:  mvn     r4, #0
+3:  bl      silica_rt_current
+    MOV32   r1, rt_wl_h_set
+    mov     r2, r6
+    mov     r3, r7
+    mov     r12, r4
+    bl      rt_w_send
+    movw    r0, #0
+    movw    r1, #0
+    ENTRY_RET_X0
+    .size   silica_rt_set_actor_watch_limit, . - silica_rt_set_actor_watch_limit
 
     .section .text.silica_rt_actors, "ax", %progbits
 

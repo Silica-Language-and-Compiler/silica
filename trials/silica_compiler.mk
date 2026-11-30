@@ -420,11 +420,27 @@ endef
 # ceiling, so the normal .sout/.scout comparison fails. Host runs only (SILICA_TARGET_IS_HOST=1); a
 # board run never reaches these macros (targets/board_suite.sh runs the board). With no marker the
 # command line is exactly the one used before the ceiling existed.
+#
+# Slow standard-error reader (trials/README.md, "Slow standard-error reader"): a trial that has a
+# <trial>.slow_stderr marker (first line "<bytes> <seconds> [<throttle seconds>]", rest a comment) also
+# runs under run_with_rss_ceiling.py, with --slow-stderr <marker>; the ceiling argument is "-" when the
+# trial has no .max_rss_mb. The runner gives the trial's standard error an ordinary pipe and reads it
+# slowly (at most <bytes> every <seconds>) for the first <throttle seconds> of the run, then at full
+# speed and as soon as the trial has ended. The time limit is wall-clock from the start of the run on
+# purpose: a rule tied to the trial's own output (a sentinel line on standard output) would never end
+# the throttling for a program that stalls or buffers its output, and would turn a defective runtime
+# into a 10-minute hang; a clock cannot hang, and load on the machine can only make the program do less
+# work inside the window, which weakens the check without ever failing a correct runtime. The text
+# is not kept: the runner counts exact lines (root-exit notes, failure-report begin and end lines)
+# and appends the counts to the .sout after the trial's own output and before the exit-status line.
+# The runner is one python3 script: no pipefail, no process substitution, no long recipe argument.
 INTEGRATE_RSS_RUNNER := $(_SILICA_COMPILER_MK_DIR)run_with_rss_ceiling.py
 # Sets integrate_rss_mark to the marker path when the ceiling applies to this run, else to "".
 define INTEGRATE_RSS_MARK
-integrate_rss_mark="$(1)"; integrate_rss_mark="$${integrate_rss_mark##*/}.max_rss_mb"; \
-if [ "$(SILICA_TARGET_IS_HOST)" != 1 ] || [ ! -f "$$integrate_rss_mark" ]; then integrate_rss_mark=""; fi
+integrate_stem="$(1)"; integrate_stem="$${integrate_stem##*/}"; \
+integrate_rss_mark="$$integrate_stem.max_rss_mb"; integrate_slow_mark="$$integrate_stem.slow_stderr"; integrate_slow_args=""; \
+if [ "$(SILICA_TARGET_IS_HOST)" != 1 ] || [ ! -f "$$integrate_rss_mark" ]; then integrate_rss_mark=""; fi; \
+if [ "$(SILICA_TARGET_IS_HOST)" = 1 ] && [ -f "$$integrate_slow_mark" ]; then integrate_slow_args="--slow-stderr $$integrate_slow_mark"; fi
 endef
 #
 # Task cap, Linux hosts only (a trial's own marker): when the directory the suite runs in holds
@@ -447,8 +463,8 @@ define INTEGRATE_RUN_TRIAL
 integrate_killed=0; \
 $(call INTEGRATE_RSS_MARK,$(1)); \
 $(call INTEGRATE_TASKS_MARK,$(1)); \
-if [ -n "$$integrate_rss_mark" ]; then \
-perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$$integrate_rss_mark" "$(2)" -- $(3) 7>&1 > "$(2)" 2>&1 & integrate_pid=$$!; \
+if [ -n "$$integrate_rss_mark" ] || [ -n "$$integrate_slow_args" ]; then \
+perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$${integrate_rss_mark:--}" "$(2)" $$integrate_slow_args -- $(3) 7>&1 > "$(2)" 2>&1 & integrate_pid=$$!; \
 else \
 perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' $$integrate_tasks_pfx $(3) > "$(2)" 2>&1 & integrate_pid=$$!; \
 fi; \
@@ -465,8 +481,8 @@ define INTEGRATE_EXEC_TRIAL
 integrate_killed=0; \
 $(call INTEGRATE_RSS_MARK,$(1)); \
 $(call INTEGRATE_TASKS_MARK,$(1)); \
-if [ -n "$$integrate_rss_mark" ]; then \
-perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$$integrate_rss_mark" "$${integrate_rss_mark%.max_rss_mb}$(SOUT_EXT)" -- $(2) 7>&1 & integrate_pid=$$!; \
+if [ -n "$$integrate_rss_mark" ] || [ -n "$$integrate_slow_args" ]; then \
+perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$${integrate_rss_mark:--}" "$$integrate_stem$(SOUT_EXT)" $$integrate_slow_args -- $(2) 7>&1 & integrate_pid=$$!; \
 else \
 perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' $$integrate_tasks_pfx $(2) & integrate_pid=$$!; \
 fi; \
