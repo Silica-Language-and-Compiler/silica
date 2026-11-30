@@ -365,7 +365,7 @@ is a move; `pin_actor_to_performance_core` moves to core 0; the two LX7 cores ar
 as `:performance`, so `get_efficiency_cores()` is empty and `pin_actor_to_efficiency_core` is a no-op
 returning 0. `get_cpu_topology()` and `get_core_capabilities(id)` build the emitter's record and list
 layouts (a core_info per running core, capabilities empty, frequency 0 as on the host, no NUMA nodes, no
-cache levels; an unknown id gives the sentinel `id: -1`).
+cache levels; an unknown id gives the atom `:no_such_core`).
 
 ### 8.6 Supervisors
 

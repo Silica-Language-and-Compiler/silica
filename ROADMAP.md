@@ -48,7 +48,7 @@ all four emitters):
 
 - `spawn(initial_state, behaviour, stack_policy(...))` takes an optional last argument naming the core: a `uint64`
   logical core id or `core_id(n)` (§4.6, §15.1.1); `spawn_registered` and the supervisor spawns take it in the same
-  position. The `core_set` and list placement forms are not accepted.
+  position. A list of cores (a set of cores is a `List[uint64, mem(normal)]`) is not accepted as the core.
 - `migrate_actor(ref, core) -> :ok | :invalid_target | :actor_not_found | :migration_blocked` (§15.1.2, §22.10); the
   older `move(ref, from, to)` builtin was removed on 2026-10-16 (an unknown function, E2007).
 - `pin_actor_to_core(ref, core)`, `pin_actor_to_performance_core(ref)`, `pin_actor_to_efficiency_core(ref)`,

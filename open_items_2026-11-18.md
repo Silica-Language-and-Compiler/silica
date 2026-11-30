@@ -4,7 +4,7 @@ Made on 2026-11-18 from the audit of `ROADMAP.md` and `compiler/design_documents
 `update_design_plan_docs` (commit 28799ea475). Items the audit found done were corrected in the documents
 and are not listed here.
 
-- **Part 1, still open:** 299 items. The document records each as open or partly done, and the code,
+- **Part 1, still open:** 297 items. The document records each as open or partly done, and the code,
   trials or git history did not show it done.
 - **Part 2, undecided:** 33 items. The audit could not settle these by reading.
 
@@ -21,9 +21,11 @@ Updated 2026-11-18: items 310, 313, 340, 341, 345, 348 and 351 were ruled on by 
 
 Updated 2026-11-19: items 1, 75, 84, 89, 90, 135, 226, 228, 244 and 312 were done (PR #74 and branch soi2-trial-run) and removed; items 91, 96, 99, 134, 258, 276 and 344 are partly done and keep their numbers with new Found lines.
 
+Updated 2026-11-30: items 11 and 17 (state-machine actors and the `:stop` of section 15.5) were ruled on by Lee (the `StateMachine` trait and `state_machine_behavior` are removed from the language and the specification) and removed; the remaining items keep their numbers.
+
 | Area | Open | Undecided |
 | --- | --- | --- |
-| Language specification | 41 | 2 |
+| Language specification | 39 | 2 |
 | Transport and storage carriers | 41 | 1 |
 | Memory: region safety and chunk 15 | 32 | 2 |
 | Actors | 30 | 2 |
@@ -31,11 +33,11 @@ Updated 2026-11-19: items 1, 75, 84, 89, 90, 135, 226, 228, 244 and 312 were don
 | Boards and ports | 54 | 6 |
 | Compiler and phase notes | 38 | 15 |
 | Roadmap, FFI and the remaining documents | 36 | 4 |
-| **Total** | **299** | **33** |
+| **Total** | **297** | **33** |
 
 # Part 1: still open
 
-## Language specification (41)
+## Language specification (39)
 
 ### 2. Function literals cannot capture anything except a binding holding an integer literal, so closure environments do not exist and a capturing literal cannot be returned
 
@@ -100,13 +102,6 @@ Updated 2026-11-19: items 1, 75, 84, 89, 90, 135, 226, 228, 244 and 312 were don
 - **Recorded as:** "`panic` (§22.16) ... not implemented"
 - **Found:** grep for panic as a built-in name in compiler/src finds no signature or lowering.
 
-### 11. The :stop of section 15.5 (state-machine stop) is not implemented
-
-- [ ] reviewed
-- **Document:** compiler/design_documents/silica-specification.md, 15.1.2.3 Actor Termination, about line 7738
-- **Recorded as:** "`panic` (§22.16) and the `:stop` of §15.5 are not implemented"
-- **Found:** It belongs to state-machine actors, which have no support in the compilers (see the state-machine item).
-
 ### 12. Spawner positions in the actor identity are numbered at run time, not at build time
 
 - [ ] reviewed
@@ -141,13 +136,6 @@ Updated 2026-11-19: items 1, 75, 84, 89, 90, 135, 226, 228, 244 and 312 were don
 - **Document:** compiler/design_documents/silica-specification.md, 15.4.13.5 FFI Fault Containment, about line 9652
 - **Recorded as:** "a pooled FFI worker that would lift the cap is not built"
 - **Found:** No pooled worker exists in compiler/stdlib or the emitters; commit ffafc09791 instead makes a refused dangerous-actor thread fail the spawner with (:explicit, :thread_limit).
-
-### 17. State-machine actors (StateMachine trait, spawn_state_machine, state_machine_behavior) are not implemented
-
-- [ ] reviewed
-- **Document:** compiler/design_documents/silica-specification.md, 15.5 State-Machine Actors, about line 9755
-- **Recorded as:** "State-machine actors are not implemented"
-- **Found:** spawn_state_machine and state_machine_behavior appear only in the cast and call convention checker; there is no trait support, no SIR lowering and no trial. ROADMAP removed the state-machine chunk (commit d8835559c6).
 
 ### 18. call_with_timeout is not implemented, so a caller cannot stop waiting for a reply
 

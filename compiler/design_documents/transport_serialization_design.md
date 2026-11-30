@@ -252,7 +252,7 @@ binding say how the format spells it.
 | `actor_ref` (§4.5.1) | yes, outbound | the 64-bit identity of §15.1.4 as two 32-bit fields, plus the node's name and creation (§4.6) | decodes only when the node and creation are this program's: otherwise `:foreign_actor`. A remote actor reference type is a decision for the distribution design (§7), not this one |
 | `dangerous_actor_ref`, `device_actor_ref`, `supervisor_ref` (§4.5.1) | **no** | capabilities never leave the program | E2401 |
 | `timer_ref` (§4.5.2) | **no** | | E2401 |
-| `core_id`, `core_set` (§4.6) | **no** | | E2401 |
+| `core_id` (§4.6) | **no** | | E2401 |
 | SIMD vector types and `Pred` (§4.7) | **no** at first | | E2401; decision 6 in §12 records the fixed-width option |
 
 A type is transportable when every component of it is. The error for a non-transportable component names the

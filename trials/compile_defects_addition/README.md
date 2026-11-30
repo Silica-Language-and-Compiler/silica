@@ -17,8 +17,8 @@ Open:
   `../bees_gaps_open_addition/README.md`): `compile_defects_ffi_same_unit_adapter_addition` (a worker's
   `external_danger` sequence calling a same-unit `dangerous_*` adapter is E3010, FFI spec §4.5; topic `ffi_addition`),
   `compile_defects_case_512_arms_addition` (a case with 512+ literal arms is E1069; topic `case_addition`),
-  `compile_defects_migrate_actor_uint64_core_addition` (a uint64 core for `migrate_actor` is E2003, spec §15.1.2;
-  topic `actors_addition`). `compile_defects_lifetime_in_referent_type_addition` (SD-6, a lifetime inside the
+  `compile_defects_migrate_actor_uint64_core_addition` (a uint64 core for `migrate_actor` was E2003, spec §15.1.2;
+  fixed 2026-11-30, a core id is a uint64 everywhere; a normal suite now, no longer `INTEGRATE_PENDING`; topic `actors_addition`). `compile_defects_lifetime_in_referent_type_addition` (SD-6, a lifetime inside the
   referent type compared by name) was fixed in chunk 15 phase 1 (2026-10-25) and moved to
   `memory_region_addition/lifetime_in_referent_type`.
 

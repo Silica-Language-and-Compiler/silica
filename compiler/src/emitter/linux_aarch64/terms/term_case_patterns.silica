@@ -781,8 +781,13 @@ fn emit_record_field_subpat(sub_st: string, fty: string, scrut_reg: string, abs_
                                 mem_ref: string <- var@reg_offset_for_byte(scrut_reg, abs_off);
                                 tr: string <- var@next_free_int_reg(outer_acc);
                                 ld_f: string <- emit_ldr_record_field(fty, tr, mem_ref);
-                                nb: string <- var@reg_binding(concat("%", sub_st), tr);
-                                (concat(ld_f, ""), concat(outer_acc, nb))
+                                // A named field is parked in a frame slot, as a tuple pattern parks its named
+                                // elements: the arm body's calls and argument staging reuse the scratch registers.
+                                // emitter_core@case_bind_slots reserves the slots (prims_record@record_pattern_bind_count).
+                                // See trials/case_addition/sum_record_arm_bindings_used_after_call.
+                                slot: string <- term_reg_spill@next_frame_spill_slot(outer_acc);
+                                nb: string <- var@reg_binding(concat("%", sub_st), slot);
+                                (concat(ld_f, var@emit_str_mem_ref(tr, slot)), concat(outer_acc, nb))
                             }
                         }
                     }
@@ -840,7 +845,13 @@ fn emit_record_case_pattern_asm(branch: { nodes: List[{ kind: int64, type_name: 
     inner: string <- prims_record@record_case_inner_body(node.name);
     held: string <- concat(outer_reg, concat(var@reg_binding("%__silica_rec_scrut", scrut_reg), var@reg_binding("%__silica_rec_lit", lit_reg)));
     guard: string <- emit_sum_variant_guards(scrut_t, record_type_str, scrut_reg, lit_reg, fail_l, held, outer_reg, pools);
-    (asm_s: string, outer_s: string) <- emit_record_case_rem(inner, record_type_str, scrut_reg, 0, lit_reg, fail_l, outer_reg, pools);
+    // The scrutinee register is the base of every field load, so it is reserved while the fields bind:
+    // record-arm bindings keep the matched value available. The reservation is dropped from the
+    // bindings handed to the arm body, which may reuse the register.
+    // See trials/case_addition/sum_record_arm_binding_keeps_scrutinee.
+    bind_base: string <- concat(outer_reg, var@reg_binding("%__silica_rec_scrut", scrut_reg));
+    (asm_s: string, outer_k: string) <- emit_record_case_rem(inner, record_type_str, scrut_reg, 0, lit_reg, fail_l, bind_base, pools);
+    outer_s: string <- concat(outer_reg, substring(outer_k, length_bytes(bind_base), length_bytes(outer_k)));
     (concat(guard, asm_s), "", outer_s)
 }
 

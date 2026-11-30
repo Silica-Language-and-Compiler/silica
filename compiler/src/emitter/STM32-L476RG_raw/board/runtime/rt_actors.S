@@ -4661,8 +4661,7 @@ rt_wl_class:
     pop     {r4-r8, pc}
     .size   rt_list_from_words, . - rt_list_from_words
 
-// rt_core_info_record(r0 = id, -1 the sentinel) -> r0 = { id, core_type, capabilities, frequency_mhz }. The
-// sentinel names no capabilities and no frequency. AAPCS.
+// rt_core_info_record(r0 = id) -> r0 = { id, core_type, capabilities, frequency_mhz }. AAPCS.
     LFUNC rt_core_info_record
     push    {r4, r5, r6, lr}
     mov     r4, r0
@@ -4676,25 +4675,26 @@ rt_wl_class:
     str     r1, [r5, #12]
     movw    r1, #ATOM_PERFORMANCE
     str     r1, [r5, #16]
-    cmp     r4, #0
-    blt.w   9f
     movw    r0, #3
     MOV32   r1, rt_core_capability_words
     bl      rt_list_from_words
     str     r0, [r5, #24]
     movw    r1, #80
     str     r1, [r5, #32]
-9:  mov     r0, r5
+    mov     r0, r5
     pop     {r4, r5, r6, pc}
     .size   rt_core_info_record, . - rt_core_info_record
 
-// silica_rt_get_core_capabilities(X0 id) -> X0 core_info; an id other than 0 gives the sentinel id -1.
+// silica_rt_get_core_capabilities(X0 id) -> X0 core_info; an id other than 0 names no core and gives 0 with
+// no record built (the emitted call site answers the atom :no_such_core for it).
     FUNC silica_rt_get_core_capabilities
     ENTRY_SAVE
     orrs    r2, r0, r1
-    beq.w   1f
-    mvn     r0, #0
-1:  bl      rt_core_info_record
+    bne.w   1f
+    bl      rt_core_info_record
+    movw    r1, #0
+    ENTRY_RET_X0
+1:  movw    r0, #0
     movw    r1, #0
     ENTRY_RET_X0
     .size   silica_rt_get_core_capabilities, . - silica_rt_get_core_capabilities

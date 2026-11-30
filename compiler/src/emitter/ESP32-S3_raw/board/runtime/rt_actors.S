@@ -6048,7 +6048,8 @@ silica_rt_core_info_record:
     retw
     .size   silica_rt_core_info_record, . - silica_rt_core_info_record
 
-// silica_rt_get_core_capabilities(X0 id) -> X0 core_info; an unknown id gives the sentinel id -1
+// silica_rt_get_core_capabilities(X0 id) -> X0 core_info; an id that names no core gives 0 and builds no
+// record (the emitted call site answers the atom :no_such_core for it).
     .align  4
     .global silica_rt_get_core_capabilities
     .type   silica_rt_get_core_capabilities, @function
@@ -6058,11 +6059,12 @@ silica_rt_get_core_capabilities:
     l32i    a4, a4, 0
     bnez    a3, 1f
     bgeu    a2, a4, 1f
-    j       2f
-1:  movi    a2, -1
-2:  mov     a10, a2
+    mov     a10, a2
     call8   silica_rt_core_info_record
     mov     a2, a10
+    movi    a3, 0
+    retw
+1:  movi    a2, 0
     movi    a3, 0
     retw
     .size   silica_rt_get_core_capabilities, . - silica_rt_get_core_capabilities
