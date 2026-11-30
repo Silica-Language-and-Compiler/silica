@@ -25,7 +25,7 @@ and NimBLE, ESP-IDF's Bluetooth host; a program that calls neither links neither
 ## Use
 
 ```sh
-# one app from ../apps
+# one app from silica-examples
 ../tools/run_app.sh --guest silica_04_print
 
 # the board trials (the ESP32-S3_raw compiler, this runtime)

@@ -20,7 +20,7 @@
 # "[silica] abort: <reason> at <PTR>" (trials/normalize_fatal_reports.awk), since its addresses and the
 # fields after them differ between the host and the board; compare with tools/compare_sout.sh.
 #
-#   host_reference.sh <apps/silica_NN_name> [host-compiler]
+#   host_reference.sh <path/to/silica_NN_name> [host-compiler]
 #
 # Default host compiler: /Volumes/2T/silica/binaries/silica-compiler. Scratch files go to a temporary
 # directory. The link uses src/main_entry_alias.s (the `_main` alias) and, when the program
@@ -28,10 +28,10 @@
 #
 # An app that uses other modules (the stdlib) lists them in <app>/extra_sources.txt, one path per
 # line relative to silica-compiler/, in dependency order; they are compiled before the app's own
-# files. The board flow (README) uses the same list.
+# files. The board flow (README) uses the same list. The apps are in the silica-examples repository.
 
 set -eu
-app=$1
+app=$(cd "$1" && pwd)
 comp=${2:-/Volumes/2T/silica/binaries/silica-compiler}
 here=$(cd "$(dirname "$0")" && pwd)
 selfhost=$(cd "$here/../../../.." && pwd)     # src
@@ -58,5 +58,5 @@ set +e
 ./prog > out.txt 2>&1
 status=$?
 set -e
-{ cat out.txt; echo "$status"; } | awk -f "$normalizer" > "$OLDPWD/$app/expected.scout"
+{ cat out.txt; echo "$status"; } | awk -f "$normalizer" > "$app/expected.scout"
 echo "wrote $app/expected.scout (status $status)"

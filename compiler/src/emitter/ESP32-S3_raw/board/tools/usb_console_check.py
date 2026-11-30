@@ -224,7 +224,7 @@ class UsbHost(threading.Thread):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], add_help=True)
-    ap.add_argument("--app", default="silica_31_device_usb_console", help="app under board/apps (default %(default)s)")
+    ap.add_argument("--app", default="silica_31_device_usb_console", help="app name or directory, as for run_app.sh (default %(default)s)")
     ap.add_argument("--port", default=os.environ.get("BOARD_PORT", ""), help="UART0 port for run_app.sh (default $BOARD_PORT)")
     ap.add_argument("--usb-port", help="check only: this port must be an ESP32-S3 USB-Serial-JTAG (303A:1001) or it is refused; the device is found by VID:PID, whatever its name")
     ap.add_argument("--usb-timeout", type=float, default=60.0, help="seconds to wait for the USB reply, counted from run_app.sh's \"running ... on the board\" line (default %(default)s)")
