@@ -2,7 +2,7 @@
 
 Everything the `ESP32-S3_raw` emit target needs besides the emitter itself: the runtime a
 compiled program links against, the memory map, the image, run and comparison tools, the
-generated board-pack modules, and the sample apps used to bring the port up and to exercise it on
+generated board-pack modules, and the device drivers for the sample apps used to bring the port up and to exercise it on
 the board. None of it is compiled by the Silica compiler build (`topo_silica_config` only lists the
 compiler's own `.silica` units, and the topo script prunes `board/apps`); the runtime is assembled
 with Espressif's Xtensa GCC toolchain when an image is built.
@@ -15,6 +15,13 @@ The port was tested on the board described in
 [PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md](PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md) (a BYU-I eBadge
 v4.0). Pin numbers in the apps follow that file's J4 table, which comes from the board's design
 netlist; the supplied pin sheet has the RGB red pin wrong (1 instead of 2).
+
+## Where the apps are
+
+The sample apps are in the [silica-examples](https://github.com/Silica-Language-and-Compiler/silica-examples) repository: the board's programs under `esp32-s3/` (`silica_16` to
+`silica_37`, and `asm_*`), and the programs that need no board (`silica_00` to `silica_15`, `silica_29`, `silica_30`)
+under `general/`. Clone it beside this repository, or set `SILICA_EXAMPLES_DIR`. In this README, an `<app>` is one of
+those directories. The device drivers they use stay here, in `apps/device_lib/`, because the trials compile them too.
 
 ## Layout
 
@@ -34,7 +41,7 @@ netlist; the supplied pin sheet has the RGB red pin wrong (1 instead of 2).
 | `runtime/rt_actors.S` | The actor runtime on both LX7 cores: cooperative per-core scheduler with the four dispatch-order policies of `set_scheduler_policy` (priority FIFO, round robin, weighted fair, lottery), control blocks, mailboxes, spawn/send/cast/call/self, the PID registry actor, remove/kill, actor failure reports and their delivery to a registered FailureReporter, the root-exit note, migrate_actor and the topology queries, the chunked actor stacks (`silica_rt_stack_grow`, `silica_rt_aux_grow`), wait_for_exit and cast_exit (main's wait returns the value of the first cast_exit request, or 0 for a console `exit` line read by core 0's scheduler; the program ends when main returns; an idle program waits, spec §15.1.2.5), core 1's entry into its scheduler ([design §8](../../../../design_documents/ports/esp32s3_xtensa_port.md)) |
 | `runtime/rt_supervisors.S` | The supervisor child table: start trampoline materialisation, restart policies and strategies, the `call_supervisor` helpers |
 | `runtime/silica_esp32s3.ld` | Linker script: code from IRAM 0x40378000, data after it on the D-bus (the emitter's function-name records first), `main`'s auxiliary and machine stacks below 0x3FCE9700, then the heap to 0x3FCEEE00 (over the ROM's start-up stacks); both stacks sized per image (`_silica_main_stack_size`, `_silica_main_aux_size`, see "Stack budget") |
-| `tools/run_app.sh` | Builds one app under `apps/` in a temporary directory and runs it on the board, then compares the output with the app's `expected.scout` (see "Running the Silica applications on the board") |
+| `tools/run_app.sh` | Builds one app (a silica-examples directory, by name or path) in a temporary directory and runs it on the board, then compares the output with the app's `expected.scout` (see "Running the Silica applications on the board") |
 | `tools/build_image.sh` | Assemble sources + runtime, link twice (the second time with `main`'s stack sizes from `main_stack_bound.py`), `esptool elf2image` → `.elf`, `.map`, `.bin`, `.stack`; `-r <dir>` caches the assembled runtime (reassembled only when a runtime source is newer), `--prepare` fills that cache, `-q` prints nothing on success |
 | `tools/main_stack_bound.py` | Static stack bound of a linked image: the deepest chain of windowed frames from `_start` and the deepest auxiliary-stack reservation, the runtime depth reserve, and (`--root`, `--report`, `--list`) the same for any function |
 | `tools/run_on_board.py` | Load `.bin` into RAM and run it (or `--flash` it at 0x0, or `--no-flash` to rerun what is in flash), capture UART0 between the markers, print `.sout`-style text (`--out FILE` writes it); `--send TEXT` writes to the console's receive side (the program's standard input) `--send-delay` seconds (default 1) after the start marker; `--timeout` (default 60 s); `--probe` checks the board; `--list-ports` prints the candidate ports. The RAM load ends with `MEM_END` sent without waiting for its response, so esptool's reader cannot swallow the program's first bytes (the start marker) when the host is slow |
@@ -44,8 +51,8 @@ netlist; the supplied pin sheet has the RGB red pin wrong (1 instead of 2).
 | `tools/gen_board_pack.py` | Generates `pack/board_pack_<peripheral>_values.silica`, `pack/device_esp32s3_<peripheral>_registers.silica` and `pack/board_pack_gpio_signals.silica` from the ESP-IDF register headers (default IDF tree `/Volumes/2T/silica-esp-idf`); `--check` regenerates into a temporary directory and diffs against the tree |
 | `pack/` | The generated per-peripheral register and value modules (GPIO, IO_MUX, UART0, UART1 (description only: its field constants are UART0's, the same `uart_reg.h` layout), SPI2, SYSTEM, LEDC, RMT, USB-Serial-JTAG) the device drivers use; do not edit by hand |
 | `apps/device_lib/` | Device-worker drivers written in Silica (GPIO, UART0, the UART1 `(:uart1)` transport carrier (`device_esp32s3_uart1`: the carrier actor contract of `transport_serialization_design.md` §6.2 on the UART1 header, GPIO35 TX / GPIO36 RX), USB-Serial-JTAG (`device_esp32s3_usb_serial_jtag`: the item F console worker `usb_serial_jtag_worker` and the `(:usb_serial_jtag)` transport carrier `usb_serial_jtag_carrier`, the §6.2 contract both ways on the native USB-C jack), SPI2/ST7789 display, LEDC/buzzer, RMT/WS2813B LED row) |
-| `apps/silica_*` | Silica sample apps, each with the `expected.scout` from the macOS compiler, except `silica_20`, `silica_25` and `silica_26`, `silica_27` (hardware-dependent output: button presses, register dumps, pad levels). Device apps (`silica_16` on) cannot run on the host (E2220: `poke` cannot be compiled for apple_silicon_mac), so the `expected.scout` of `silica_23`, `silica_24` and `silica_28` is written from the source. `silica_32` is the UART1 transport demo; the USB-C transport demos (formerly `silica_33`) are board/Mac pairs in `examples/transport_pairs/` at the repository root, each a board program directory that `tools/run_app.sh` builds from its path, with its Mac peers and a run script |
-| `apps/asm_*` | Bring-up apps in hand-written Xtensa assembly (runtime and board checks, no compiler involved) |
+| `silica-examples`: `silica_*` | Silica sample apps, each with the `expected.scout` from the macOS compiler, except `silica_20`, `silica_25` and `silica_26`, `silica_27` (hardware-dependent output: button presses, register dumps, pad levels). Device apps (`silica_16` on) cannot run on the host (E2220: `poke` cannot be compiled for apple_silicon_mac), so the `expected.scout` of `silica_23`, `silica_24` and `silica_28` is written from the source. `silica_32` is the UART1 transport demo; the USB-C transport demos (formerly `silica_33`) are board/Mac pairs in `examples/transport_pairs/` at the repository root, each a board program directory that `tools/run_app.sh` builds from its path, with its Mac peers and a run script |
+| `silica-examples`: `esp32-s3/asm_*` | Bring-up apps in hand-written Xtensa assembly (runtime and board checks, no compiler involved) |
 | `tests/xt_helpers_selftest/` | 408-case hardware self-test of the emitter's Xtensa instruction helpers (`shared/xt_*.silica`) |
 
 The window table the emitter checks a constant `map_device` base against is `../board_pack.silica`
@@ -277,7 +284,7 @@ $B/tools/run_app.sh --send 'exit\n' --send-delay 65 --timeout 120 silica_20_devi
 $B/tools/run_app.sh --build-only --keep silica_14_wbt_map   # image only, keep the build directory
 ```
 
-`tools/run_app.sh <app>` takes an app directory name under `apps/` (or a path to one) and:
+`tools/run_app.sh <app>` takes an app directory name under silica-examples' `esp32-s3/` or `general/` (or a path to one) and:
 
 1. copies the app's `.silica` files, and the files its `extra_sources.txt` lists (one path per line,
    relative to `compiler/`, in dependency order: the stdlib modules, the board pack, the drivers),
@@ -339,9 +346,9 @@ failures"); `silica_08_stack_guard` and `silica_15_list_index_abort` expect exac
 ### Comparing by hand
 
 `run_on_board.py --out run.sout` (or `run_app.sh ... > run.sout`) writes the `.sout` form;
-`tools/compare_sout.sh run.sout apps/<app>/expected.scout` compares it, folding the addresses of the
+`tools/compare_sout.sh run.sout <app>/expected.scout` compares it, folding the addresses of the
 fatal-report lines, and exits with `diff`'s status. `expected.scout` is the macOS compiler's output for
-the same source, written by `tools/host_reference.sh apps/<app>`; it is a golden (it was
+the same source, written by `tools/host_reference.sh <app>`; it is a golden (it was
 `expected.sout` until 2026-10-07: a `.sout` is always an output, a `.scout` the expected one), so
 change it only with Lee's approval.
 

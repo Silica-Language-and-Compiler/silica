@@ -17,10 +17,10 @@
 #
 #   run_app.sh [options] <app>
 #
-# <app> is a directory under board/apps (silica_21_device_led_row, asm_00_hello, ...) or a path to
-# such a directory. A Silica app (apps/silica_*) is compiled with an ESP32-S3_raw compiler together
+# <app> is the name of a directory in the silica-examples repository, under esp32-s3/ or general/
+# (silica_21_device_led_row, asm_00_hello, ...), or a path to such a directory. A Silica app (silica_*) is compiled with an ESP32-S3_raw compiler together
 # with the files its extra_sources.txt lists (one path per line, relative to compiler/, in
-# dependency order); an assembly app (apps/asm_*) is its main.S. The image is built with
+# dependency order); an assembly app (asm_*) is its main.S. The image is built with
 # build_image.sh, loaded into the board's RAM and run with run_on_board.py (nothing is written to
 # flash unless --flash is given), and the console output is printed in .sout form: the program's
 # output, then its exit status on its own line. When the app has an expected.scout, the run is
@@ -49,6 +49,7 @@
 #   -h, --help         this text
 #
 # Environment:
+#   SILICA_EXAMPLES_DIR  the silica-examples checkout (default: silica-examples beside this repository)
 #   SILICA_COMPILER    the ESP32-S3_raw compiler (also read: BOARD_SILICA_COMPILER). Default: the
 #                      published binaries/silica-compiler-ESP32-S3_raw, else the local build
 #                      compiler/build/ESP32-S3_raw/silica-compiler.
@@ -67,10 +68,10 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 BOARD=$(cd "$HERE/.." && pwd)
-APPS="$BOARD/apps"
 COMPILER_ROOT=$(cd "$BOARD/../../../.." && pwd)      # compiler/
 REPO=$(cd "$COMPILER_ROOT/.." && pwd)
 TRIALS="$REPO/trials"
+EXAMPLES=${SILICA_EXAMPLES_DIR:-$REPO/../silica-examples}
 
 usage() { sed -n "/^# Build one board app/,/^$/p" "$0" | sed "s/^# \{0,1\}//"; }
 die() { echo "run_app: $1" >&2; exit "${2:-2}"; }
@@ -94,13 +95,14 @@ done
 [ -n "$app" ] || { usage >&2; exit 2; }
 
 # --- the app ---------------------------------------------------------------------------------------
-if [ -d "$APPS/$app" ]; then
-    appdir="$APPS/$app"
-elif [ -d "$app" ]; then
-    appdir=$(cd "$app" && pwd)
-else
-    die "no app '$app' (expected a directory under $APPS)"
-fi
+appdir=""
+for d in "$EXAMPLES/esp32-s3/$app" "$EXAMPLES/general/$app" "$app"; do
+    if [ -d "$d" ]; then
+        appdir=$(cd "$d" && pwd)
+        break
+    fi
+done
+[ -n "$appdir" ] || die "no app '$app' (not a directory, nor one under esp32-s3/ or general/ in $EXAMPLES; set SILICA_EXAMPLES_DIR)"
 name=$(basename "$appdir")
 
 silica_srcs=()
