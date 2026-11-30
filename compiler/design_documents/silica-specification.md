@@ -3388,13 +3388,13 @@ performance_cores                     // Built-in: high-performance cores
 efficiency_cores                      // Built-in: low-power efficiency cores
 ```
 
-The `spawn()` function accepts **only** a single logical core index for placement, as its fourth argument after the stack policy (§15.1.2.2): a **`uint64`** value or **`core_id(n)`** with **`n: uint64`**. Use `get_cpu_topology()`, `get_efficiency_cores()`, or `get_performance_cores()` to obtain ids, then pass one id.
+The `spawn()` function accepts **only** a single logical core index for placement, as its optional last argument, after the stack policy (§15.1.2.2) and the state policy (the fifth argument of `spawn`): a **`uint64`** value or **`core_id(n)`** with **`n: uint64`**. Use `get_cpu_topology()`, `get_efficiency_cores()`, or `get_performance_cores()` to obtain ids, then pass one id.
 
-`core_set`, lists of core ids, `performance_cores`, and `efficiency_cores` are **not** valid as `spawn`'s third argument.
+`core_set`, lists of core ids, `performance_cores`, and `efficiency_cores` are **not** valid as `spawn`'s core argument.
 
 ```silica
-spawn(initial_state, behavior, stack_policy(0, :keep_last_message), 0)
-spawn(initial_state, behavior, stack_policy(0, :keep_last_message), core_id(0))
+spawn(initial_state, behavior, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 0)
+spawn(initial_state, behavior, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), core_id(0))
 ```
 
 The core an actor is spawned on is the core it is pinned to for its whole life, unless the program moves it to another core (see **Actor Pinning Policy**, §15.1.2).
@@ -7420,11 +7420,11 @@ alloc_ref(r, 42)    // Runtime error: capability violation
 Actors are created with initial state and behavior function:
 
 ```
-spawn(initial_state, behavior_fn, stack_policy [, core_id]) -> actor_ref
-spawn_dangerous(initial_state, behavior_fn, stack_policy [, core_id]) -> dangerous_actor_ref proc[concurrency]
-spawn_device(initial_state, behavior_fn, stack_policy [, core_id]) -> device_actor_ref proc[concurrency]
-spawn_device_registered(initial_state, behavior_fn, name: atom, stack_policy [, core_id]) -> device_actor_ref proc[concurrency]
-spawn_registered(initial_state, behavior_fn, name: atom, stack_policy [, core_id]) -> actor_ref proc[concurrency]
+spawn(initial_state, behavior_fn, stack_policy, state_policy [, core_id]) -> actor_ref
+spawn_dangerous(initial_state, behavior_fn, stack_policy, state_policy [, core_id]) -> dangerous_actor_ref proc[concurrency]
+spawn_device(initial_state, behavior_fn, stack_policy, state_policy [, core_id]) -> device_actor_ref proc[concurrency]
+spawn_device_registered(initial_state, behavior_fn, name: atom, stack_policy, state_policy [, core_id]) -> device_actor_ref proc[concurrency]
+spawn_registered(initial_state, behavior_fn, name: atom, stack_policy, state_policy [, core_id]) -> actor_ref proc[concurrency]
 spawn_registered_supervisor(supervisor_impl_type, initial_state, name: atom, stack_policy [, core_id]) -> supervisor_ref proc[concurrency]
 spawn_state_machine(state_machine_impl_type, initial_state, stack_policy [, core_id]) -> actor_ref proc[concurrency]
 stop_self(reason: :normal | (:explicit, atom)) -> :ok  proc[concurrency]
@@ -7445,7 +7445,7 @@ set_actor_watch_limit(target: actor_ref, limit: int64) -> :ok  proc[concurrency]
 
 When `initial_state` contains a region handle, the handle is moved from `spawn` to the actor. The actor receives exclusive ownership of the region.
 
-**Optional core id:** When present, the third argument must be a **`uint64`** logical core id or **`core_id(n)`** with **`n: uint64`**. It must not be a list of cores, `core_set(...)`, `performance_cores`, or `efficiency_cores`. The actor is **pinned** to that core, or, without a core id, to the core the runtime assigns at spawn, until the program moves it or the actor terminates (see **Actor Pinning Policy**, §15.1.2).
+**Optional core id:** When present, it is the last argument (after the stack policy and the state policy) and must be a **`uint64`** logical core id or **`core_id(n)`** with **`n: uint64`**. It must not be a list of cores, `core_set(...)`, `performance_cores`, or `efficiency_cores`. The actor is **pinned** to that core, or, without a core id, to the core the runtime assigns at spawn, until the program moves it or the actor terminates (see **Actor Pinning Policy**, §15.1.2).
 
 The `spawn()` function is the execution point for actor creation. It returns an `actor_ref` handle that can be used with `call()`, `cast()`, and control operations like `pin_actor_to_core()`. The actor begins executing immediately when `spawn()` is called.
 
@@ -8086,7 +8086,7 @@ When an actor is spawned with core affinity:
 
 ```silica
 // Pin actor to a specific logical core (uint64 id from topology)
-actor_ref: actor_ref <- spawn(initial_state, behavior, stack_policy(0, :keep_last_message), core_id(0))
+actor_ref: actor_ref <- spawn(initial_state, behavior, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), core_id(0))
 ```
 
 The runtime:
@@ -15014,7 +15014,7 @@ buffer_capacity(buffer) -> int
 
 #### Spawning Actors
 ```
-spawn(initial_state, behavior, stack_policy [, core_id]) -> actor_ref proc[concurrency]
+spawn(initial_state, behavior, stack_policy, state_policy [, core_id]) -> actor_ref proc[concurrency]
 ```
 
 Creates a new actor with the given initial state and behavior function. The behavior function has type `(Msg, State) -> (:reply, Reply, State) | (:no_reply, State)`.
@@ -15098,7 +15098,7 @@ kill_abnormal(target: actor_ref | atom) -> :ok          proc[concurrency]
 **Note**: `call()` and `cast()` may be used from within actor behavior functions (and elsewhere) when the enclosing `sequence` declares the required effects (see §15.1.2, §16.1).
 
 **Core id parameter:**
-The `spawn()` function accepts an optional argument after the stack policy: a **`uint64`** logical core id, or **`core_id(n)`** with **`n: uint64`**. Lists of ids, `core_set`, `performance_cores`, and `efficiency_cores` are not accepted; use topology builtins to pick an id, then pass it here.
+The `spawn()` function accepts an optional last argument, after the stack policy and the state policy: a **`uint64`** logical core id, or **`core_id(n)`** with **`n: uint64`**. Lists of ids, `core_set`, `performance_cores`, and `efficiency_cores` are not accepted; use topology builtins to pick an id, then pass it here.
 
 **Stack policy parameter:**
 Every spawn form takes a `stack_policy(reserve, release)` value (§15.1.2.2) as its last required argument, before the optional core id. `reserve` lowers the actor's stack reservation from the default, which is the machine's memory plus swap, and is what a program that spawns millions of actors uses; `0` takes the default. `release` names one of the five release algorithms of §15.1.2.2, which decide how much committed stack the actor keeps while idle. There is no spawn without a stack policy.
