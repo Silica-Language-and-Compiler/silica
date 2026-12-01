@@ -3,14 +3,16 @@
 # ($(SILICA_NORMAL_COMPILER), see silica_compiler.mk), and check what a normal build does with that name:
 #   hook_call_rejected/        a call to supervision_ingress_enqueue is rejected: E2007 unknown function
 #   own_function_same_name/    a program's own function of that name is an ordinary function and runs
-# The two trials are separate directories so that the rejected unit cannot take the other with it.
+#   own_functions_runtime_internal_names/  the same for the other names internal to the runtime
+#                              (their rejection trials are ../runtime_internal_name_*_rejected.silica)
+# The trials are separate directories so that the rejected unit cannot take the others with it.
 # Each child is run with SILICA_COMPILER set to the normal compiler. COMPILER is set to it as well:
 # error_enforcement_addition/Makefile passes COMPILER=<trial compiler>, which MAKEFLAGS would carry down.
 
 THIS_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 include $(THIS_DIR)../../silica_compiler.mk
 
-SUB_TRIALS := hook_call_rejected own_function_same_name
+SUB_TRIALS := hook_call_rejected own_function_same_name own_functions_runtime_internal_names
 
 .PHONY: integrate-run clean help $(SUB_TRIALS:%=nb-sub-%)
 

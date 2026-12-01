@@ -215,7 +215,7 @@ low priority), the running context and its scheduler.
 The scheduler loop pops the next ready context of its core, highest priority first, records it as the
 core's current context, arms the stack guards for it and switches to it. The context switches back
 when it parks (an actor whose mailbox is empty), suspends (a `call` awaiting its reply, `main` in
-`wait_for_exit`, `supervision_wait_and_drain_one`) or ends. Between those points nothing is preempted:
+`wait_for_exit`, or the runtime-internal supervision drain, which is not part of the language) or ends. Between those points nothing is preempted:
 interrupts are off, and a message arriving from another core only puts the target on a ready queue.
 After every dispatch an actor re-queues itself (when messages wait) or parks, so actors sharing a core
 take turns (§23.1.1). `set_actor_priority` chooses the queue an actor waits in, and the program's
