@@ -1,0 +1,159 @@
+// An actor that runs out of memory while a root FailureReporter is registered, and that has nothing to give back
+// to the heap when it ends, still ends cleanly: the runtime cannot allocate the heap block that would carry its
+// failure report to the reporter, so it writes the report text to the console itself, and the program goes on
+// (ESP32-S3_raw and STM32-L476RG_raw).
+//
+// The filler's dispatch arms 16 timers (send_after with a 600,000 ms delay, ten minutes, aimed at itself; none
+// can fire during the run) and casts itself the next count. The loop is made of dispatches, not of recursion, so
+// the filler's stack never holds more than 16 frames and its stack chunks are in place after the first dispatch;
+// the self-cast reuses a pooled message node. A timer record is allocated from the heap by send_after and stays
+// until the timer fires or is cancelled; nothing cancels these, so the heap fills with timer records until the
+// allocation of one runs dry and the filler ends with (:explicit, :out_of_memory). A cap of 6,000 dispatches
+// (96,000 timers, far beyond either heap) stops a regression that never runs out: the filler then ends with
+// (:explicit, :cap_reached) and the report text shows that reason.
+//
+// The filler gives nothing back to the heap when it ends: its state is a scalar (int64), it has no queued casts
+// (its one pending self-cast is the message being served), and its stack chunks stay with the actor until the
+// scheduler recycles them to the stack free list, which is not the heap. It is not monitored (a :down needs a
+// block and would be dropped). So the exit path finds no heap block for the failure report that would go to the
+// reporter, and the runtime writes the report text to the console itself. The reporter's line ("reporter got a
+// report") therefore must NOT appear: if it does, the report was delivered through the heap, which means the
+// heap was not full at that point.
+//
+// The ender's timer is armed before the fill (its dispatch runs first, while the heap still has room, so the
+// timer record exists). It fires 8 seconds later, long after the heap is full, and its firing takes the one
+// message node that the filler's served cast gave back to the node pool, so it needs no heap. The ender has
+// already run one dispatch (its stack chunks are in place) and its second dispatch only prints and calls
+// cast_exit, so it allocates nothing. The program goes on: "done", then status 0.
+//
+// The old runtime (ESP32-S3, before commits 5571ff5564..f81c03411d) aborted the program at the allocation of the
+// report's block: heap-exhausted abort line and exit status 71, and nothing of this trial's "done". The same
+// exit path could also be entered a second time inside itself when the report's block was allocated but its
+// message node was not.
+//
+// Expected output by hand (both boards). The report text (and the actor_id, taken from the first run) comes from
+// the runtime and is fixed by the first real run; "done" and the status 0 are certain, and the line
+// "reporter got a report" is certain to be absent:
+//
+//   <blank line>
+//   === Silica Actor Failure ===
+//   actor_id:        <n>
+//   agent_type_atom: 0
+//   reason:          (:explicit, :out_of_memory)
+//   reason_tag:      4
+//   supervisor_acb:  0x00000000
+//   call_stack:
+//     #0  out_of_memory_report_written_to_console_filler
+//     #1  _actor_thread_main
+//   === End Silica Actor Failure ===
+//   <blank line>
+//   done
+//   0
+
+fn cap() -> int64 {
+    6000
+}
+
+fn batch_size() -> int64 {
+    16
+}
+
+fn arm_batch(me: actor_ref, k: int64) -> int64 {
+    case k == 0 of {
+        true -> 0;
+        false -> {
+            sequence proc[concurrency]
+                _: timer_ref <- send_after(600000, me, 1 impl ActorMessage {});
+                r: int64 <- arm_batch(me, k - 1)
+            produces
+                pure r
+            end
+        }
+    }
+}
+
+fn step(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: int64 <- arm_batch(me, batch_size());
+        _: boolean <- cast(me, msg + 1 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn capped(state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self((:explicit, :cap_reached))
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn filler(msg: int64, state: int64) -> (:no_reply, int64) {
+    case msg >= cap() of {
+        true -> capped(state);
+        false -> step(msg, state)
+    }
+}
+
+fn arm_ender(state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: timer_ref <- send_after(8000, me, 2 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn finish(state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn ender(msg: int64, state: int64) -> (:no_reply, int64) {
+    case msg == 2 of {
+        true -> finish(state);
+        false -> arm_ender(state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        e: actor_ref <- spawn(0, ender, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        f: actor_ref <- spawn(0, filler, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(e, 1 impl ActorMessage {});
+        _: boolean <- cast(f, 0 impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: prints a fixed line, so the golden shows whether the reporter or the runtime delivered the
+// report. Registered before anything is spawned.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        println("reporter got a report")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

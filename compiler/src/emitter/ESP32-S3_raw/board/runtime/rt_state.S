@@ -440,6 +440,20 @@ silica_rt_state_hole_pop:
 
 // silica_rt_state_alloc(a2 = acb, a3 = bytes) -> a2 = the node or 0: a hole of the size, else a bump
 // from the current chunk, else a fresh chunk (doubling to SCH_CAP, or the node's size when larger).
+//
+// silica_rt_state_alloc_chained(a2 = acb, a3 = bytes) -> the same for an actor that already has a state
+// chain and a size the caller fixed (8 .. RT_ALLOC_MAX, a multiple of 8): it never makes the first
+// chunk, so it never reaches silica_rt_state_chain_init, whose failure ends the running actor. For the
+// monitors' and links' halves (rt_actors.S rt_w_half_add, which makes a missing first chunk itself and
+// runs on the scheduler's stack for another actor): no memory is the 0 it hands back, never an exit path.
+    .align  4
+    .global silica_rt_state_alloc_chained
+    .type   silica_rt_state_alloc_chained, @function
+silica_rt_state_alloc_chained:
+    entry   a1, 32
+    j       rt_state_alloc_in_chain
+    .size   silica_rt_state_alloc_chained, . - silica_rt_state_alloc_chained
+
     .align  4
     .global silica_rt_state_alloc
     .type   silica_rt_state_alloc, @function
@@ -453,6 +467,7 @@ silica_rt_state_alloc:
     j       9f
 1:  mov     a10, a2
     call8   silica_rt_state_chain_init
+rt_state_alloc_in_chain:                // both entries: a2 = acb (with a chain), a3 = bytes
     mov     a10, a2
     mov     a11, a3
     call8   silica_rt_state_hole_pop

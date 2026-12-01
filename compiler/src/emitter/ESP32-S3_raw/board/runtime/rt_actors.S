@@ -3075,8 +3075,11 @@ silica_rt_run_behaviour:
 // (rt_mon_h_watch or rt_lnk_h_link, 32), rt_mon_fire or rt_lnk_notify (32), rt_mon_send_down or
 // rt_w_send (48), then the deepest of what those call: silica_rt_make_ready (32), silica_rt_rq_push
 // (32) and, in a guest image only, silica_guest_wake (512 declared, rt_guest_start.S); or rt_w_node (32),
-// silica_rt_alloc_or_null (32), silica_rt_heap_take (32). 272 bytes on bare metal, 752 as a guest;
-// 384 and 768 declared. The MEMW orders this read after the store that cleared ACB_ALIVE.
+// silica_rt_alloc_or_null (32), silica_rt_heap_take (32) and, when the heap has no block,
+// silica_rt_pools_to_heap (32) and silica_rt_free (32). 336 bytes on bare metal, 752 as a guest;
+// 384 and 768 declared. With alive clear the routines only send: none adds a half, so none reaches the
+// state chain's allocation, and a send that finds no memory is dropped (nothing here ends an actor).
+// The MEMW orders this read after the store that cleared ACB_ALIVE.
     .align  4
     .global silica_rt_watch_run
     .type   silica_rt_watch_run, @function
@@ -3100,8 +3103,11 @@ silica_rt_watch_run:
 // node's routine (MSG_HANDLER) for a live actor at its dispatch boundary (silica_rt_sched_loop), on the
 // scheduler's stack. Through a register, so the depth is declared: this frame (32), the routine (32),
 // rt_w_half_add (32), silica_rt_state_alloc (32), rt_schunk_new (32), silica_rt_alloc_or_null (32),
-// silica_rt_heap_take (32): 224 bytes, the deepest of the routines' chains for a live actor (they send
-// nothing); 320 declared.
+// silica_rt_heap_take (32), then silica_rt_pools_to_heap (32) and silica_rt_free (32) when the heap has
+// no block: 288 bytes, the deepest of the routines' chains for a live actor (they send nothing); 320
+// declared. rt_w_half_add makes a missing first chunk itself, so silica_rt_state_alloc finds a chain
+// and silica_rt_state_chain_init allocates nothing there: no memory comes back as 0 and the routine
+// marks the actor (rt_w_fail_oom); no exit path runs inside this call.
     .align  4
     .type   silica_rt_node_run, @function
 silica_rt_node_run:
@@ -4377,11 +4383,19 @@ silica_rt_enqueue_by_id:
 // silica_rt_cast_try(X0 reference, X1 message, X2 the mailbox buffer's bytes, X3 its block (0, 0:
 // an inline message; chunk 15 phase 4a, silica_rt_message_buffer)) -> 1 enqueued, 0 no live actor,
 // 2 the target is call-only (§16.2.6.4) (either way the message is dropped: the buffer goes back;
-// a report stays listed for the exit drain).
+// a report's block is not freed here: it stays the caller's, which takes it off the pending list
+// first).
 // silica_rt_cast_report_try: the same for the FailureReporter's report (silica_rt_actor_deliver_
 // unwind_report): X1 = X3 = the heap block holding the report string, X2 its bytes; the node's
 // payload is marked 2 (a report: silica_rt_report_begin at its dispatch, the block freed after
 // handle_report as a mailbox buffer). Frame: [0] the owned mark for a block (1 or 2).
+// It runs on an exit path, where the sender is an actor that is already ending, so no memory for the
+// node never ends anybody: the answer is 0 (not enqueued), the block is still the caller's, and the
+// caller writes the text to the console instead. The entry has its own allocation step for that
+// reason: sharing silica_rt_cast_try's (which ends the sender through silica_rt_alloc_failed) put the
+// exit path inside the allocation-failure path it is reached from, an unbounded recursion at run time
+// (a dying actor with no memory for its report's node ended again, and again) and in the call graph
+// tools/main_stack_bound.py walks, which then sized no runtime reserve at all.
     .align  4
     .global silica_rt_cast_report_try
     .type   silica_rt_cast_report_try, @function
@@ -4389,7 +4403,16 @@ silica_rt_cast_report_try:
     entry   a1, 48
     movi    a8, 2
     s32i    a8, a1, 0
-    j       silica_rt_cast_try_body
+    mov     a10, a4
+    call8   silica_rt_report_escape_check
+    rur     a8, threadptr
+    l32i    a7, a8, 0                   // X3 = the report's block, X2 its bytes
+    call8   silica_rt_alloc_node_or_null
+    beqz    a10, 1f
+    j       silica_rt_cast_try_node
+1:  movi    a2, 0                       // no memory for the node: not enqueued
+    movi    a3, 0
+    retw
     .size   silica_rt_cast_report_try, . - silica_rt_cast_report_try
 
     .align  4
@@ -4399,19 +4422,20 @@ silica_rt_cast_try:
     entry   a1, 48
     movi    a8, 1
     s32i    a8, a1, 0
-silica_rt_cast_try_body:
     mov     a10, a4
     call8   silica_rt_report_escape_check
     rur     a8, threadptr
     l32i    a7, a8, 0                   // X3 = the mailbox buffer's block (chunk 15 phase 4a), X2 its bytes
     call8   silica_rt_alloc_node_or_null
-    bnez    a10, 77f
+    bnez    a10, silica_rt_cast_try_node
     // no memory for the node: the sender ends with (:explicit, :out_of_memory); the message's buffer,
     // which nothing else names, goes back first (no lock is held here)
     mov     a10, a7
     call8   silica_rt_free              // (0 is ignored)
     call8   silica_rt_alloc_failed
-77: mov     a8, a10                     // a8 = node
+// both entries continue here with a10 = the node, a7 = the block, [a1+0] = the owned mark
+silica_rt_cast_try_node:
+    mov     a8, a10                     // a8 = node
     s32i    a4, a8, MSG_PAYLOAD
     s32i    a5, a8, MSG_PAYLOAD + 4
     s32i    a7, a8, MSG_BUF_BLOCK
@@ -4433,6 +4457,11 @@ silica_rt_cast_try_body:
     mov     a10, a6
     call8   silica_rt_free_node
     beqz    a7, 62f
+    // a report's block (mark 2) is on the pending list and stays the caller's: it takes the block off
+    // the list and then frees it. Freed here as well it was freed twice, the second time after the
+    // other core could have been given the block.
+    l32i    a9, a1, 0
+    beqi    a9, 2, 62f
     mov     a10, a7
     call8   silica_rt_free
 62: addi    a2, a2, -1                  // -> 0 / 2
@@ -4478,10 +4507,19 @@ silica_rt_enqueue_ingress:
     SCHED_LOCK a8, a9
     l8ui    a4, a2, ACB_ALIVE
     beqz    a4, 8f
-    mov     a10, a2                     // the target's supervision block (made now for an actor
-    call8   silica_rt_sb_require        // that became a parent through add_child)
+    // The target's supervision block, made now for an actor that became a parent through add_child.
+    // Not silica_rt_sb_require: that one ends the running actor when there is no memory
+    // (silica_rt_alloc_actor), and here the scheduler lock is held and the running actor, if any, is
+    // usually a child on its own exit path -- ending it would start that exit path again inside
+    // itself and wait for ever on the lock this core holds. No memory here is the program's abort,
+    // which takes no lock and allocates nothing (silica_rt_alloc).
+    l32i    a6, a2, ACB_SB
+    bnez    a6, 10f
+    movi    a10, SB_SIZE
+    call8   silica_rt_alloc             // zeroed
     mov     a6, a10
-    l32i    a4, a6, SB_IN_DEPTH
+    s32i    a6, a2, ACB_SB
+10: l32i    a4, a6, SB_IN_DEPTH
     movi    a5, INGRESS_LIMIT
     bgeu    a4, a5, 9f
     addi    a4, a4, 1
@@ -6377,9 +6415,9 @@ rt_w_half_add:
     s32i    a7, a2, ACB_SCUR
     movi    a8, 0
     s32i    a8, a2, ACB_SBYTES
-1:  mov     a10, a2
-    movi    a11, HALF_SIZE
-    call8   silica_rt_state_alloc
+1:  mov     a10, a2                     // the chain exists (just above, or before): the entry that
+    movi    a11, HALF_SIZE              // never makes a first chunk, so no memory is a 0 here and
+    call8   silica_rt_state_alloc_chained   // never the running actor's end (rt_state.S)
     mov     a7, a10
     beqz    a7, 9f
     s32i    a3, a7, HALF_CLASS
@@ -8372,7 +8410,11 @@ silica_rt_actor_deliver_unwind_report:
     movi    a8, -16
     and     a10, a10, a8
     s32i    a10, a1, 4                  // [4] the block's bytes
-    call8   silica_rt_alloc             // zeroed
+    // No memory for the block, or (below) for the node that carries it: the text is written to the
+    // console instead, as for a reporter that has ended. Nothing on this path ends an actor or the
+    // program: the actor is already ending, and it may be ending because the heap is full.
+    call8   silica_rt_alloc_or_null     // zeroed
+    beqz    a10, 5f
     mov     a7, a10                     // a7 = the block = the report string
     movi    a8, -1
     s32i    a8, a7, 0                   // tag
@@ -8400,9 +8442,9 @@ silica_rt_actor_deliver_unwind_report:
     rur     a8, threadptr
     l32i    a9, a1, 0
     s32i    a9, a8, 0
-    beqi    a10, 1, 9f                  // 0 ended, 2 a call-only reporter (§16.2.6.4): no enqueue,
-    mov     a10, a7                     // not cast: it is written below instead (§15.4.13.4)
-    call8   silica_rt_report_list_take
+    beqi    a10, 1, 9f                  // 0 ended or no memory for the node, 2 a call-only reporter
+    mov     a10, a7                     // (§16.2.6.4): not cast, the block is still this path's; the
+    call8   silica_rt_report_list_take  // text is written below instead (§15.4.13.4)
     mov     a10, a7
     call8   silica_rt_free
     j       5f

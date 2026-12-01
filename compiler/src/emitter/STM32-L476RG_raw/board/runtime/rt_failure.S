@@ -855,9 +855,19 @@ rt_end_common:
     ldrb    r0, [r4, #ACB_ALIVE]
     cmp     r0, #0
     beq.w   8f
-    mov     r0, r4
-    bl      silica_rt_sb_require
-    ldr     r1, [r0, #SB_IN_DEPTH]
+    // The target's supervision block, made now for an actor that became a parent through add_child.
+    // Not silica_rt_sb_require: that one ends the running actor when there is no memory
+    // (silica_rt_alloc_actor), and the running actor here is usually a child on its own exit path
+    // (silica_rt_deliver_exit) -- ending it would start that exit path again inside itself, once for
+    // every notice block the heap still gave. No memory here is the program's abort, which allocates
+    // nothing (silica_rt_alloc).
+    ldr     r0, [r4, #ACB_SB]
+    cmp     r0, #0
+    bne.w   10f
+    movw    r0, #SB_SIZE
+    bl      silica_rt_alloc                 // zeroed
+    str     r0, [r4, #ACB_SB]
+10: ldr     r1, [r0, #SB_IN_DEPTH]
     cmp     r1, #INGRESS_LIMIT
     bhs.w   7f
     add     r1, r1, #1
