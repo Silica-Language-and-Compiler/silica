@@ -7512,7 +7512,12 @@ rt_wl_h_set:
 
 // set_actor_watch_limit(X0 = the target's reference, X1 = the limit) -> X0 = 0 (:ok): SET_LIMIT to the
 // target; an actor that has ended gets nothing. The limit travels in one word: a negative limit as -1,
-// one above 2^31 - 1 as 2^31 - 1.
+// one above 2^31 - 1 as 2^31 - 1. Who may ask, decided here before anything is sent (as add_child
+// decides): the target itself; the actor the target's ACB_SUP names; main, only for a target whose
+// ACB_SUP is 0. Anyone else fails with :language_error at the call (main: the message, status 1) and
+// the target is sent nothing. The target is resolved and compared in one step under the scheduler lock
+// (the other core may end it, or clear its ACB_SUP at its supervisor's end). a7 = the calling actor (0
+// in main), a5 = the verdict: 0 nothing to send, 1 send, 2 refused.
     .align  4
     .global silica_rt_set_actor_watch_limit
     .type   silica_rt_set_actor_watch_limit, @function
@@ -7525,16 +7530,36 @@ silica_rt_set_actor_watch_limit:
 2:  movi    a6, 0x7fffffff
     j       3f
 1:  movi    a6, -1
-3:  call8   silica_rt_current
+3:  call8   silica_rt_current_actor
+    mov     a7, a10
+    SCHED_LOCK a8, a9
+    mov     a10, a2
+    mov     a11, a3
+    call8   silica_rt_idt_find_locked   // a11 = the target's ACB, or 0
+    movi    a5, 0
+    beqz    a11, 5f
+    l8ui    a8, a11, ACB_ALIVE
+    beqz    a8, 5f
+    movi    a5, 1
+    beq     a11, a7, 5f
+    l32i    a4, a11, ACB_SUP
+    beq     a4, a7, 5f                  // its supervisor asks; or main asks and it has none (0 == 0)
+    movi    a5, 2
+5:  SCHED_UNLOCK a8, a9
+    beqz    a5, 9f
+    bnei    a5, 1, 7f
+    call8   silica_rt_current
     movi    a11, rt_wl_h_set
     mov     a12, a2
     mov     a13, a3
     mov     a14, a6
     movi    a15, 0
     call8   rt_w_send
-    movi    a2, 0
+9:  movi    a2, 0
     movi    a3, 0
     retw
+7:  call8   silica_rt_language_error_current   // never returns
+    j       7b
     .size   silica_rt_set_actor_watch_limit, . - silica_rt_set_actor_watch_limit
 
     .section .text.silica_rt_actors, "ax"

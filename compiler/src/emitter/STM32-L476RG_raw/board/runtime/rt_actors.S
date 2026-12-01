@@ -4580,7 +4580,10 @@ rt_wl_class:
 
 // set_actor_watch_limit(X0 = the target's reference, X1 = the limit) -> X0 = 0 (:ok): SET_LIMIT to the
 // target; an actor that has ended gets nothing. The limit travels in one word: a negative limit as -1,
-// one above 2^31 - 1 as 2^31 - 1.
+// one above 2^31 - 1 as 2^31 - 1. Who may ask, decided here before anything is sent (as add_child
+// decides): the target itself; the actor the target's ACB_SUP names; main, only for a target whose
+// ACB_SUP is 0. Anyone else fails with :language_error at the call (main: the message, status 1) and
+// the target is sent nothing.
     FUNC silica_rt_set_actor_watch_limit
     ENTRY_SAVE
     mov     r6, r0
@@ -4595,15 +4598,33 @@ rt_wl_class:
 2:  mvn     r4, #0x80000000
     b.w     3f
 1:  mvn     r4, #0
-3:  bl      silica_rt_current
-    MOV32   r1, rt_wl_h_set
+3:  mov     r0, r6
+    mov     r1, r7
+    bl      silica_rt_ref_acb               // (clobbers r0, r1 only)
+    cmp     r0, #0
+    beq.w   9f
+    mov     r5, r0                          // r5 = the target
+    bl      silica_rt_current               // r0 = the caller's context (main's ACB in main)
+    cmp     r0, r5
+    beq.w   5f
+    ldr     r1, [r5, #ACB_SUP]
+    ldrb    r2, [r0, #ACB_KIND]
+    cmp     r2, #KIND_ACTOR
+    bne.w   4f
+    cmp     r1, r0
+    bne.w   7f
+    b.w     5f
+4:  cmp     r1, #0
+    bne.w   7f
+5:  MOV32   r1, rt_wl_h_set
     mov     r2, r6
     mov     r3, r7
     mov     r12, r4
     bl      rt_w_send
-    movw    r0, #0
+9:  movw    r0, #0
     movw    r1, #0
     ENTRY_RET_X0
+7:  bl      silica_rt_language_error_current   // never returns
     .size   silica_rt_set_actor_watch_limit, . - silica_rt_set_actor_watch_limit
 
     .section .text.silica_rt_actors, "ax", %progbits

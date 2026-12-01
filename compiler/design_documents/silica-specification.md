@@ -9279,13 +9279,21 @@ Every change that reaches another actor (a watch, an unwatch, a link, an unlink,
 
 ##### 15.4.8.7 Watch Limit (`set_actor_watch_limit`)
 
-> **Open decisions:** who may call `set_actor_watch_limit`; the shape of a refused link, `(:link_refused, actor_ref, :limit_reached)`; the scope of a limit (one incarnation of an actor). Implemented on all five targets.
+> **Open decisions:** the shape of a refused link, `(:link_refused, actor_ref, :limit_reached)`; the scope of a limit (one incarnation of an actor). Implemented on all five targets.
 
 ```
 set_actor_watch_limit(target: actor_ref, limit: int64) -> :ok  proc[concurrency]
 ```
 
-An actor keeps its half of every monitor on it and of every link it is part of in its own state area (§15.4.8.5, §15.4.8.6). `set_actor_watch_limit` bounds how many of those halves other actors may place on `target`. It is an ordinary builtin (not a keyword); it needs `proc[concurrency]`, may be called from `main` and from an actor, and is checked as `(target: actor_ref, limit: int64)`: a wrong argument count is E2005 ("set_actor_watch_limit expects 2 arguments: (target: actor_ref, limit: int64)"), an argument of the wrong type is a type error.
+An actor keeps its half of every monitor on it and of every link it is part of in its own state area (§15.4.8.5, §15.4.8.6). `set_actor_watch_limit` bounds how many of those halves other actors may place on `target`. It is an ordinary builtin (not a keyword); it needs `proc[concurrency]`, may be called from `main` and from an actor (subject to "Who may set the limit" below), and is checked as `(target: actor_ref, limit: int64)`: a wrong argument count is E2005 ("set_actor_watch_limit expects 2 arguments: (target: actor_ref, limit: int64)"), an argument of the wrong type is a type error.
+
+**Who may set the limit.** The caller is checked at the call. The following callers may set the limit of `target`:
+
+- `target` itself, for example `set_actor_watch_limit(self(), n)` in its behaviour;
+- the supervisor of `target`, that is the actor named as its parent by `add_child(parent, child)`;
+- `main`, only when `target` has no supervisor.
+
+A call by any other caller ends the caller with `:language_error` and changes nothing; when the caller is `main`, which is not an actor, the failure is the language-level failure of §15.4.5.5. A child of a runtime-managed supervisor sets its own limit in its behaviour. On an actor that has ended, the answer is `:ok` for every caller. Trials: `trials/watch_limit_caller_addition`.
 
 - **Counted.** The halves placed by others: the monitors watching `target` plus the links `target` is part of (a link `target` itself asked for with `link` counts too). `target`'s own `link` and `monitor` calls are never refused by its own limit.
 - **No limit until the builtin is called.** `limit >= 0` allows at most that many halves; `0` refuses every new monitor and link; a negative `limit` removes the limit. Lowering the limit below the current count removes nothing; it only refuses new requests.
