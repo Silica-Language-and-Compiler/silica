@@ -22,6 +22,8 @@
 #   review `git diff` after --apply, the same way you would review compiler source.
 #
 # WHAT IT COMPARES, AND HOW A GOLDEN IS MADE
+#   Trial runs no longer compare assembly unless TRIAL_CHECK_ASCOMP=1 / --check-ascomp is given; this script
+#   needs no run report: it diffs each left-behind .sams against its golden itself.
 #   A trial's golden is a PLAIN COPY of the .sams the compiler emitted: the trial makefiles do
 #   `diff -Bw <stem>.sams <stem><ASCOMP_EXT>` (trials/silica_compiler.mk defines ASCOMP_EXT), and
 #   the two `record` targets that exist do `cp <stem>.sams <stem><ASCOMP_EXT>`. There is no

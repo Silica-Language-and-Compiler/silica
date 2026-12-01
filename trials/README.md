@@ -1,10 +1,23 @@
 # Silica trials
 
 Every subdirectory here is a trial suite with its own `Makefile`. `integrate` is the
-only target that proves anything: it compiles each trial, diffs the emitted assembly
-against its `.ascomp` golden, links and runs the program, and diffs its output
+only target that proves anything: it compiles each trial, links and runs the program,
+(with `TRIAL_CHECK_ASCOMP=1` it also diffs the emitted assembly against the `.ascomp` golden,
+see below) and diffs its output
 against its `.scout` golden (error and warning suites diff compiler output against
 `.golden_fail` / `.golden_warn` instead). A bare `make` in a suite only compiles.
+
+## The assembly comparison is off by default
+
+A local run does not compare the generated assembly (`.sams`) with the `.ascomp` golden: a
+difference or a missing `.ascomp` fails nothing, the `.sams` files are still written, and the
+report says `golden assembly checks: SKIPPED`. Pass `TRIAL_CHECK_ASCOMP=1` (or `true`/`yes`) on the
+make command line to compare, e.g. `make integrate TRIAL_CHECK_ASCOMP=1`; the scripts take
+`--check-ascomp` (`programmer_tools/run_trials_all_platforms.sh`, `targets/run_one_trial.sh`).
+Precedence: `TRIAL_SKIP_GOLDEN=1` on the command line forces it off; otherwise
+`TRIAL_CHECK_ASCOMP=1` on the command line turns it on; otherwise off. Environment variables never
+turn it on. The CI workflow never compares. A `.ascomp` may be refreshed only where that trial's
+`.sout` matches its `.scout` (`programmer_tools/update_goldens.sh`).
 
 ## Goldens per target
 

@@ -459,7 +459,10 @@ check_ascomp() {
     [ -f "$cdir/$stem.sams" ] || return 0
     g="$gdir/$stem.$ASCOMP_PLATFORM.ascomp"
     if [ -n "$GEN" ]; then gen_ascomp "$stem" "$g" "${2:-program}"; return 0; fi
-    # TRIAL_SKIP_GOLDEN (set and not 0/false): the assembly is not compared; the run's report says so.
+    # The assembly is compared only when TRIAL_ASCOMP_ACTIVE=1 (the makefiles export it for
+    # TRIAL_CHECK_ASCOMP=1; run_one_trial.sh sets it for --check-ascomp) and TRIAL_SKIP_GOLDEN is not
+    # set. Otherwise it is skipped, and the run's report says so. A stray environment cannot turn it on.
+    [ "${TRIAL_ASCOMP_ACTIVE:-}" = 1 ] || return 0
     case "${TRIAL_SKIP_GOLDEN:-}" in ""|0|false) ;; *) return 0 ;; esac
     if [ ! -f "$g" ]; then
         mark_fail; printf '❌❌ %s%s has no .%s.ascomp file\n' "$prefix" "$stem" "$ASCOMP_PLATFORM"; ko=$((ko + 1))

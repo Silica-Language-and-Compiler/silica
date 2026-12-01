@@ -715,6 +715,8 @@ run_remote() {
     rel=${dir#"$repo_root"/}
     read -r jobs sds <<< "$(remote_jobs "$target")"
     [ -z "${TRIAL_SUITES:-}" ] || suites_arg=" TRIAL_SUITES='${TRIAL_SUITES}'"
+    # the assembly check is off unless TRIAL_CHECK_ASCOMP=1 is on the user's make command line (then in MAKEFLAGS)
+    case " ${MAKEFLAGS:-} " in *" TRIAL_CHECK_ASCOMP=1 "*|*" TRIAL_CHECK_ASCOMP=true "*|*" TRIAL_CHECK_ASCOMP=yes "*) suites_arg="$suites_arg TRIAL_CHECK_ASCOMP=1" ;; esac
     cmd="cd $rpath/$rel && make integrate SILICA_TARGET_PROMPT=0 TRIAL_TARGET=host${jobs:+ JOBS=$jobs} SDS_JOBS=${sds:-1}$suites_arg"
 
     printf 'Trial target %s: %s\n' "$target" "$(remote_desc "$target")"

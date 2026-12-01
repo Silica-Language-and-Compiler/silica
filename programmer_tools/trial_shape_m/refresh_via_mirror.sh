@@ -19,11 +19,11 @@ bash "$HERE/mirror.sh" "$M" "$S"
 # MIRROR_DROP: space-separated trial stems to leave out of the mirror (a pre-existing compile error
 # in one unit stops the whole suite's batch compile)
 for x in ${MIRROR_DROP:-}; do rm -f "$M/trials/$S/$x.silica"; done
-(cd "$M/trials/$S" && make integrate TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$M/run1.log" 2>&1)
+(cd "$M/trials/$S" && make integrate TRIAL_CHECK_ASCOMP=1 TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$M/run1.log" 2>&1)
 find "$M/trials/$S" -name '*.sams' ! -name '__silica_runtime.sams' ! -path '*/.trial_stdlib/*' | while read -r s; do
   b="${s%.sams}"; [ -f "$b$EXT" ] && cp "$s" "$b$EXT"
 done
-(cd "$M/trials/$S" && make integrate TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$M/run2.log" 2>&1)
+(cd "$M/trials/$S" && make integrate TRIAL_CHECK_ASCOMP=1 TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$M/run2.log" 2>&1)
 echo "mirror run2: $(cat "$M/trials/$S/.integrate_counts" 2>/dev/null)"
 # trials whose run matched: copy the mirror's .sams (same compiler, same sources) over the tree's golden
 python3 - "$M/trials/$S" "$ROOT/trials/$S" "$EXT" <<'EOF'

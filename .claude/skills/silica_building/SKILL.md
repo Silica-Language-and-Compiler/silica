@@ -37,7 +37,8 @@ When in doubt: if the file is under `compiler/src` and is compiler, emitter or r
 - Builds: during development use `INSTALL_SELFHOST=0`; publish only at step 4 of the fix flow or when Lee asks; no fixed point unless Lee asks for one; never `make clean` a shared build directory; take the build-slot lock (`mkdir` of the session scratchpad's `build_slot/lock`) for heavy builds and remove it afterwards.
 - Trials run with the normal compiler (`TRIAL_BUILD=0`, the default), freshly rebuilt on each target after a change; `SILICA_COMPILER` points at `compiler/build/<target>/silica-compiler`. `TRIAL_BUILD_` compilers are not built or used unless Lee asks (Lee 2026-11-30).
 - `make integrate` is the gate; a bare `make` only compiles.
-- Goldens: a `.ascomp` may be refreshed only when that trial's `.sout` matches its `.scout`; a `.scout` changes only with Lee's approval; error goldens are re-derived from real output with the same error code and construct.
+- Assembly comparison: local trial runs (`make integrate`, `run_trials_all_platforms.sh`, board runs) do NOT compare `.sams` with `.ascomp` unless `TRIAL_CHECK_ASCOMP=1` is on the make command line or `--check-ascomp` is given to the scripts; CI never compares. `update_goldens.sh` needs no run flag; `rebuild_refresh_verify.sh` turns the comparison on itself.
+- Goldens: a `.ascomp` may be refreshed only when that trial's `.sout` matches its `.scout` (a run with the comparison off does not report stale goldens; use `update_goldens.sh` or a `TRIAL_CHECK_ASCOMP=1` run to find them); a `.scout` changes only with Lee's approval; error goldens are re-derived from real output with the same error code and construct.
 - No workarounds for compiler defects: fix them, with a trial.
 - Board runs are console-only unless Lee is watching; never run an app Lee must watch, press or listen to without announcing it.
 - Kill any wait loops you start; report what is left running.

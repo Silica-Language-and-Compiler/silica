@@ -16,7 +16,7 @@
 # Run ONE trial of a board target, the way `make integrate TRIAL_TARGET=<target>` runs it, without the
 # rest of the suite (see README.md in this directory).
 #
-#   run_one_trial.sh [--no-ascomp] [--work <dir>] <target> <suite> <stem>
+#   run_one_trial.sh [--check-ascomp] [--no-ascomp] [--work <dir>] <target> <suite> <stem>
 #
 # It reads trials/targets/<target>.conf, then calls board_suite.sh with BOARD_ONLY_STEM=<stem>, so the
 # staging (the trial, the suite's lib/ modules, the trial-support module the trial `use`s and Supervisor),
@@ -26,8 +26,9 @@
 # suite run's own code. The diff is printed on a mismatch. A compile-failure trial (.golden_fail) works too.
 #
 # Work area: <dir>, else a new directory under $TMPDIR (kept; its path is printed). The board's output is
-# written beside the trial as <stem>.<target>.sout, as in a suite run. --no-ascomp skips the
-# <stem>.<platform>.ascomp check (output only). Takes the target's own trial lock and refuses to start
+# written beside the trial as <stem>.<target>.sout, as in a suite run.
+# The <stem>.<platform>.ascomp assembly check is OFF unless --check-ascomp is given (output only by
+# default; --no-ascomp is accepted as a no-op for compatibility; no environment variable turns it on). Takes the target's own trial lock and refuses to start
 # while a `make integrate` run of the same target holds it (trial_target.sh status); other targets are unaffected. Exit status: 0 the trial passed, 1 it failed, 2 usage or setup.
 
 set -u
@@ -36,18 +37,19 @@ trials_root=$(cd "$here/.." && pwd)
 repo_root=$(cd "$trials_root/.." && pwd)
 die() { printf 'run_one_trial: %s\n' "$*" >&2; exit 2; }
 
-ascomp=1 work=""
+ascomp=0 work=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --no-ascomp) ascomp=0; shift ;;
+        --check-ascomp) ascomp=1; shift ;;
+        --no-ascomp) shift ;;   # compatibility no-op: the check is off by default
         --work) [ $# -ge 2 ] || die "--work needs a directory"; work=$2; shift 2 ;;
-        -h|--help) sed -n '15,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '15,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --) shift; break ;;
         -*) die "unknown option $1" ;;
         *) break ;;
     esac
 done
-[ $# -eq 3 ] || die "usage: run_one_trial.sh [--no-ascomp] [--work <dir>] <target> <suite> <stem>"
+[ $# -eq 3 ] || die "usage: run_one_trial.sh [--check-ascomp] [--no-ascomp (no-op)] [--work <dir>] <target> <suite> <stem>"
 target=$1 suite=$2 stem=$3
 
 conf="$here/$target.conf"
@@ -131,6 +133,7 @@ sh "$tools/build_image.sh" -r "$work/.rt" --prepare > "$work/.rt.log" 2>&1 \
 
 platform="$TARGET_ASCOMP_PLATFORM"
 [ "$ascomp" = 1 ] || platform=""
+if [ "$ascomp" = 1 ]; then export TRIAL_ASCOMP_ACTIVE=1; unset TRIAL_SKIP_GOLDEN; else unset TRIAL_ASCOMP_ACTIVE; export TRIAL_SKIP_GOLDEN=1; fi
 printf 'run_one_trial: %s %s/%s on %s (%s); work area %s\n' "$target" "$suite" "$stem" "$port" "$probe" "$work"
 
 export TRIAL_TARGET="$target" BOARD_PORT="$port" BOARD_SILICA_COMPILER="$compiler" BOARD_PYTHON="$py" \

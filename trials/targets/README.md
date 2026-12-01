@@ -15,6 +15,18 @@ listed in [docs/required-software.md](../../docs/required-software.md). A remote
 line of `.silica_build_hosts` in the repository root (`<target> <user@host|local> <path>`, gitignored,
 mode 600, never committed or printed); `programmer_tools/build_all_platforms.sh` writes it.
 
+## Host skip lists: `<platform>.skip`
+
+`trials/targets/apple_silicon_mac.skip`, `linux_aarch64.skip` and `linux_x86_64.skip` (the emit target
+name) skip single trials of a hosted run, in the board `.skip` format: `<suite>/<trial-stem>`, then a
+tab and the reason; `#` lines are comments. A listed trial is not compiled, assembled or run on that
+platform: `silica_compiler.mk` moves its `<stem>.silica` aside while that directory's integrate runs
+(and moves it back, also after an interrupted run), the log prints `SKIPPED trial: ...`, and the report
+adds a `skipped trials:` list. It is never counted as a pass or a failure. It applies to a whole-tree run,
+`TRIAL_SUITES` and a CI shard (CI runs `make integrate`), and needs a suite whose makefile builds
+`silica.config` from the `*.silica` files in its directory. The tree-level report does not repeat the
+per-suite lists; they are in each suite's log and report. No file means nothing is skipped.
+
 ## Choosing the target
 
 ```
@@ -275,7 +287,7 @@ bash trials/targets/run_one_trial.sh STM32-L476RG_raw base test     # one trial,
   `silica_golden_name_for_target` row of `project_makefiles/platform/platforms.mk`, which
   `trials/silica_compiler.mk` uses for `ASCOMP_EXT`). They do not exist until `gen_board_ascomp.sh
   STM32-L476RG_raw` writes them after a green run; before that every trial also reports
-  "has no .st_nucleo.ascomp file". `BOARD_ASCOMP=off` (or `run_one_trial.sh --no-ascomp`) compares output only.
+  "has no .st_nucleo.ascomp file". The assembly check is off by default (output only); `TRIAL_CHECK_ASCOMP=1` on the make command line (or `run_one_trial.sh --check-ascomp`) turns it on, and then the missing-golden failure above applies. `BOARD_ASCOMP=off` still removes the check even when it is on.
 - [STM32-L476RG_raw.skip](STM32-L476RG_raw.skip) skips every suite but `base` for now (the runtime has no
   message copier, call, failure reports yet); delete a suite's line to widen the run.
 
@@ -313,7 +325,8 @@ or a new directory under `$TMPDIR`) and works for both board targets. It refuses
 | `BOARD_PORT_MACS` | the conf's `TARGET_PORT_MACS` | `"<port>=<mac> ..."`: refuse a board on that port with another MAC |
 | `BOARD_MAC` | (none) | refuse any board with another MAC (ESP32; the STM32 driver ignores it); one port only |
 | `BOARD_ST_SERIAL` | the lab Nucleo's | STM32 target: the ST-LINK serial `--probe` must find |
-| `BOARD_ASCOMP` | (on) | `off`: skip the `<trial>.<platform>.ascomp` check |
+| `TRIAL_CHECK_ASCOMP` | (off) | make command line only: `1`/`true`/`yes` compares the generated assembly with `<trial>.<platform>.ascomp` (an environment variable is ignored); `run_one_trial.sh --check-ascomp` is the single-trial form |
+| `BOARD_ASCOMP` | (on) | `off`: skip the `<trial>.<platform>.ascomp` check even when `TRIAL_CHECK_ASCOMP=1` |
 | `BOARD_SILICA_COMPILER` | `binaries/silica-compiler-<target>` | the board compiler |
 | `BOARD_PYTHON` | from `<target>.conf` | Python with esptool and pyserial (pyserial only for the STM32) |
 | `TRIAL_REMOTE_SYNC` | 1 | `0`: a remote run skips the sync step |
