@@ -19,7 +19,7 @@
 # trials/normalize_fatal_reports.awk, which folds such a line to "[silica] fault at <PTR>" or
 # "[silica] abort: <reason> at <PTR>", and are then compared with diff. Exit status: diff's.
 #
-#   compare_sout.sh <board.sout> <apps/silica_NN_name/expected.scout>
+#   compare_sout.sh <board.sout> <path/to/silica_NN_name/expected.scout>
 #
 # (run_on_board.py prints the .sout form: redirect its standard output to a file first.)
 

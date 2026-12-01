@@ -22,7 +22,7 @@ Lee's rules, 2026-10-09. Fable tokens are scarce, so Fable writes compiler code 
 | Trial harness, Makefiles, `programmer_tools` scripts, board tool scripts (`build_image.sh`, `run_on_board.py`, ...) | Opus or Sonnet |
 | Documentation changes (spec text, design documents, plans, READMEs, docs/ guides and examples, tutorials, reports) | **Sonnet** (Lee 2026-10-16); the main session only for memory notes |
 
-When in doubt: if the file is under `compiler/src` and is compiler, emitter or runtime code, it is Fable's; otherwise it is not. Board apps under `compiler/src/emitter/ESP32-S3_raw/board/apps` are sample programs, not compiler code.
+When in doubt: if the file is under `compiler/src` and is compiler, emitter or runtime code, it is Fable's; otherwise it is not. Board apps (the silica-examples repository) and the drivers under `compiler/src/emitter/ESP32-S3_raw/board/apps/device_lib` are sample programs and libraries, not compiler code.
 
 ## How a compiler fix flows
 

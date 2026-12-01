@@ -275,7 +275,7 @@ This machine still builds its own native compiler first; the raw cross compiler 
 
 ## Run a Silica program on the board
 
-The sample programs for the ESP32-S3 board are under `compiler/src/emitter/ESP32-S3_raw/board/apps/` (`silica_00_return42` to `silica_22_device_buzzer`, plus the `asm_*` bring-up programs). One script builds an app in a temporary directory, loads it into the board's RAM and compares the output with the app's `expected.scout`:
+The sample programs for the ESP32-S3 board are in the [silica-examples](https://github.com/Silica-Language-and-Compiler/silica-examples) repository: `esp32-s3/` holds the device programs and the `asm_*` bring-up programs, and `general/` holds the `silica_*` programs that need no board. Clone it beside this repository, or set `SILICA_EXAMPLES_DIR`. One script builds an app in a temporary directory, loads it into the board's RAM and compares the output with the app's `expected.scout`:
 
 ```bash
 B=compiler/src/emitter/ESP32-S3_raw/board

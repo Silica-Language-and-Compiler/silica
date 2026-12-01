@@ -25,7 +25,7 @@ Two pairs need no board:
 
 Not included:
 
-- The UART1 pair (`compiler/src/emitter/ESP32-S3_raw/board/apps/silica_32_transport_uart1_etf` with
+- The UART1 pair ([`esp32-s3/silica_32_transport_uart1_etf`](https://github.com/Silica-Language-and-Compiler/silica-examples/tree/main/esp32-s3/silica_32_transport_uart1_etf) in silica-examples with
   `programmer_tools/transport_uart1_demo`). It needs a 3.3 V USB-serial adapter wired to the UART1 header (GPIO35/36),
   so it cannot run with the board's two USB jacks alone.
 - The hosted BEAM demo (`programmer_tools/transport_beam_demo`). It runs over TCP on the Mac and needs no board.

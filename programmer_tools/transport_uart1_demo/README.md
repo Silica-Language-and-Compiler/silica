@@ -3,7 +3,7 @@
 The Mac end of stage 1 of `compiler/design_documents/transport_esp32s3_wifi_plan.md`: the ESP32-S3 board
 sends one ETF frame over its UART1 header through the `(:uart1)` carrier
 (`compiler/src/emitter/ESP32-S3_raw/board/apps/device_lib/device_esp32s3_uart1.silica`, the board program
-`board/apps/silica_32_transport_uart1_etf`), and a peer on the Mac decodes it. The board only sends
+[`esp32-s3/silica_32_transport_uart1_etf`](https://github.com/Silica-Language-and-Compiler/silica-examples/tree/main/esp32-s3/silica_32_transport_uart1_etf) in silica-examples), and a peer on the Mac decodes it. The board only sends
 (`transport_links_design.md` decision 15), so the peer only receives.
 
 - `dangerous_uart1_peer.silica`: the Silica peer. The hosted `(:serial)` carrier (`dangerous_serial_carrier`,
