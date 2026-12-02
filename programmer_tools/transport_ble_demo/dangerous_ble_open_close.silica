@@ -1,0 +1,96 @@
+{-
+
+   Copyright 2026 COPYRIGHT-HOLDER-PLACEHOLDER (to be decided before this is merged)
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The hosted (:ble_gatt) carrier opened with no peer (run_peer.sh --open-close; transport_ble_plan.md stage 11): the
+// carrier opens in the role of address() (run_peer.sh puts the role in place), which makes the adapter scan or
+// advertise; :open answers nothing while it seeks. After three seconds the owner closes it. "link down closed" and
+// exit 0 mean the adapter took the session; an adapter that is off, missing or refused ends the link at once with
+// (:link_down, :fault) or :timeout, printed with exit 1.
+module dangerous_ble_open_close;
+
+use Carrier;
+use dangerous_ble;
+use trial_wait_int64;
+
+carried_on phone: (:ble_gatt) (:bluetooth, 0);
+
+fn address() -> string { "peripheral:" }
+
+fn reason_text(a: atom) -> string {
+    case a of {
+        :closed -> "closed";
+        :timeout -> "timeout";
+        :fault -> "fault";
+        _: atom -> "?"
+    }
+}
+
+fn owner(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom) | :finish,
+         state: { car: dangerous_actor_ref, closing: boolean })
+    -> (:no_reply, { car: dangerous_actor_ref, closing: boolean }) {
+    case msg of {
+        (:link_up, info: string) -> {
+            sequence proc[device_io]
+                _: atom <- print("link up ");
+                _: atom <- println(info)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:rx, _segment: string) -> (:no_reply, state);
+        (:tx_credit, _n: int64) -> (:no_reply, state);
+        (:tx_failed, _why: atom) -> (:no_reply, state);
+        :finish -> {
+            sequence proc[concurrency, device_io]
+                _: atom <- println("closing after 3 s");
+                _: boolean <- cast(state.car, :close impl ActorMessage {})
+            produces
+                pure (:no_reply, { car: state.car, closing: true })
+            end
+        };
+        (:link_down, why: atom) -> {
+            sequence proc[concurrency, device_io]
+                _: atom <- print("link down ");
+                _: atom <- println(reason_text(why));
+                _: boolean <- cast_exit(case state.closing and why == :closed of { true -> 0; false -> 1 })
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                car: dangerous_actor_ref <- spawn_dangerous_carrier(phone, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                me: actor_ref <- spawn({ car: car, closing: false }, owner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: atom <- print("opening ");
+                _: atom <- println(address());
+                _: boolean <- cast(car, (:open, me, address()) impl ActorMessage {});
+                _: timer_ref <- send_after(3000, me, :finish impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

@@ -261,6 +261,38 @@ In this order, each part with its own entry in §6:
   stage S-C.
 - It waits for a Linux machine with Bluetooth. Until then the Linux pack provides no `(:ble_gatt)` carrier.
 - **Closes when:** a Linux program and the board exchange the frame, in each role.
+- **Opened 2026-12-02 on Linux AArch64** (pix: Raspberry Pi 5, Debian 13, kernel 6.18, BlueZ 5.82 with bluetoothd
+  running, hci0 powered). Linux x86-64 is not in this step; its pack still provides no `(:ble_gatt)`.
+  - **Route: bluetoothd over D-Bus, with the D-Bus wire protocol written in the wrapper.** The wrapper,
+    `compiler/stdlib/ble/silica_ble_bluez.c`, speaks to bluetoothd's `GattManager1`, `LEAdvertisingManager1`,
+    `Adapter1`, `Device1` and `GattCharacteristic1` over a Unix socket to the system bus (SASL EXTERNAL,
+    little-endian marshalling, by the freedesktop D-Bus specification). It links nothing but libc.
+  - **Why not the kernel's sockets.** bluetoothd owns the adapter's ATT fixed channel (its GATT server) and its
+    advertising, so a second GATT server on an L2CAP ATT socket would contend with it. Scanning and advertising
+    through HCI or mgmt sockets need `CAP_NET_RAW` or `CAP_NET_ADMIN`, which an ordinary user does not have.
+  - **Why not libdbus.** Its licence (AFL-2.1, or GPL-2.0-or-later) would be acceptable, but pix has no development
+    headers for it, and the trial link (`silica.link`) carries only static archives, not `-ldbus-1`. Writing the
+    protocol avoids both problems, and since no third-party code is linked there is no licence question.
+    bluetoothd (GPL) is a separate process reached over IPC, so none of its code is linked in.
+  - **The same C ABI as `silica_ble.m`**, with the same `link_library: "silica_ble"`, so `silica_ble_wrapper.meta`,
+    `dangerous_ble` and `dangerous_ble_gatt_carrier` are used unchanged. On Linux, `libsilica_ble.a` is built from
+    the BlueZ wrapper.
+  - **Behaviour as on the Mac, with these Linux specifics.** Sessions are a fixed table of four, as on the Mac. A
+    peripheral's link is up at bluetoothd's `StartNotify`. It ends at `StopNotify`, or when the writing device
+    disconnects. A segment it sends counts as taken at the central's confirmation (bluetoothd's `Confirm`). The mtu
+    at `:link_up` is 20 for a peripheral (bluetoothd reports ATT_MTU only with a write) and the characteristic's
+    `MTU` minus 3 for a central. One new error code: 7, bluetoothd refused the service, the advertisement or the
+    scan. Received segments queue up to 64 per session. When the queue is full, a central drops the next
+    indication and a peripheral refuses the next write.
+  - **Open on pix (2026-12-02): advertising is refused by the host itself.** The central role opens and closes
+    cleanly. The peripheral role fails at `RegisterAdvertisement`: bluetoothd logs `add_client_complete() Failed to
+    add advertisement: Invalid Parameters (0x0d)`. `bluetoothctl advertise peripheral` and `advertise broadcast`
+    fail the same way, even with no advertising data. So the fault is in pix's bluetoothd, kernel or controller,
+    not in the wrapper. The controller is legacy-only: its LE feature bits show no extended advertising. The cause
+    needs root to find (`btmon` while advertising, the bluetoothd and kernel versions) and is not yet known.
+  - **Trials.** The transport_addition sub-trial `app_transport_ble_open_refused` (Linux AArch64 only) covers the
+    spawn line, the link with the wrapper, and the two refused opens. It needs no radio. Opening on the real
+    adapter is `run_peer.sh <role> --open-close`. The exchange is `run_peer.sh` on two machines (§6).
 
 ### Stage 12. Route R1: Silica owns the chip, the controller its guest (a study, opened 2026-11-14)
 
