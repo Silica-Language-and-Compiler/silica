@@ -36,6 +36,7 @@ use atom_table;
 use arm_isa;
 use arm_mem;
 use arm_frame;
+use arm_vr;
 use prims_memory_spaces;
 
 export is_memory_prim/1;
@@ -370,8 +371,7 @@ fn emit_alloc_buf(term: { nodes: List[{ kind: int64, type_name: string, value: s
         // A frame buffer: X7 bytes (length word included) rounded to 16, the elements zeroed.
         true -> {
             frame_alloc: string <- concat(arm_isa@xt_add("X16", "X7", "#15"), concat(arm_isa@xt_and("X16", "X16", "#-16"), concat(arm_frame@dyn_alloc_asm("X16", "X4"), concat(arm_mem@xt_str("X2", "[X4]"), arm_isa@xt_add("X4", "X4", "#8")))));
-            zero: string <- concat(arm_isa@xt_sub("X8", "X7", "#8"), concat(arm_isa@xt_mov("X9", "X4"), concat("1:\n", concat(arm_isa@xt_cbz("X8", "2f"), concat(arm_mem@xt_str("XZR", "[X9], #8"), concat(arm_isa@xt_sub("X8", "X8", "#8"), concat(arm_isa@xt_b("1b"), "2:\n")))))));
-            concat(size_calc, concat(frame_alloc, concat(zero, mov_dest)))
+            concat(size_calc, concat(frame_alloc, concat(emit_zero_frame_buf_elements(), mov_dest)))
         };
         false -> {
             check: string <- emit_region_bump_check(size_calc);
@@ -379,6 +379,26 @@ fn emit_alloc_buf(term: { nodes: List[{ kind: int64, type_name: string, value: s
             concat(check, alloc)
         }
     }
+}
+
+// The zeroing of a frame buffer's elements, in native Thumb-2: X4 = element 0 (8-aligned), X7 = the
+// whole request (the length word included, a multiple of 8, at least 8, under RT_ALLOC_MAX so its low
+// word is all of it). Every element byte is zeroed, both words of each 8-byte unit. The element bytes
+// n = X7 - 8 go as one 8-byte STRD when n & 8, one 16-byte STM when n & 16, two when n & 32, then
+// 64 bytes a turn (four STMs of four zero registers) up to the end; n = 0 stores nothing.
+// Registers: r6:r7 (X9, the operand temp, dead here as it was for the loop this replaces), and the
+// helpers' scratch r8, r10, r11, r12; X4, X7 and X2 are left as they were.
+fn emit_zero_frame_buf_elements() -> string {
+    stm4: string <- arm_vr@xt_ins("stmia", "r6!, {r8, r10, r11, r12}");
+    setup: string <- concat(arm_vr@vr_lo_load("X4", "r6"), concat(arm_vr@vr_lo_load("X7", "r7"), arm_vr@xt_ins("sub", "r7, r7, #8")));
+    zeros: string <- concat(arm_vr@xt_ins("movw", "r8, #0"), concat(arm_vr@xt_ins("movw", "r10, #0"), concat(arm_vr@xt_ins("movw", "r11, #0"), arm_vr@xt_ins("movw", "r12, #0"))));
+    part8: string <- concat(arm_vr@xt_ins("tst", "r7, #8"), concat(arm_vr@xt_ins("beq.w", "1f"), concat(arm_vr@xt_ins("strd", "r8, r10, [r6], #8"), "1:\n")));
+    part16: string <- concat(arm_vr@xt_ins("tst", "r7, #16"), concat(arm_vr@xt_ins("beq.w", "2f"), concat(stm4, "2:\n")));
+    part32: string <- concat(arm_vr@xt_ins("tst", "r7, #32"), concat(arm_vr@xt_ins("beq.w", "3f"), concat(stm4, concat(stm4, "3:\n"))));
+    // r7 = the end of the 64-byte turns; none left skips the loop.
+    turns: string <- concat(arm_vr@xt_ins("bics", "r7, r7, #63"), concat(arm_vr@xt_ins("beq.w", "5f"), arm_vr@xt_ins("add", "r7, r6, r7")));
+    body: string <- concat("4:\n", concat(stm4, concat(stm4, concat(stm4, concat(stm4, concat(arm_vr@xt_ins("cmp", "r6, r7"), concat(arm_vr@xt_ins("bne", "4b"), "5:\n")))))));
+    concat(concat(setup, zeros), concat(concat(part8, part16), concat(part32, concat(turns, body))))
 }
 
 // alloc_buf_retained(n) (chunk 15 phase 7, the pin rule of Lee 2026-11-01; design §7): a uint8 buffer
