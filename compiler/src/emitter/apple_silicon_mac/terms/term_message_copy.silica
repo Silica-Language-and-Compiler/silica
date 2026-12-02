@@ -180,6 +180,61 @@ fn mc_has(s: string, sub: string) -> boolean {
     mc_find_from(s, sub, 0) >= 0
 }
 
+// The built-in type failure_reason is a sum (spec §15.4.11.2): an atom, or the pair (:explicit, atom). Every
+// type this module reads is first spelled with that sum in the keyword's place (mc_strip), so the
+// descriptors of a message, a reply, a state and an evacuated result describe the pair like any tagged tuple
+// and the copiers carry it with the value. Only the type is replaced: a record field NAMED failure_reason
+// (`failure_reason:`) and the atom `:failure_reason` are left as they are.
+fn mc_reason_sum() -> string {
+    ":normal|:language_error|:memory_fault|(:explicit,atom)|:foreign_fault|:noproc|:unknown"
+}
+
+fn mc_char_at(s: string, i: int64) -> string {
+    case i < 0 or i >= length_bytes(s) of {
+        true -> "";
+        false -> substring(s, i, i + 1)
+    }
+}
+
+fn mc_ident_char(c: string) -> boolean {
+    length_bytes(c) == 1 and contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c)
+}
+
+// Whether the `failure_reason` at i in t (spaces removed) is the type: not part of a longer name, not a field
+// name (followed by `:`), and after a `:` only when that `:` ends a field name (`name:failure_reason`); a `:`
+// after anything else starts the atom `:failure_reason`.
+fn mc_reason_is_type_at(t: string, i: int64) -> boolean {
+    before: string <- mc_char_at(t, i - 1);
+    after: string <- mc_char_at(t, i + 14);
+    case mc_ident_char(before) or mc_ident_char(after) or after == ":" of {
+        true -> false;
+        false -> case before == ":" of {
+            true -> mc_ident_char(mc_char_at(t, i - 2));
+            false -> true
+        }
+    }
+}
+
+fn mc_expand_reason_from(t: string, i: int64, acc: string) -> string {
+    j: int64 <- mc_find_from(t, "failure_reason", i);
+    case j < 0 of {
+        true -> concat(acc, substring(t, i, length_bytes(t)));
+        false -> case mc_reason_is_type_at(t, j) of {
+            true -> mc_expand_reason_from(t, j + 14, concat(concat(acc, substring(t, i, j)), mc_reason_sum()));
+            false -> mc_expand_reason_from(t, j + 14, concat(acc, substring(t, i, j + 14)))
+        }
+    }
+}
+
+// A type with its spaces removed and failure_reason spelled as its sum.
+fn mc_strip(t0: string) -> string {
+    t: string <- prims_record@strip_spaces_rt(t0);
+    case contains(t, "failure_reason") of {
+        false -> t;
+        true -> mc_expand_reason_from(t, 0, "")
+    }
+}
+
 // Index of the first `sep` at nesting depth zero (over (), [], {}) at or after i, or the length.
 fn mc_top_sep(s: string, i: int64, depth: int64, sep: string) -> int64 {
     case i >= length_bytes(s) of {
@@ -442,7 +497,7 @@ fn mc_fields_need_copy(t: string, i: int64, depth: int64, bound: boolean) -> boo
 // A message, reply or initial state of this type is deep-copied: it is a record, tuple or sum
 // (the copier's root is an aggregate) that reaches a region, a ref or a buffer.
 fn md_type_needs_copy(t0: string) -> boolean {
-    t: string <- prims_record@strip_spaces_rt(t0);
+    t: string <- mc_strip(t0);
     k: int64 <- mc_kind_of(t, false);
     (k == 4 or k == 5) and mc_needs_copy_at(t, 0, false)
 }
@@ -454,7 +509,7 @@ fn md_type_needs_copy(t0: string) -> boolean {
 // expand (a trait type) answers false, and the caller adopts the callee's frame
 // instead of evacuating the result (prims_memory L_adopt), which keeps every node whatever it is.
 fn ev_type_described(t0: string) -> boolean {
-    ev_described_at(prims_record@strip_spaces_rt(t0), 0, false)
+    ev_described_at(mc_strip(t0), 0, false)
 }
 
 // Whether a value of this type is itself a node the copier can enter (a ref, record, tuple, sum, buffer,
@@ -466,7 +521,7 @@ fn ev_type_described(t0: string) -> boolean {
 // every word. A scalar, a function value, a region witness or a bare type parameter answers false and
 // travels as a word.
 fn ev_type_has_node_root(t0: string) -> boolean {
-    md_root_needs_descriptor(prims_record@strip_spaces_rt(t0))
+    md_root_needs_descriptor(mc_strip(t0))
 }
 
 // Whether an actor boundary (a message, a reply, a spawn or child-spec state, a behaviour's new state) passes a
@@ -474,7 +529,7 @@ fn ev_type_has_node_root(t0: string) -> boolean {
 // descriptors cannot follow (KIND 10: a bare type parameter, a trait type), which the copier then refuses unless
 // it is below 65536. Only the boundary sites ask this; ev_type_has_node_root keeps its meaning elsewhere.
 fn ev_type_boundary_root(t0: string) -> boolean {
-    t: string <- prims_record@strip_spaces_rt(t0);
+    t: string <- mc_strip(t0);
     md_root_needs_descriptor(t) or mc_entry_kind(t, false) == 10
 }
 
@@ -559,7 +614,7 @@ fn ev_fields_described(t: string, i: int64, depth: int64, bound: boolean) -> boo
 // The descriptor an evacuation site passes: `<label>_0: .quad 1, -1` and the one entry that describes
 // the result word (the site loads KIND and AUX from <label>_0 + 16), then what the entry points at.
 fn ev_site_descriptor_rodata(t0: string, label: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
-    t: string <- prims_record@strip_spaces_rt(t0);
+    t: string <- mc_strip(t0);
     e: { line: string, child: string, k: int64 } <- mc_entry(t, label, 1, table, 0, "");
     concat(mc_lbl(label, 0), concat(":\n    .quad 1, -1\n", concat(e.line, e.child)))
 }
@@ -791,9 +846,9 @@ fn mc_is_child_spec(t: string) -> boolean {
 fn mc_child_spec_state_type(t: string) -> string {
     s: string <- prims_record@find_field_type_in_record(t, "initial_state");
     case length_bytes(s) > 0 of {
-        true -> prims_record@strip_spaces_rt(s);
+        true -> mc_strip(s);
         false -> {
-            st: string <- prims_record@strip_spaces_rt(prims_record@find_field_type_in_record(t, "start"));
+            st: string <- mc_strip(prims_record@find_field_type_in_record(t, "start"));
             case mc_is_tuple(st) of {
                 true -> substring(st, 1, mc_top_sep(st, 1, 0, ","));
                 false -> ""
@@ -922,7 +977,7 @@ fn mc_alt_tag(alt: string, table: { is_empty: boolean, index_map: { root: ref?(L
 // The descriptor rodata of a message type rooted at md_site_label(fnl, node): the root descriptor
 // is `<label>_0`. "" when the type is not copied.
 fn md_descriptor_rodata(t0: string, label: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
-    t: string <- prims_record@strip_spaces_rt(t0);
+    t: string <- mc_strip(t0);
     case mc_kind_of(t, false) of {
         4 -> mc_agg_desc(t, label, 0, table, 0, "").text;
         5 -> mc_sum_table(t, label, 0, table, 0, "").text;
@@ -1152,7 +1207,7 @@ fn mc_site_is_last_use(body: { nodes: List[{ kind: int64, type_name: string, val
 // Replies: since stage 4c every reply is copied into the caller's stack (design §5.2, §5.3); the
 // reply-side last-use analysis (mc_reply_needs_copy, the "|_mvr=1" marker) is gone.
 fn mc_reply_type(return_type: string) -> string {
-    t: string <- prims_record@strip_spaces_rt(return_type);
+    t: string <- mc_strip(return_type);
     case mc_starts_with(t, "(:reply,") of {
         true -> prims_tuple@tuple_type_nth_element(t, 1);
         false -> ""
@@ -1170,7 +1225,7 @@ fn mc_is_cast_prim(name: string) -> boolean {
 }
 
 fn mc_is_behaviour_return(return_type: string) -> boolean {
-    t: string <- prims_record@strip_spaces_rt(return_type);
+    t: string <- mc_strip(return_type);
     mc_starts_with(t, "(:reply,") or mc_starts_with(t, "(:no_reply,")
 }
 
@@ -1351,7 +1406,7 @@ fn md_root_descriptor_rodata(t: string, label: string, table: { is_empty: boolea
 // The state type of a behaviour's return type: the last element of `(:reply, R, S)` or `(:no_reply, S)`,
 // "" otherwise.
 fn mc_state_type(return_type: string) -> string {
-    t: string <- prims_record@strip_spaces_rt(return_type);
+    t: string <- mc_strip(return_type);
     case mc_starts_with(t, "(:reply,") and mc_tuple_arity(t) == 3 of {
         true -> prims_tuple@tuple_type_nth_element(t, 2);
         false -> case mc_starts_with(t, "(:no_reply,") and mc_tuple_arity(t) == 2 of {
@@ -1388,7 +1443,7 @@ fn mc_type_line_index(seen: string, t: string, i: int64, k: int64) -> int64 {
 
 // One label: the body (when the type is new) and the alias line.
 fn md_td_one(t0: string, label: string, module_name: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, acc: { seen: string, n: int64, bodies: string, aliases: string }) -> { seen: string, n: int64, bodies: string, aliases: string } {
-    t: string <- prims_record@strip_spaces_rt(t0);
+    t: string <- mc_strip(t0);
     case length_bytes(t) == 0 or md_root_needs_descriptor(t) == false of {
         true -> acc;
         false -> {
@@ -1484,7 +1539,7 @@ fn mcp_scalar_type(t: string) -> boolean {
 // only from those. Unknown spellings (List[...], ref, region, buf,
 // function types, type parameters, device windows, actor references) answer false.
 fn mc_type_is_pointer_free(t0: string) -> boolean {
-    t: string <- prims_record@strip_spaces_rt(t0);
+    t: string <- mc_strip(t0);
     n: int64 <- length_bytes(t);
     case n == 0 of {
         true -> false;
@@ -1638,7 +1693,7 @@ fn md_resolve_type(t0: string, enc: string) -> string {
     case length_bytes(enc) == 0 of {
         true -> t0;
         false -> {
-            t: string <- prims_record@strip_spaces_rt(t0);
+            t: string <- mc_strip(t0);
             case mtl_mentions_any(t, enc, 0) of {
                 false -> t0;
                 true -> mtl_subst(t, enc, 0, 0, "")

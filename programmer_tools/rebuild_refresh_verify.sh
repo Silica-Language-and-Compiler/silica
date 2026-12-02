@@ -16,7 +16,8 @@
 #      this checkout's binaries/, and after a successful build copy the new one back here
 #   1. build the compiler from compiler/src, after a clean, unless --skip-build (installed as
 #      binaries/silica-compiler[-<target>]); the trials are compiled by it, and a platform without one is refused
-#   2. run the whole trial tree once, which is what produces the .sams the goldens come from
+#   2. run the whole trial tree once (with TRIAL_CHECK_ASCOMP=1: this script depends on the assembly comparison, which
+#      is otherwise off in every trial run), which is what produces the .sams the goldens come from
 #   3. record the goldens, with programmer_tools/update_goldens.sh --apply, which refreshes only
 #      trials whose run output already matched and never touches .scout or .golden_fail
 #   4. run the whole tree again

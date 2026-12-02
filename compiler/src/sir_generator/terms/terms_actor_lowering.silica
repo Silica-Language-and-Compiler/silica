@@ -438,7 +438,25 @@ fn lower_call_supervisor_expr(context: { env: List[{ name: string, type_name: st
                                                     false -> build_call_supervisor_error_reply(":badarg")
                                                 }
                                             };
-                                            false -> build_call_supervisor_error_reply(":unknown_supervisor_op")
+                                            false -> case op_atom == ":terminate_actor" of {
+                                                // { op: :terminate_actor, child: actor_ref } (§15.4.8.3): the reply is (tag :ok, status
+                                                // :terminated), or the error shape chosen from the runtime's answer: error :not_found when no
+                                                // live row holds the reference (-3), :language_error when a row child names itself (-2).
+                                                true -> {
+                                                    (ref_found: boolean, ref_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) <- terms_helpers@find_struct_field_expr(msg_expr, "child");
+                                                    case ref_found of {
+                                                        true -> {
+                                                            ref_sir: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, ref_expr, "actor_ref", in_body, bound_name, bound_type, lower_expected, lower_in_body);
+                                                            stop_rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- actor_calls@build_supervisor_terminate_actor_prim(sup_sir, ref_sir);
+                                                            stopped_var: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- terms_helpers@sir_var("%_supervisor_terminated_actor", "atom");
+                                                            reply_stopped: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- build_call_supervisor_op_reply(stopped_var, ":ok", ":terminated", terms_helpers@sir_actor_ref_const("0"));
+                                                            sir_ast@make_sir_term(2, types@type_name_to_sir("atom"), "", "%_supervisor_terminated_actor", stop_rt, reply_stopped)
+                                                        };
+                                                        false -> build_call_supervisor_error_reply(":badarg")
+                                                    }
+                                                };
+                                                false -> build_call_supervisor_error_reply(":unknown_supervisor_op")
+                                            }
                                         }
                                     }
                                 }
@@ -459,7 +477,12 @@ fn lower_actor_builtin_expr(context: { env: List[{ name: string, type_name: stri
         true -> lower_state_policy_expr(context, expr, expected_type, in_body, bound_name, bound_type, lower_expected, lower_in_body);
         false -> case ab == "move" of {
             true -> lower_move_expr(context, expr, expected_type, in_body, bound_name, bound_type, lower_expected, lower_in_body);
-            false -> lower_actor_builtin_expr_rest(context, expr, expected_type, in_body, bound_name, bound_type, lower_expected, lower_in_body)
+            // core_id(n) (spec §4.6, §15.1.1) is the uint64 core id n itself: it lowers to its
+            // operand, so a spawn written with core_id(n) is the same SIR as one written with n.
+            false -> case ab == "core_id" of {
+                true -> sir_subexpr_for_actor(context, type_checker_expressions_helpers@expr_child_inner(expr), "uint64", in_body, bound_name, bound_type, lower_expected, lower_in_body);
+                false -> lower_actor_builtin_expr_rest(context, expr, expected_type, in_body, bound_name, bound_type, lower_expected, lower_in_body)
+            }
         }
         }
     }
@@ -749,11 +772,14 @@ fn lower_actor_builtin_expr_rest(context: { env: List[{ name: string, type_name:
                             true -> actor_calls@build_self_prim();
                             false -> sir_ast@dummy_sir_term()
                         };
-                        false -> case ab == "link" of {
+                        false -> case ab == "link" or ab == "unlink" of {
                             true -> case type_checker_expressions_actors@count_chain_args(expr) == 1 of {
                                 true -> {
                                     lk: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, type_checker_expressions_helpers@expr_child_inner(expr), "actor_ref", in_body, bound_name, bound_type, lower_expected, lower_in_body);
-                                    actor_calls@build_link_prim(lk)
+                                    case ab == "unlink" of {
+                                        true -> actor_calls@build_unlink_prim(lk);
+                                        false -> actor_calls@build_link_prim(lk)
+                                    }
                                 };
                                 false -> sir_ast@dummy_sir_term()
                             };
@@ -1008,7 +1034,7 @@ fn lower_actor_runtime_helper_expr(context: { env: List[{ name: string, type_nam
                 false -> case rb == "get_core_capabilities" of {
                     true -> case n == 1 of {
                         true -> {
-                            a0: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, type_checker_expressions_helpers@expr_child_inner(expr), "int64", in_body, bound_name, bound_type, lower_expected, lower_in_body);
+                            a0: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, type_checker_expressions_helpers@expr_child_inner(expr), "uint64", in_body, bound_name, bound_type, lower_expected, lower_in_body);
                             actor_calls@build_get_core_capabilities_prim(a0)
                         };
                         false -> sir_ast@dummy_sir_term()
@@ -1017,7 +1043,7 @@ fn lower_actor_runtime_helper_expr(context: { env: List[{ name: string, type_nam
                         true -> case n == 2 of {
                             true -> {
                                 p0: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, type_checker_expressions_helpers@expr_child_inner(expr), "actor_ref", in_body, bound_name, bound_type, lower_expected, lower_in_body);
-                                p1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, actor_calls@actor_call_second_arg(expr), "int64", in_body, bound_name, bound_type, lower_expected, lower_in_body);
+                                p1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, actor_calls@actor_call_second_arg(expr), "uint64", in_body, bound_name, bound_type, lower_expected, lower_in_body);
                                 actor_calls@build_actor_runtime_prim(rb, ret, p0, p1, 2)
                             };
                             false -> sir_ast@dummy_sir_term()
@@ -1031,7 +1057,7 @@ fn lower_actor_runtime_helper_expr(context: { env: List[{ name: string, type_nam
                                 };
                                 false -> sir_ast@dummy_sir_term()
                             };
-                            false -> case rb == "set_actor_priority" of {
+                            false -> case rb == "set_actor_priority" or rb == "set_actor_watch_limit" of {
                                 true -> case n == 2 of {
                                     true -> {
                                         s0: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, type_checker_expressions_helpers@expr_child_inner(expr), "actor_ref", in_body, bound_name, bound_type, lower_expected, lower_in_body);
@@ -1101,7 +1127,7 @@ fn lower_actor_runtime_helper_expr(context: { env: List[{ name: string, type_nam
                                                             true -> case n == 2 of {
                                                                 true -> {
                                                                     ma0: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, type_checker_expressions_helpers@expr_child_inner(expr), "actor_ref", in_body, bound_name, bound_type, lower_expected, lower_in_body);
-                                                                    ma1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, actor_calls@actor_call_second_arg(expr), "int64", in_body, bound_name, bound_type, lower_expected, lower_in_body);
+                                                                    ma1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_subexpr_for_actor(context, actor_calls@actor_call_second_arg(expr), "uint64", in_body, bound_name, bound_type, lower_expected, lower_in_body);
                                                                     actor_calls@build_actor_runtime_prim(rb, ret, ma0, ma1, 2)
                                                                 };
                                                                 false -> sir_ast@dummy_sir_term()

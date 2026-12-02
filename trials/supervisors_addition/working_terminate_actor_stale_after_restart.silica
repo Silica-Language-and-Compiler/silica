@@ -1,0 +1,132 @@
+// Spec §15.4.8.3, :terminate_actor: "A request aimed at an old reference therefore never reaches
+// that child's replacement." The :permanent worker :ta_restart_a ends itself (fail_self(:boom))
+// and the supervisor restarts it; main waits until :get_child shows the replacement (a new
+// reference), then asks the supervisor to terminate the OLD reference: the reply is (tag :error,
+// error :not_found) and nothing is terminated: the row still holds the replacement and the
+// supervisor still counts two children. The replacement's own reference is then accepted: (tag :ok,
+// status :terminated), and one child is left.
+//
+//   :terminate_actor with the old reference              -> 99 (tag :error, error :not_found)
+//   the row still holds the replacement                  -> 9
+//   :count_children is 2                                 -> 9
+//   :terminate_actor with the replacement's reference    -> 999 (tag :ok, status :terminated, error :ok)
+//   :count_children is 1                                 -> 9
+//
+// Expected output: 99, 9, 9, 999, 9, exit status 0. Printed values avoid the digits 1-4: 9 is a
+// check that holds, 6 one that does not.
+
+use Supervisor;
+
+impl TerminateActorRestartSup for Supervisor;
+
+fn verdict(holds: boolean) -> int64 {
+    case holds of {
+        true -> 9;
+        false -> 6
+    }
+}
+
+// A :terminate_actor reply that stopped the child (spec §15.4.8.3): tag :ok, status :terminated,
+// error :ok, as three 9/6 digits.
+fn stopped_digits(r: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom }) -> int64 {
+    t: int64 <- verdict(case r.tag of { :ok -> true; _: atom -> false });
+    s: int64 <- verdict(case r.status of { :terminated -> true; _: atom -> false });
+    e: int64 <- verdict(case r.error of { :ok -> true; _: atom -> false });
+    t * 100 + s * 10 + e
+}
+
+// A :terminate_actor reply for a reference no row holds (spec §15.4.8.3): tag :error, error
+// :not_found, as two 9/6 digits.
+fn not_found_digits(r: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom }) -> int64 {
+    t: int64 <- verdict(case r.tag of { :error -> true; _: atom -> false });
+    e: int64 <- verdict(case r.error of { :not_found -> true; _: atom -> false });
+    t * 10 + e
+}
+
+// Cast-only worker: 0 ends it at once with (:explicit, :boom) (§15.1.2.3); anything else is added
+// to its state.
+fn worker(msg: int64, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        0 -> {
+            sequence proc[concurrency]
+                _: atom <- fail_self(:boom)
+            produces pure (:no_reply, state) end
+        };
+        _: int64 -> (:no_reply, state + msg)
+    }
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:no_reply, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:no_reply, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [
+            { id: :ta_restart_a, agent_type: :worker, initial_state: 600, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :ta_restart_b, agent_type: :worker, initial_state: 700, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces
+        pure (flags, children)
+    end
+}
+
+// The reference row :ta_restart_a holds once it is no longer `old` (the exit has been handled and
+// the replacement started); asks again until then.
+fn wait_replaced(sup: supervisor_ref, old: actor_ref) -> actor_ref {
+    sequence
+        now: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :get_child, id: :ta_restart_a } impl SupervisorMessage {});
+        replacement: actor_ref <- case now.child_info.child == old of {
+            true -> wait_replaced(sup, old);
+            false -> now.child_info.child
+        }
+    produces pure replacement end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(TerminateActorRestartSup, 0, :ta_restart_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        got: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :get_child, id: :ta_restart_a } impl SupervisorMessage {});
+        old_ref: actor_ref <- got.child_info.child;
+        _: boolean <- cast_registered(:ta_restart_a, 0 impl ActorMessage {});
+        new_ref: actor_ref <- wait_replaced(sup, old_ref);
+        stale: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :terminate_actor, child: old_ref } impl SupervisorMessage {});
+        after: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :get_child, id: :ta_restart_a } impl SupervisorMessage {});
+        counted: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :count_children } impl SupervisorMessage {});
+        stopped: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :terminate_actor, child: new_ref } impl SupervisorMessage {});
+        counted_after: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :count_children } impl SupervisorMessage {});
+        print_int64(not_found_digits(stale));
+        println("");
+        print_int64(verdict(after.child_info.child == new_ref));
+        println("");
+        print_int64(verdict(counted.count == 2));
+        println("");
+        print_int64(stopped_digits(stopped));
+        println("");
+        print_int64(verdict(counted_after.count == 1));
+        println("")
+    produces
+        pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only main's lines (a stopped child's unwind report carries
+// run-time addresses). region_dump_limit is called once at registration; 0 disables region dumps.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

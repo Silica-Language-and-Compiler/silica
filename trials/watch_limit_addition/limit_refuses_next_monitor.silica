@@ -1,0 +1,261 @@
+// Spec §15.4.8.7 (watch limit), §15.4.8.6: a target whose limit is 3 keeps three monitors; the fourth gets
+// (:down, monitor_ref, actor_ref, :limit_reached) at once, and the three kept ones fire with the target's reason when it ends.
+// The limit is set by main (set_actor_watch_limit on a root actor, which has no supervisor), which then pings the target: the target
+// takes the setting before the monitors, which the watcher sends after it. main drives everything with calls, so the
+// order of events is fixed: the watcher places four monitors one call at a time.
+//
+// Expected output:
+//   monitors refused with limit_reached: 1
+//   monitors fired with the target's reason: 3
+//   limit_reached messages in all: 1
+//   0
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+fn show(label: string, n: int64) -> boolean {
+    sequence proc[device_io]
+        println(concat(concat(label, ": "), number_text(n)))
+    produces
+        pure true
+    end
+}
+
+fn yes_no(b: boolean) -> string {
+    case b of {
+        true -> "yes";
+        false -> "no"
+    }
+}
+
+fn show_flag(label: string, b: boolean) -> boolean {
+    sequence proc[device_io]
+        println(concat(concat(label, ": "), yes_no(b)))
+    produces
+        pure true
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: the target ends with fail_self(:done) and linked actors end with it; the reports are not printed.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
+
+// The target: call-only. 0 answers its state, 1 ends it with fail_self(:done), 2 answers state_area_bytes().
+fn end_now(state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:done)
+    produces
+        pure (:reply, 0, state)
+    end
+}
+
+fn target(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg of {
+        1 -> end_now(state);
+        2 -> (:reply, state_area_bytes(), state);
+        _: int64 -> (:reply, state, state)
+    }
+}
+
+fn ask(w: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(w, (:cmd, n) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn ask_limit(w: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(w, (:limit, n) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// set_actor_watch_limit from the caller, then a call to the target: the call is handled after the setting
+// (one sender, in order), so the limit is in place when it answers.
+fn setlim(t: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        _: atom <- set_actor_watch_limit(t, n);
+        r: int64 <- call(t, 0 impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// The killer: cast-style. Its message makes it call the target with 1; the target ends with fail_self(:done) inside
+// that call, so the killer's pending call dies with it (the killer ends abnormally, its report is not printed).
+fn killer(msg: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: int64 <- call(state, 1 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn end_target(k: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(k, 0 impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// k monitors on the target from the watcher, one call each (the watcher pings the target after its monitor).
+fn place(w: actor_ref, k: int64) -> int64 {
+    case k == 0 of {
+        true -> 0;
+        false -> case ask(w, 1) of {
+            _: int64 -> place(w, k - 1)
+        }
+    }
+}
+
+// Asks the watcher for its count of non-limit :down messages until it reaches want (bounded).
+fn poll(w: actor_ref, want: int64, tries: int64) -> int64 {
+    case tries == 0 of {
+        true -> 0 - 1;
+        false -> case ask(w, 3) of {
+            got: int64 -> case got >= want of {
+                true -> got;
+                false -> poll(w, want, tries - 1)
+            }
+        }
+    }
+}
+
+// Lets the scheduler run: n calls to the watcher.
+fn settle(w: actor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> case ask(w, 2) of {
+            _: int64 -> settle(w, n - 1)
+        }
+    }
+}
+
+fn is_limit(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown) -> boolean {
+    case fr of {
+        :normal -> false;
+        :language_error -> false;
+        :memory_fault -> false;
+        :noproc -> false;
+        :foreign_fault -> false;
+        :limit_reached -> true;
+        :unknown -> false;
+        (:explicit, _: atom) -> false
+    }
+}
+
+fn count_down(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown, state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    case is_limit(fr) of {
+        true -> (:reply, 0, { t: state.t, lim: state.lim + 1, oth: state.oth });
+        false -> (:reply, 0, { t: state.t, lim: state.lim, oth: state.oth + 1 })
+    }
+}
+
+fn place_one(state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    sequence proc[concurrency]
+        _: monitor_ref <- monitor(state.t);
+        r: int64 <- call(state.t, 0 impl ActorMessage {})
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+// A monitor placed and taken back: its place is free again when the second ping answers (the target takes
+// the WATCH, the first ping, the UNWATCH and the second ping in the order this actor sent them).
+fn place_and_demonitor(state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    sequence proc[concurrency]
+        m: monitor_ref <- monitor(state.t);
+        _: int64 <- call(state.t, 0 impl ActorMessage {});
+        _: atom <- demonitor(m);
+        r: int64 <- call(state.t, 0 impl ActorMessage {})
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+fn set_limit_here(n: int64, state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    sequence proc[concurrency]
+        _: atom <- set_actor_watch_limit(state.t, n);
+        r: int64 <- call(state.t, 0 impl ActorMessage {})
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+fn quit_now(state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:reply, 0, state)
+    end
+}
+
+fn command(n: int64, state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    case n of {
+        1 -> place_one(state);
+        2 -> (:reply, state.lim, state);
+        3 -> (:reply, state.oth, state);
+        5 -> place_and_demonitor(state);
+        9 -> quit_now(state);
+        _: int64 -> (:reply, 0, state)
+    }
+}
+
+// The watcher: call-only. (:cmd, n) commands; (:limit, n) sets the target's limit from this actor; :down is
+// counted (limit_reached apart from every other reason).
+fn watcher(msg: (:cmd, int64) | (:limit, int64) | (:down, monitor_ref, actor_ref, :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown), state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    case msg of {
+        (:cmd, n: int64) -> command(n, state);
+        (:limit, n: int64) -> set_limit_here(n, state);
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown) -> count_down(fr, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t: actor_ref <- spawn(0, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        k: actor_ref <- spawn(t, killer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t: t, lim: 0, oth: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: int64 <- setlim(t, 3);
+        _: int64 <- place(w, 4);
+        a: int64 <- ask(w, 2);
+        _: boolean <- show("monitors refused with limit_reached", a);
+        _: boolean <- end_target(k);
+        _: int64 <- poll(w, 3, 500);
+        b: int64 <- ask(w, 3);
+        _: boolean <- show("monitors fired with the target's reason", b);
+        c: int64 <- ask(w, 2);
+        _: boolean <- show("limit_reached messages in all", c);
+        _: int64 <- ask(w, 9);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

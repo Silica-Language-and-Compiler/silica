@@ -11,6 +11,11 @@ The parent Makefile passes it to each child as `SILICA_COMPILER`.
 | `hook_call_rejected/` | a behaviour that calls `supervision_ingress_enqueue` does not compile in a normal build: E2007 `unknown function: supervision_ingress_enqueue` (spec:sect6) | `hook_call_rejected.golden_fail` (from a real compile) |
 | `own_function_same_name/` | a program that defines its own `fn supervision_ingress_enqueue` and calls it compiles and runs: the name is an ordinary function in a normal build | `own_function_same_name.scout` (`42`) |
 
-The two are separate directories so a rejected unit cannot take the run trial down with it.
-`own_function_same_name` compares program output only (no `.ascomp`).
+| `own_functions_runtime_internal_names/` | the other names internal to the runtime (`supervision_wait_and_drain_one`, `failure_reason_tag`, `failure_reason_atom`, `failure_agent_type`, `failure_release`) are not part of the language either: a program that defines its own functions of those names and calls them compiles and runs | `own_functions_runtime_internal_names.scout` (`131`) |
+
+A call to one of those five names with no such function defined is rejected with E2007 on every target; those
+rejection trials are the single-file trials `../runtime_internal_name_<name>_rejected.silica`.
+
+The trials are separate directories so a rejected unit cannot take the run trials down with it.
+The run trials compare program output only (no `.ascomp`).
 Hosted targets only; the board runs do not compile these trials.

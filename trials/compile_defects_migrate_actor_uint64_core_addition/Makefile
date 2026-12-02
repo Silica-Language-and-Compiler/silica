@@ -1,4 +1,4 @@
-# Makefile for a Silica open-compile-defect trial in compile_defects_migrate_actor_uint64_core_addition (a valid program the compiler rejects; one such trial per directory because one rejection fails the whole directory's compile step); INTEGRATE_PENDING keeps it out of tree-wide runs until the defect is fixed (see README.md)
+# Makefile for the Silica trial in compile_defects_migrate_actor_uint64_core_addition (a uint64 core for migrate_actor; formerly an open compile defect, fixed 2026-11-30; one trial per directory, see README.md)
 # Uses silica-compiler to generate assembly, then assembles and links.
 #
 # silica-compiler reads silica.config in this directory and emits .sams files.
@@ -244,7 +244,7 @@ clean:
 	echo "✅ $(MSG_PREFIX)Clean complete"
 
 help:
-	@echo "Makefile - Silica trials (compile_defects_migrate_actor_uint64_core_addition)"
+	@echo "Makefile - Silica trial (compile_defects_migrate_actor_uint64_core_addition)"
 	@echo "================================================="
 	@echo "Uses: silica-compiler -> .sams -> .o -> executable"
 	@echo ""

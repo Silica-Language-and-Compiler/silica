@@ -18,6 +18,9 @@
 # address as the carrier takes it ("central:<uuid>" or "peripheral:<uuid>"); the lines of the two are
 # marked A: and B:, and the program ends when both have made their exchanges. The second session opens
 # two seconds after the first.
+# --open-close: in place of the exchange, open the carrier in the role, hold it 3 s with no peer (scanning or
+# advertising) and close it; prints "link down closed" and exits 0 when the adapter took the session, and the
+# reason and exit 1 otherwise (dangerous_ble_open_close.silica). It needs no peer.
 # SILICA_BLE_TRACE=1 prints the wrapper's CoreBluetooth events.
 #
 # With a phone as the central (nRF Connect): connect to "Silica", enable indications on the TX
@@ -25,14 +28,24 @@
 # Write the same three values, as byte arrays and in order, to the RX characteristic (6E400002): the
 # program prints the reading and exits 0.
 #
-# Needs: the compiler, Apple's clang (/usr/bin/clang), ar. macOS may ask once to let the terminal use
+# On Linux (transport_ble_plan.md stage 11) the same program runs over bluetoothd: the wrapper is
+# compiler/stdlib/ble/silica_ble_bluez.c, built with the system C compiler; bluetoothd must be running and the
+# adapter powered (bluetoothctl show). SILICA_COMPILER defaults to compiler/build/linux_aarch64/silica-compiler.
+#
+# Needs: the compiler, Apple's clang (/usr/bin/clang) or Linux's cc, ar. macOS may ask once to let the terminal use
 # Bluetooth.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-CC="${SILICA_COMPILER:-$ROOT/compiler/build/apple_silicon_mac/silica-compiler}"
-CLANG=/usr/bin/clang
-ROLE="" UUID="" TIMEOUT=300 BUILD_ONLY=0 LINKS=1 CUT=-1 HOLD=0 SECOND=""
+OS=$(uname -s)
+if [ "$OS" = Darwin ]; then
+    CC="${SILICA_COMPILER:-$ROOT/compiler/build/apple_silicon_mac/silica-compiler}"
+    CLANG=/usr/bin/clang
+else
+    CC="${SILICA_COMPILER:-$ROOT/compiler/build/linux_$(uname -m | sed 's/arm64/aarch64/')/silica-compiler}"
+    CLANG=cc
+fi
+P=dangerous_ble_peer ROLE="" UUID="" TIMEOUT=300 BUILD_ONLY=0 LINKS=1 CUT=-1 HOLD=0 SECOND=""
 while [ $# -gt 0 ]; do
     case "$1" in
         peripheral|central) ROLE=$1; if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then UUID=$2; shift; fi; shift ;;
@@ -42,6 +55,7 @@ while [ $# -gt 0 ]; do
         --hold) HOLD=$2; shift 2 ;;
         --second) SECOND=$2; shift 2 ;;
         --timeout) TIMEOUT=$2; shift 2 ;;
+        --open-close) P=dangerous_ble_open_close; shift ;;
         *) echo "run_peer: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -65,7 +79,11 @@ PLIST
 # the Bluetooth wrapper as a static archive, the stdlib modules by symlink, the program with the role in
 # place of the placeholder address
 ln -sfn "$ROOT/compiler/stdlib/ble" dangerous_exposure_source/ble
-$CLANG -fobjc-arc -O2 -arch arm64 -mmacosx-version-min=26.0 -Wall -c "$ROOT/compiler/stdlib/ble/silica_ble.m" -o silica_ble.o || exit 1
+if [ "$OS" = Darwin ]; then
+    $CLANG -fobjc-arc -O2 -arch arm64 -mmacosx-version-min=26.0 -Wall -c "$ROOT/compiler/stdlib/ble/silica_ble.m" -o silica_ble.o || exit 1
+else
+    $CLANG -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -c "$ROOT/compiler/stdlib/ble/silica_ble_bluez.c" -o silica_ble.o || exit 1
+fi
 ar rcs dangerous_exposure_source/lib/libsilica_ble.a silica_ble.o
 for m in Supervisor wire_etf wireframe Carrier carrier_support dangerous_ble dangerous_ble_gatt_carrier; do ln -sf "$ROOT/compiler/stdlib/$m.silica" "$m.silica"; done
 ln -sf "$ROOT/trials/lib_trial_support/trial_wait_int64.silica" trial_wait_int64.silica
@@ -73,18 +91,23 @@ ln -sf "$ROOT/trials/lib_trial_support/trial_support_hex.silica" trial_support_h
 sed -e "s|^fn address() -> string { \"peripheral:\" }|fn address() -> string { \"$ROLE:$UUID\" }|" \
     -e "s|^fn links() -> int64 { 1 }|fn links() -> int64 { $LINKS }|" -e "s|^fn cut_link() -> int64 { 0 - 1 }|fn cut_link() -> int64 { 0 - 1 + 1 + $CUT }|" \
     -e "s|^fn hold_ms() -> uint64 { 0 }|fn hold_ms() -> uint64 { ${HOLD}000 }|" \
-    -e "s|^fn second_address() -> string { \"\" }|fn second_address() -> string { \"$SECOND\" }|" "$HERE/dangerous_ble_peer.silica" > dangerous_ble_peer.silica
-printf 'Supervisor.silica\nwire_etf.silica\nwireframe.silica\nCarrier.silica\ncarrier_support.silica\ndangerous_ble.silica\ndangerous_ble_gatt_carrier.silica\ntrial_support_hex.silica\ntrial_wait_int64.silica\ndangerous_ble_peer.silica\n' > silica.config
+    -e "s|^fn second_address() -> string { \"\" }|fn second_address() -> string { \"$SECOND\" }|" "$HERE/$P.silica" > $P.silica
+printf 'Supervisor.silica\nwire_etf.silica\nwireframe.silica\nCarrier.silica\ncarrier_support.silica\ndangerous_ble.silica\ndangerous_ble_gatt_carrier.silica\ntrial_support_hex.silica\ntrial_wait_int64.silica\n%s.silica\n' "$P" > silica.config
 for i in $(seq 1 12); do "$CC" > compile.log 2>&1; ec=$?; [ $ec -eq 0 ] && break; [ $ec -ne 75 ] && [ $ec -ne 76 ] && break; done
-if [ ! -f dangerous_ble_peer.sams ]; then echo "compile failed (exit $ec); see $WORK/compile.log"; grep -A8 "Compilation error" compile.log | head -12; exit 1; fi
+if [ ! -f $P.sams ]; then echo "compile failed (exit $ec); see $WORK/compile.log"; grep -A8 "Compilation error" compile.log | head -12; exit 1; fi
 objs=""
-for s in *.sams; do clang -mmacosx-version-min=26.0 -c -x assembler "$s" -o "${s%.sams}.o" || exit 1; objs="$objs ${s%.sams}.o"; done
-$CLANG $objs dangerous_exposure_source/lib/libsilica_ble.a -framework CoreBluetooth -framework Foundation -Wl,-sectcreate,__TEXT,__info_plist,Info.plist -o dangerous_ble_peer -Wl,-e,main -Wl,-macos_version_min,26.0 || exit 1
-[ "$BUILD_ONLY" = 1 ] && { echo "run_peer: built $WORK/dangerous_ble_peer"; exit 0; }
+if [ "$OS" = Darwin ]; then
+    for s in *.sams; do clang -mmacosx-version-min=26.0 -c -x assembler "$s" -o "${s%.sams}.o" || exit 1; objs="$objs ${s%.sams}.o"; done
+    $CLANG $objs dangerous_exposure_source/lib/libsilica_ble.a -framework CoreBluetooth -framework Foundation -Wl,-sectcreate,__TEXT,__info_plist,Info.plist -o $P -Wl,-e,main -Wl,-macos_version_min,26.0 || exit 1
+else
+    for s in *.sams; do $CLANG -c -x assembler "$s" -o "${s%.sams}.o" || exit 1; objs="$objs ${s%.sams}.o"; done
+    $CLANG $objs dangerous_exposure_source/lib/libsilica_ble.a -o $P -no-pie -rdynamic -lpthread || exit 1
+fi
+[ "$BUILD_ONLY" = 1 ] && { echo "run_peer: built $WORK/$P"; exit 0; }
 echo "run_peer: $ROLE, waiting up to $TIMEOUT s for the peer"
-./dangerous_ble_peer &
+./$P &
 PROG=$!
-( sleep "$TIMEOUT"; kill $PROG 2>/dev/null ) &
+( sleep "$TIMEOUT"; kill $PROG 2>/dev/null ) >/dev/null 2>&1 &
 WATCH=$!; disown
 wait $PROG 2>/dev/null; rc=$?
 kill $WATCH 2>/dev/null

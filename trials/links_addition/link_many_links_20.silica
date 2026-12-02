@@ -1,0 +1,168 @@
+// Spec §15.4.8.5 (link): one actor linked to 20 others, each its own actor; the hub then fails with fail_self(:boom) and the observer counts the
+// peers that were ended with its reason (:explicit, :boom). 20 exceeds the old 16-entry bound of the Nucleo's fixed record table; link and monitor records are now taken from the heap. It fits the Nucleo (96 KiB RAM, an idle actor costs about 208 bytes).
+// The observer also holds 20 monitors at once. The hub's own end prints no note (fail_self); each link-ended peer does.
+//
+// The golden is a multiset (.scout.multiset): the runtime's note "[silica] root actor exited (no supervisor)" is written from the ending
+// actor's own thread, so its place among the program's lines is not defined. Every other line is printed by
+// one actor (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   peers linked and watched: 20
+//   peers ended with explicit boom: 20
+//   [silica] root actor exited (no supervisor)   (20 times)
+//   0
+
+fn peers() -> int64 {
+    20
+}
+
+fn idle(msg: int64, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state + msg)
+}
+
+// Counts 1 for (:explicit, :boom), else 0.
+fn boom_count(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> int64 {
+    case fr of {
+        :normal -> 0;
+        :language_error -> 0;
+        :memory_fault -> 0;
+        :noproc -> 0;
+        :foreign_fault -> 0;
+        :unknown -> 0;
+        (:explicit, a: atom) -> case a of {
+            :boom -> 1;
+            _: atom -> 0
+        }
+    }
+}
+
+// The hub: (:link, p) links it to p; :fail ends it with fail_self(:boom).
+fn hub(msg: (:link, actor_ref) | :fail, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:link, p: actor_ref) -> {
+            sequence proc[concurrency]
+                _: atom <- link(p)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :fail -> {
+            sequence proc[concurrency]
+                _: atom <- fail_self(:boom)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+// Spawns `n` idle peers and hands each to the observer.
+fn feed(o: actor_ref, n: int64) -> boolean {
+    case n == 0 of {
+        true -> true;
+        false -> {
+            sequence proc[concurrency]
+                p: actor_ref <- spawn(0, idle, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(o, (:watch, p) impl ActorMessage {})
+            produces
+                pure feed(o, n - 1)
+            end
+        }
+    }
+}
+
+// (:watch, p): monitors p first, then asks the hub to link to p; every request comes from this one actor,
+// so the hub handles them in order, and after the last one it gets :fail. Each :down is counted when its
+// reason is (:explicit, :boom); the last one prints the count and ends the program.
+fn observer(msg: (:watch, actor_ref) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { hub: actor_ref, watched: int64, booms: int64, downs: int64 }) -> (:no_reply, { hub: actor_ref, watched: int64, booms: int64, downs: int64 }) {
+    case msg of {
+        (:watch, p: actor_ref) -> case state.watched + 1 == peers() of {
+            true -> {
+                sequence proc[concurrency, device_io]
+                    _: monitor_ref <- monitor(p);
+                    _: boolean <- cast(state.hub, (:link, p) impl ActorMessage {});
+                    print("peers linked and watched: ");
+                    print_int64(state.watched + 1);
+                    println("");
+                    _: boolean <- cast(state.hub, :fail impl ActorMessage {})
+                produces
+                    pure (:no_reply, { hub: state.hub, watched: state.watched + 1, booms: state.booms, downs: state.downs })
+                end
+            };
+            false -> {
+                sequence proc[concurrency]
+                    _: monitor_ref <- monitor(p);
+                    _: boolean <- cast(state.hub, (:link, p) impl ActorMessage {})
+                produces
+                    pure (:no_reply, { hub: state.hub, watched: state.watched + 1, booms: state.booms, downs: state.downs })
+                end
+            }
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> case state.downs + 1 == peers() of {
+            true -> {
+                sequence proc[concurrency, device_io]
+                    print("peers ended with explicit boom: ");
+                    print_int64(state.booms + boom_count(fr));
+                    println("");
+                    _: boolean <- cast_exit(0)
+                produces
+                    pure (:no_reply, { hub: state.hub, watched: state.watched, booms: state.booms + boom_count(fr), downs: state.downs + 1 })
+                end
+            };
+            false -> (:no_reply, { hub: state.hub, watched: state.watched, booms: state.booms + boom_count(fr), downs: state.downs + 1 })
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        h: actor_ref <- spawn(0, hub, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        o: actor_ref <- spawn({ hub: h, watched: 0, booms: 0, downs: 0 }, observer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- feed(o, peers());
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type above spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            :noproc -> "explicit noproc";
+            :actor_not_found -> "explicit actor_not_found";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor's death).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

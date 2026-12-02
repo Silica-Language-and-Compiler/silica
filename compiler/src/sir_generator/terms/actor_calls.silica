@@ -21,7 +21,7 @@
 // DOWN `(:down, monitor_ref, actor_ref, failure_reason)` to standard mailbox only; supervisor ingress ordering §15.4.9 / §16.2.7 is runtime);
 // send per §7.9; actor_call, actor_cast, self and placement/runtime helpers use the same prim(kind 6) shape as region builtins.
 //
-// Phase F (cpu_topology_implementation_plan): get_cpu_topology and get_core_capabilities return named record types.
+// Phase F (cpu_topology_implementation_plan): get_cpu_topology returns a named record type; get_core_capabilities returns :no_such_core | core_info.
 // They lower to a single kind-6 prim each: name = Silica builtin, type_name = structured return (cpu_topology / core_info),
 // value = "[concurrency]", dummy inner/right for nullary or inner = lowered core_id for unary. This matches
 // type_checker_expressions@actor_runtime_builtin_return_type and AArch64 emitter prims_actors (runtime returns opaque
@@ -64,12 +64,14 @@ export actor_runtime_sir_return_type/1;
 export build_get_cpu_topology_prim/0;
 export build_get_core_capabilities_prim/1;
 export build_link_prim/1;
+export build_unlink_prim/1;
 export build_add_child_prim/2;
 export build_supervisor_add_child_prim/2;
 export build_supervisor_remove_child_prim/2;
 export build_supervisor_restart_child_prim/2;
 export build_supervisor_terminate_child_prim/2;
 export build_supervisor_set_report_sink_prim/2;
+export build_supervisor_terminate_actor_prim/2;
 export build_supervisor_op_tag_prim/2;
 export build_supervisor_op_error_prim/2;
 export build_supervisor_op_child_prim/1;
@@ -95,6 +97,7 @@ export build_register_failure_reporter_prim/1;
 export build_wait_for_exit_prim/0;
 export build_cast_exit_prim/1;
 export build_failure_reason_tag_prim/1;
+export build_failure_reason_key_prim/1;
 export build_failure_reason_atom_prim/1;
 export build_failure_agent_type_prim/1;
 export build_failure_release_prim/1;
@@ -118,21 +121,28 @@ fn actor_call_second_arg(expr: { nodes: List[{ kind: int64, value: string, name:
     }
 }
 
+// Names internal to the runtime, not part of the language: builtins of a trial build only (build_flavor).
+// In a normal build each is an ordinary name and a call to it is lowered as a user call.
+fn is_runtime_internal_sir_builtin(base: string) -> boolean {
+    base == "supervision_ingress_enqueue" or base == "supervision_wait_and_drain_one" or base == "failure_reason_tag"
+        or base == "failure_reason_atom" or base == "failure_agent_type" or base == "failure_release"
+}
+
 fn is_actor_sir_builtin(name: string) -> boolean {
     base: string <- case type_checker_core@call_name_is_module_qualified(name) of {
         true -> "";
         false -> name
     };
     base == "spawn" or base == "spawn_dangerous" or base == "spawn_registered" or base == "spawn_dangerous_registered" or base == "spawn_registered_supervisor" or base == "call_supervisor" or base == "add_child" or base == "send" or base == "cast" or base == "cast_registered" or base == "cast_dangerous_registered" or base == "call" or base == "call_registered" or base == "self"
-        or base == "link" or base == "monitor" or base == "demonitor" or (base == "supervision_ingress_enqueue" and build_flavor@trial_hooks_enabled())
-        or base == "supervision_wait_and_drain_one" or base == "child_table_first_ref" or base == "child_table_row_ref"
-        or base == "failure_reason_tag" or base == "failure_reason_atom"
-        or base == "failure_agent_type" or base == "failure_release" or base == "start_child" or base == "supervisor_add_child"
+        or base == "link" or base == "unlink" or base == "monitor" or base == "demonitor" or (is_runtime_internal_sir_builtin(base) and build_flavor@trial_hooks_enabled())
+        or base == "child_table_first_ref" or base == "child_table_row_ref"
+        or base == "start_child" or base == "supervisor_add_child"
         or base == "kill_abnormal" or base == "register_failure_reporter"
         or base == "stop_self" or base == "fail_self"
         or base == "monotonic_time" or base == "current_time" or base == "send_after" or base == "cancel_timer"
         or base == "wait_for_exit" or base == "cast_exit"
         or base == "state_area_bytes" or base == "compact_state" or base == "actor_carrier_index"
+        or base == "set_actor_watch_limit"
         or base == "pin_actor_to_core" or base == "pin_actor_to_efficiency_core" or base == "pin_actor_to_performance_core"
         or base == "pin_actor_realtime" or base == "remove_actor" or base == "register_actor" or base == "get_registry_actor" or base == "get_pid_registry" or base == "pin_actor_to_numa_node"
         or base == "unpin_actor" or base == "set_actor_priority" or base == "set_scheduler_policy"
@@ -141,6 +151,7 @@ fn is_actor_sir_builtin(name: string) -> boolean {
         or base == "get_actor_memory_usage"
         or base == "migrate_actor"
         or base == "stack_policy" or base == "state_policy"
+        or base == "core_id"
         or base == "move"
         or base == "spawn_device" or base == "spawn_device_registered" or base == "cast_device" or base == "cast_device_registered"
 }
@@ -160,14 +171,15 @@ fn actor_runtime_sir_return_type(name: string) -> string {
         "get_pid_registry" -> "actor_ref";
         "set_actor_priority" -> "atom";
         "set_scheduler_policy" -> "atom";
-        "get_cpu_topology" -> "{ cores: List[{ id: int64, core_type: atom, capabilities: List[string,normal], frequency_mhz: int64 },normal], numa_nodes: List[{ id: int64, cores: List[int64,normal], memory_ranges: List[{ start_address: int64, size: int64, latency: int64 },normal] },normal], cache_hierarchy: { levels: List[{ level: int64, size_kb: int64, line_size: int64, associativity: int64, shared_cores: List[int64,normal] },normal] } }";
-        "get_efficiency_cores" -> "List[int64,normal]";
-        "get_performance_cores" -> "List[int64,normal]";
-        "get_core_capabilities" -> "{ id: int64, core_type: atom, capabilities: List[string,normal], frequency_mhz: int64 }";
+        "get_cpu_topology" -> "{ cores: List[{ id: uint64, core_type: atom, capabilities: List[string,normal], frequency_mhz: int64 },normal], numa_nodes: List[{ id: int64, cores: List[uint64,normal], memory_ranges: List[{ start_address: int64, size: int64, latency: int64 },normal] },normal], cache_hierarchy: { levels: List[{ level: int64, size_kb: int64, line_size: int64, associativity: int64, shared_cores: List[uint64,normal] },normal] } }";
+        "get_efficiency_cores" -> "List[uint64,normal]";
+        "get_performance_cores" -> "List[uint64,normal]";
+        "get_core_capabilities" -> ":no_such_core | { id: uint64, core_type: atom, capabilities: List[string,normal], frequency_mhz: int64 }";
         "get_actor_memory_usage" -> "{ reserved: int64, committed: int64, retained: int64, high_water: int64 }";
         "migrate_actor" -> "atom";
         "register_failure_reporter" -> "atom";
         "state_area_bytes" -> "int64";
+        "set_actor_watch_limit" -> "atom";
         "compact_state" -> "unit";
         "actor_carrier_index" -> "int64";
         "monotonic_time" -> "int64";
@@ -266,6 +278,12 @@ fn build_link_prim(target: { nodes: List[{ kind: int64, type_name: string, value
     sir_ast@make_sir_term(6, "atom", "[concurrency]", "link", target, d)
 }
 
+// unlink(target) -> :ok: the link between the caller and target is removed (the runtime's silica_rt_actor_unlink).
+fn build_unlink_prim(target: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    d: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@dummy_sir_term();
+    sir_ast@make_sir_term(6, "atom", "[concurrency]", "unlink", target, d)
+}
+
 fn build_add_child_prim(parent: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, child: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
     sir_ast@make_sir_term(6, "atom", "[concurrency]", "add_child", parent, child)
 }
@@ -291,6 +309,14 @@ fn build_supervisor_terminate_child_prim(supervisor: { nodes: List[{ kind: int64
 // the sink names no live actor or a call-only one (reports are casts).
 fn build_supervisor_set_report_sink_prim(supervisor: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, sink: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
     sir_ast@make_sir_term(6, "atom", "[concurrency]", "supervisor_set_report_sink", supervisor, sink)
+}
+
+// { op: :terminate_actor, child: actor_ref } (spec §15.4.8.3): the runtime stops the child of the row
+// that holds this reference and answers 0; -3 when no live row holds it (the child has ended or been
+// restarted, or the reference names no child of this supervisor: the reply is then tag :error, error
+// :not_found, and nothing is stopped); -2 when a row child names itself, as for :terminate_child.
+fn build_supervisor_terminate_actor_prim(supervisor: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, child: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    sir_ast@make_sir_term(6, "atom", "[concurrency]", "supervisor_terminate_actor", supervisor, child)
 }
 
 // The reply fields of :terminate_child / :remove_child / :restart_child, chosen at run time from
@@ -430,6 +456,14 @@ fn build_cast_exit_prim(status: { nodes: List[{ kind: int64, type_name: string, 
 fn build_failure_reason_tag_prim(payload: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
     d: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@dummy_sir_term();
     sir_ast@make_sir_term(6, "int64", "[concurrency]", "failure_reason_tag", payload, d)
+}
+
+// failure_reason_key(reason) -> int64: a failure_reason word as a number that is equal for equal reasons
+// (an atom's index; 65536 + the atom of an (:explicit, atom) pair), for == and != on failure_reason values
+// (terms_helpers@build_prim_for_type). The runtime's silica_rt_failure_reason_key.
+fn build_failure_reason_key_prim(payload: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    d: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@dummy_sir_term();
+    sir_ast@make_sir_term(6, "int64", "[concurrency]", "failure_reason_key", payload, d)
 }
 
 fn build_failure_reason_atom_prim(payload: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {

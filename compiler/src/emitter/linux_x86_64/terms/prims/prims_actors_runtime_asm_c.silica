@@ -525,7 +525,9 @@ Lrr_free:
 Lrr_keep:
 	ret
 # Pending reports: handed to the reporter (cast) and not yet taken by its dispatch. A list node is
-# 16 B: +0 next, +8 the report string. silica_rt_report_list: +0 head (oldest first), +8 lock.
+# 16 B: +0 next, +8 the report string. silica_rt_report_list: +0 head (oldest first), +8 lock,
+# +16 the newest node (read only when the head is not 0), so an ending actor adds its report without
+# walking the reports before it while it still holds its stack.
 	.globl	silica_rt_report_list_add
 	.p2align	4
 silica_rt_report_list_add:
@@ -545,15 +547,17 @@ silica_rt_report_list_add:
 	lea	rdi, [rip + silica_rt_report_list + 8]
 	call	silica_rt_lock_lock
 	lea	r10, [rip + silica_rt_report_list]
-Lrla_walk:
+	mov	rax, QWORD PTR [rbp - 16]
 	mov	r11, QWORD PTR [r10]
 	test	r11, r11
 	jz	Lrla_link
-	mov	r10, r11
-	jmp	Lrla_walk
+	mov	r11, QWORD PTR [r10 + 16]
+	mov	QWORD PTR [r11], rax
+	jmp	Lrla_newest
 Lrla_link:
-	mov	rax, QWORD PTR [rbp - 16]
 	mov	QWORD PTR [r10], rax
+Lrla_newest:
+	mov	QWORD PTR [r10 + 16], rax
 	lea	rdi, [rip + silica_rt_report_list + 8]
 	call	silica_rt_lock_unlock
 	mov	edi, 1
@@ -589,6 +593,11 @@ Lrlt_found:
 	mov	rax, QWORD PTR [r11]
 	mov	QWORD PTR [r10], rax
 	mov	QWORD PTR [rbp - 16], r11
+# The newest node taken: the one before it (r10 is its link word, its first) is the newest now; with
+# none before it the list is empty and the word is not read.
+	cmp	QWORD PTR [rip + silica_rt_report_list + 16], r11
+	jne	Lrlt_unlock
+	mov	QWORD PTR [rip + silica_rt_report_list + 16], r10
 Lrlt_unlock:
 	lea	rdi, [rip + silica_rt_report_list + 8]
 	call	silica_rt_lock_unlock
@@ -673,9 +682,11 @@ Lrd_loop:
 Lrd_unlock:
 	lea	rdi, [rip + silica_rt_report_list + 8]
 	call	silica_rt_lock_unlock
-# Held to the end of the process: a root note being written finishes first, later ones wait.
+# Held to the end of the process: a root note being written finishes first, the notes still owed
+# are written here, later ones are not written.
 	lea	rdi, [rip + silica_rt_root_note_lock]
 	call	silica_rt_lock_lock
+	call	silica_rt_root_note_flush
 	pop	r12
 	pop	rbx
 	pop	rbp
@@ -683,14 +694,11 @@ Lrd_unlock:
 	.bss
 	.p2align	3
 .globl	silica_rt_report_list
-.comm	silica_rt_report_list,16,8
+.comm	silica_rt_report_list,24,8
 # Deaths between silica_rt_actor_deliver_exit and their listed or written failure report.
 .globl	silica_rt_report_inflight
 .comm	silica_rt_report_inflight,8,8
 	.section .rodata
-	.p2align	2
-Ldup_oom_msg:
-	.asciz	\"[silica] unwind report: malloc failed\\n\"
 	.p2align	2
 L_phase_f_unwind_fmt:
 	.asciz	\"\\n=== Silica Actor Failure ===\\nactor_id:        %llu\\nagent_type_atom: %lld\\nreason:          %s\\nreason_tag:      %lld\\nsupervisor_acb:  %p\\n\"
@@ -770,7 +778,8 @@ silica_rt_actor_deliver_unwind_report:
 # X0=dying actor_ptr. Formats header + call stack (via dladdr on ACB[+8] behavior fn ptr).
 # Delivers to root FailureReporter via cast (transport string), or falls back to stderr.
 # Frame: 80 B slots + 48 B local (Dl_info at [rsp], 32 B used).
-# slots: [rbp-8] = x19 buf, [rbp-24] = x21 actor, [rbp-32] = x22 reporter, [rbp-40] = x23 agent_type,
+# slots: [rbp-8] = x19 text, [rbp-88] = the text block (16 B before the text hold a link word and
+#        the text's byte count when the block goes to standard error, silica_rt_exit_text_write), [rbp-24] = x21 actor, [rbp-32] = x22 reporter, [rbp-40] = x23 agent_type,
 #        [rbp-48] = x24 reason_tag, [rbp-56] = x25 supervisor, [rbp-64] = x26 len (w26, kept zero-extended),
 #        [rbp-72] = x27 total_buf_size, [rbp-80] = x28 reserved for future dumps-list construction.
 	push	rbp
@@ -779,10 +788,12 @@ silica_rt_actor_deliver_unwind_report:
 	mov	QWORD PTR [rbp - 24], rdi
 	mov	QWORD PTR [rbp - 32], 0
 	mov	QWORD PTR [rbp - 72], 2048
-	mov	edi, 2048
+	mov	edi, 2064
 	call	malloc
 	test	rax, rax
 	jz	Ldup_malloc_fail
+	mov	QWORD PTR [rbp - 88], rax
+	add	rax, 16
 	mov	QWORD PTR [rbp - 8], rax
 	mov	r10, QWORD PTR [rbp - 24]
 	mov	r11, QWORD PTR [r10 + 200]
@@ -1009,22 +1020,20 @@ Ldup_stderr_path:
 	mov	eax, DWORD PTR [rbp - 64]
 	cmp	eax, 1
 	jl	Ldup_std_free_only
-	mov	edi, 2
-	mov	rsi, QWORD PTR [rbp - 8]
+# The ending actor still holds its stack and its thread: it does not wait for standard error. The
+# block is written now when no other ending actor is writing, and is left for that one otherwise.
+	mov	rdi, QWORD PTR [rbp - 88]
 	movsxd	rdx, DWORD PTR [rbp - 64]
-	mov	eax, 1
-	syscall
+	mov	QWORD PTR [rdi + 8], rdx
+	call	silica_rt_exit_text_write
+	jmp	Ldup_ep_ret
 Ldup_std_free_only:
-	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rbp - 88]
 	call	free
 	jmp	Ldup_ep_ret
 Ldup_malloc_fail:
 # F5: always surface *something* on stderr when unwind text cannot be allocated (independent of ingress).
-	mov	edi, 2
-	lea	rsi, [rip + Ldup_oom_msg]
-	mov	edx, 38
-	mov	eax, 1
-	syscall
+	call	silica_rt_exit_oom_write
 	jmp	Ldup_ep_ret
 Ldup_ep_ret:
 	mov	rdi, QWORD PTR [rbp - 32]
@@ -1060,6 +1069,17 @@ fn actor_rt_pid_registry_chunk(table: { is_empty: boolean, index_map: { root: re
     // words rather than SIR atom constants so that no program's atom table gains an atom.
     sup_error_tag: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":error"));
     sup_self_error_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":language_error"));
+    // :terminate_actor's error reply when no live row holds the reference (§15.4.8.3): :not_found as
+    // this build spells it (-1 when the program never spells it: no arm of its can name it).
+    sup_not_found_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":not_found"));
+    // The DOWN message of a monitor (§15.4.8.6): :down as this build spells it (-1 when the program
+    // never spells it: no behaviour of its can take the message) and :noproc (the fixed prefix).
+    monitor_down_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":down"));
+    monitor_noproc_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":noproc"));
+    // The watch limit's atoms are in the table only when the program calls set_actor_watch_limit
+    // (atoms/atom_table.silica); without it no limit exists and the words are never read.
+    monitor_limit_reached_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":limit_reached"));
+    link_refused_atom: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":link_refused"));
     p0: string <- "
 # The registry slot count of this image: one slot per atom of the build (atoms/atom_table.silica
 # build_runtime_atom_table; actor_memory_budget_plan.md item J). Atoms are interned when the program
@@ -1086,7 +1106,24 @@ silica_rt_sup_error_tag:
 	.globl	silica_rt_sup_self_error_atom
 silica_rt_sup_self_error_atom:
 	.quad	"), sup_self_error_atom);
-    p0c: string <- concat(p0b2, "
+    p0b3: string <- concat(concat(p0b2, "
+	.globl	silica_rt_sup_not_found_atom
+silica_rt_sup_not_found_atom:
+	.quad	"), sup_not_found_atom);
+    p0b4: string <- concat(concat(concat(concat(concat(concat(concat(concat(p0b3, "
+	.globl	silica_rt_monitor_down_atom
+silica_rt_monitor_down_atom:
+	.quad	"), monitor_down_atom), "
+	.globl	silica_rt_monitor_noproc_atom
+silica_rt_monitor_noproc_atom:
+	.quad	"), monitor_noproc_atom), "
+	.globl	silica_rt_monitor_limit_reached_atom
+silica_rt_monitor_limit_reached_atom:
+	.quad	"), monitor_limit_reached_atom), "
+	.globl	silica_rt_link_refused_atom
+silica_rt_link_refused_atom:
+	.quad	"), link_refused_atom);
+    p0c: string <- concat(p0b4, "
 	.text
 # The reply fields of call_supervisor's :terminate_child / :remove_child / :restart_child
 # (terms_actor_lowering): the operation answers -2 when the asking actor is a row child of the
@@ -1094,24 +1131,33 @@ silica_rt_sup_self_error_atom:
 # Lsterm_self / Lsrestart_self), and the reply is then the error shape (tag :error, status
 # :error, error :language_error, child 0) instead of the operation's own.
 # silica_rt_sup_op_tag(rdi = the operation's answer, rsi = the tag or status of the operation's
-# own reply) -> rdi = rsi, or this build's :error for the -2 answer. Leaf.
+# own reply) -> rdi = rsi, or this build's :error for the -2 and -3 answers. Leaf.
 	.globl	silica_rt_sup_op_tag
 	.p2align	2
 silica_rt_sup_op_tag:
 	cmp	rdi, -2
+	je	Lsot_error
+	cmp	rdi, -3
 	jne	Lsot_own
+Lsot_error:
 	mov	rsi, QWORD PTR [rip + silica_rt_sup_error_tag]
 Lsot_own:
 	mov	rdi, rsi
 	ret
 # silica_rt_sup_op_error(rdi = the answer, rsi = the error atom of the operation's own reply,
-# :ok) -> rdi = rsi, or :language_error for the -2 answer. Leaf.
+# :ok) -> rdi = rsi, or :language_error for the -2 answer, :not_found for -3 (:terminate_actor
+# whose reference no live row holds: silica_rt_supervisor_terminate_actor_acb). Leaf.
 	.globl	silica_rt_sup_op_error
 	.p2align	2
 silica_rt_sup_op_error:
+	cmp	rdi, -3
+	je	Lsoe_not_found
 	cmp	rdi, -2
 	jne	Lsoe_own
 	mov	rsi, QWORD PTR [rip + silica_rt_sup_self_error_atom]
+	jmp	Lsoe_own
+Lsoe_not_found:
+	mov	rsi, QWORD PTR [rip + silica_rt_sup_not_found_atom]
 Lsoe_own:
 	mov	rdi, rsi
 	ret
@@ -2256,6 +2302,20 @@ silica_rt_actor_final_release:
 	mov	rbp, rsp
 	sub	rsp, 48
 	mov	QWORD PTR [rbp - 24], rdi
+# The monitors and links were settled earlier in the exit path, while the mailbox was drained
+# (silica_rt_watch_end, from silica_rt_actor_signal_pending_call_deaths).
+# The release log's block (+536; prims_actors_state_asm.silica silica_rt_state_retire) goes with the
+# actor: nothing reads the log after the last dispatch end.
+	mov	rdi, QWORD PTR [rdi + 536]
+	test	rdi, rdi
+	jz	Lafr_no_log
+	call	free
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 536], 0
+	mov	QWORD PTR [rax + 544], 0
+	mov	QWORD PTR [rax + 552], 0
+Lafr_no_log:
+	mov	rdi, QWORD PTR [rbp - 24]
 	call	silica_rt_idt_remove
 	mov	rdi, QWORD PTR [rbp - 24]
 	mov	rax, QWORD PTR [rdi + 408]
@@ -2312,7 +2372,9 @@ silica_rt_exit_payload_free:
 	jmp	silica_rt_acb_release
 Lepf_ret:
 	ret
-# The dead actor (never alive, never freed: its holder count can never reach 0).
+# The dead actor (never alive, never freed: its holder count can never reach 0). 632 bytes, the
+# control block's size: +392 holders, +400 notice, +408 identity -1, +520 priority 1, zeros elsewhere
+# (+616 no halves; +624 unused).
 	.data
 	.p2align	4
 	.globl	silica_rt_dead_acb
@@ -2325,7 +2387,8 @@ silica_rt_dead_acb:
 	.quad	0, 0
 	.space	72
 	.quad	1
-	.space	80
+	.space	88
+	.quad	0, 0
 	.text
 
 # silica_rt_registry_name_taken: a registered name was already held by a live actor or supervisor

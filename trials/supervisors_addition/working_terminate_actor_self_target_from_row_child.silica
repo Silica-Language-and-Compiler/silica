@@ -1,0 +1,100 @@
+// Spec §15.4.8.3, :terminate_actor aimed at the asking actor itself: a row child that names its own
+// reference (self()) behaves as :terminate_child naming its own id does
+// (working_self_target_terminate_child_from_row_child): it would stop itself and then wait for an
+// exit only it can complete, so the request is answered at once with the error reply (tag :error,
+// error :language_error) and nothing is stopped. main calls a worker of a :one_for_one supervisor
+// with the supervisor's reference; the worker asks that supervisor to terminate self(). The worker
+// answers again, the supervisor still counts two children and the other row (a counter, which
+// ignores the message and adds 5) is untouched.
+// The worker replies 10 * (tag is :error) + (error is :language_error) in 9/6 digits.
+//
+//   call the stopper            -> 99
+//   :count_children             -> 2, printed as 9
+//   call the stopper again      -> 99 (still alive)
+//   call the keeper             -> 605
+//
+// Expected output: 99, 9, 99, 605, no failure report, exit status 0. Printed values avoid the
+// digits 1-4: 9 is a check that holds, 6 one that does not.
+
+use Supervisor;
+
+impl TerminateActorSelfSup for Supervisor;
+
+fn verdict(holds: boolean) -> int64 {
+    case holds of {
+        true -> 9;
+        false -> 6
+    }
+}
+
+fn keeper(msg: supervisor_ref, state: int64) -> (:reply, int64, int64) {
+    (:reply, state + 5, state + 5)
+}
+
+// Asks the supervisor (its message) to terminate this actor by its own reference.
+fn self_stopper(msg: supervisor_ref, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        r: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(msg, { op: :terminate_actor, child: me } impl SupervisorMessage {});
+        t: int64 <- verdict(case r.tag of { :error -> true; _: atom -> false });
+        e: int64 <- verdict(case r.error of { :language_error -> true; _: atom -> false })
+    produces
+        pure (:reply, t * 10 + e, state + 1)
+    end
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: supervisor_ref, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: supervisor_ref, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [
+            { id: :ta_self_stopper, agent_type: :worker, initial_state: initial_state, behavior: self_stopper, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :ta_self_keeper, agent_type: :worker, initial_state: initial_state + 600, behavior: keeper, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces
+        pure (flags, children)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(TerminateActorSelfSup, 0, :ta_self_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        a: int64 <- call_registered(:ta_self_stopper, sup impl ActorMessage {});
+        counted: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :count_children } impl SupervisorMessage {});
+        b: int64 <- call_registered(:ta_self_stopper, sup impl ActorMessage {});
+        k: int64 <- call_registered(:ta_self_keeper, sup impl ActorMessage {});
+        print_int64(a);
+        println("");
+        print_int64(verdict(counted.count == 2));
+        println("");
+        print_int64(b);
+        println("");
+        print_int64(k);
+        println("")
+    produces
+        pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only main's lines (a stopped child's unwind report carries
+// run-time addresses). region_dump_limit is called once at registration; 0 disables region dumps.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

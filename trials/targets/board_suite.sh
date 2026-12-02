@@ -52,6 +52,7 @@
 #
 # Environment (exported by trial_target.sh and the integrate wrapper): BOARD_SILICA_COMPILER,
 # BOARD_PYTHON, BOARD_TOOLS, BOARD_PORT, BOARD_RT_CACHE, TRIALS_ROOT, SILICA_INTEGRATE_ROOT;
+# optional BOARD_LOCK_FILE and BOARD_LOST_FILE (this board's run lock and lost marker; default .board.lock and .board_lost under SILICA_INTEGRATE_ROOT);
 # optional BOARD_IMAGE_EXT (image extension, default bin), BOARD_ONLY_STEM (run one trial only), BOARD_TRIAL_TIMEOUT (seconds a program may run on the board, default 300),
 # BOARD_ASCOMP_PLATFORM (the platform name of the assembly goldens, from the conf's TARGET_ASCOMP_PLATFORM;
 # unset = no assembly check), BOARD_FAIL_JOBS (parallel compile-failure trials, default 4), SILICA_COMPILE_TIMEOUT.
@@ -59,6 +60,10 @@
 set -u
 
 MARK_ROOT="${SILICA_INTEGRATE_ROOT:-.}"
+# Per-board files. A single-board run keeps them at the root of the run (.board.lock, .board_lost); a run
+# over several boards (board_pool.sh) gives each board its own, through BOARD_LOCK_FILE / BOARD_LOST_FILE.
+BOARD_LOCK="${BOARD_LOCK_FILE:-$MARK_ROOT/.board.lock}"
+BOARD_LOST="${BOARD_LOST_FILE:-$MARK_ROOT/.board_lost}"
 # The target the compiler emits for (the conf's TARGET_COMPILER, else the trial target itself): the board
 # C fixtures (fixtures_board_<emit target>.mk, fixtures/build/<emit target>/) are built for it.
 emit_target="${BOARD_EMIT_TARGET:-$1}"
@@ -454,7 +459,10 @@ check_ascomp() {
     [ -f "$cdir/$stem.sams" ] || return 0
     g="$gdir/$stem.$ASCOMP_PLATFORM.ascomp"
     if [ -n "$GEN" ]; then gen_ascomp "$stem" "$g" "${2:-program}"; return 0; fi
-    # TRIAL_SKIP_GOLDEN (set and not 0/false): the assembly is not compared; the run's report says so.
+    # The assembly is compared only when TRIAL_ASCOMP_ACTIVE=1 (the makefiles export it for
+    # TRIAL_CHECK_ASCOMP=1; run_one_trial.sh sets it for --check-ascomp) and TRIAL_SKIP_GOLDEN is not
+    # set. Otherwise it is skipped, and the run's report says so. A stray environment cannot turn it on.
+    [ "${TRIAL_ASCOMP_ACTIVE:-}" = 1 ] || return 0
     case "${TRIAL_SKIP_GOLDEN:-}" in ""|0|false) ;; *) return 0 ;; esac
     if [ ! -f "$g" ]; then
         mark_fail; printf '❌❌ %s%s has no .%s.ascomp file\n' "$prefix" "$stem" "$ASCOMP_PLATFORM"; ko=$((ko + 1))
@@ -473,9 +481,9 @@ check_ascomp() {
 run_program() {
     local stem=$1 img m send marker marker_count integrate_killed pid reg rc golden
     local -a extra=()
-    if [ -f "$MARK_ROOT/.board_lost" ]; then
+    if [ -f "$BOARD_LOST" ]; then
         mark_fail
-        printf '❌❌ %s%d trials not run: the board became unavailable (%s)\n' "$prefix" "$left" "$(cat "$MARK_ROOT/.board_lost")"
+        printf '❌❌ %s%d trials not run: the board became unavailable (%s)\n' "$prefix" "$left" "$(cat "$BOARD_LOST")"
         ko=$((ko + 1))
         return 9
     fi
@@ -535,7 +543,7 @@ run_program() {
             if ($n <= 1) { open($f, ">>", $lock) or die "board lock: $!\n"; flock($f, LOCK_EX) or die "board lock: $!\n"; }
             else { SLOT: while (1) { for my $i (1 .. $n) { open($f, ">>", "$lock.$i") or die "board lock: $!\n"; last SLOT if flock($f, LOCK_EX | LOCK_NB); close($f); } select(undef, undef, undef, 0.05); } }
             exec @ARGV or exit 127' \
-        "$MARK_ROOT/.board.lock" "${BOARD_RUN_SLOTS:-1}" "$BOARD_PYTHON" "$BOARD_TOOLS/run_on_board.py" --port "$BOARD_PORT" \
+        "$BOARD_LOCK" "${BOARD_RUN_SLOTS:-1}" "$BOARD_PYTHON" "$BOARD_TOOLS/run_on_board.py" --port "$BOARD_PORT" \
         --timeout "$TRIAL_TIMEOUT" ${send[@]+"${send[@]}"} --out "build/$stem.sout" "$img.$IMG_EXT" 2> "build/$stem.run.err" &
     pid=$!
     reg="$MARK_ROOT/.integrate_running/$pid"
@@ -547,10 +555,10 @@ run_program() {
         mark_fail; printf '❌❌ %s%s killed by the watchdog after %s minutes of silence; trial incomplete\n' "$prefix" "$stem" "${SILICA_INTEGRATE_WATCHDOG_MINUTES:-15}"; ko=$((ko + 1)); return 0
     fi
     if [ "$rc" -eq 4 ]; then
-        sed -n 's/^run_on_board: //p' "build/$stem.run.err" | head -1 > "$MARK_ROOT/.board_lost"
-        [ -s "$MARK_ROOT/.board_lost" ] || echo "the board stopped answering" > "$MARK_ROOT/.board_lost"
+        sed -n 's/^run_on_board: //p' "build/$stem.run.err" | head -1 > "$BOARD_LOST"
+        [ -s "$BOARD_LOST" ] || echo "the board stopped answering" > "$BOARD_LOST"
         mark_fail
-        printf '❌❌ %s%d trials not run: the board became unavailable (%s)\n' "$prefix" "$((left + 1))" "$(cat "$MARK_ROOT/.board_lost")"
+        printf '❌❌ %s%d trials not run: the board became unavailable (%s)\n' "$prefix" "$((left + 1))" "$(cat "$BOARD_LOST")"
         ko=$((ko + 1))
         return 9
     fi
@@ -744,7 +752,7 @@ if [ "${#appdirs[@]}" -gt 0 ]; then
             run_program "$stem" || break
         done
         for stem in ${app_modules[@]+"${app_modules[@]}"}; do check_ascomp "$stem" module; done
-        [ -f "$MARK_ROOT/.board_lost" ] && break
+        [ -f "$BOARD_LOST" ] && break
     done
     cdir=src gdir=$src link_archives=() app_link_sams=()
 fi

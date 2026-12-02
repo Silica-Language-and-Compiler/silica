@@ -61,6 +61,11 @@ remote machine first with `sync_to_hosts.sh`. `--board` includes a raw target, w
 is off by default because the board has to be plugged in. Short names `mac`, `pi`, `nix`, `esp32`,
 `all` and `hosted` are accepted anywhere a platform is.
 
+No run compares the generated assembly with the `.ascomp` goldens unless `--check-ascomp` is given; it
+is passed on as `TRIAL_CHECK_ASCOMP=1` to this machine's make, the remote machines and the boards
+(`build_and_trial_all_platforms.sh` forwards it too). Without it a difference or a missing golden fails
+nothing and each report says the assembly checks were skipped. The environment never turns it on.
+
 `--compiler <path>` tests another compiler on this machine's own run (passed as `SILICA_COMPILER` on
 the make command line; the file must be executable and named exactly `silica-compiler`).
 `--compiler <target>=<path>` does it per platform, repeatable: a board gets `BOARD_SILICA_COMPILER`,
@@ -77,7 +82,7 @@ cleanly. `--skip-build` and `--skip-trials` run half of it.
 Answers the question "the compiler changed, what is actually broken now?".
 
 Per hosted platform, in order: clean and build; run the whole tree once, which is what produces the
-assembly the goldens come from; record the goldens with `update_goldens.sh --apply`, which refreshes
+assembly the goldens come from (both runs pass `TRIAL_CHECK_ASCOMP=1`: this tool depends on the assembly comparison, which every other trial run leaves off); record the goldens with `update_goldens.sh --apply`, which refreshes
 only trials whose program output already matched; run the whole tree again. **The second run is the
 answer**: every stale-expectation failure is gone, so whatever is still red is a behaviour difference.
 

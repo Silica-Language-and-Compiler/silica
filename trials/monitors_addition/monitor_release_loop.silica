@@ -1,0 +1,181 @@
+// Spec 15.4.8.6: monitor records are released when they fire and when the monitoring actor ends, so a
+// spawn/monitor/exit loop does not grow (and, on the boards, never exhausts the bounded monitor table: 64
+// records on the ESP32-S3, 16 on the Nucleo; at most one watcher and one target are alive at a time here).
+// The driver (registered :request; state: iterations left and the loop it is in) runs two loops of 30
+// iterations each.
+//   loop 1, the watcher ends first: the driver spawns a target t and a watcher w (state: t) and casts w :start;
+//     w monitors t, tells the driver (:first, t) and ends with stop_self(:normal); on (:first, t) the driver
+//     casts t 0, so t ends after its watcher, and starts the next iteration.
+//   loop 2, the target ends first: the driver spawns t and w and casts w :first; w monitors t and casts it 0;
+//     t ends and w receives the :down, tells the driver :second and ends with stop_self(:normal); on :second
+//     the driver starts the next iteration.
+// Each iteration ends two root actors, each of which makes the runtime write "[silica] root actor exited (no
+// supervisor)" once: 120 notes in all, so the golden is a multiset. After the last :second the driver
+// arms a 60 ms timer (:timeout) and ends the program then, so that the last notes are written first.
+//
+// The notes are listed last only because a multiset has no order: where the runtime writes them (from the
+// ending actor's own thread) among the other lines is not defined. Every other line is printed by one actor
+// (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   loop 1 done
+//   loop 2 done
+//   [silica] root actor exited (no supervisor)   (120 times)
+//   0
+
+
+fn iterations() -> int64 {
+    30
+}
+
+fn leaver(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// State: the target's reference. :start is loop 1 (the watcher ends first), :first is loop 2.
+fn watcher(msg: :start | :first | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                _: monitor_ref <- monitor(state);
+                _: boolean <- cast_registered(:request, (:first, state) impl ActorMessage {});
+                _: atom <- stop_self(:normal)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :first -> {
+            sequence proc[concurrency]
+                _: monitor_ref <- monitor(state);
+                _: boolean <- cast(state, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast_registered(:request, :second impl ActorMessage {});
+                _: atom <- stop_self(:normal)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+// Starts one iteration of loop `mode` (0 or 1): a target, a watcher for it, and the watcher's first message.
+fn launch(mode: int64) -> boolean {
+    sequence proc[concurrency]
+        t: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn(t, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        sent: boolean <- case mode == 0 of {
+            true -> cast(w, :start impl ActorMessage {});
+            false -> cast(w, :first impl ActorMessage {})
+        }
+    produces
+        pure sent
+    end
+}
+
+fn end_of_loop_1() -> boolean {
+    sequence proc[device_io]
+        println("loop 1 done")
+    produces
+        pure true
+    end
+}
+
+fn end_of_loop_2() -> boolean {
+    sequence proc[concurrency, device_io]
+        println("loop 2 done");
+        _: timer_ref <- send_after(60, self(), :timeout impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+// After a loop 1 iteration: the next one, or (after the last) the end of loop 1 and the first of loop 2.
+fn advance_loop_1(state: { left: int64, mode: int64 }) -> (:no_reply, { left: int64, mode: int64 }) {
+    case state.left == 1 of {
+        true -> case end_of_loop_1() of {
+            _: boolean -> case launch(1) of {
+                _: boolean -> (:no_reply, { left: iterations(), mode: 1 })
+            }
+        };
+        false -> case launch(0) of {
+            _: boolean -> (:no_reply, { left: state.left - 1, mode: 0 })
+        }
+    }
+}
+
+fn driver(msg: :start | :second | :timeout | (:first, actor_ref), state: { left: int64, mode: int64 }) -> (:no_reply, { left: int64, mode: int64 }) {
+    case msg of {
+        :start -> case launch(0) of {
+            _: boolean -> (:no_reply, state)
+        };
+        (:first, t: actor_ref) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(t, 0 impl ActorMessage {})
+            produces
+                pure advance_loop_1(state)
+            end
+        };
+        :second -> case state.left == 1 of {
+            true -> case end_of_loop_2() of {
+                _: boolean -> (:no_reply, { left: 0, mode: 1 })
+            };
+            false -> case launch(1) of {
+                _: boolean -> (:no_reply, { left: state.left - 1, mode: 1 })
+            }
+        };
+        :timeout -> {
+            sequence proc[concurrency]
+                _: boolean <- cast_exit(0)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered({ left: iterations(), mode: 0 }, driver, :request, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes
+// nothing. A report with reason_tag 0 (an actor that ended with :normal) is expected; any other
+// report would be a crash the program did not plan, so it ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

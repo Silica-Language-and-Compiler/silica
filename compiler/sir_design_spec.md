@@ -126,7 +126,6 @@ SIRType ::=
   | buf(R, Space, SIRType, N)
   | actor_ref
   | core_id
-  | core_set
   | space
   | (SIRType, SIRType, ...)           // tuple
   | { f1: SIRType, f2: SIRType, ... } // record

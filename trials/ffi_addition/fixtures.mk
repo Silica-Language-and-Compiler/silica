@@ -42,6 +42,18 @@ FFI_STORE_ARCHIVE := $(FFI_LIB_DIR)/libsilica_store.a
 
 FFI_WRAPPER_ARCHIVES := $(FFI_LEGACY_ARCHIVE) $(FFI_TEXT_ARCHIVE) $(FFI_NET_ARCHIVE) $(FFI_ABI_TYPES_ARCHIVE) $(FFI_SOCKETS_ARCHIVE) $(FFI_STORE_ARCHIVE)
 
+# The hosted (:ble_gatt) carrier's wrapper on Linux (transport_ble_plan.md stage 11): silica_ble_bluez.c, bluetoothd
+# over D-Bus with the wire protocol in the wrapper, so it needs nothing but libc and builds on any Linux host (with
+# or without a Bluetooth adapter). Its archive keeps the macOS wrapper's name (libsilica_ble.a, link_library
+# "silica_ble" in compiler/stdlib/ble/silica_ble_wrapper.meta). The macOS wrapper (silica_ble.m) needs CoreBluetooth
+# and is not a fixture; the demo scripts in programmer_tools/transport_ble_demo build it.
+FFI_STDLIB_BLE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../../compiler/stdlib/ble)
+ifneq ($(shell uname -s),Darwin)
+  FFI_BLE_OBJ := $(FFI_BUILD_DIR)/silica_ble_bluez.o
+  FFI_BLE_ARCHIVE := $(FFI_LIB_DIR)/libsilica_ble.a
+  FFI_WRAPPER_ARCHIVES += $(FFI_BLE_ARCHIVE)
+endif
+
 .PHONY: ffi-wrapper-archives
 
 # Every trial directory runs this target, in parallel under JOBS: the link is made only when absent
@@ -49,6 +61,7 @@ FFI_WRAPPER_ARCHIVES := $(FFI_LEGACY_ARCHIVE) $(FFI_TEXT_ARCHIVE) $(FFI_NET_ARCH
 # stands at the end.
 ffi-wrapper-archives: $(FFI_WRAPPER_ARCHIVES)
 	@[ "$$(readlink "$(FFI_SOURCE_VIEW)/sockets")" = "$(FFI_STDLIB_NET_DIR)" ] || ln -sfn "$(FFI_STDLIB_NET_DIR)" "$(FFI_SOURCE_VIEW)/sockets" 2>/dev/null || test -L "$(FFI_SOURCE_VIEW)/sockets"
+	@[ "$$(readlink "$(FFI_SOURCE_VIEW)/ble")" = "$(FFI_STDLIB_BLE_DIR)" ] || ln -sfn "$(FFI_STDLIB_BLE_DIR)" "$(FFI_SOURCE_VIEW)/ble" 2>/dev/null || test -L "$(FFI_SOURCE_VIEW)/ble"
 	@test -f "$(FFI_LEGACY_ARCHIVE)" && test -f "$(FFI_TEXT_ARCHIVE)" && test -f "$(FFI_NET_ARCHIVE)" && test -f "$(FFI_ABI_TYPES_ARCHIVE)" && test -f "$(FFI_SOCKETS_ARCHIVE)" && test -f "$(FFI_STORE_ARCHIVE)"
 
 $(FFI_BUILD_DIR):
@@ -103,3 +116,11 @@ $(FFI_STORE_OBJ): $(FFI_STDLIB_NET_DIR)/silica_store.c | $(FFI_BUILD_DIR)
 
 $(FFI_STORE_ARCHIVE): $(FFI_STORE_OBJ) | $(FFI_LIB_DIR)
 	ar rcs $@ $^
+
+ifneq ($(shell uname -s),Darwin)
+$(FFI_BLE_OBJ): $(FFI_STDLIB_BLE_DIR)/silica_ble_bluez.c | $(FFI_BUILD_DIR)
+	$(FFI_CC) $(FFI_CFLAGS) -c $< -o $@
+
+$(FFI_BLE_ARCHIVE): $(FFI_BLE_OBJ) | $(FFI_LIB_DIR)
+	ar rcs $@ $^
+endif

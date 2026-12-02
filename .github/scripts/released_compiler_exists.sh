@@ -8,6 +8,9 @@
 # silica-NNNNNN-<token>-<platform>, the way compiler.yml names a cross compiler (<token> is the emit
 # target with hyphens written as underscores; <platform> is this machine's).
 #
+# The Trials workflow uses this gate on main only; on any other ref it reports available=true without calling
+# this script, since the compilers come from the branch's binaries/.
+#
 # Writes available=true or available=false to $GITHUB_OUTPUT (and prints it). A release that cannot be
 # read is an error (exit 1), not a missing compiler: only a release that answers and has no such asset
 # makes the Trials workflow skip the target's shard.

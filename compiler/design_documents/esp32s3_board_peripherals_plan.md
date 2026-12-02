@@ -245,7 +245,7 @@ Chain on the board (no socket layer anywhere):
 | 1 | Link device worker | Owns the link hardware (§5.1); frames in and out |
 | 2 | IP/ARP actor | Address resolution, IPv4 dispatch, ICMP |
 | 3 | TCP demultiplexer | Routes each segment by the address/port 4-tuple |
-| 4 | Connection actors | Each holds its own TCP state machine, sequence numbers and timers (ROADMAP chunk 12's StateMachine trait fits) |
+| 4 | Connection actors | Each holds its own TCP state machine, sequence numbers and timers (a stateful actor serves as the state machine) |
 | 5 | Program actors | Owners, and senders to the connection actors |
 
 **Flow control is credit-based.** A mailbox does not block a writer the way a socket buffer does, so

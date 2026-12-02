@@ -83,13 +83,30 @@ SILICA_TARGET_IS_HOST := $(if $(SILICA_HOST_EMIT_TARGET),$(if $(filter $(SILICA_
 # looking like the trials silently did nothing.
 SILICA_CROSS_NOTE := emit target $(SILICA_EMIT_TARGET) is not this host ($(SILICA_HOST_EMIT_TARGET)): compiling only, not assembling or running
 
-# TRIAL_SKIP_GOLDEN=1 (any value but empty, 0 or false): do not compare the generated assembly (.sams)
-# with the golden .ascomp, and do not fail when a golden is missing. Every suite's assembly check
-# tests $(TRIAL_SKIP_GOLDEN); the run output (.sout vs .scout), the exit status and the compile-failure
-# goldens are still checked. The integrate report says the assembly checks were skipped, so a green
-# run is never mistaken for one that compared assembly. The generated .sams files stay in place.
-override TRIAL_SKIP_GOLDEN := $(filter-out 0 false,$(strip $(TRIAL_SKIP_GOLDEN)))
+# Assembly golden check (.sams against .ascomp): OFF unless TRIAL_CHECK_ASCOMP=1 is on the make
+# command line (1, true or yes; empty, 0, false or anything else = off). Precedence, in this order:
+#   1. TRIAL_SKIP_GOLDEN given on the make command line with a value other than empty, 0 or false
+#      forces the check OFF, whatever TRIAL_CHECK_ASCOMP says (CI sets it).
+#   2. TRIAL_CHECK_ASCOMP=1/true/yes ON THE MAKE COMMAND LINE turns it ON.
+#   3. otherwise OFF (the default).
+# The environment never turns the check on: TRIAL_CHECK_ASCOMP is honoured only from the command
+# line, and TRIAL_SKIP_GOLDEN=0 or an empty one in the environment changes nothing. Command-line
+# variables reach the sub-makes through MAKEFLAGS, so one setting covers every suite.
+# The result is the internal TRIAL_SKIP_GOLDEN (1 = skip, empty = compare), which every suite's
+# assembly check tests as $(TRIAL_SKIP_GOLDEN); it is exported with TRIAL_ASCOMP_ACTIVE (1 when the
+# check is on) for the board scripts. With the check off, neither a difference nor a missing golden
+# fails; the run output (.sout vs .scout), the exit status and the compile-failure goldens are still
+# checked, the integrate report says the assembly checks were skipped, and the generated .sams files
+# stay in place (update_goldens.sh needs them).
+ifndef _TRIAL_ASCOMP_RESOLVED
+_TRIAL_ASCOMP_RESOLVED := 1
+_TRIAL_FORCE_SKIP := $(if $(filter command line,$(origin TRIAL_SKIP_GOLDEN)),$(filter-out 0 false,$(strip $(TRIAL_SKIP_GOLDEN))))
+_TRIAL_CHECK_ON := $(if $(filter command line,$(origin TRIAL_CHECK_ASCOMP)),$(filter 1 true yes,$(strip $(TRIAL_CHECK_ASCOMP))))
+override TRIAL_SKIP_GOLDEN := $(if $(_TRIAL_FORCE_SKIP),$(_TRIAL_FORCE_SKIP),$(if $(_TRIAL_CHECK_ON),,1))
+override TRIAL_ASCOMP_ACTIVE := $(if $(TRIAL_SKIP_GOLDEN),,1)
+endif
 export TRIAL_SKIP_GOLDEN
+export TRIAL_ASCOMP_ACTIVE
 
 # The assembly golden a trial is compared against. Assembly is target-specific, so each emit
 # target keeps its own: the plain .ascomp is the original macOS (Darwin) golden, and every other
@@ -420,11 +437,27 @@ endef
 # ceiling, so the normal .sout/.scout comparison fails. Host runs only (SILICA_TARGET_IS_HOST=1); a
 # board run never reaches these macros (targets/board_suite.sh runs the board). With no marker the
 # command line is exactly the one used before the ceiling existed.
+#
+# Slow standard-error reader (trials/README.md, "Slow standard-error reader"): a trial that has a
+# <trial>.slow_stderr marker (first line "<bytes> <seconds> [<throttle seconds>]", rest a comment) also
+# runs under run_with_rss_ceiling.py, with --slow-stderr <marker>; the ceiling argument is "-" when the
+# trial has no .max_rss_mb. The runner gives the trial's standard error an ordinary pipe and reads it
+# slowly (at most <bytes> every <seconds>) for the first <throttle seconds> of the run, then at full
+# speed and as soon as the trial has ended. The time limit is wall-clock from the start of the run on
+# purpose: a rule tied to the trial's own output (a sentinel line on standard output) would never end
+# the throttling for a program that stalls or buffers its output, and would turn a defective runtime
+# into a 10-minute hang; a clock cannot hang, and load on the machine can only make the program do less
+# work inside the window, which weakens the check without ever failing a correct runtime. The text
+# is not kept: the runner counts exact lines (root-exit notes, failure-report begin and end lines)
+# and appends the counts to the .sout after the trial's own output and before the exit-status line.
+# The runner is one python3 script: no pipefail, no process substitution, no long recipe argument.
 INTEGRATE_RSS_RUNNER := $(_SILICA_COMPILER_MK_DIR)run_with_rss_ceiling.py
 # Sets integrate_rss_mark to the marker path when the ceiling applies to this run, else to "".
 define INTEGRATE_RSS_MARK
-integrate_rss_mark="$(1)"; integrate_rss_mark="$${integrate_rss_mark##*/}.max_rss_mb"; \
-if [ "$(SILICA_TARGET_IS_HOST)" != 1 ] || [ ! -f "$$integrate_rss_mark" ]; then integrate_rss_mark=""; fi
+integrate_stem="$(1)"; integrate_stem="$${integrate_stem##*/}"; \
+integrate_rss_mark="$$integrate_stem.max_rss_mb"; integrate_slow_mark="$$integrate_stem.slow_stderr"; integrate_slow_args=""; \
+if [ "$(SILICA_TARGET_IS_HOST)" != 1 ] || [ ! -f "$$integrate_rss_mark" ]; then integrate_rss_mark=""; fi; \
+if [ "$(SILICA_TARGET_IS_HOST)" = 1 ] && [ -f "$$integrate_slow_mark" ]; then integrate_slow_args="--slow-stderr $$integrate_slow_mark"; fi
 endef
 #
 # Task cap, Linux hosts only (a trial's own marker): when the directory the suite runs in holds
@@ -447,8 +480,8 @@ define INTEGRATE_RUN_TRIAL
 integrate_killed=0; \
 $(call INTEGRATE_RSS_MARK,$(1)); \
 $(call INTEGRATE_TASKS_MARK,$(1)); \
-if [ -n "$$integrate_rss_mark" ]; then \
-perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$$integrate_rss_mark" "$(2)" -- $(3) 7>&1 > "$(2)" 2>&1 & integrate_pid=$$!; \
+if [ -n "$$integrate_rss_mark" ] || [ -n "$$integrate_slow_args" ]; then \
+perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$${integrate_rss_mark:--}" "$(2)" $$integrate_slow_args -- $(3) 7>&1 > "$(2)" 2>&1 & integrate_pid=$$!; \
 else \
 perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' $$integrate_tasks_pfx $(3) > "$(2)" 2>&1 & integrate_pid=$$!; \
 fi; \
@@ -465,8 +498,8 @@ define INTEGRATE_EXEC_TRIAL
 integrate_killed=0; \
 $(call INTEGRATE_RSS_MARK,$(1)); \
 $(call INTEGRATE_TASKS_MARK,$(1)); \
-if [ -n "$$integrate_rss_mark" ]; then \
-perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$$integrate_rss_mark" "$${integrate_rss_mark%.max_rss_mb}$(SOUT_EXT)" -- $(2) 7>&1 & integrate_pid=$$!; \
+if [ -n "$$integrate_rss_mark" ] || [ -n "$$integrate_slow_args" ]; then \
+perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' python3 "$(INTEGRATE_RSS_RUNNER)" "$(1)" "$${integrate_rss_mark:--}" "$$integrate_stem$(SOUT_EXT)" $$integrate_slow_args -- $(2) 7>&1 & integrate_pid=$$!; \
 else \
 perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' $$integrate_tasks_pfx $(2) & integrate_pid=$$!; \
 fi; \
@@ -533,8 +566,8 @@ else
 	if [ -n "$$SILICA_INTEGRATE_ROOT" ]; then \
 		ENSURE_OWN_PID=; $(ENSURE_SILICA_COMPILER); \
 		export SILICA_INTEGRATE_ACTIVE=1; \
-		{ $(MAKE) --no-print-directory $(INTEGRATE_JOBFLAGS) -C "$(INTEGRATE_DIR)" -f "$(INTEGRATE_MAKEFILE)" integrate-run; \
-		  echo $$? > "$(INTEGRATE_DIR).integrate_status"; } 2>&1 | tee -a "$(INTEGRATE_DIR).integrate_log"; \
+		{ $(INTEGRATE_SKIP_HIDE); $(MAKE) --no-print-directory $(INTEGRATE_JOBFLAGS) -C "$(INTEGRATE_DIR)" -f "$(INTEGRATE_MAKEFILE)" integrate-run; \
+		  echo $$? > "$(INTEGRATE_DIR).integrate_status"; $(INTEGRATE_SKIP_RESTORE); } 2>&1 | tee -a "$(INTEGRATE_DIR).integrate_log"; \
 		$(MAKE) --no-print-directory -C "$(INTEGRATE_DIR)" -f "$(INTEGRATE_MAKEFILE)" integrate-report; \
 	else \
 		own_lock=0; \
@@ -542,7 +575,7 @@ else
 			bash "$(_INTEGRATE_TRIALS_ROOT)/targets/trial_target.sh" lock $$$$ "$(INTEGRATE_LABEL)" "$(if $(TRIAL_MIRROR),$(TRIAL_TARGET),host)" || exit 1; \
 			own_lock=1; export SILICA_INTEGRATE_LOCK_PID=$$$$; \
 		fi; \
-		release_lock() { if [ "$$own_lock" = 1 ]; then bash "$(_INTEGRATE_TRIALS_ROOT)/targets/trial_target.sh" unlock $$$$; own_lock=0; fi; }; \
+		release_lock() { $(INTEGRATE_SKIP_RESTORE); if [ "$$own_lock" = 1 ]; then bash "$(_INTEGRATE_TRIALS_ROOT)/targets/trial_target.sh" unlock $$$$; own_lock=0; fi; }; \
 		trap 'release_lock' EXIT; \
 		: "Lock first, then ensure: this host run may relink the compiler (nothing has started); see ENSURE_SILICA_COMPILER."; \
 		ENSURE_OWN_PID=$$$$; $(ENSURE_SILICA_COMPILER); \
@@ -575,8 +608,8 @@ else
 			fi; \
 		  done ) & wd_pid=$$!; \
 		trap 'kill "$$wd_pid" 2>/dev/null; if [ -n "$$saved_stty" ]; then stty "$$saved_stty" < /dev/tty 2>/dev/null; fi; release_lock' INT TERM EXIT; \
-		{ $(MAKE) --no-print-directory $(INTEGRATE_JOBFLAGS) -C "$(INTEGRATE_DIR)" -f "$(INTEGRATE_MAKEFILE)" integrate-run; \
-		  echo $$? > "$(INTEGRATE_DIR).integrate_status"; } 2>&1 | tee -a "$(INTEGRATE_DIR).integrate_log" > /dev/null; \
+		{ $(INTEGRATE_SKIP_HIDE); $(MAKE) --no-print-directory $(INTEGRATE_JOBFLAGS) -C "$(INTEGRATE_DIR)" -f "$(INTEGRATE_MAKEFILE)" integrate-run; \
+		  echo $$? > "$(INTEGRATE_DIR).integrate_status"; $(INTEGRATE_SKIP_RESTORE); } 2>&1 | tee -a "$(INTEGRATE_DIR).integrate_log" > /dev/null; \
 		kill "$$wd_pid" 2>/dev/null; wait "$$wd_pid" 2>/dev/null; trap - INT TERM EXIT; trap 'release_lock' EXIT; \
 		if [ -n "$$saved_stty" ]; then \
 			stty -icanon min 0 time 0 < /dev/tty 2>/dev/null; cat < /dev/tty > /dev/null 2>&1; \
@@ -587,6 +620,41 @@ else
 		$(MAKE) --no-print-directory -C "$(INTEGRATE_DIR)" -f "$(INTEGRATE_MAKEFILE)" integrate-report; \
 	fi
 endif
+
+# Per-trial skip list of a HOSTED target: trials/targets/<emit target>.skip (apple_silicon_mac,
+# linux_aarch64, linux_x86_64), the board .skip format: `<suite>/<trial-stem><TAB or spaces><reason>`,
+# `#` comment lines. A listed trial of THIS directory (<suite> is the directory relative to trials/)
+# is not compiled, assembled or run: INTEGRATE_SKIP_HIDE moves <stem>.silica into .skipped_trials/
+# before the run (silica.config is generated from the *.silica files present) and
+# INTEGRATE_SKIP_RESTORE moves it back afterwards (also from the wrapper's exit trap, and a stale
+# .skipped_trials/ left by a killed run is restored first). The skip is listed in
+# .integrate_skipped_trials, printed in the log and shown in the report as `skipped trials:`; it is
+# never a pass and never a failure. It applies to a whole-tree run, TRIAL_SUITES and a CI shard alike
+# (all go through this wrapper). A suite whose makefile does not build silica.config from the
+# *.silica files in the directory is not covered.
+define INTEGRATE_SKIP_RESTORE
+sk_d="$(INTEGRATE_DIR).skipped_trials"; \
+if [ -d "$$sk_d" ]; then mv -f "$$sk_d"/* "$(INTEGRATE_DIR)" 2>/dev/null; rmdir "$$sk_d" 2>/dev/null; fi
+endef
+define INTEGRATE_SKIP_HIDE
+$(INTEGRATE_SKIP_RESTORE); \
+rm -f "$(INTEGRATE_DIR).integrate_skipped_trials"; \
+sk_f="$(_INTEGRATE_TRIALS_ROOT)/targets/$(SILICA_EMIT_TARGET).skip"; \
+sk_rel="$(_INTEGRATE_DIR_NOSLASH:$(_INTEGRATE_TRIALS_ROOT)/%=%)"; \
+if [ -f "$$sk_f" ]; then \
+	while IFS= read -r sk_line; do \
+		case "$$sk_line" in ""|"#"*) continue ;; esac; \
+		sk_key=$${sk_line%%[[:space:]]*}; sk_why=$$(printf '%s' "$${sk_line#"$$sk_key"}" | sed 's/^[[:space:]]*//'); \
+		case "$$sk_key" in "$$sk_rel"/*) ;; *) continue ;; esac; \
+		sk_stem=$${sk_key#"$$sk_rel"/}; \
+		[ -f "$(INTEGRATE_DIR)$$sk_stem.silica" ] || continue; \
+		mkdir -p "$(INTEGRATE_DIR).skipped_trials"; \
+		mv -f "$(INTEGRATE_DIR)$$sk_stem.silica" "$(INTEGRATE_DIR).skipped_trials/"; \
+		printf '%s\t%s\n' "$$sk_key" "$$sk_why" >> "$(INTEGRATE_DIR).integrate_skipped_trials"; \
+		printf 'SKIPPED trial: %s (%s; targets/$(SILICA_EMIT_TARGET).skip) -- not compiled, not run\n' "$$sk_key" "$$sk_why"; \
+	done < "$$sk_f"; \
+fi
+endef
 
 integrate-report:
 	@$(INTEGRATE_REPORT)
@@ -636,7 +704,8 @@ else elapsed=$$(printf '%ds' "$$el"); fi; \
 	printf 'success: ✅✅ %s\n' "$$ok"; \
 	printf 'fail: ❌❌ %s\n' "$$ko"; \
 	printf 'elapsed: %s\n' "$$elapsed"; \
-	if [ -n "$(TRIAL_SKIP_GOLDEN)" ]; then printf 'golden assembly checks: SKIPPED (TRIAL_SKIP_GOLDEN=%s); .sams was not compared with .ascomp\n' "$(TRIAL_SKIP_GOLDEN)"; fi; \
+	if [ -s .integrate_skipped_trials ]; then printf 'skipped trials (targets/$(SILICA_EMIT_TARGET).skip; not run, not counted):\n'; sed 's/^/    /' .integrate_skipped_trials; fi; \
+	if [ -n "$(TRIAL_SKIP_GOLDEN)" ]; then printf 'golden assembly checks: SKIPPED (the default; TRIAL_CHECK_ASCOMP=1 compares); .sams was not compared with .ascomp\n'; fi; \
 	if [ "$$ko" -ne 0 ]; then \
 		printf 'failures:\n'; \
 		details=$$({ $(INTEGRATE_FAILURE_DETAILS); }); \

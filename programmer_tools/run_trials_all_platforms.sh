@@ -3,6 +3,7 @@
 #
 #   bash programmer_tools/run_trials_all_platforms.sh                      # every platform it knows
 #   bash programmer_tools/run_trials_all_platforms.sh --list               # what it would run, then stop
+#   bash programmer_tools/run_trials_all_platforms.sh --check-ascomp       # also compare the assembly goldens
 #   bash programmer_tools/run_trials_all_platforms.sh --targets linux_x86_64
 #   bash programmer_tools/run_trials_all_platforms.sh --remote linux_aarch64=admin@pix.local
 #   bash programmer_tools/run_trials_all_platforms.sh --sync --board
@@ -28,6 +29,11 @@
 #                       that platform's goldens back, deletes what this tree no longer has, pushes;
 #                       built artifacts excluded: see sync_excludes.sh)
 #   --sync-only         do that copy and stop; no trial runs
+#   --check-ascomp      also compare each trial's generated assembly (.sams) with its golden (.ascomp);
+#                       passed as TRIAL_CHECK_ASCOMP=1 on every make command line: this machine, the
+#                       remote machines and the boards. Without it NO run compares assembly (a difference
+#                       or a missing .ascomp fails nothing) and each report says the checks were skipped.
+#                       No environment variable turns it on.
 #   --compiler <path>   test this compiler instead of binaries/silica-compiler, on THIS machine's own
 #                       (native host) run: SILICA_COMPILER=<absolute path> goes on the make integrate
 #                       command line (an environment variable would be ignored). The file must be named
@@ -88,11 +94,13 @@ if _common="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2
 fi
 case "$MAIN_REPO" in */.claude/worktrees/*) MAIN_REPO="${MAIN_REPO%%/.claude/worktrees/*}" ;; esac
 LOG_DIR="${LOG_DIR:-$MAIN_REPO/../silica_trial_runs/$STAMP}"
+ASCOMP_ARG=
 DO_SYNC=0
 SYNC_ONLY=0
 DO_BOARD=0
 LIST_ONLY=0
 SELECTED=""
+CHECK_ASCOMP=0
 
 usage() {  # every comment line of the header, however long it grows
     awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
@@ -121,6 +129,7 @@ while [ $# -gt 0 ]; do
         --sync-only) DO_SYNC=1; SYNC_ONLY=1 ;;
         --board)    DO_BOARD=1 ;;
         --list)     LIST_ONLY=1 ;;
+        --check-ascomp) CHECK_ASCOMP=1 ;;
         --log-dir)  LOG_DIR="$2"; shift ;;
         --targets)  SELECTED="$SELECTED $(echo "$2" | tr ',' ' ')"; shift ;;
         --remote)   REMOTE_SPECS+=("$2"); shift ;;
@@ -135,6 +144,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+[ "$CHECK_ASCOMP" = 1 ] && ASCOMP_ARG="TRIAL_CHECK_ASCOMP=1"
 
 [ -f "$PLATFORM_MK" ] || { echo "platform table missing: $PLATFORM_MK" >&2; exit 1; }
 
@@ -304,6 +314,8 @@ echo "runs here    :$([ "$RUN_NATIVE" = 1 ] && echo " $HOST_TARGET")$RUN_RAW"
 echo "runs remote  :$([ -n "$RUN_REMOTE" ] && echo "$RUN_REMOTE" || echo " none")"
 [ -n "$SKIPPED" ] && echo "skipped      :$SKIPPED"
 echo "logs         : $LOG_DIR"
+if [ "$CHECK_ASCOMP" = 1 ]; then echo "assembly     : compared with the .ascomp goldens (--check-ascomp: TRIAL_CHECK_ASCOMP=1)"
+else echo "assembly     : NOT compared (default; --check-ascomp turns the comparison on)"; fi
 if [ ${#C_TARGET[@]} -gt 0 ]; then
     echo "compilers    :"
     for t in $([ "$RUN_NATIVE" = 1 ] && echo "$HOST_TARGET") $RUN_RAW $RUN_REMOTE; do
@@ -313,7 +325,11 @@ fi
 
 if [ "$LIST_ONLY" = 1 ]; then
     [ "$RUN_NATIVE" = 1 ] && echo "  $HOST_TARGET: make integrate TRIAL_TARGET=host, here; compiler $(compiler_label "$HOST_TARGET")$(compiler_of "$HOST_TARGET" >/dev/null && echo "  [SILICA_COMPILER on the make command line]")"
-    for t in $RUN_RAW; do echo "  $t: make integrate TRIAL_TARGET=$t, here, on the attached board; compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")"; done
+    for t in $RUN_RAW; do
+        echo "  $t: make integrate TRIAL_TARGET=$t, here, on the attached board(s); compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")"
+        # every configured board and whether it is attached (a target with several boards runs a suite on each, in parallel)
+        bash "$REPO/trials/targets/trial_target.sh" boards "$t" 2>/dev/null | sed 's/^/      /'
+    done
     for t in $RUN_REMOTE; do echo "  $t: make integrate TRIAL_TARGET=host on $(conn_of "$t"); compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [SILICA_COMPILER on the remote make command line]")"; done
     exit 0
 fi
@@ -384,7 +400,7 @@ run_remote() {  # $1 = target
     echo "  start $t on $conn (JOBS=${jobs:-default} SDS_JOBS=$sds) compiler: $(compiler_label "$t")"
     echo "compiler: $(compiler_label "$t")" > "$log"
     ssh -o BatchMode=yes "$conn" \
-        "cd $rpath/trials && make integrate SILICA_TARGET_PROMPT=0 TRIAL_TARGET=host ${jobs:+JOBS=$jobs} SDS_JOBS=$sds${rcomp:+ $rcomp}" \
+        "cd $rpath/trials && make integrate SILICA_TARGET_PROMPT=0 TRIAL_TARGET=host ${jobs:+JOBS=$jobs} SDS_JOBS=$sds${rcomp:+ $rcomp}${ASCOMP_ARG:+ $ASCOMP_ARG}" \
         >> "$log" 2>&1
     rc=$?
     ssh -o BatchMode=yes "$conn" "cd $rpath/trials && { cat .integrate_report.$t 2>/dev/null || cat .integrate_report; }" > "$LOG_DIR/$t.report" 2>/dev/null
@@ -405,7 +421,7 @@ run_here() {  # $1 = target, $2 = TRIAL_TARGET value
     echo "  start $t here (TRIAL_TARGET=$tt JOBS=${jobs:-default} SDS_JOBS=$sds) compiler: $(compiler_label "$t")"
     echo "compiler: $(compiler_label "$t")" > "$log"
     ( cd "$REPO/trials" && env ${cenv[@]+"${cenv[@]}"} make integrate SILICA_TARGET_PROMPT=0 TRIAL_TARGET="$tt" \
-        ${jobs:+JOBS=$jobs} SDS_JOBS="$sds" ${cmake_arg[@]+"${cmake_arg[@]}"} ) >> "$log" 2>&1
+        ${jobs:+JOBS=$jobs} SDS_JOBS="$sds" ${cmake_arg[@]+"${cmake_arg[@]}"} ${ASCOMP_ARG:+"$ASCOMP_ARG"} ) >> "$log" 2>&1
     rc=$?
     # A host run's report is named after the machine's target (macos_applesilicon on the Mac), a board's after the board.
     hk="$t"; [ "$t" = apple_silicon_mac ] && hk=macos_applesilicon

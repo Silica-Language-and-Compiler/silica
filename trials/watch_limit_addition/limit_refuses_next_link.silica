@@ -1,0 +1,310 @@
+// Spec §15.4.8.7, §15.4.8.5: a link to a target at its limit is refused: no link exists, the caller is NOT ended, and it receives
+// (:link_refused, actor_ref, :limit_reached) in its mailbox. Limit 3; four linkers (call-only actors) each link to the target in
+// turn, one call at a time (each pings the target after its link, so the target has taken the LINK before the next linker's).
+// The first three are linked; the fourth is refused and counts one refusal. An observer monitors all four linkers (its monitors are on
+// the linkers, which have no limit). The target then ends with fail_self(:done): the three linked linkers end through their links
+// (the observer counts three :down), the refused one is not ended: main calls it afterwards (a call to an ended actor would fail
+// main) and it answers its refusal count. After fifty more calls to the observer its count is still 3.
+//
+// Expected output:
+//   link requests refused for the fourth linker: 1
+//   linked actors ended with the target: 3
+//   the refused linker still runs, refusals: 1
+//   still only ended: 3
+//   [silica] root actor exited (no supervisor)   (3 times, one per linker ended through its link; the golden is a multiset)
+//   0
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+fn show(label: string, n: int64) -> boolean {
+    sequence proc[device_io]
+        println(concat(concat(label, ": "), number_text(n)))
+    produces
+        pure true
+    end
+}
+
+fn yes_no(b: boolean) -> string {
+    case b of {
+        true -> "yes";
+        false -> "no"
+    }
+}
+
+fn show_flag(label: string, b: boolean) -> boolean {
+    sequence proc[device_io]
+        println(concat(concat(label, ": "), yes_no(b)))
+    produces
+        pure true
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: the target ends with fail_self(:done) and linked actors end with it; the reports are not printed.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
+
+// The target: call-only. 0 answers its state, 1 ends it with fail_self(:done), 2 answers state_area_bytes().
+fn end_now(state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:done)
+    produces
+        pure (:reply, 0, state)
+    end
+}
+
+fn target(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg of {
+        1 -> end_now(state);
+        2 -> (:reply, state_area_bytes(), state);
+        _: int64 -> (:reply, state, state)
+    }
+}
+
+fn ask(w: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(w, (:cmd, n) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn ask_limit(w: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(w, (:limit, n) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// set_actor_watch_limit from the caller, then a call to the target: the call is handled after the setting
+// (one sender, in order), so the limit is in place when it answers.
+fn setlim(t: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        _: atom <- set_actor_watch_limit(t, n);
+        r: int64 <- call(t, 0 impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// The killer: cast-style. Its message makes it call the target with 1; the target ends with fail_self(:done) inside
+// that call, so the killer's pending call dies with it (the killer ends abnormally, its report is not printed).
+fn killer(msg: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: int64 <- call(state, 1 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn end_target(k: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(k, 0 impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// k monitors on the target from the watcher, one call each (the watcher pings the target after its monitor).
+fn place(w: actor_ref, k: int64) -> int64 {
+    case k == 0 of {
+        true -> 0;
+        false -> case ask(w, 1) of {
+            _: int64 -> place(w, k - 1)
+        }
+    }
+}
+
+// Asks the watcher for its count of non-limit :down messages until it reaches want (bounded).
+fn poll(w: actor_ref, want: int64, tries: int64) -> int64 {
+    case tries == 0 of {
+        true -> 0 - 1;
+        false -> case ask(w, 3) of {
+            got: int64 -> case got >= want of {
+                true -> got;
+                false -> poll(w, want, tries - 1)
+            }
+        }
+    }
+}
+
+// Lets the scheduler run: n calls to the watcher.
+fn settle(w: actor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> case ask(w, 2) of {
+            _: int64 -> settle(w, n - 1)
+        }
+    }
+}
+
+fn link_now(state: { t: actor_ref, refused: int64 }) -> (:reply, int64, { t: actor_ref, refused: int64 }) {
+    sequence proc[concurrency]
+        _: atom <- link(state.t);
+        r: int64 <- call(state.t, 0 impl ActorMessage {})
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+// A linker: call-only; (:cmd, 1) links to the target and pings it; (:cmd, 2) answers how many link refusals it got.
+fn linker(msg: (:cmd, int64) | (:link_refused, actor_ref, atom), state: { t: actor_ref, refused: int64 }) -> (:reply, int64, { t: actor_ref, refused: int64 }) {
+    case msg of {
+        (:cmd, n: int64) -> case n == 1 of {
+            true -> link_now(state);
+            false -> (:reply, state.refused, state)
+        };
+        (:link_refused, _: actor_ref, why: atom) -> case why of {
+            :limit_reached -> (:reply, 0, { t: state.t, refused: state.refused + 1 });
+            _: atom -> (:reply, 0, state)
+        }
+    }
+}
+
+fn make_linker(t: actor_ref) -> actor_ref {
+    sequence proc[concurrency]
+        l: actor_ref <- spawn({ t: t, refused: 0 }, linker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+    produces
+        pure l
+    end
+}
+
+fn ask_l(l: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(l, (:cmd, n) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// The observer: call-only; (:watch, p) monitors p and pings it; (:count, 0) answers how many :down it received;
+// (:quit, 0) ends the program.
+fn watch_one(p: actor_ref, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        _: monitor_ref <- monitor(p);
+        r: int64 <- call(p, (:cmd, 2) impl ActorMessage {})
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+fn quit_obs(state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:reply, 0, state)
+    end
+}
+
+fn observer(msg: (:watch, actor_ref) | (:count, int64) | (:quit, int64) | (:down, monitor_ref, actor_ref, :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown), state: int64) -> (:reply, int64, int64) {
+    case msg of {
+        (:watch, p: actor_ref) -> watch_one(p, state);
+        (:count, _: int64) -> (:reply, state, state);
+        (:quit, _: int64) -> quit_obs(state);
+        (:down, _: monitor_ref, _: actor_ref, _: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown) -> (:reply, 0, state + 1)
+    }
+}
+
+fn ask_o(o: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(o, (:count, n) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn watch(o: actor_ref, p: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(o, (:watch, p) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn quit(o: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(o, (:quit, 0) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn poll_o(o: actor_ref, want: int64, tries: int64) -> int64 {
+    case tries == 0 of {
+        true -> 0 - 1;
+        false -> case ask_o(o, 0) of {
+            got: int64 -> case got >= want of {
+                true -> got;
+                false -> poll_o(o, want, tries - 1)
+            }
+        }
+    }
+}
+
+fn settle_o(o: actor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> case ask_o(o, 0) of {
+            _: int64 -> settle_o(o, n - 1)
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t: actor_ref <- spawn(0, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        k: actor_ref <- spawn(t, killer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        o: actor_ref <- spawn(0, observer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        l1: actor_ref <- make_linker(t);
+        l2: actor_ref <- make_linker(t);
+        l3: actor_ref <- make_linker(t);
+        l4: actor_ref <- make_linker(t);
+        _: int64 <- watch(o, l1);
+        _: int64 <- watch(o, l2);
+        _: int64 <- watch(o, l3);
+        _: int64 <- watch(o, l4);
+        _: int64 <- setlim(t, 3);
+        _: int64 <- ask_l(l1, 1);
+        _: int64 <- ask_l(l2, 1);
+        _: int64 <- ask_l(l3, 1);
+        _: int64 <- ask_l(l4, 1);
+        r4: int64 <- ask_l(l4, 2);
+        _: boolean <- show("link requests refused for the fourth linker", r4);
+        _: boolean <- end_target(k);
+        got: int64 <- poll_o(o, 3, 500);
+        _: boolean <- show("linked actors ended with the target", got);
+        r4b: int64 <- ask_l(l4, 2);
+        _: boolean <- show("the refused linker still runs, refusals", r4b);
+        _: int64 <- settle_o(o, 50);
+        still: int64 <- ask_o(o, 0);
+        _: boolean <- show("still only ended", still);
+        _: int64 <- quit(o);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

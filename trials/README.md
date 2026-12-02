@@ -1,10 +1,23 @@
 # Silica trials
 
 Every subdirectory here is a trial suite with its own `Makefile`. `integrate` is the
-only target that proves anything: it compiles each trial, diffs the emitted assembly
-against its `.ascomp` golden, links and runs the program, and diffs its output
+only target that proves anything: it compiles each trial, links and runs the program,
+(with `TRIAL_CHECK_ASCOMP=1` it also diffs the emitted assembly against the `.ascomp` golden,
+see below) and diffs its output
 against its `.scout` golden (error and warning suites diff compiler output against
 `.golden_fail` / `.golden_warn` instead). A bare `make` in a suite only compiles.
+
+## The assembly comparison is off by default
+
+A local run does not compare the generated assembly (`.sams`) with the `.ascomp` golden: a
+difference or a missing `.ascomp` fails nothing, the `.sams` files are still written, and the
+report says `golden assembly checks: SKIPPED`. Pass `TRIAL_CHECK_ASCOMP=1` (or `true`/`yes`) on the
+make command line to compare, e.g. `make integrate TRIAL_CHECK_ASCOMP=1`; the scripts take
+`--check-ascomp` (`programmer_tools/run_trials_all_platforms.sh`, `targets/run_one_trial.sh`).
+Precedence: `TRIAL_SKIP_GOLDEN=1` on the command line forces it off; otherwise
+`TRIAL_CHECK_ASCOMP=1` on the command line turns it on; otherwise off. Environment variables never
+turn it on. The CI workflow never compares. A `.ascomp` may be refreshed only where that trial's
+`.sout` matches its `.scout` (`programmer_tools/update_goldens.sh`).
 
 ## Goldens per target
 
@@ -112,7 +125,9 @@ Only one trial run PER TARGET can be in progress (`trials/.integrate.lock.<targe
 the same target stops at once and names the holder, runs of different targets overlap. A board run compiles with
 `binaries/silica-compiler-ESP32-S3_raw`, runs each program from the board's RAM, compares its output
 with the same `.scout` goldens, and writes its report to `.integrate_report.ESP32-S3_raw` without
-touching the host's files. Details, the skip list and the settings are in
+touching the host's files. With both ESP32-S3 boards attached the run uses both: each board takes whole
+suites, one at a time, from a shared queue (a suite is never split across boards); `BOARD_PORT=<port>` uses one
+board alone. Details, the skip list and the settings are in
 [targets/README.md](targets/README.md); the software it needs is listed in
 [docs/required-software.md](../docs/required-software.md).
 
@@ -175,6 +190,43 @@ ceiling of 200 MB` and the trial's check is the normal output comparison.
   board trials without these macros and never reads it. A memory check that must hold on the
   board needs a program-visible counter and a `.scout` instead.
 - **Linux:** the kilobyte path is written but has not been run yet (pix, nix).
+
+### Slow standard-error reader: `<trial>.slow_stderr`
+
+A trial whose defect shows only when standard error is read slowly (an ending actor that waits on
+a write to standard error before it gives back its stack, arena and thread) gets a marker
+`<trial>.slow_stderr` beside its `.silica`. First line: `<bytes> <seconds> [<throttle seconds>]`,
+for example `4096 0.2 5`; the rest of the file is a free-text comment (`.max_rss_mb` takes one integer only;
+`.linux_max_tasks` also allows trailing text). On a host run the trial then runs under `run_with_rss_ceiling.py --slow-stderr <marker>`:
+
+- The trial's standard error is an ordinary OS pipe (default capacity, not enlarged) that the runner
+  reads: at most `<bytes>` every `<seconds>` for the first `<throttle seconds>` of the run (default 5),
+  then at full speed, and at full speed as soon as the trial has ended. While the pipe is full, a
+  write to standard error blocks, as it does on a slow terminal or a busy disk.
+- The rule is a wall clock from the start of the run, on purpose. A rule tied to the program (stop
+  throttling at a sentinel line on standard output) never ends for a program that stalls or buffers
+  its output, which would turn a defective runtime into a hang; a clock cannot hang. Load on the
+  machine can only make the program do less work inside the window, which weakens the check
+  without failing a correct runtime. Size the program so it finishes its work well inside the window
+  on a quiet machine: a correct run takes about `<throttle seconds>` plus the time to write what is
+  owed, because the exit drain of a correct runtime waits for the reader until the window ends.
+- The text is not kept. The runner counts exact lines and, after the trial has ended and the pipe
+  has reached end of file, appends three lines to the `.sout` after the program's own output and
+  before the exit-status line:
+  ```
+  stderr root actor exit notes: <count of lines equal to "[silica] root actor exited (no supervisor)">
+  stderr failure report begin lines: <count of "=== Silica Actor Failure ===">
+  stderr failure report end lines: <count of "=== End Silica Actor Failure ===">
+  ```
+  The `.scout` carries the exact counts, so a report or note that is lost or duplicated fails the
+  trial. If a descendant of the trial keeps the pipe open, the runner waits 30 s after the trial
+  ended and adds `stderr reader: end of file not reached ...`.
+- With `<trial>.max_rss_mb` the peak resident set size of the trial program alone (the runner and its
+  reader are not in the child's number) is checked as above. `.slow_stderr` alone works too: no
+  ceiling check, the peak is only logged. A malformed first line appends
+  `slow_stderr: ... must start with ...` to the `.sout` and the trial is not run.
+- Host only, like `.max_rss_mb`; the boards ignore it (`actor_end_slow_stderr_addition` is skipped
+  there, `targets/*.skip`). The verdict line (peak and ceiling) goes to the suite's `.integrate_log`.
 
 ## Files left behind
 

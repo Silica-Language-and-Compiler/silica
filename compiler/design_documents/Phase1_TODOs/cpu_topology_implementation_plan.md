@@ -34,7 +34,7 @@ Deliver **end-to-end compiler and runtime support** for **structured CPU topolog
 | Type checker | Nullary topology helpers typed; `get_cpu_topology` → `cpu_topology`. |
 | Effect checker | Topology helpers allowed under the same concurrency / actor rules as other runtime helpers. |
 | SIR generator | Lowers `get_cpu_topology` / `get_*_cores` to actor-runtime prims. |
-| Emitter | **Apple Silicon**: `_silica_rt_get_cpu_topology` builds a heap **`cpu_topology`** (cores, NUMA, cache hierarchy) per Phase A layout; `_silica_rt_get_core_capabilities` returns **`core_info`** or a **failure sentinel** (see below). Success-path **`capabilities`** come from sysctl **`hw.optional.*`** (see §Runtime contract); **`frequency_mhz`** is **0** (not reported via sysctl). Still emits `_silica_rt_get_efficiency_cores` / `_silica_rt_get_performance_cores` as before. |
+| Emitter | **Apple Silicon**: `_silica_rt_get_cpu_topology` builds a heap **`cpu_topology`** (cores, NUMA, cache hierarchy) per Phase A layout; `_silica_rt_get_core_capabilities` returns **`core_info`** or the atom **`:no_such_core`** (see below). Success-path **`capabilities`** come from sysctl **`hw.optional.*`** (see §Runtime contract); **`frequency_mhz`** is **0** (not reported via sysctl). Still emits `_silica_rt_get_efficiency_cores` / `_silica_rt_get_performance_cores` as before. |
 
 **Remaining gaps**: Phases **D–F** may still need alignment passes (spawn typing, SIR, effects) independent of the Apple emitter. **`core_info.frequency_mhz`** from a **non-sysctl** source (e.g. IOKit) is not implemented. **Phase H** (trials, goldens, bootstrap parity) not done. Other AArch64 targets without the Apple sysctl path are unchanged until separately implemented.
 
@@ -66,7 +66,7 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 
 **`core_type` atoms.** The runtime uses exactly **`:efficiency`** and **`:performance`** (pre-seeded at fixed atom indices in `atom_table.silica`); arbitrary tags are not used for these two cases.
 
-**`get_core_capabilities` failure.** On sysctl failure, invalid `core_id`, allocation failure on the normal path, or negative core id, the runtime returns a **heap-allocated sentinel** `core_info`: **`id == -1`**, **`core_type == 0`** (same representation as `:efficiency`’s index—callers must use **`id < 0`** to detect failure), empty capabilities, **`frequency_mhz == 0`**. **`NULL` is returned only if allocating the sentinel block fails** (OOM).
+**`get_core_capabilities` failure.** On sysctl failure or an invalid `core_id` (one that names no logical core), the result is the atom **`:no_such_core`**: the result type is the inline sum `:no_such_core | core_info`, callers `case` on it, and no record with a sentinel `id` exists. **`NULL` is returned only if allocating the `core_info` record on the normal path fails** (OOM).
 
 **Success-path `frequency_mhz` and `capabilities` (macOS sysctl).**
 
@@ -117,9 +117,9 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 
 **Tasks**
 
-1. `type_checker_expressions.silica` (and helpers): validate `get_core_capabilities(core_id: int)` → `core_info` (or spec-equivalent type string).
+1. `type_checker_expressions.silica` (and helpers): validate `get_core_capabilities(core_id: uint64)` → `:no_such_core | core_info` (or spec-equivalent type string).
 2. Tuple decomposition / field access for `cpu_topology` and `core_info` if users bind or pattern-match results (`type_checker_tuple_decompose_helpers.silica`).
-3. Spawn third-argument typing: **`uint64`** (or `core_id(uint64)` only); reject lists, `core_set`, and grouping atoms.
+3. Spawn third-argument typing: **`uint64`** (or `core_id(uint64)` only); reject lists and grouping atoms.
 
 **Files (typical)**: `src/type_checker/expressions/type_checker_expressions.silica`, `type_checker_tuple_decompose_helpers.silica`, `type_checker_expressions_actors.silica`
 
@@ -170,7 +170,7 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 **Tasks**
 
 1. ~~Replace the stub in `prims_actors_runtime_asm.silica` that returns **0** with logic that builds `cpu_topology` per Phase A ABI~~ **Done** (Apple path: sysctl for core counts, `hw.memsize`, cache levels helper, cons-backed lists).
-2. ~~Implement or complete `_silica_rt_get_core_capabilities`~~ **Done** (sysctl for P/E split; **sentinel** `core_info` on failure per Runtime contract).
+2. ~~Implement or complete `_silica_rt_get_core_capabilities`~~ **Done** (sysctl for P/E split; the atom `:no_such_core` on failure per Runtime contract).
 3. **`prims_actors.silica`**: structured returns use **pointer in x0** (AAPCS); documented in source comments.
 
 **Follow-up (not Phase G)**: Fill **`frequency_mhz`** from **IOKit** (or similar) if desired while keeping sysctl **`capabilities`**; add non-Apple emitters if needed without changing Makefiles ad hoc.

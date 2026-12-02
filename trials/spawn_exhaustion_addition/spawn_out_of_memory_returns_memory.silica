@@ -1,0 +1,403 @@
+// A spawner that ends with out_of_memory while it is installing a child's first state gives back the half-built
+// child (its control block and the state chunks copied so far). ESP32-S3_raw and STM32-L476RG_raw.
+//
+// Before the fix (HEAD 419c133e2f) a spawn whose heap ran out in the middle of copying the child's described
+// initial state ended the spawner with (:explicit, :out_of_memory), but the child's control block (about 224
+// bytes with its heap header) and the chunks copied so far were referenced by nobody and stayed allocated for
+// ever. Where the heap ran out at the control block or at the first chunk the old runtime did not end the
+// spawner at all: it aborted the whole program (status 71). The fix ends the spawner in all of these places
+// and frees the child (rt_failure.S silica_rt_actor_exit_body).
+//
+// Every actor of this trial (reporter, driver, spawner, children) runs on core 0 (given as the spawn's core argument), so that on both boards no
+// actor runs while another one's end is in progress. Reason: a debug run on the two-core ESP32-S3 ended the
+// spawner with (:explicit, :out_of_memory) as intended, and then the DRIVER (on the other core) ended with
+// (:explicit, :out_of_memory) inside its own behaviour. The driver receives the spawner's :down (sent early in
+// the spawner's exit path) while the spawner's memory (state chain, stack chunks) is not yet back, so an
+// allocation the driver's own dispatch needs (a frame, a timer, a state block) fails. On the single-core Nucleo
+// an actor's exit path completes before any other actor runs. The cross-core case (a watcher on the other core
+// acting on a :down before the ended actor's memory is back) is NOT covered here; it is listed as an open
+// decision (whether the runtime guarantees that an actor's memory is back before anyone can observe its end).
+// With one core the driver runs only when the spawner gives the core away: at the cast back-pressure (16
+// messages queued for the driver; the heap is then far from full on the ESP32-S3, where about 23 children fit
+// and the 17th cast is where the spawner first waits) and at its end.
+//
+// Sizes. A state is kept in chunks that double: the first is 2,048 bytes (plus a 16-byte chunk header and the
+// heap header: 16 bytes on the Nucleo, 8 on the ESP32-S3), the second 4,096 bytes, then 8,192 (the cap). The
+// children's state is a record { prev, has_prev, drv, piece } whose piece is a 1,792-byte string (14 bytes
+// doubled seven times): more than the 1,512 bytes a first chunk has room for, so installing a child needs a
+// second chunk. One such child costs about 224 (control block) + 2,080 + 4,128 = 6.4 KB of heap. A child
+// whose state is small (under about 1,500 bytes) costs 2.3 KB. The half-built child that leaked before the fix
+// (the heap fails at the child's SECOND chunk) is the control block plus the first chunk: 2.3 KB.
+//
+// The Nucleo's general heap (the SRAM1 arena) is 24,080 bytes in all; actor stack chunks live in another arena
+// and do not compete with it. The driver and the reporter cost 2.3 KB each (small state) and the spawner 6.4 KB
+// (it holds the 1,792-byte string in its state, see below): 24.0 - 2.3 - 2.3 - 6.4 leaves about 13 KB, so two
+// children fit and the third fails at its control block or first chunk (or its second chunk, if the estimate is
+// off). These numbers are estimates, not measured, and the golden does not contain any count.
+//
+// Three things make the trial robust on the ESP32-S3, where actor stack chunks come from the SAME heap as
+// everything else (on the Nucleo they come from a separate arena, which is why the Nucleo never had the problem).
+// A debug run showed the DRIVER ending with (:explicit, :out_of_memory) right after the spawner ended, so that
+// nothing was printed and main waited for ever. Cause: a runtime rule, not a defect. With stack_policy(0,
+// :keep_last_message) an actor keeps only the stack its LAST message used. The driver's last message before the
+// spawner fills the heap is :go, which uses little stack; when the :down arrives the heap is still full of
+// parked children, and the dispatch that prints the round's line (string building in round_line) needs a new
+// stack chunk of about 4 KB. No block of that size is free, so the driver ends. In plain words:
+//  1. The driver is spawned with stack_policy(0, :keep_high_water) (spec 15.1.2.2): it keeps the most stack it
+//     has ever used and releases nothing until it ends.
+//  2. The driver warms up its printing path once, in its :init arm, before any round: it builds (and
+//     discards) the longest line it can ever produce, the failing form of round_line. Its high-water stack then already covers every later
+//     dispatch, so after the spawner's end it needs no new stack chunk.
+//  3. The spawner holds the 1,792-byte string in its STATE (state { driver, piece }). The driver builds the
+//     string inside its :go dispatch (a local value) and passes it in the spawner's initial state; the driver's
+//     own state does NOT hold it. The spawner's state chain (about 6.4 KB: a 2,048-byte and a 4,096-byte chunk)
+//     and its stack chunks go back when it ends, before the driver runs (one core), so the release chain's
+//     first child finds room for its first stack chunks (about 4 KB + 0.7 KB on the ESP32-S3).
+//
+// Children must hold their memory until the DRIVER lets them go, on both boards: a child that ran would end
+// and free its memory while the spawner is still spawning. So the spawner sends the children nothing.
+//
+// Each round the driver starts a spawner and monitors it. The spawner (message 0)
+// spawns children, each with the string (from its own state), the reference of the child before it (the first has none) and the
+// driver's reference in its state, until a spawn fails (the loop runs in one dispatch); after each spawn it
+// casts (:child, ref, n) to the driver, so the driver always knows the last child. Each child is parked.
+//
+// The spawner ends with (:explicit, :out_of_memory) inside a spawn. The driver reads the reason from the
+// monitor's :down, prints the round's line and casts 0 to the last child: a child that gets 0 casts it to the
+// child before it and ends with fail_self(:done) (freeing its state); the first child, which has none before
+// it, tells the driver (:released) before it ends; 40 ms later the next round starts. Ten rounds.
+//
+// Why the :down always arrives. A :down needs a heap block of its own, allocated when the spawner ends, and
+// on a full heap an ending actor that has nothing to give back may find none. So the spawner, first of all in
+// its dispatch and before any spawn, casts ITSELF 24 small messages. A cast to oneself is exempt from cast
+// back-pressure and is not taken out of the mailbox until the dispatch returns, which this one never does:
+// it dies inside a spawn (or stops itself at the cap). When an actor ends, the runtime first gives its queued
+// casts back to the heap, and only then allocates its :down and its failure report. So the spawner always
+// has 24 message nodes to give back, and its :down is guaranteed a block. This is the case the trial
+// covers: a :down from an ending actor that has memory to give back (a half-built child's chunks, or queued
+// casts). A :down from an actor with nothing to give back on a heap full of other actors' memory (the heap
+// ran out at the control block, the first chunk, or the mailbox node of a (:child) cast) is NOT covered here:
+// it can be dropped, and what the runtime should do then is a pending design decision.
+//
+// The check tests for a count that keeps shrinking. Round 1 needs at least one child. Round 1 leaves control
+// blocks on the runtime's free list (type-stable, never returned to the heap) and the stack chunks the
+// children and the driver take differ between round 1 and round 2, so round 2 needs at least round 1's count
+// less 3 (measured on the ESP32-S3: 15 then 13; an earlier build 29 then 27). From round 3 on a round needs at
+// least round 2's count (exactly, when that count is 3 or less: a small count cannot afford a tolerance), else
+// round 2's count less 1. The line prints all three numbers when it fails. Without the fix each round loses
+// the half-built child, 2.3 KB of the 6.4 KB a child takes: with only two or three children per round, a later
+// round soon spawns one fewer, which the exact check catches, and a leak at the control block or first chunk
+// aborts the program (status 71). The counts are not printed on success (they differ between the boards).
+//
+// A cap of 1,000 children per round keeps a regression from hanging the board: a spawner that reaches it ends
+// with (:explicit, :cap_reached) and the round's line says so.
+//
+// Failing actors write no root note; the driver prints every line, in order. Board-only (the loop would
+// consume the hosted machine's memory, and the hosted runtime has no heap to run out of).
+//
+// There are no watchdogs: a stalled round runs into the harness's own timeout. They were removed because the
+// Nucleo's code lives in the same RAM as its heap and the extra functions left less than the 16 KiB heap floor,
+// so the program no longer linked.
+//
+// Expected output (both boards):
+//   round 1: explicit out_of_memory, spawn count kept
+//   ... (rounds 2-10 the same)
+//   done
+//   0
+
+fn rounds() -> int64 {
+    10
+}
+
+fn cap() -> int64 {
+    1000
+}
+
+// A child: parked until the driver's release. 0 passes the release to the child before it (if any) and ends it;
+// the first child tells the driver and ends.
+fn release_prev(prev: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(prev, 0 impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn tell_driver(drv: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(drv, :released impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn pass_on(state: { prev: actor_ref, has_prev: int64, drv: actor_ref, piece: string }) -> boolean {
+    case state.has_prev == 1 of {
+        true -> release_prev(state.prev);
+        false -> tell_driver(state.drv)
+    }
+}
+
+fn child(msg: int64, state: { prev: actor_ref, has_prev: int64, drv: actor_ref, piece: string }) -> (:no_reply, { prev: actor_ref, has_prev: int64, drv: actor_ref, piece: string }) {
+    case pass_on(state) of {
+        _: boolean -> ending(state)
+    }
+}
+
+fn ending(state: { prev: actor_ref, has_prev: int64, drv: actor_ref, piece: string }) -> (:no_reply, { prev: actor_ref, has_prev: int64, drv: actor_ref, piece: string }) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:done)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// The spawner: spawns children until the heap is out; each spawn is followed by a cast of the child's reference to the driver.
+fn fill(driver: actor_ref, piece: string, prev: actor_ref, has_prev: int64, k: int64) -> int64 {
+    case k >= cap() of {
+        true -> k;
+        false -> {
+            sequence proc[concurrency]
+                c: actor_ref <- spawn({ prev: prev, has_prev: has_prev, drv: driver, piece: piece }, child, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 0);
+                _: boolean <- cast(driver, (:child, c, k + 1) impl ActorMessage {});
+                r: int64 <- fill(driver, piece, c, 1, k + 1)
+            produces
+                pure r
+            end
+        }
+    }
+}
+
+// Casts the spawner itself n small messages (see the header: they are what its end gives back before its :down).
+fn self_casts(me: actor_ref, n: int64) -> boolean {
+    case n == 0 of {
+        true -> true;
+        false -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(me, 1 impl ActorMessage {});
+                r: boolean <- self_casts(me, n - 1)
+            produces
+                pure r
+            end
+        }
+    }
+}
+
+fn spawner(msg: int64, state: { driver: actor_ref, piece: string }) -> (:no_reply, { driver: actor_ref, piece: string }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- self_casts(me, 24);
+        _: int64 <- fill(state.driver, state.piece, state.driver, 0, 0);
+        _: atom <- stop_self((:explicit, :cap_reached))
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn driver(msg: :init | :go | :next | :released | (:child, actor_ref, int64) | (:down, monitor_ref, actor_ref, :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown), state: { r: int64, k1: int64, k2: int64, k: int64, last: actor_ref }) -> (:no_reply, { r: int64, k1: int64, k2: int64, k: int64, last: actor_ref }) {
+    case msg of {
+        :init -> case warm_up() of {
+            _: boolean -> {
+                sequence proc[concurrency]
+                    me: actor_ref <- self();
+                    _: boolean <- cast(me, :go impl ActorMessage {})
+                produces
+                    pure (:no_reply, state)
+                end
+            }
+        };
+        :go -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                s: actor_ref <- spawn({ driver: me, piece: make_piece("0123456789abcd", 7) }, spawner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 0);
+                _: monitor_ref <- monitor(s);
+                _: boolean <- cast(s, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, { r: state.r + 1, k1: state.k1, k2: state.k2, k: 0, last: state.last })
+            end
+        };
+        (:child, c: actor_ref, n: int64) -> (:no_reply, { r: state.r, k1: state.k1, k2: state.k2, k: n, last: c });
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency, device_io]
+                println(round_line(state.r, first_count(state.r, state.k1, state.k), second_count(state.r, state.k2, state.k), state.k, fr));
+                me: actor_ref <- self();
+                _: boolean <- release_all(state.k, state.last, me)
+            produces
+                pure (:no_reply, { r: state.r, k1: first_count(state.r, state.k1, state.k), k2: second_count(state.r, state.k2, state.k), k: state.k, last: state.last })
+            end
+        };
+        :released -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: timer_ref <- send_after(40, me, :next impl ActorMessage {})
+            produces
+                pure (:no_reply, { r: state.r, k1: state.k1, k2: state.k2, k: state.k, last: state.last })
+            end
+        };
+        :next -> case next_step(state.r) of {
+            _: boolean -> (:no_reply, state)
+        }
+    }
+}
+
+// The driver's warm-up (its :init arm, before any round): builds and discards the longest line the driver can
+// ever print (the failing form of round_line, with the longest reason text and large counts), prints nothing.
+// The driver's high-water stack then covers every later dispatch.
+fn warm_up() -> boolean {
+    case round_line(10, 1000, 1000, 1000, (:explicit, :cap_reached)) of {
+        _: string -> true
+    }
+}
+
+// Starts the release chain at the last child; with no child at all there is nothing to release and the next round
+// is armed at once.
+fn release_all(k: int64, last: actor_ref, me: actor_ref) -> boolean {
+    case k == 0 of {
+        true -> tell_driver(me);
+        false -> release_prev(last)
+    }
+}
+
+fn first_count(r: int64, k1: int64, k: int64) -> int64 {
+    case r == 1 of {
+        true -> k;
+        false -> k1
+    }
+}
+
+fn second_count(r: int64, k2: int64, k: int64) -> int64 {
+    case r == 2 of {
+        true -> k;
+        false -> k2
+    }
+}
+
+fn floor_of(k2: int64) -> int64 {
+    case k2 <= 3 of {
+        true -> k2;
+        false -> k2 - 1
+    }
+}
+
+// Round 1 needs one child. Round 2 must be within 3 below round 1 (free-list control blocks, stack chunks);
+// from round 3 on a round must reach round 2's count (exactly when that is 3 or less, else within 1 below).
+fn count_kept(r: int64, k1: int64, k2: int64, k: int64) -> boolean {
+    case r == 1 of {
+        true -> k >= 1;
+        false -> case r == 2 of {
+            true -> k >= k1 - 3;
+            false -> k >= floor_of(k2)
+        }
+    }
+}
+
+fn round_line(r: int64, k1: int64, k2: int64, k: int64, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case is_oom(fr) and count_kept(r, k1, k2, k) of {
+        true -> concat(concat("round ", number_text(r)), ": explicit out_of_memory, spawn count kept");
+        false -> concat(concat(concat(concat(concat(concat("round ", number_text(r)), ": "), reason_text(fr)), ", spawned "), number_text(k)), concat(concat(concat(" against rounds 1 and 2: ", number_text(k1)), " "), number_text(k2)))
+    }
+}
+
+fn next_step(r: int64) -> boolean {
+    case r == rounds() of {
+        true -> finish();
+        false -> go_again()
+    }
+}
+
+fn finish() -> boolean {
+    sequence proc[concurrency, device_io]
+        println("done");
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn go_again() -> boolean {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        sent: boolean <- cast(me, :go impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        me: actor_ref <- self();
+        d: actor_ref <- spawn({ r: 0, k1: 0, k2: 0, k: 0, last: me }, driver, stack_policy(0, :keep_high_water), state_policy(:keep_state_area), 0);
+        _: boolean <- cast(d, :init impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+fn is_oom(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> boolean {
+    case fr of {
+        :normal -> false;
+        :language_error -> false;
+        :memory_fault -> false;
+        :noproc -> false;
+        :foreign_fault -> false;
+        :unknown -> false;
+        (:explicit, a: atom) -> case a of {
+            :out_of_memory -> true;
+            _: atom -> false
+        }
+    }
+}
+
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :out_of_memory -> "explicit out_of_memory";
+            :cap_reached -> "explicit cap_reached";
+            _: atom -> "other"
+        }
+    }
+}
+
+fn make_piece(s: string, times: int64) -> string {
+    case times == 0 of {
+        true -> s;
+        false -> make_piece(concat(s, s), times - 1)
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: keeps the failure reports of the failing actors to itself (nothing is printed per report).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 0);
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

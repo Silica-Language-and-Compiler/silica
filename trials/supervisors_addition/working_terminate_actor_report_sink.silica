@@ -1,0 +1,176 @@
+// Spec §15.4.8.3 :terminate_actor with a report sink (§15.4.10.5). The exit a :terminate_actor
+// causes is the operation's own, as :terminate_child's and :restart_child's are
+// (supervisor_exit_reports_addition/report_sink_inherited_by_child_supervisor): the supervisor
+// handles no exit notice for it, so the sink gets no report of it; the reply (tag :ok, status
+// :terminated) is what tells the asking actor. main spawns a judge actor and a sink that tells the
+// judge about every report, names the sink, terminates row :ta_sink_a by its reference, then makes
+// the other :permanent worker :ta_sink_b fail (fail_self(:boom)): the sink receives a report for
+// :ta_sink_b (restarted, with a new reference). That report is not the end of the test: the judge
+// then waits 300 ms (send_after, the receive-after shape of timers_addition/receive_after_pattern)
+// for a second report. A late report for the terminated :ta_sink_a would arrive in that window and
+// make the judge say so; silence for the whole window is the pass. Either verdict ends main's wait
+// (cast_exit(0)); main then shows one live child.
+//
+// Expected output (every line explained):
+//   sink set                      main: set_report_sink was accepted
+//   terminate_actor: terminated   main: the :terminate_actor reply status
+//   report: child=ta_sink_b restarted=true same_ref=false reason=explicit boom
+//                                 sink: the one expected report (for :ta_sink_b, new reference)
+//   no further report             judge: the 300 ms window passed with no second report (a second
+//                                 report would instead print its own "report: child=..." line from
+//                                 the sink, then "unexpected second report" from the judge)
+//   children at the end: 1        main: only :ta_sink_b is left
+//   0                             main's exit status
+
+use Supervisor;
+
+impl TerminateActorSinkSup for Supervisor;
+
+// Cast-only worker: 0 ends it at once with (:explicit, :boom) (§15.1.2.3); anything else is added
+// to its state.
+fn worker(msg: int64, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        0 -> {
+            sequence proc[concurrency]
+                _: atom <- fail_self(:boom)
+            produces pure (:no_reply, state) end
+        };
+        _: int64 -> (:no_reply, state + msg)
+    }
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:no_reply, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 10000000000 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:no_reply, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [
+            { id: :ta_sink_a, agent_type: :worker, initial_state: 600, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :ta_sink_b, agent_type: :worker, initial_state: 700, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces
+        pure (flags, children)
+    end
+}
+
+// The failure_reason of a report, spelled out (spec §15.4.11.2: an inline sum type).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn child_text(id: atom) -> string {
+    case id of {
+        :ta_sink_a -> "ta_sink_a";
+        :ta_sink_b -> "ta_sink_b";
+        _: atom -> "?"
+    }
+}
+
+// The judge: a cast-only actor told by the sink. :first (the expected report seen) starts a 300 ms
+// timer on itself; :timeout with no second report ends main's wait with "no further report";
+// :second (any report after the first) ends it with "unexpected second report". State: 0 before
+// the first report, 1 while waiting, 2 once a second report was seen.
+fn judge(msg: atom, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        :first -> {
+            sequence proc[concurrency]
+                _: timer_ref <- send_after(300, self(), :timeout impl ActorMessage {})
+            produces pure (:no_reply, 1) end
+        };
+        :second -> {
+            sequence proc[concurrency, device_io]
+                println("unexpected second report");
+                _: boolean <- cast_exit(0)
+            produces pure (:no_reply, 2) end
+        };
+        _: atom -> case state == 1 of {
+            true -> {
+                sequence proc[concurrency, device_io]
+                    println("no further report");
+                    _: boolean <- cast_exit(0)
+                produces pure (:no_reply, state) end
+            };
+            false -> (:no_reply, state)
+        }
+    }
+}
+
+// The report sink (spec §15.4.10.5): a cast-only actor whose message is the exit_report record.
+// One line per report; its state is the judge's reference, told :first for the first report and
+// :second for any later one (state: seen so far, 0 or 1).
+fn sink(r: { child: actor_ref, child_id: atom, failure_reason: :normal | :language_error | :memory_fault | (:explicit, atom) | :noproc | :unknown, restarted: boolean, new_child: actor_ref }, state: { judge: actor_ref, seen: int64 }) -> (:no_reply, { judge: actor_ref, seen: int64 }) {
+    sequence proc[concurrency, device_io]
+        same: boolean <- r.new_child == r.child;
+        print("report: child=");
+        print(child_text(r.child_id));
+        print(" restarted=");
+        print_boolean(r.restarted);
+        print(" same_ref=");
+        print_boolean(same);
+        print(" reason=");
+        println(reason_text(r.failure_reason));
+        _: boolean <- case state.seen == 0 of {
+            true -> cast(state.judge, :first impl ActorMessage {});
+            false -> cast(state.judge, :second impl ActorMessage {})
+        }
+    produces pure (:no_reply, { judge: state.judge, seen: 1 }) end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        j: actor_ref <- spawn(0, judge, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        s: actor_ref <- spawn({ judge: j, seen: 0 }, sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        sup: supervisor_ref <- spawn_registered_supervisor(TerminateActorSinkSup, 0, :ta_sink_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        set: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :set_report_sink, sink: s } impl SupervisorMessage {});
+        _: atom <- case set.status of {
+            :sink_set -> println("sink set");
+            _: atom -> println("sink NOT set")
+        };
+        got: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :get_child, id: :ta_sink_a } impl SupervisorMessage {});
+        a_ref: actor_ref <- got.child_info.child;
+        stopped: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :terminate_actor, child: a_ref } impl SupervisorMessage {});
+        _: atom <- case stopped.status of {
+            :terminated -> println("terminate_actor: terminated");
+            _: atom -> println("terminate_actor: NOT terminated")
+        };
+        _: boolean <- cast_registered(:ta_sink_b, 0 impl ActorMessage {});
+        _: int64 <- wait_for_exit();
+        n: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :count_children } impl SupervisorMessage {});
+        print("children at the end: ");
+        print_int64(n.count);
+        println("")
+    produces pure 0 end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only main's lines (a stopped child's unwind report carries
+// run-time addresses). region_dump_limit is called once at registration; 0 disables region dumps.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

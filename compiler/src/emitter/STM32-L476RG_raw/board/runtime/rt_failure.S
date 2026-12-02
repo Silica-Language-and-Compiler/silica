@@ -456,10 +456,82 @@ rt_end_common:
     push    {r4-r8, lr}
     mov     r4, r0
     mov     r5, r1
-    movw    r6, #0
+    // A child this actor was spawning when it ended (silica_rt_spawn_child, rt_actors.S
+    // silica_rt_spawn_common: an ACB nothing else names, never scheduled; the word is set only between
+    // points where nothing else runs, so an exit that finds it set is the spawner's own) goes back
+    // first: its state chain as far as it was built, then the block with its usage ring.
+    MOV32   r0, silica_rt_spawn_child
+    ldr     r6, [r0]
+    cbz     r6, 98f
+    movw    r1, #0
+    str     r1, [r0]
+    strb    r1, [r6, #ACB_ALIVE]
+    mov     r0, r6
+    bl      silica_rt_state_chain_free_all
+    mov     r0, r6
+    bl      silica_rt_free_acb
+98: movw    r6, #0
     movw    r7, #0
     strb    r6, [r4, #ACB_ALIVE]
-    // a supervisor that ends inside its start trampoline (its init failed) is marked
+    // What the ending actor itself holds and its end does not need goes back before anything below
+    // allocates (the :down of each monitor, the exit notice, the failure report): an actor that ended
+    // because the heap was full would otherwise find no memory for them, and a :down that cannot be
+    // allocated is dropped, so its watcher would wait for ever. First its stack chunks, when this path
+    // does not stand on them (it runs on the scheduler's stack or in another actor's context); then the
+    // plain casts still queued for it, which its end drops anyway. Calls (their callers get the death
+    // result below), runtime nodes (answered by the hook below) and reports queued for a
+    // FailureReporter (written below) stay.
+    ldrb    r0, [r4, #ACB_KIND]
+    cmp     r0, #KIND_ACTOR
+    bne.w   97f
+    MOV32   r0, silica_rt_cores
+    ldr     r0, [r0, #CORE_CURRENT]
+    cmp     r0, r4
+    beq.w   97f
+    ldr     r0, [r4, #ACB_MCHAIN]
+    bl      silica_rt_chunks_free_from
+    ldr     r0, [r4, #ACB_ACHAIN]
+    bl      silica_rt_chunks_free_from
+    movw    r0, #0
+    str     r0, [r4, #ACB_MCHAIN]
+    str     r0, [r4, #ACB_MCUR]
+    str     r0, [r4, #ACB_ACHAIN]
+    str     r0, [r4, #ACB_ACUR]
+97: add     r7, r4, #ACB_MB_HEAD            // r7 = the word that links the node examined
+96: ldr     r8, [r7]
+    cmp     r8, #0
+    beq.w   94f
+    ldr     r0, [r8, #MSG_KIND]
+    cmp     r0, #0
+    bne.w   95f
+    ldr     r0, [r8, #MSG_HANDLER]
+    cmp     r0, #0
+    bne.w   95f
+    ldr     r0, [r8, #MSG_PAYLOAD_OWNED]
+    cmp     r0, #2
+    beq.w   95f
+    ldr     r0, [r8, #MSG_NEXT]
+    str     r0, [r7]
+    mov     r0, r8
+    bl      silica_rt_node_release_payload
+    mov     r0, r8
+    bl      silica_rt_free_node
+    b.w     96b
+95: add     r7, r8, #MSG_NEXT
+    b.w     96b
+94: movw    r7, #0
+    // monitors and links (spec §15.4.8.5-8.6; rt_actors.S "Monitors ... and links"): the hook is set by the
+    // program's first monitor() or link(), so an image that uses neither carries none of it. The runtime
+    // nodes still in this actor's mailbox are answered and its halves turned into the messages its
+    // watchers, its targets and the actors linked to it get (silica_rt_watch_exit), before the mailbox is
+    // drained below and while the ACB still carries its identity and reason.
+    MOV32   r1, silica_rt_watch_hook
+    ldr     r1, [r1]
+    cmp     r1, #0
+    beq.w   0f
+    mov     r0, r4
+    blx     r1
+0:  // a supervisor that ends inside its start trampoline (its init failed) is marked
     ldr     r0, [r4, #ACB_SB]
     cmp     r0, #0
     beq.w   1f
@@ -783,9 +855,19 @@ rt_end_common:
     ldrb    r0, [r4, #ACB_ALIVE]
     cmp     r0, #0
     beq.w   8f
-    mov     r0, r4
-    bl      silica_rt_sb_require
-    ldr     r1, [r0, #SB_IN_DEPTH]
+    // The target's supervision block, made now for an actor that became a parent through add_child.
+    // Not silica_rt_sb_require: that one ends the running actor when there is no memory
+    // (silica_rt_alloc_actor), and the running actor here is usually a child on its own exit path
+    // (silica_rt_deliver_exit) -- ending it would start that exit path again inside itself, once for
+    // every notice block the heap still gave. No memory here is the program's abort, which allocates
+    // nothing (silica_rt_alloc).
+    ldr     r0, [r4, #ACB_SB]
+    cmp     r0, #0
+    bne.w   10f
+    movw    r0, #SB_SIZE
+    bl      silica_rt_alloc                 // zeroed
+    str     r0, [r4, #ACB_SB]
+10: ldr     r1, [r0, #SB_IN_DEPTH]
     cmp     r1, #INGRESS_LIMIT
     bhs.w   7f
     add     r1, r1, #1
@@ -1134,7 +1216,8 @@ rt_end_common:
 
 // silica_rt_report_reason(r0 = acb): the reason line's text (spec §15.4.13, §15.4.6.4): the failure_reason
 // variant the tag names, spelled as a program spells it (:normal, :language_error, :memory_fault,
-// (:explicit, :atom) with the atom's name from the image's silica_rt_atom_names), or :unknown for a tag the
+// (:explicit, :atom) with the atom's name from the image's silica_rt_atom_names: the NUL-terminated
+// lexemes in atom index order, no pointer table, so atom i is found by passing i NULs), or :unknown for a tag the
 // runtime does not give; a language error whose site recorded a detail adds an em dash and the detail.
 // AAPCS.
     FUNC silica_rt_report_reason
@@ -1179,9 +1262,15 @@ rt_end_common:
     ldr     r0, [r0]
     cmp     r5, r0
     bhs.w   9b
-    MOV32   r0, silica_rt_atom_names
-    ldr     r6, [r0, r5, lsl #2]
-    MOV32   r0, silica_rt_rline_explicit_open
+    MOV32   r6, silica_rt_atom_names        // the lexemes one after another: pass r5 of them
+41: cmp     r5, #0
+    beq.w   43f
+42: ldrb    r0, [r6], #1
+    cmp     r0, #0
+    bne.w   42b
+    sub     r5, r5, #1
+    b.w     41b
+43: MOV32   r0, silica_rt_rline_explicit_open
     bl      rt_report_puts
     mov     r0, r6
     bl      rt_report_puts

@@ -1,0 +1,209 @@
+// Spec §15.4.8.5 (link) with §15.4.11.2 (failure_reason).
+// State policy (chunk15_stack_memory_design.md §4.7, decision 40; spec §15.1.1 for spawn): :shrink_after_compaction (moves the edge of the state area up to the compacted end after each compaction and returns the pages above it).
+//
+// W's state is a record { t, n, text }. Every :tick dispatch builds a NEW text string and a new record
+// instead of updating the old one, so the compiler cannot prove the old state dead (W2300: the behaviour
+// is "unproven") and the dispatch end copies the whole live state into a fresh state area (§4.4): a
+// compaction at the end of every dispatch. Under this policy each of those compactions also returns the pages above the compacted end.
+// Four :tick dispatches make four such rounds before the target is told to fail.
+//
+// What it shows, in both directions: W calls link(T1) and T2 calls link(W), then W runs four compaction
+// rounds. Only after the last one is T1 told to fail with fail_self(:boom). W is ended through its link
+// to T1 with the same reason, and T2, which linked W, is ended through W's link table in turn. The
+// observer monitors all three and prints each :down reason, then ends with cast_exit(0).
+//
+// Order: the observer casts T2 (:link, W); T2 links W and casts W :start; W links T1 and casts itself
+// :tick; each :tick casts the next :tick; the fourth :tick prints W's text and casts T1.
+// The golden is a multiset (.scout.multiset): the runtime's note "[silica] root actor exited (no supervisor)"
+// is written from the ending actor's own thread, so its place is not defined; two notes appear, as in
+// links_addition/link_chain_propagates_reason: T1 ends by failing (fail_self) and prints no note; W and T2
+// are ended through links, the way kill_abnormal ends an actor, and each (a root actor) prints one note.
+// Every other line is printed in the order shown.
+//
+// Expected output (as a multiset):
+//   monitoring
+//   w state: round-4
+//   t1 down: explicit boom
+//   w down: explicit boom
+//   t2 down: explicit boom
+//   [silica] root actor exited (no supervisor)   (2 times)
+//   0
+
+fn next_state(s: { t: actor_ref, n: int64, text: string }) -> { t: actor_ref, n: int64, text: string } {
+    case s.n == 4 of {
+        true -> s;
+        false -> { t: s.t, n: s.n + 1, text: concat("round-", number_text(s.n + 1)) }
+    }
+}
+
+// T2 links W (the actor named in the link is W) and then lets W start.
+fn linker(msg: (:link, actor_ref) | :unused, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:link, peer: actor_ref) -> {
+            sequence proc[concurrency]
+                _: atom <- link(peer);
+                _: boolean <- cast(peer, :start impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :unused -> (:no_reply, state)
+    }
+}
+
+fn say_and_fail(t: actor_ref, text: string) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(concat("w state: ", text));
+        sent: boolean <- cast(t, 0 impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn watcher(msg: :start | :tick, state: { t: actor_ref, n: int64, text: string }) -> (:no_reply, { t: actor_ref, n: int64, text: string }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                _: atom <- link(state.t);
+                me: actor_ref <- self();
+                _: boolean <- nudge_self(me)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :tick -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: boolean <- case state.n == 4 of {
+                    true -> say_and_fail(state.t, state.text);
+                    false -> nudge_self(me)
+                }
+            produces
+                pure (:no_reply, next_state(state))
+            end
+        }
+    }
+}
+
+fn name_of(who: actor_ref, s: { w: actor_ref, t1: actor_ref, t2: actor_ref, n: int64 }) -> string {
+    case who == s.t1 of {
+        true -> "t1 down: ";
+        false -> case who == s.w of {
+            true -> "w down: ";
+            false -> "t2 down: "
+        }
+    }
+}
+
+fn observer(msg: :start | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { w: actor_ref, t1: actor_ref, t2: actor_ref, n: int64 }) -> (:no_reply, { w: actor_ref, t1: actor_ref, t2: actor_ref, n: int64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state.w);
+                _: monitor_ref <- monitor(state.t1);
+                _: monitor_ref <- monitor(state.t2);
+                println("monitoring");
+                _: boolean <- cast(state.t2, (:link, state.w) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency, device_io]
+                println(concat(name_of(who, state), reason_text(fr)));
+                _: boolean <- case state.n == 2 of {
+                    true -> cast_exit(0);
+                    false -> true
+                }
+            produces
+                pure (:no_reply, { w: state.w, t1: state.t1, t2: state.t2, n: state.n + 1 })
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t1: actor_ref <- spawn(0, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t2: actor_ref <- spawn(0, linker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t: t1, n: 0, text: "round-0" }, watcher, stack_policy(0, :keep_last_message), state_policy(:shrink_after_compaction));
+        o: actor_ref <- spawn({ w: w, t1: t1, t2: t2, n: 0 }, observer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(o, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor's death).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+fn nudge_self(who: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(who, :tick impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn fail_it(who: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(who, 0 impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// A target: any message makes it end with fail_self(:boom).
+fn target(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:boom)
+    produces
+        pure (:no_reply, state)
+    end
+}

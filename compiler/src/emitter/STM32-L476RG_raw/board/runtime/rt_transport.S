@@ -23,9 +23,11 @@
 // Layouts are the emitter's: a string is the 24-byte header of rt_string.S (+8 data, +16 length), a
 // list the handle and data chunks of rt_list.S ([0] length, [8] first chunk, [16] cursor; 8-byte
 // slots, two per 16-byte chunk data area, the next chunk at [chunk + 16]). The atom tables are the
-// runtime unit's silica_rt_atom_name_count and silica_rt_atom_names (a word table of pointers to
-// NUL-terminated lexemes, one per atom index; weak zero defaults below for a hand-written image); a
-// lexeme carries its leading colon, the name on the wire has none, so both atom routines skip it.
+// runtime unit's silica_rt_atom_name_count and silica_rt_atom_names (the NUL-terminated lexemes one
+// after another in atom index order, with no pointer table: a RAM image pays one byte per atom beyond
+// its name, and atom i is found by passing i NULs; weak zero defaults below for a hand-written
+// image); a lexeme carries its leading colon, the name on the wire has none, so both atom routines
+// skip it.
 //
 // Silica pair ABI (X0 = r0:r1, X1 = r2:r3, X2 = r4:r5; result X0; every other register kept):
 //   silica_rt_tr_byte_at(s, i)           -> int64   byte i of s; i outside [0, length) fails
@@ -223,9 +225,15 @@ silica_rt_atom_names:
     ldr     r6, [r6]
     cmp     r0, r6
     bhs.w   9f
-    MOV32   r6, silica_rt_atom_names
-    ldr     r4, [r6, r0, lsl #2]            // the lexeme
-    ldrb    r6, [r4]
+    MOV32   r4, silica_rt_atom_names
+10: cmp     r0, #0                          // pass r0 lexemes: r4 = the lexeme of this atom
+    beq.w   12f
+11: ldrb    r6, [r4], #1
+    cmp     r6, #0
+    bne.w   11b
+    sub     r0, r0, #1
+    b.w     10b
+12: ldrb    r6, [r4]
     cmp     r6, #58                         // ':'
     bne.w   1f
     add     r4, r4, #1
@@ -249,7 +257,7 @@ silica_rt_atom_names:
     .size   silica_rt_tr_atom_name, . - silica_rt_tr_atom_name
 
 // Linear over the table (the hosted helper's walk): r4 = the name's byte count, r5 = its bytes,
-// r6 = the atom count, r7 = the table, r8 = the index tried.
+// r6 = the atom count, r7 = the lexeme of the index tried, r8 = the index tried.
     FUNC silica_rt_tr_atom_index
     ENTRY_SAVE
     cmp     r0, #0
@@ -262,7 +270,7 @@ silica_rt_atom_names:
     movw    r8, #0
 1:  cmp     r8, r6
     bhs.w   9f
-    ldr     r2, [r7, r8, lsl #2]            // the lexeme
+    mov     r2, r7                          // the lexeme
     ldrb    r3, [r2]
     cmp     r3, #58
     bne.w   2f
@@ -285,7 +293,10 @@ silica_rt_atom_names:
     mov     r0, r8
     movw    r1, #0
     ENTRY_RET_X0
-5:  add     r8, r8, #1
+5:  ldrb    r3, [r7], #1                    // past this lexeme's NUL: the next lexeme
+    cmp     r3, #0
+    bne.w   5b
+    add     r8, r8, #1
     b.w     1b
 9:  movw    r0, #0xFFFF
     movt    r0, #0xFFFF
