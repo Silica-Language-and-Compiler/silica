@@ -1,0 +1,136 @@
+// Spec §16.1.1.2: a timeout_ms of 0 enqueues the message and returns :timeout without waiting.
+// Slow target (500 ms per request): the call returns long before the 500 ms the request takes
+// (under 400 ms measured on the monotonic clock, in nanoseconds), the target still handles the
+// request (a plain call asks how many it has handled), and the next plain call gets its own reply.
+// Fast target: a timeout of 0 is :timeout even though the reply would be instant; the request is
+// still handled and the discarded reply does not answer the next call.
+// Expected (by hand):
+//   slow, timeout 0 timed out: true
+//   slow, timeout 0 returned without waiting for the target: true
+//   slow target handled the request: 1
+//   slow target next call: 80
+//   fast, timeout 0 timed out: true
+//   fast target handled the request: 1
+//   fast target next call: 90
+// exit status 0
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(0, slow, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t0: int64 <- monotonic_time();
+        r1: (:reply, int64) | :timeout <- call_with_timeout(w, 1 impl ActorMessage {}, 0);
+        t1: int64 <- monotonic_time();
+        print("slow, timeout 0 timed out: ");
+        print_boolean(is_timeout(r1));
+        println("");
+        print("slow, timeout 0 returned without waiting for the target: ");
+        print_boolean(t1 - t0 < 400000000);
+        println("");
+        handled: int64 <- call(w, 0 impl ActorMessage {});
+        print("slow target handled the request: ");
+        print_int64(handled);
+        println("");
+        next: int64 <- call(w, 8 impl ActorMessage {});
+        print("slow target next call: ");
+        print_int64(next);
+        println("");
+        e: actor_ref <- spawn(0, fast, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        r2: (:reply, int64) | :timeout <- call_with_timeout(e, 2 impl ActorMessage {}, 0);
+        print("fast, timeout 0 timed out: ");
+        print_boolean(is_timeout(r2));
+        println("");
+        handled2: int64 <- call(e, 0 impl ActorMessage {});
+        print("fast target handled the request: ");
+        print_int64(handled2);
+        println("");
+        next2: int64 <- call(e, 9 impl ActorMessage {});
+        print("fast target next call: ");
+        print_int64(next2);
+        println("")
+    produces pure 0 end
+}
+
+// Answers of the two kinds of call_with_timeout result, as plain values.
+fn is_timeout(r: (:reply, int64) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: int64) -> false;
+        :timeout -> true
+    }
+}
+
+fn reply_value(r: (:reply, int64) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: int64) -> v;
+        :timeout -> 0
+    }
+}
+
+// The target: msg 0 answers how many requests it has handled so far, any other msg n answers n * 10;
+// every request counts.
+fn fast(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg == 0 of {
+        true -> (:reply, state, state + 1);
+        false -> (:reply, msg * 10, state + 1)
+    }
+}
+
+
+// Busy-wait helpers for a slow target (the language has no sleep): burn a batch, then read the
+// monotonic clock; the batches keep the non-tail recursion shallow.
+fn burn(i: int64, acc: int64) -> int64 {
+    case i == 0 of {
+        true -> acc;
+        false -> burn(i - 1, acc + (i % 7))
+    }
+}
+
+fn spin_more(now: int64, deadline: int64) -> int64 {
+    case now >= deadline of {
+        true -> 0;
+        false -> case burn(2000000, 0) >= 0 of {
+            true -> spin_until(deadline);
+            false -> spin_until(deadline)
+        }
+    }
+}
+
+fn spin_until(deadline: int64) -> int64 {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        rest: int64 <- spin_more(now, deadline)
+    produces pure rest end
+}
+
+
+// The slow target: busy-waits 500 ms (monotonic clock) and then answers as fast does.
+fn slow(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        t0: int64 <- monotonic_time();
+        _: int64 <- spin_until(t0 + 500 * 1000000)
+    produces pure fast(msg, state) end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces pure (:no_reply, state) end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}
+
