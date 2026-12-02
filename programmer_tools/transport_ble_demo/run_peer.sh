@@ -107,7 +107,7 @@ fi
 echo "run_peer: $ROLE, waiting up to $TIMEOUT s for the peer"
 ./$P &
 PROG=$!
-( sleep "$TIMEOUT"; kill $PROG 2>/dev/null ) &
+( sleep "$TIMEOUT"; kill $PROG 2>/dev/null ) >/dev/null 2>&1 &
 WATCH=$!; disown
 wait $PROG 2>/dev/null; rc=$?
 kill $WATCH 2>/dev/null
