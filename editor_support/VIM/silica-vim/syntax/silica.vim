@@ -23,11 +23,11 @@ syn match silicaAtom ":[a-zA-Z_][a-zA-Z0-9_]*" containedin=ALLBUT,silicaComment
 
 " Language keywords and language constants.
 syn keyword silicaKeyword actor actor_ref and as atom atomic buf case cast do else end enum fn for from if impl import module not of or proc pub recv ref region return self send spawn spawn_registered spawn_linked trait type use wait_for_exit where containedin=ALLBUT,silicaComment
-syn keyword silicaKeywordOther concurrency core_id core_set device_io effect efficiency_cores mailbox mem normal performance_cores containedin=ALLBUT,silicaComment
+syn keyword silicaKeywordOther concurrency core_id device_io effect efficiency_cores mailbox mem normal performance_cores containedin=ALLBUT,silicaComment
 syn keyword silicaConstant true false underscore containedin=ALLBUT,silicaComment
 
 " Types used in declarations and type annotations.
-syn keyword silicaType int8 int16 int32 int64 uint8 uint16 uint32 uint64 float16 float32 float64 bool boolean char string unit atom actor_ref pid dangerous_pid supervisor_ref monitor_ref failure_reason bytes core_id core_set performance_cores efficiency_cores containedin=ALLBUT,silicaComment
+syn keyword silicaType int8 int16 int32 int64 uint8 uint16 uint32 uint64 float16 float32 float64 bool boolean char string unit atom actor_ref pid dangerous_pid supervisor_ref monitor_ref failure_reason bytes core_id performance_cores efficiency_cores containedin=ALLBUT,silicaComment
 
 " Function names are identifiers immediately followed by an opening parenthesis.
 syn match silicaFunction "\<[a-z_][a-zA-Z0-9_]*\>\ze\s*(" containedin=ALLBUT,silicaComment

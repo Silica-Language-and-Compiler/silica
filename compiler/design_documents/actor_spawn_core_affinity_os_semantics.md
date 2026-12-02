@@ -2,7 +2,7 @@
 
 ## High-level picture
 
-In Silica, **`spawn`** may carry an optional third argument: a **`uint64` logical core id** or **`core_id(n)`** with **`n: uint64`** (see the specification §15.1.1 and §22.10). At runtime, that intent must be lowered to whatever the host OS exposes: thread affinity, processor binding, CPU sets, and so on. **Lists, ranges, `core_set`, `performance_cores`, and `efficiency_cores` are not supported** for this parameter; pick one id (for example from topology helpers) and pass it as `uint64`.
+In Silica, **`spawn`** may carry an optional third argument: a **`uint64` logical core id** or **`core_id(n)`** with **`n: uint64`** (see the specification §15.1.1 and §22.10). At runtime, that intent must be lowered to whatever the host OS exposes: thread affinity, processor binding, CPU sets, and so on. **Lists, ranges, `performance_cores`, and `efficiency_cores` are not supported** for this parameter; pick one id (for example from topology helpers) and pass it as `uint64`.
 
 **Important separation:**
 

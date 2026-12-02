@@ -1,0 +1,168 @@
+// A dangerous actor that ends by an integer division by zero gives back its stack reservation and its
+// signal alternate stack (apple_silicon_mac; spec §15.4.11.2: :language_error, detail "integer division by
+// zero"). Before the fix (HEAD 419c133e2f) _silica_rt_badarith ended the thread with pthread_exit while
+// it stood on the reservation, so the reservation and the 64 KiB alternate stack stayed mapped for ever.
+//
+// The driver starts 1,000 dangerous workers one after another (each started on the report of the one
+// before). Each worker (message 0) first recurses 8,192 frames deep (burn), which touches at least
+// 8,192 x 16 = 128 KiB of its 8 MiB reservation (a non-leaf frame is 16 bytes at the least; the compiler's
+// frames are more, so the typical touch is 256-512 KiB), then divides 7 by a value that is 0 (burn returns
+// its argument). The runtime delivers the report to the registered FailureReporter, which prints nothing
+// and tells the driver.
+//
+// Leak arithmetic (resident memory counts touched pages only): a leaked reservation keeps its touched
+// pages, at least 128 KiB each, so 1,000 workers leave at least 125 MiB resident; the ceiling is 32 MiB
+// (.max_rss_mb): a correct run is expected near the process baseline (10-25 MiB with five or so live
+// actors and thread stacks), 2.5-6x below the ceiling, and a leaking run at least 2.3x above it (baseline
+// 15 + 125 = 140 MiB; typically 300 MiB and more). A refused spawn (thread cap, mapping failure) ends the
+// driver before the last line is printed, so the golden also fails.
+//
+// Failing workers write no "root actor exited" note on any host (only a normal end does); the reports go to
+// the reporter. Hosts only (targets/*.skip): dangerous actors with a thread and a mapped reservation exist
+// only there.
+//
+// Expected output:
+//   1000 dangerous actors ended, 1000 with the expected reason
+//   0
+
+module dangerous_division_by_zero_returns_stack;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_legacy_math_add_int64"
+fn add_raw(left: int64, right: int64) -> int64;
+
+
+fn depth() -> int64 {
+    8192
+}
+
+// Non-tail recursion: depth() frames on the actor's own stack, so a known number of stack pages is touched.
+fn burn(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> burn(n - 1) + 1
+    }
+}
+
+fn gap(n: int64) -> int64 {
+    burn(n) - n
+}
+
+fn quotient(d: int64) -> int64 {
+    7 / d
+}
+
+// The worker. Message 0 recurses, then divides by zero. Message 1 is never sent: spawn_dangerous needs an
+// external_danger sequence in the behaviour, so it adds 2 through the legacy wrapper.
+fn divide_now(reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    case quotient(gap(depth())) of {
+        _: int64 -> (:no_reply, reply_to)
+    }
+}
+
+// The worker. spawn_dangerous needs a behaviour whose body is an external_danger sequence (E4045), so the body
+// first adds 2 and 3 through the legacy wrapper (harmless, always reached), then recurses and divides by zero.
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger]
+        _: int64 <- add_raw(2, 3);
+        out: (:no_reply, actor_ref) <- divide_now(reply_to)
+    produces
+        pure out
+    end
+}
+
+fn rounds() -> int64 {
+    1000
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+// The driver: starts one dangerous worker, waits for the FailureReporter to say that worker's report
+// arrived, then starts the next, so at most two workers are alive at once (the one that is ending and
+// the one just started) and the thread cap (4,096 on macOS) is never near.
+fn launch(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, ffi_worker, stack_policy(8388608, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, { started: state.started + 1, ended: state.ended, matched: state.matched })
+    end
+}
+
+fn finish(state: { started: int64, ended: int64, matched: int64 }) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(concat(concat(concat(number_text(state.ended), " dangerous actors ended, "), number_text(state.matched)), " with the expected reason"));
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn advance(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case state.ended == rounds() of {
+        true -> case finish(state) of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn driver(msg: :start | (:ended, int64), state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case msg of {
+        :start -> launch(state);
+        (:ended, ok: int64) -> advance({ started: state.started, ended: state.ended + 1, matched: state.matched + ok })
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered({ started: 0, ended: 0, matched: 0 }, driver, :dgr_division_driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes nothing: each
+// report of a worker becomes one (:ended, ok) message to the driver, ok = 1 when the report names the
+// expected reason (integer division by zero).
+fn matched(report: string) -> int64 {
+    case contains(report, "integer division by zero") of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:dgr_division_driver, (:ended, matched(report)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

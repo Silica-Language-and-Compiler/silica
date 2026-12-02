@@ -1,0 +1,215 @@
+// Spec §15.4.8.7 (who may set the limit): the supervisor of the target may set its limit. main names the call-only parent p
+// as the parent of the target t with add_child(p, t). p holds t's reference as its state; its message n makes it run
+// set_actor_watch_limit(state, n), call the target once (the ping, so the setting is taken) and reply. main calls p with 2;
+// the watcher then places three monitors on t: two are kept, the third is refused with :limit_reached. The target is not ended.
+//
+// Expected output:
+//   monitors refused with limit_reached: 1
+//   0
+
+// The Supervisor implementation below exists because add_child accepts only a parent spawned from a state type that
+// implements Supervisor (E2091); the program never starts it as a supervisor.
+
+use Supervisor;
+
+impl WatchLimitCallerSup for Supervisor;
+
+fn unused_child_worker(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg + state, state)
+}
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 5 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ]()
+    produces
+        pure (flags, children)
+    end
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+fn show(label: string, n: int64) -> boolean {
+    sequence proc[device_io]
+        println(concat(concat(label, ": "), number_text(n)))
+    produces
+        pure true
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: reports are not printed.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
+
+fn ask(w: actor_ref, n: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(w, (:cmd, n) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// k monitors on the target from the watcher, one call each (the watcher pings the target after its monitor).
+fn place(w: actor_ref, k: int64) -> int64 {
+    case k == 0 of {
+        true -> 0;
+        false -> case ask(w, 1) of {
+            _: int64 -> place(w, k - 1)
+        }
+    }
+}
+
+// The target: call-only; every message is a ping that answers its state.
+fn target(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, state, state)
+}
+
+// The parent: call-only. Its state is the target's reference.
+fn parent(msg: int64, state: actor_ref) -> (:reply, int64, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- set_actor_watch_limit(state, msg);
+        r: int64 <- call(state, 0 impl ActorMessage {})
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+fn is_limit(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown) -> boolean {
+    case fr of {
+        :normal -> false;
+        :language_error -> false;
+        :memory_fault -> false;
+        :noproc -> false;
+        :foreign_fault -> false;
+        :limit_reached -> true;
+        :unknown -> false;
+        (:explicit, _: atom) -> false
+    }
+}
+
+fn count_down(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown, state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    case is_limit(fr) of {
+        true -> (:reply, 0, { t: state.t, lim: state.lim + 1, oth: state.oth });
+        false -> (:reply, 0, { t: state.t, lim: state.lim, oth: state.oth + 1 })
+    }
+}
+
+fn place_one(state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    sequence proc[concurrency]
+        _: monitor_ref <- monitor(state.t);
+        r: int64 <- call(state.t, 0 impl ActorMessage {})
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+fn quit_now(state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:reply, 0, state)
+    end
+}
+
+fn command(n: int64, state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    case n of {
+        1 -> place_one(state);
+        2 -> (:reply, state.lim, state);
+        3 -> (:reply, state.oth, state);
+        9 -> quit_now(state);
+        _: int64 -> (:reply, 0, state)
+    }
+}
+
+// The watcher: call-only. (:cmd, n) commands; :down is counted (limit_reached apart from every other reason).
+fn watcher(msg: (:cmd, int64) | (:down, monitor_ref, actor_ref, :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown), state: { t: actor_ref, lim: int64, oth: int64 }) -> (:reply, int64, { t: actor_ref, lim: int64, oth: int64 }) {
+    case msg of {
+        (:cmd, n: int64) -> command(n, state);
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown) -> count_down(fr, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t: actor_ref <- spawn(0, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        p: actor_ref <- spawn(t, parent, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t: t, lim: 0, oth: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- add_child(p, t);
+        _: int64 <- call(p, 2 impl ActorMessage {});
+        _: int64 <- place(w, 3);
+        a: int64 <- ask(w, 2);
+        _: boolean <- show("monitors refused with limit_reached", a);
+        _: int64 <- ask(w, 9);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

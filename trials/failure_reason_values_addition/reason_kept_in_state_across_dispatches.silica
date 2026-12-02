@@ -1,0 +1,172 @@
+// A failure_reason value survives being kept in an actor's state across dispatches (spec §15.4.11.2).
+// One watcher w monitors four targets: t1 and t2 end with fail_self(:boom), t3 and t4 with fail_self(:bang).
+// The reasons arrive one at a time, each started from the handler of the previous event, and between them a
+// pump sends 200 integer messages to a summing actor and 200 to w, then :flush, which starts the next target.
+//   t1 (:boom): w keeps the reason in its state field `kept`; 200 integers; then t2 is started
+//   t2 (:boom): kept == fresh true, kept != fresh false; t3 is started
+//   t3 (:bang): kept == fresh false, kept != fresh true; w replaces kept with this reason; 200 integers;
+//               then t4 is started
+//   t4 (:bang): kept == fresh true, kept != fresh false; the program ends
+// No root actor ends with :normal (the failed targets are handled by the registered reporter, which writes
+// nothing), so the golden is compared in order.
+//
+// Expected output:
+//   first reason kept
+//   kept == fresh: true, kept != fresh: false
+//   kept == fresh: false, kept != fresh: true
+//   kept == fresh: true, kept != fresh: false
+//   0
+
+// The reason to keep after the n-th :down (n counts the :down messages before this one): the first one
+// (n == 0) and the replacement (n == 2) are kept, the others leave the kept reason as it was.
+fn next_kept(n: int64, old: failure_reason, fresh: failure_reason) -> failure_reason {
+    case n of {
+        0 -> fresh;
+        2 -> fresh;
+        _: int64 -> old
+    }
+}
+
+// The line printed for the n-th :down: nothing to compare with the first time, then both comparisons.
+fn kept_line(n: int64, kept: failure_reason, fresh: failure_reason) -> string {
+    case n of {
+        0 -> "first reason kept";
+        _: int64 -> concat(concat("kept == fresh: ", bool_text(same_reason(kept, fresh))), concat(", kept != fresh: ", bool_text(differ_reason(kept, fresh))))
+    }
+}
+
+fn watcher(msg: :start | :flush | (:n, int64) | (:down, monitor_ref, actor_ref, failure_reason), state: { t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, p: actor_ref, kept: failure_reason, n: int64 }) -> (:no_reply, { t1: actor_ref, t2: actor_ref, t3: actor_ref, t4: actor_ref, p: actor_ref, kept: failure_reason, n: int64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                _: monitor_ref <- monitor(state.t1);
+                _: monitor_ref <- monitor(state.t2);
+                _: monitor_ref <- monitor(state.t3);
+                _: monitor_ref <- monitor(state.t4);
+                _: boolean <- cast(state.t1, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:n, _: int64) -> (:no_reply, state);
+        :flush -> {
+            sequence proc[concurrency]
+                _: boolean <- case state.n of {
+                    1 -> cast(state.t2, 0 impl ActorMessage {});
+                    _: int64 -> cast(state.t4, 0 impl ActorMessage {})
+                }
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, _: actor_ref, fr: failure_reason) -> {
+            sequence proc[concurrency, device_io]
+                println(kept_line(state.n, state.kept, fr));
+                _: boolean <- case state.n of {
+                    0 -> cast(state.p, (:tick, 200, self()) impl ActorMessage {});
+                    1 -> cast(state.t3, 0 impl ActorMessage {});
+                    2 -> cast(state.p, (:tick, 200, self()) impl ActorMessage {});
+                    _: int64 -> cast_exit(0)
+                }
+            produces
+                pure (:no_reply, { t1: state.t1, t2: state.t2, t3: state.t3, t4: state.t4, p: state.p, kept: next_kept(state.n, state.kept, fr), n: state.n + 1 })
+            end
+        }
+    }
+}
+
+// Ends with (:explicit, :boom) (spec §15.1.2.3) on any message.
+fn failer_boom(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:boom)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Ends with (:explicit, :bang) on any message.
+fn failer_bang(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:bang)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Adds the integers it receives; its only purpose is to be traffic.
+fn summer(msg: (:n, int64), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:n, v: int64) -> (:no_reply, state + v)
+    }
+}
+
+// (:tick, k, h) sends the integer k to the summer and to the holder h, then ticks itself with k - 1; at
+// k == 1 it tells h :flush instead. So 200 integers go to each, and because they all come from this one
+// sender, :flush reaches h after every one of them.
+fn pump(msg: (:tick, int64, actor_ref), state: { s: actor_ref }) -> (:no_reply, { s: actor_ref }) {
+    case msg of {
+        (:tick, k: int64, h: actor_ref) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.s, (:n, k) impl ActorMessage {});
+                _: boolean <- cast(h, (:n, k) impl ActorMessage {});
+                _: boolean <- case k == 1 of {
+                    true -> cast(h, :flush impl ActorMessage {});
+                    false -> cast(self(), (:tick, k - 1, h) impl ActorMessage {})
+                }
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn bool_text(b: boolean) -> string {
+    case b of {
+        true -> "true";
+        false -> "false"
+    }
+}
+
+fn same_reason(a: failure_reason, b: failure_reason) -> boolean {
+    a == b
+}
+
+fn differ_reason(a: failure_reason, b: failure_reason) -> boolean {
+    a != b
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t1: actor_ref <- spawn(0, failer_boom, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t2: actor_ref <- spawn(0, failer_boom, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t3: actor_ref <- spawn(0, failer_bang, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t4: actor_ref <- spawn(0, failer_bang, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        s: actor_ref <- spawn(0, summer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        p: actor_ref <- spawn({ s: s }, pump, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t1: t1, t2: t2, t3: t3, t4: t4, p: p, kept: :normal, n: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

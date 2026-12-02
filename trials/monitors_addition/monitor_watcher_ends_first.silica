@@ -1,0 +1,124 @@
+// Spec 15.4.8.6 and the monitor-release rule: a monitor is released when the monitoring actor ends. The
+// watcher monitors a target, arms a 30 ms timer that casts the target, and ends itself with
+// stop_self(:normal); the target outlives it. When the timer fires the target prints a line, arms a 40 ms timer
+// that tells the exiter to end the program, and ends with stop_self(:normal). Nothing is delivered to the dead
+// watcher and nothing crashes: the reporter ends the program with status 70 on any report that is not a
+// normal end, and the exit status is 0. Both actors are root actors: two notes "[silica] root actor exited
+// (no supervisor)", so the golden is a multiset. The exiter waits 40 ms so that the target's own note is
+// written before the program ends.
+//
+// Two actors print here, so their order is fixed by the program: the watcher writes its line before it arms the
+// timer that makes the target write its own, so the target's line cannot come first.
+//
+// The notes are listed last only because a multiset has no order: where the runtime writes them (from the
+// ending actor's own thread) among the other lines is not defined. Every other line is printed by one actor
+// (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   watcher monitored, now ending
+//   target ended after its watcher
+//   [silica] root actor exited (no supervisor)
+//   [silica] root actor exited (no supervisor)
+//   0
+
+fn exiter(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// State: the exiter's reference. Message 0 ends the target.
+fn target(msg: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        println("target ended after its watcher");
+        _: timer_ref <- send_after(40, state, 0 impl ActorMessage {});
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// State: the target's reference. :start monitors it, arms the timer that will end it, and ends the watcher.
+fn watcher(msg: :start | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state);
+                println("watcher monitored, now ending");
+                _: timer_ref <- send_after(30, state, 0 impl ActorMessage {});
+                _: atom <- stop_self(:normal)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency, device_io]
+                println("UNEXPECTED down in an ended watcher");
+                _: boolean <- cast_exit(71)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        e: actor_ref <- spawn(0, exiter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t: actor_ref <- spawn(e, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn(t, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type below spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes
+// nothing. A report with reason_tag 0 (an actor that ended with :normal) is expected; any other
+// report would be a crash the program did not plan, so it ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

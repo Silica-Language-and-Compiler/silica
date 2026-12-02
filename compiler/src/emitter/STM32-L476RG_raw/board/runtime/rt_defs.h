@@ -91,10 +91,12 @@
 #define ACB_SPOS         136
 #define ACB_SNEXT        140
 #define ACB_SDESC        144
+#define ACB_SOLD         148    /* the state chain a dispatch end is replacing (rt_state.S), 0 otherwise; the high word of ACB_SDESC */
 #define ACB_SFLAGS       152
 #define ACB_SRETAIN      160
 #define ACB_RSLOT        168
 #define ACB_SLOGN        176
+#define ACB_HALVES       180    /* the actor's monitor and link halves, nodes of its state chain (rt_actors.S "Monitors ... and links"); the high word of ACB_SLOGN, which no count reaches */
 #define ACB_SCHAIN       184
 #define ACB_SCUR         188
 #define ACB_SLOG         192
@@ -156,6 +158,7 @@
 #define MSG_PARK_SP      48
 #define MSG_PARK_FLOOR   52
 #define MSG_PARK_CHUNK   56
+#define MSG_HANDLER      60     /* 0, or the routine of a runtime node (monitors and links): the scheduler calls it at the actor's boundary */
 #define MSG_SIZE         64
 
 /* Core block (one core): the ESP32-S3's layout. Three ready queues, index 0 high, 1 normal, 2 low

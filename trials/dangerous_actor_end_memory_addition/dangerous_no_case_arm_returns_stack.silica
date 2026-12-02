@@ -1,0 +1,155 @@
+// A dangerous actor that ends because a case has no matching arm gives back its stack reservation and its
+// signal alternate stack (apple_silicon_mac; :language_error, detail "no case arm matched"). Before the fix
+// (HEAD 419c133e2f) _silica_rt_case_clause left both mapped for ever, as _silica_rt_badarith did.
+//
+// The worker's message type is (:fail, int64) | (:spare, int64) and the case over it names both atoms; the driver casts
+// (:other, 0), an atom the program has (it is the cast's own literal) but no arm names, so every arm's test
+// fails and the fallback calls _silica_rt_case_clause. Before that the worker recurses 8,192 frames deep
+// (burn, through the scrutinee burned(msg)), which touches at least 128 KiB of its 8 MiB reservation.
+// Same loop, driver, reporter and arithmetic as dangerous_division_by_zero_returns_stack: 1,000 workers,
+// at least 125 MiB leaked without the fix against a 32 MiB ceiling (.max_rss_mb); correct run 10-25 MiB.
+//
+// Expected output:
+//   1000 dangerous actors ended, 1000 with the expected reason
+//   0
+
+module dangerous_no_case_arm_returns_stack;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_legacy_math_add_int64"
+fn add_raw(left: int64, right: int64) -> int64;
+
+
+fn depth() -> int64 {
+    8192
+}
+
+// Non-tail recursion: depth() frames on the actor's own stack, so a known number of stack pages is touched.
+fn burn(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> burn(n - 1) + 1
+    }
+}
+
+// Returns its argument after the recursion (the recursion is the point: stack pages are touched).
+fn burned(m: (:fail, int64) | (:spare, int64)) -> (:fail, int64) | (:spare, int64) {
+    case burn(depth()) == depth() of {
+        true -> m;
+        false -> m
+    }
+}
+
+fn dispatch(msg: (:fail, int64) | (:spare, int64), reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    case burned(msg) of {
+        (:fail, _: int64) -> (:no_reply, reply_to);
+        (:spare, _: int64) -> (:no_reply, reply_to)
+    }
+}
+
+// The worker. Only :fail and :spare are matched by dispatch; the driver sends (:other, 0). The body is an
+// external_danger sequence (E4045): it adds 2 and 3 through the legacy wrapper, then dispatches.
+fn ffi_worker(msg: (:fail, int64) | (:spare, int64), reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger]
+        _: int64 <- add_raw(2, 3);
+        out: (:no_reply, actor_ref) <- dispatch(msg, reply_to)
+    produces
+        pure out
+    end
+}
+
+fn rounds() -> int64 {
+    1000
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+// The driver: starts one dangerous worker, waits for the FailureReporter to say that worker's report
+// arrived, then starts the next, so at most two workers are alive at once (the one that is ending and
+// the one just started) and the thread cap (4,096 on macOS) is never near.
+fn launch(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, ffi_worker, stack_policy(8388608, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, (:other, 0) impl ActorMessage {})
+    produces
+        pure (:no_reply, { started: state.started + 1, ended: state.ended, matched: state.matched })
+    end
+}
+
+fn finish(state: { started: int64, ended: int64, matched: int64 }) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(concat(concat(concat(number_text(state.ended), " dangerous actors ended, "), number_text(state.matched)), " with the expected reason"));
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn advance(state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case state.ended == rounds() of {
+        true -> case finish(state) of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn driver(msg: :start | (:ended, int64), state: { started: int64, ended: int64, matched: int64 }) -> (:no_reply, { started: int64, ended: int64, matched: int64 }) {
+    case msg of {
+        :start -> launch(state);
+        (:ended, ok: int64) -> advance({ started: state.started, ended: state.ended + 1, matched: state.matched + ok })
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered({ started: 0, ended: 0, matched: 0 }, driver, :dgr_no_arm_driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes nothing: each
+// report of a worker becomes one (:ended, ok) message to the driver, ok = 1 when the report names the
+// expected reason (no case arm matched).
+fn matched(report: string) -> int64 {
+    case contains(report, "no case arm matched") of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:dgr_no_arm_driver, (:ended, matched(report)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

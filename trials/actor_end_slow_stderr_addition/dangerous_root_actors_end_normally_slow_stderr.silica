@@ -1,0 +1,179 @@
+// An actor that ends gives back its stack, arena and thread without waiting on standard error.
+// This trial covers a root actor's exit note: an actor with no supervisor that ends writes the line
+// "[silica] root actor exited (no supervisor)" to standard error, and that write used to be made under a
+// process-wide lock before the actor gave anything back. With standard error read slowly, every ending
+// actor queued behind the one blocked in write(2) and the ended threads piled up (measured on the Mac with
+// the reader taking 4096 bytes every 0.2 s: 2,191 threads and 412 MB before the fix, 71 threads and 10.5 MB
+// after; compiler/design_documents/defect_tcp_carrier_end_memory_mac_2026-11-20.md).
+//
+// The harness reads this trial's standard error through a pipe, slowly (dangerous_root_actors_end_normally_slow_stderr
+// .slow_stderr: 4096 bytes every 0.2 s for the first 5 s, then at full speed; trials/README.md "Slow
+// standard-error reader"), and checks the peak resident set against dangerous_root_actors_end_normally_slow_stderr
+// .max_rss_mb (24 MB). 43 bytes per note fill the pipe after about 1,500 notes, so with the defect every
+// ending actor beyond the first 1,500 waits, and the 64 started replacements per wait keep arriving: the
+// program reaches the hosted thread cap (4,096 threads, about 100 KB each) within the first second.
+// Measured peaks on the Mac (20,000 dangerous actors, this slow reader): the fixed compiler 3.0 MB, output equal
+// to the .scout; the compiler before commit 994e4b97d4 hit the 600 s hard timeout (peak 205.5 MB, only 5,710
+// notes written); HEAD 419c133e2f (which has 994e4b97d4) 2.9 MB and passes. So this trial proves 994e4b97d4:
+// root notes are written outside the exit path's serial section. A defective runtime piles up threads (the
+// first measurement: 200-420 MB), or a refused spawn, which also changes the output (the owner fails, the
+// reporter never reaches 20,000 end reports, and the line below is not printed).
+//
+// How many actors are alive: main has the owner start 64 actors; the owner starts one
+// replacement for every "I am ending" message it receives until 20,000 have been started. Each actor is a root actor that
+// ends itself with stop_self(:normal) on its first message. A FailureReporter is registered, so each actor's
+// report (reason_tag 0) goes to the reporter, never to standard error; the note still does. Standard error
+// therefore receives exactly one line per actor: the note. The reporter counts the reports and, at the
+// 20,000th, prints one line and ends the program. A root actor's note is recorded before its report reaches
+// the reporter, so every note is owed (or written) when the program ends; the exit drain writes the rest.
+//
+// Standard output (the harness then adds its counts of standard-error lines and the exit status):
+//   20000 end reports received, all normal
+// Standard error, counted by the harness and compared through the .scout:
+//   "[silica] root actor exited (no supervisor)"  20000 times; no report text.
+// A correct run takes about 5 s (the throttled window), not the time of the 20,000 actors.
+//
+// The ending actors are DANGEROUS actors (spawn_dangerous): each has a thread of its own, so when one of them
+// waits on standard error the thread, stack and arena it still holds stay held, and a pile of them grows with
+// the number of actors that ended. Plain actors run on a small pool of carrier threads, where a blocked
+// writer only stalls the pool and nothing piles up, so a trial with plain actors cannot see the defect
+// (measured: 2.5-3.6 MB on the compiler before 994e4b97d4). Each worker is an external_danger sequence that
+// calls the wrapped add_raw(2, 3) (a dangerous behaviour needs a reachable foreign call), then ends.
+// Measured on the pre-fix compilers: see the peaks above; the other two trials of this suite cover other fixes
+// (see their headers).
+// A refused spawn_dangerous (hosted thread cap 4,096) leaves the owner short of 20,000 messages, so the line
+// below is never printed and the .scout comparison fails as well.
+
+module dangerous_root_actors_end_normally_slow_stderr;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_legacy_math_add_int64"
+fn add_raw(left: int64, right: int64) -> int64;
+
+
+fn actor_total() -> int64 {
+    20000
+}
+
+fn live_window() -> int64 {
+    64
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Tells its owner it is ending (a cast), then ends: stop_self or fail_self must stand in a behaviour-shaped
+// function (E2091), so the foreign call sits in ffi_worker's external_danger block and this ends the actor.
+fn end_now(own: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: boolean <- cast(own, 1 impl ActorMessage {});
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, own)
+    end
+}
+
+// The worker: an external_danger sequence (E4045) that adds 2 and 3 through the wrapper, then ends.
+fn ender(msg: int64, own: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger]
+        _: int64 <- add_raw(2, 3);
+        out: (:no_reply, actor_ref) <- end_now(own)
+    produces
+        pure out
+    end
+}
+
+// Starts one dangerous worker that reports to `own`, and gives it its one message.
+fn launch_one(own: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        v: dangerous_actor_ref <- spawn_dangerous(own, ender, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        sent: boolean <- cast(v, 0 impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn start_window(own: actor_ref, left: int64) -> boolean {
+    case left == 0 of {
+        true -> true;
+        false -> case launch_one(own) of {
+            true -> start_window(own, left - 1);
+            false -> start_window(own, left - 1)
+        }
+    }
+}
+
+fn on_start() -> (:no_reply, { started: int64, ended: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- start_window(me, live_window())
+    produces
+        pure (:no_reply, { started: live_window(), ended: 0 })
+    end
+}
+
+// started: actors started so far (64 by message 0, then one per message 1); ended: message 1 ("I am ending") seen so far.
+fn on_down(state: { started: int64, ended: int64 }) -> (:no_reply, { started: int64, ended: int64 }) {
+    sequence proc[concurrency]
+        more: boolean <- state.started < actor_total();
+        started: int64 <- case more of { true -> state.started + 1; false -> state.started };
+        me: actor_ref <- self();
+        _: boolean <- case more of { true -> launch_one(me); false -> true }
+    produces
+        pure (:no_reply, { started: started, ended: state.ended + 1 })
+    end
+}
+
+fn owner(msg: int64, state: { started: int64, ended: int64 }) -> (:no_reply, { started: int64, ended: int64 }) {
+    case msg == 0 of {
+        true -> on_start();
+        false -> on_down(state)
+    }
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps no report: it
+// counts them (seen) and how many are the orderly end (reason_tag 0), prints one line at the last report
+// and ends the program with status 0.
+fn reporter(report: string, state: { seen: int64, good: int64 }) -> (:no_reply, { seen: int64, good: int64 }) {
+    sequence proc[concurrency, device_io]
+        is_normal: boolean <- contains(report, "reason_tag:      0");
+        seen: int64 <- state.seen + 1;
+        good: int64 <- case is_normal of { true -> state.good + 1; false -> state.good };
+        at_end: boolean <- seen == actor_total();
+        _: atom <- case at_end of {
+            true -> case good == actor_total() of {
+                true -> println("20000 end reports received, all normal");
+                false -> println("20000 end reports received, not all normal")
+            };
+            false -> :ok
+        };
+        _: boolean <- case at_end of {
+            true -> cast_exit(0);
+            false -> true
+        }
+    produces
+        pure (:no_reply, { seen: seen, good: good })
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn({ seen: 0, good: 0 }, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        own: actor_ref <- spawn({ started: 0, ended: 0 }, owner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(own, 0 impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

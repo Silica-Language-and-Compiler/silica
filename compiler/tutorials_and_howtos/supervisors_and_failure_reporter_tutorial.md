@@ -383,127 +383,171 @@ usefulness against the memory overhead of keeping report payloads in the
 
 ## 8. Complete Example
 
-The following example demonstrates three children failing under a single
-supervisor, with a `FailureReporter` that prints each full report to stderr.
-`main` registers the reporter before it spawns the supervisor, as E2236 requires.
-This is the `phase_f9_multi_fail_full_report` trial.
+The following example starts a root supervisor with two workers. `:pulser` kills `:leaf_worker`, the
+supervisor's restart limit (0) is exceeded and the supervisor ends too. A `FailureReporter` prints each
+report to stderr, and the root supervisor's report ends the program with status 70. `main` registers the
+reporter before it spawns the supervisor, as E2236 requires. Compile it together with the stdlib
+`Supervisor.silica` (list `Supervisor.silica` before the program in `silica.config`).
 
 ```silica
-use FailureReporter;
+// Two workers under a root supervisor that allows no restarts. :pulser kills :leaf_worker, the
+// supervisor's restart limit is exceeded and it ends too. The runtime sends one report per death to
+// the registered FailureReporter, which prints it to stderr; the root supervisor's report ends
+// the program.
 
-impl F9FullReportFr for FailureReporter;
+use Supervisor;
 
--- Capture up to 2 KiB of each region for diagnostic reporting.
-fn region_dump_limit() -> int64 {
-    2048
-}
+impl TutorialSup for Supervisor;
 
--- Print the full report to stderr.  Dumps are empty until milestone (b).
-fn handle_report(dumps: List[(atom, bytes), mem(normal)], rep: string) -> :ok {
-    sequence proc[device_io]
-        _: atom <- print_string_stderr(rep);
-        _: atom <- println_stderr("")
-    produces
-        pure :ok
-    end
-}
-
-fn failer_a(msg: int64, state: int64) -> (:reply, int64, int64) {
-    (:reply, msg + state, state + msg)
-}
-
-fn failer_b(msg: int64, state: int64) -> (:reply, int64, int64) {
-    (:reply, msg + state, state + msg)
-}
-
-fn failer_c(msg: int64, state: int64) -> (:reply, int64, int64) {
-    (:reply, msg + state, state + msg)
-}
-
-fn sup_beh(msg: int64, state: int64) -> (:reply, int64, int64) {
-    sequence proc[concurrency]
-        a: actor_ref <- spawn_linked(0, failer_a, :f9_child_a);
-        b: actor_ref <- spawn_linked(0, failer_b, :f9_child_b);
-        c: actor_ref <- spawn_linked(0, failer_c, :f9_child_c);
-
-        _:  atom  <- remove_actor(a);
-        p1: int64 <- supervision_wait_and_drain_one();
-        _:  atom  <- failure_release(p1);
-
-        _:  atom  <- remove_actor(b);
-        p2: int64 <- supervision_wait_and_drain_one();
-        _:  atom  <- failure_release(p2);
-
-        _:  atom  <- remove_actor(c);
-        p3: int64 <- supervision_wait_and_drain_one();
-        _:  atom  <- failure_release(p3)
-    produces
-        pure (:reply, 0, state)
-    end
-}
-
--- Bridge: the runtime delivers the report as a cast; forward it to handle_report.
-fn fr_beh(transport_report: string, state: int64) -> (:reply, int64, int64) {
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
     sequence proc[mem(normal)]
-        no_dumps: List[(atom, bytes), mem(normal)] <- empty[(atom, bytes), mem(normal)]();
-        _: atom <- handle_report(no_dumps, transport_report)
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 0, restarts_time_frame: 3600 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- [
+            { id: :leaf_worker, agent_type: :worker, initial_state: 7, behavior: noop_worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :pulser, agent_type: :worker, initial_state: 0, behavior: kill_worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
     produces
-        pure (:reply, 0, state)
+        pure (flags, children)
     end
+}
+
+fn kill_worker(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        _: atom <- kill_abnormal(:leaf_worker)
+    produces
+        pure (:reply, msg, state)
+    end
+}
+
+fn noop_worker(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg, state)
 }
 
 fn main() -> int64 {
     sequence proc[concurrency, device_io]
-        fr:  actor_ref <- spawn(0, fr_beh);
-        _:   atom      <- register_failure_reporter(fr);
-        sup: actor_ref <- spawn(0, sup_beh);
-        _:   boolean   <- cast(sup, 1 impl ActorMessage {});
-        _:   int64     <- wait_for_exit()
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(TutorialSup, 400, :tutorial_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        call_registered(:pulser, 0 impl ActorMessage {});
+        _: int64 <- wait_for_exit()
     produces
         pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236).
+// region_dump_limit is called once at registration; 0 disables region dumps.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report: no supervisor (a null pointer prints as 0x0 on
+// Darwin, (nil) on glibc, 0x00000000 on the ESP32-S3 board) and frame #0 `<unknown behavior>`,
+// the runtime-owned supervisor behaviour. A worker's report always names its behaviour.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+// A registered reporter receives every report the runtime would otherwise write to stderr, so it
+// writes the report there itself. The root supervisor's report ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Spawns the FailureReporter and registers it.
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
     end
 }
 ```
 
 ### 8.1 Expected stderr output
 
-When the three child actors die, three reports arrive at `handle_report` (order
-non-deterministic — the children are removed concurrently):
+Three reports arrive at `reporter`: the killed worker's, the killer's and the root supervisor's.
+Addresses and atom numbers vary from run to run and build to build.
 
 ```
 === Silica Actor Failure ===
 actor_id:        0x<address>
-agent_type_atom: <integer for :f9_child_a>
-reason_tag:      0
+agent_type_atom: <integer>
+reason:          (:explicit, :killed)
+reason_tag:      4
 supervisor_acb:  0x<address>
 call_stack:
-  #0  failer_a
+  #0  noop_worker
   #1  _actor_thread_main
 === End Silica Actor Failure ===
 
 === Silica Actor Failure ===
 actor_id:        0x<address>
-agent_type_atom: <integer for :f9_child_b>
-reason_tag:      0
+agent_type_atom: <integer>
+reason:          (:explicit, :killed)
+reason_tag:      4
 supervisor_acb:  0x<address>
 call_stack:
-  #0  failer_b
+  #0  kill_worker
   #1  _actor_thread_main
 === End Silica Actor Failure ===
 
 === Silica Actor Failure ===
 actor_id:        0x<address>
-agent_type_atom: <integer for :f9_child_c>
-reason_tag:      0
-supervisor_acb:  0x<address>
+agent_type_atom: 0
+reason:          (:explicit, :restart_intensity_breach)
+reason_tag:      4
+supervisor_acb:  0x0
 call_stack:
-  #0  failer_c
+  #0  <unknown behavior>
   #1  _actor_thread_main
 === End Silica Actor Failure ===
 ```
 
-`reason_tag: 0` indicates a normal exit.  The three reports are separated by a
-blank line because `handle_report` calls `println_stderr("")` after each one.
+`reason_tag: 4` is an explicit exit; the `reason` line names it. The report of a supervisor
+that has no supervisor of its own shows `supervisor_acb: 0x0`.
 
 ---
 

@@ -2298,6 +2298,103 @@ Lsterm_self:
 Lsterm_ret:
 	leave
 	ret
+	.globl	silica_rt_supervisor_terminate_actor
+	.p2align	2
+silica_rt_supervisor_terminate_actor:
+# rdi = the supervisor's reference (resolved and held by silica_rt_sup_ref_call; an ended supervisor
+# raises actor_not_found), rsi = the child's reference (spec §15.4.8.3, :terminate_actor).
+	lea	r10, [rip + silica_rt_supervisor_terminate_actor_acb]
+	jmp	silica_rt_sup_ref_call
+	.globl	silica_rt_supervisor_terminate_actor_acb
+	.p2align	2
+silica_rt_supervisor_terminate_actor_acb:
+# rdi = the supervisor, rsi = the child's identity -> rdi = 0 when the child of the live row that
+# holds this identity (row +112) was stopped, as terminate_child stops the row with an id; -3 when
+# no live row holds it (the child has ended or been restarted: its row is a tombstone or holds the
+# replacement's identity; or the reference names no child of this supervisor), and nothing is
+# stopped; -2 when a row child of this supervisor names itself (as Lsterm_self). The lowering turns
+# -3 into the error reply (tag :error, error :not_found) and -2 into (tag :error, error
+# :language_error). Exits already in the ingress are handled before the rows are read
+# (silica_rt_supervisor_drain_hold), so a request aimed at an old reference never reaches the
+# replacement.
+# [rbp - 8] ACB, [rbp - 16] the child's identity, [rbp - 32] child, [rbp - 40] row.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	call	silica_rt_tls_current_actor_get
+	test	rdi, rdi
+	jz	Lstact_not_self
+	mov	rax, QWORD PTR [rbp - 8]
+	cmp	QWORD PTR [rdi + 192], rax
+	jne	Lstact_not_self
+	mov	rcx, QWORD PTR [rdi + 208]
+	cmp	rcx, 4096
+	jb	Lstact_not_self
+	cmp	QWORD PTR [rcx], rdi
+	jne	Lstact_not_self
+	mov	rax, QWORD PTR [rcx + 112]
+	cmp	rax, QWORD PTR [rbp - 16]
+	je	Lstact_self
+Lstact_not_self:
+	mov	rsi, rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_supervisor_drain_hold
+	test	rdi, rdi
+	jz	Lstact_none
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rax, QWORD PTR [rax + 216]
+	test	rax, rax
+	jz	Lstact_head
+	mov	rax, QWORD PTR [rax + 24]
+Lstact_head:
+	mov	QWORD PTR [rbp - 40], rax
+Lstact_find:
+	mov	rax, QWORD PTR [rbp - 40]
+	test	rax, rax
+	jz	Lstact_release_none
+	mov	rcx, QWORD PTR [rax]
+	mov	QWORD PTR [rbp - 32], rcx
+	test	rcx, rcx
+	jz	Lstact_next
+	mov	r8, QWORD PTR [rax + 112]
+	cmp	r8, QWORD PTR [rbp - 16]
+	jne	Lstact_next
+	mov	QWORD PTR [rax], 0
+	mov	rdi, rcx
+	xor	esi, esi
+	xor	edx, edx
+	call	silica_rt_actor_stop
+	mov	rdx, rdi
+	mov	rdi, QWORD PTR [rbp - 40]
+	mov	rsi, QWORD PTR [rbp - 16]
+	xor	ecx, ecx
+	call	silica_rt_row_wait
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 32]
+	call	silica_rt_supervisor_drop_pending_exit
+	mov	rax, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax], 0
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_sup_restart_release
+	xor	edi, edi
+	jmp	Lstact_ret
+Lstact_next:
+	mov	rax, QWORD PTR [rax + 80]
+	mov	QWORD PTR [rbp - 40], rax
+	jmp	Lstact_find
+Lstact_release_none:
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_sup_restart_release
+Lstact_none:
+	mov	rdi, -3
+	jmp	Lstact_ret
+Lstact_self:
+	mov	rdi, -2
+Lstact_ret:
+	leave
+	ret
 	.globl	silica_rt_supervisor_remove_child
 	.p2align	2
 silica_rt_supervisor_remove_child:

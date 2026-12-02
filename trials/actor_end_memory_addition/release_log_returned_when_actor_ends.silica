@@ -1,0 +1,130 @@
+// An actor that released state nodes during its life gives all its runtime memory back when it ends.
+// The victim's state is a region witness and either :none or one buffer. The behaviour is proven (no
+// W2300): every dispatch that returns a state with a different buffer retires the old one at the end of
+// the dispatch, which gives the actor a release-log block. Each round the driver spawns one victim,
+// monitors it and sends it three messages:
+//   0: allocates the first buffer (the old state holds none, nothing is retired),
+//   1: allocates a second buffer and returns it, so the first is retired (the log block is created),
+//   2: ends the victim with stop_self(:normal).
+// On the victim's :down the driver starts the next round, 50,000 in all. If the log block were not freed
+// when an actor ends, every round would lose it and the process would grow by tens of megabytes. The
+// peak resident set size ceiling is in release_log_returned_when_actor_ends.max_rss_mb (trials/README.md
+// "Peak memory ceiling"); that number is an estimate to be calibrated on a built runtime. It is skipped
+// on the boards (targets/*.skip): 50,000 actors are sized for hosts.
+//
+// Each victim is a root actor and ends with stop_self(:normal), so the runtime writes the note
+// "[silica] root actor exited (no supervisor)" once per round, from the ending actor's own thread: the
+// golden is a multiset (.scout.multiset). After the last :down the driver prints done and arms a 60 ms
+// timer (:timeout) so that the last notes are written first; it then ends the program.
+//
+// Expected output (as a multiset):
+//   done
+//   [silica] root actor exited (no supervisor)   (50000 times)
+//   0
+
+fn rounds() -> int64 {
+    50000
+}
+
+fn victim(msg: int64, state: (region(L1, normal), :none | buf(L1, normal, int64, 4))) -> (:no_reply, (region(L1, normal), :none | buf(L1, normal, int64, 4))) {
+    sequence proc[concurrency, mem(normal)]
+        (r, held): (region(L1, normal), :none | buf(L1, normal, int64, 4)) <- state;
+        next: (region(L1, normal), :none | buf(L1, normal, int64, 4)) <- case msg == 2 of {
+            true -> {
+                _: atom <- stop_self(:normal);
+                (r, held)
+            };
+            false -> {
+                bf: buf(L1, normal, int64, 4) <- alloc_buf(r, 4);
+                _: atom <- write_buf(bf, 0, msg);
+                (r, bf)
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+fn launch(state: { left: int64, r: region(L1, normal) }) -> (:no_reply, { left: int64, r: region(L1, normal) }) {
+    sequence proc[concurrency]
+        v: actor_ref <- spawn((state.r, :none), victim, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: monitor_ref <- monitor(v);
+        _: boolean <- cast(v, 0 impl ActorMessage {});
+        _: boolean <- cast(v, 1 impl ActorMessage {});
+        _: boolean <- cast(v, 2 impl ActorMessage {})
+    produces
+        pure (:no_reply, { left: state.left - 1, r: state.r })
+    end
+}
+
+fn finish() -> boolean {
+    sequence proc[concurrency, device_io]
+        println("done");
+        _: timer_ref <- send_after(60, self(), :timeout impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+fn advance(state: { left: int64, r: region(L1, normal) }) -> (:no_reply, { left: int64, r: region(L1, normal) }) {
+    case state.left == 0 of {
+        true -> case finish() of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn driver(msg: :start | :timeout | (:down, monitor_ref, actor_ref, failure_reason), state: { left: int64, r: region(L1, normal) }) -> (:no_reply, { left: int64, r: region(L1, normal) }) {
+    case msg of {
+        :start -> launch(state);
+        (:down, _: monitor_ref, _: actor_ref, _: failure_reason) -> advance(state);
+        :timeout -> {
+            sequence proc[concurrency]
+                _: boolean <- cast_exit(0)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        d: actor_ref <- spawn({ left: rounds(), r: r }, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes
+// nothing. A report with reason_tag 0 (an actor that ended with :normal) is expected; any other
+// report would be a crash the program did not plan, so it ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

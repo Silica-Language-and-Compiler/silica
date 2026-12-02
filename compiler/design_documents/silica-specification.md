@@ -224,7 +224,7 @@ The following identifiers are reserved keywords:
 
 ```
 actor      actor_ref  atom      atomic    boolean      buf       case
-call_supervisor cast   char      concurrency core_id    core_set dangerous_actor_ref device_actor_ref device_io device_window effect
+call_supervisor cast   char      concurrency core_id    dangerous_actor_ref device_actor_ref device_io device_window effect
 efficiency_cores else end        enum      export    false     float16   float32
 float64    fn         for        from      hot_swap   if        impl      import    int8
 int16      int32      int64      lifetime  mailbox  mem       module    network_io normal    not
@@ -3375,26 +3375,25 @@ The `supervisor_ref` type is distinct from `actor_ref`. It represents a runtime-
 timer_ref                            // pending timer (primitive type)
 ```
 
-A `timer_ref` is an opaque primitive value returned by `send_after` (§22.14). It identifies one pending timer, and it may be held in variables, state and messages like any other primitive. `==` and `!=` are defined on it. Its only other use is `cancel_timer`.
+A `timer_ref` is an opaque primitive value returned by `send_after` (§22.14). It identifies one pending timer, and it may be held in variables, state and messages like any other primitive. All six comparison operators (`==`, `!=`, `<`, `>`, `<=`, `>=`) are accepted on two `timer_ref` values. `==` and `!=` tell whether two values denote the same timer. The order given by `<`, `>`, `<=` and `>=` is unspecified, but it is consistent within one run. Its only other use is `cancel_timer`.
 
 ### 4.6 Core Affinity Types
 
-Silica provides types for specifying CPU core affinity for actor placement:
+Silica specifies CPU core affinity for actor placement with core ids. A core id is a `uint64`. The form `core_id(n)` denotes exactly the `uint64` value `n`; it is not a distinct type. A set of cores is a `List[uint64,normal]`.
 
 ```
-core_id                              // Single CPU core identifier (primitive type)
-core_set                             // Set of CPU cores (primitive type)
+core_id                              // Single CPU core identifier: a uint64 (core_id(n) is the same value as n)
 performance_cores                     // Built-in: high-performance cores
 efficiency_cores                      // Built-in: low-power efficiency cores
 ```
 
-The `spawn()` function accepts **only** a single logical core index for placement, as its fourth argument after the stack policy (§15.1.2.2): a **`uint64`** value or **`core_id(n)`** with **`n: uint64`**. Use `get_cpu_topology()`, `get_efficiency_cores()`, or `get_performance_cores()` to obtain ids, then pass one id.
+The `spawn()` function accepts **only** a single logical core index for placement, as its optional last argument, after the stack policy (§15.1.2.2) and the state policy (so it is the fifth argument of `spawn`): a **`uint64`** value or **`core_id(n)`** with **`n: uint64`**. Use `get_cpu_topology()`, `get_efficiency_cores()`, or `get_performance_cores()` to obtain ids, then pass one id.
 
-`core_set`, lists of core ids, `performance_cores`, and `efficiency_cores` are **not** valid as `spawn`'s third argument.
+Lists of core ids, `performance_cores`, and `efficiency_cores` are **not** valid as `spawn`'s core argument.
 
 ```silica
-spawn(initial_state, behavior, stack_policy(0, :keep_last_message), 0)
-spawn(initial_state, behavior, stack_policy(0, :keep_last_message), core_id(0))
+spawn(initial_state, behavior, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 0)
+spawn(initial_state, behavior, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), core_id(0))
 ```
 
 The core an actor is spawned on is the core it is pinned to for its whole life, unless the program moves it to another core (see **Actor Pinning Policy**, §15.1.2).
@@ -7420,18 +7419,18 @@ alloc_ref(r, 42)    // Runtime error: capability violation
 Actors are created with initial state and behavior function:
 
 ```
-spawn(initial_state, behavior_fn, stack_policy [, core_id]) -> actor_ref
-spawn_dangerous(initial_state, behavior_fn, stack_policy [, core_id]) -> dangerous_actor_ref proc[concurrency]
-spawn_device(initial_state, behavior_fn, stack_policy [, core_id]) -> device_actor_ref proc[concurrency]
-spawn_device_registered(initial_state, behavior_fn, name: atom, stack_policy [, core_id]) -> device_actor_ref proc[concurrency]
-spawn_registered(initial_state, behavior_fn, name: atom, stack_policy [, core_id]) -> actor_ref proc[concurrency]
-spawn_registered_supervisor(supervisor_impl_type, initial_state, name: atom, stack_policy [, core_id]) -> supervisor_ref proc[concurrency]
-spawn_state_machine(state_machine_impl_type, initial_state, stack_policy [, core_id]) -> actor_ref proc[concurrency]
+spawn(initial_state, behavior_fn, stack_policy, state_policy [, core_id]) -> actor_ref
+spawn_dangerous(initial_state, behavior_fn, stack_policy, state_policy [, core_id]) -> dangerous_actor_ref proc[concurrency]
+spawn_device(initial_state, behavior_fn, stack_policy, state_policy [, core_id]) -> device_actor_ref proc[concurrency]
+spawn_device_registered(initial_state, behavior_fn, name: atom, stack_policy, state_policy [, core_id]) -> device_actor_ref proc[concurrency]
+spawn_registered(initial_state, behavior_fn, name: atom, stack_policy, state_policy [, core_id]) -> actor_ref proc[concurrency]
+spawn_registered_supervisor(supervisor_impl_type, initial_state, name: atom, stack_policy, state_policy [, core_id]) -> supervisor_ref proc[concurrency]
 stop_self(reason: :normal | (:explicit, atom)) -> :ok  proc[concurrency]
 fail_self(reason: atom) -> !  proc[concurrency]
 link(target: actor_ref) -> :ok  proc[concurrency]
 monitor(target: actor_ref) -> monitor_ref  proc[concurrency]
 demonitor(ref: monitor_ref) -> :ok  proc[concurrency]
+set_actor_watch_limit(target: actor_ref, limit: int64) -> :ok  proc[concurrency]
 ```
 
 `spawn` creates an ordinary anonymous actor. Its behavior function must not contain `external_danger` sequences or call `dangerous_*` module functions; use `spawn_dangerous` for FFI worker actors (see [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4). It must not contain `register_rwr` sequences or poke prims; use `spawn_device` for device worker actors (see [silica_device_actor_specification.md](silica_device_actor_specification.md)).
@@ -7440,11 +7439,11 @@ demonitor(ref: monitor_ref) -> :ok  proc[concurrency]
 
 `spawn_device` creates a device worker actor whose behavior calls `map_device`, `peek`, and `poke` inside `sequence proc[register_rwr] ... produces pure ... end`. It returns `device_actor_ref`, requires `concurrency` at the call site, and must **not** be used from a sequence block that declares `register_rwr`. Installing a worker with `spawn_device` does not execute MMIO; the worker executes poke when it receives casts. Its behavior must not contain `external_danger` or call `dangerous_*` functions. `spawn_device_registered` is the same install, registered under an atom in the **device** registry; clients look it up with `cast_device_registered`, not `cast_registered`. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md).
 
-`spawn_registered` creates an ordinary actor and registers it under an atom name; it does not create a supervisor and does not imply a supervision link. `spawn_registered_supervisor` creates a runtime-managed supervisor, registers it under an atom name, calls the required `Supervisor.init/1` implementation for the named supervisor implementation type, and returns a `supervisor_ref`; see **§15.4.8** and **§15.4.13**. `link`, `monitor`, and `demonitor` operate on already-running ordinary actors; see **§15.4.8.5–§15.4.8.7**. `spawn_state_machine` starts a runtime-managed state-machine actor from an implementation of the `StateMachine` trait; see **§15.5**. `stop_self` and `fail_self` end the calling actor; see **§15.1.2.3**.
+`spawn_registered` creates an ordinary actor and registers it under an atom name; it does not create a supervisor and does not imply a supervision link. `spawn_registered_supervisor` creates a runtime-managed supervisor, registers it under an atom name, calls the required `Supervisor.init/1` implementation for the named supervisor implementation type, and returns a `supervisor_ref`; see **§15.4.8** and **§15.4.13**. `link`, `unlink`, `monitor`, and `demonitor` operate on already-running ordinary actors; see **§15.4.8.5–§15.4.8.7**. `stop_self` and `fail_self` end the calling actor; see **§15.1.2.3**.
 
 When `initial_state` contains a region handle, the handle is moved from `spawn` to the actor. The actor receives exclusive ownership of the region.
 
-**Optional core id:** When present, the third argument must be a **`uint64`** logical core id or **`core_id(n)`** with **`n: uint64`**. It must not be a list of cores, `core_set(...)`, `performance_cores`, or `efficiency_cores`. The actor is **pinned** to that core, or, without a core id, to the core the runtime assigns at spawn, until the program moves it or the actor terminates (see **Actor Pinning Policy**, §15.1.2).
+**Optional core id:** When present, it is the last argument (after the stack policy and the state policy) and must be a **`uint64`** logical core id or **`core_id(n)`** with **`n: uint64`**. It must not be a list of cores, `performance_cores`, or `efficiency_cores`. The actor is **pinned** to that core, or, without a core id, to the core the runtime assigns at spawn, until the program moves it or the actor terminates (see **Actor Pinning Policy**, §15.1.2).
 
 The `spawn()` function is the execution point for actor creation. It returns an `actor_ref` handle that can be used with `call()`, `cast()`, and control operations like `pin_actor_to_core()`. The actor begins executing immediately when `spawn()` is called.
 
@@ -7590,7 +7589,7 @@ actor_loop(state, behavior) {
 
 Every actor is **pinned** to a core from the moment it is spawned until it terminates.
 
-- **Initial core**: the core passed as `spawn`'s third argument or, when none is passed, the core the runtime assigns at spawn time.
+- **Initial core**: the core passed as `spawn`'s optional last argument (after the stack policy and the state policy) or, when none is passed, the core the runtime assigns at spawn time.
 - **Changing core**: an actor's core changes **only** when the program migrates it with `migrate_actor()` (the `pin_actor_to_*` helpers of §22.10 are shorthands for migrating to a chosen core). After a migration the actor is pinned to the new core.
 - **End of pinning**: pinning ends **only** when the actor terminates: normal exit, `remove_actor()`, `kill_abnormal()`, termination by its supervisor, or failure.
 - **No unpinned state**: there is no operation that unpins an actor.
@@ -7672,7 +7671,7 @@ stack_policy(reserve: int64, release: atom) -> stack_policy
 
 **Implementation status (2026-10-21).** The observable stack rules of this section hold on every target; the mechanics differ from the reservation model above.
 - **Hosted targets** (Apple silicon macOS, Linux AArch64, Linux x86-64) make the reservation, the chunked commit and the release as specified. Actors are not threads: hosted carriers are the only execution model, with one carrier thread per logical core by default (`SILICA_CARRIER_COUNT` overrides it; §15.1.2), and many actors share a carrier, each running on its own reserved stack. Only a dangerous actor (§15.4.13.5) is an operating-system thread of its own, so only dangerous actors are bounded by the number of threads the host allows. On a hosted target `migrate_actor` transfers the actor between carriers (§15.1.2), and `actor_carrier_index` (§22.10) reports which carrier an actor is bound to.
-- **ESP32-S3** (raw, two cores) has no address-space reservation. An actor holds no stack until its first dispatch; its machine stack and its auxiliary stack are then chains of heap chunks (the ESP32-S3 keeps the heap until chunk 15 phase 9) that grow on demand (twice the previous chunk, up to 16 KB machine and 4 KB auxiliary) and are released by the actor's release algorithm. A lowered `reserve` caps what an actor's chunks may hold together; reaching it ends the actor with `(:explicit, :stack_exhausted)`. With the default `reserve` the limit is the heap: heap exhaustion by growth is a runtime abort, status 71. `main` has two fixed stacks, sized per image from a static bound, and crossing one is a fatal fault, status 70. The target is sized for 1,000 actors and supervisors resident with heap left for the program ([actor_memory_budget_plan.md](actor_memory_budget_plan.md)).
+- **ESP32-S3** (raw, two cores) has no address-space reservation. An actor holds no stack until its first dispatch; its machine stack and its auxiliary stack are then chains of heap chunks (the ESP32-S3 keeps the heap until chunk 15 phase 9) that grow on demand (twice the previous chunk, up to 16 KB machine and 4 KB auxiliary) and are released by the actor's release algorithm. A lowered `reserve` caps what an actor's chunks may hold together; reaching it ends the actor with `(:explicit, :stack_exhausted)`. With the default `reserve` the limit is the heap: when the heap has no block for a stack chunk, the actor that needed it ends with `(:explicit, :out_of_memory)` (for the first chunks, the actor about to run). Allocations inside an exit path (the exit notice, a failure report to a reporter, a supervisor exit report), a timer that fires, and the registry tables at start remain a runtime abort, status 71. `main` has two fixed stacks, sized per image from a static bound, and crossing one is a fatal fault, status 70. The target is sized for 1,000 actors and supervisors resident with heap left for the program ([actor_memory_budget_plan.md](actor_memory_budget_plan.md)).
 
 **Observing a Stack**:
 
@@ -7736,7 +7735,7 @@ An actor ends in one of these ways:
 - **Being shut down by its supervisor** (§15.4.12.2).
 - **Failing:** a runtime trap, `panic` (§22.16) or a contained fault (§15.4).
 
-**Implementation status (2026-10-23).** `stop_self` and `fail_self` are implemented on all four targets (type checker, SIR lowering, the emitters and their runtimes; trials `actor_self_stop_addition`, and `error_enforcement_addition/stop_self_in_main`, `fail_self_in_plain_function`, `stop_self_reason_not_normal_or_explicit`): both are admitted only in a behaviour (E2091 elsewhere, as `kill_abnormal`), `stop_self` takes the literal `:normal` or a `(:explicit, atom)` tuple (E2003 for any other reason), and `fail_self` has the type its context expects, since it never returns. `panic` (§22.16) and the `:stop` of §15.5 are not implemented. The compile-time rejection of `remove_actor` and `kill_abnormal` whose target is `self()` or an alias bound from `self()` is implemented (E2241). A target the compiler cannot see, such as one hidden behind a function parameter, still fails the caller with `:language_error` at run time on every target (trials `actors_addition/remove_actor_self_language_error`, `kill_abnormal_self_language_error`).
+**Implementation status (2026-10-23).** `stop_self` and `fail_self` are implemented on all four targets (type checker, SIR lowering, the emitters and their runtimes; trials `actor_self_stop_addition`, and `error_enforcement_addition/stop_self_in_main`, `fail_self_in_plain_function`, `stop_self_reason_not_normal_or_explicit`): both are admitted only in a behaviour (E2091 elsewhere, as `kill_abnormal`), `stop_self` takes the literal `:normal` or a `(:explicit, atom)` tuple (E2003 for any other reason), and `fail_self` has the type its context expects, since it never returns. `panic` (§22.16) is not implemented. The compile-time rejection of `remove_actor` and `kill_abnormal` whose target is `self()` or an alias bound from `self()` is implemented (E2241). A target the compiler cannot see, such as one hidden behind a function parameter, still fails the caller with `:language_error` at run time on every target (trials `actors_addition/remove_actor_self_language_error`, `kill_abnormal_self_language_error`).
 
 When an actor ends, the runtime:
 - Stops the actor’s message loop
@@ -8085,7 +8084,7 @@ When an actor is spawned with core affinity:
 
 ```silica
 // Pin actor to a specific logical core (uint64 id from topology)
-actor_ref: actor_ref <- spawn(initial_state, behavior, stack_policy(0, :keep_last_message), core_id(0))
+actor_ref: actor_ref <- spawn(initial_state, behavior, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), core_id(0))
 ```
 
 The runtime:
@@ -8223,7 +8222,7 @@ Each actor maintains runtime state for AArch64 integration:
 
 ```
 actor_runtime_state {
-    core_id: int,              // Core the actor is pinned to
+    core_id: uint64,           // Core the actor is pinned to
     numa_node: int,            // NUMA node of the actor's core
     cache_domain: int,          // Cache domain (L2/L3 sharing)
     priority: int,              // Scheduling priority
@@ -9006,7 +9005,7 @@ Rules:
 - Every labeled field appears on its own line with a fixed-width label followed by `:` and two spaces.
 - Each stack frame occupies two lines: the `[N]  module@fn/arity` line and an indented `at file:line` line.
 - The `[runtime dispatch frame]` sentinel marks the boundary between user frames and runtime internals; the runtime frames themselves are not shown.
-- `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown` (`:noproc` appears only in a `DOWN` message, never in a failure report). A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
+- `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown` (`:limit_reached` appears in a `DOWN` message when the target is at its watch limit (§15.4.8.7); `:noproc` appears in a `DOWN` message and as the explicit reason `(:explicit, :noproc)` of an actor whose `link` target had already ended (§15.4.8.5)).. A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
 - `fault_addr` is present only on the trap path; it is omitted (not shown as zero) on the orderly path.
 - `region_dumps` appears only when `FailureReporter.region_dump_limit()` returns a value greater than zero (§15.4.13.4). One entry per region handle the actor held at time of death. Each entry shows up to `region_dump_limit()` bytes. On AArch64 with MTE, the tag for each 16-byte granule is appended as `[tags: N N N ...]` (one nibble per granule, decimal). On x86-64 the tag annotation is absent.
 - The delimiters `=== Silica Actor Failure ===` and `=== End Silica Actor Failure ===` are literal strings, enabling reliable extraction from log streams.
@@ -9169,33 +9168,52 @@ The expected replies are:
 
 Any operation can return `{ tag: :error, error: reason_atom, ... }`.
 
-**`:terminate_actor`** names the child by its actor reference (§15.1.4), not by its `id`. If the row with that reference no longer holds it, because the child has since ended or been restarted, the reply is `{ tag: :error, error: :not_found, ... }` and nothing is terminated. A request aimed at an old reference therefore never reaches that child's replacement.
+The `op` of a message is one of the nine operations above. A message whose literal `op` atom names none of them is rejected when the program is compiled (E2243 UnknownSupervisorOperation). The operation is chosen from that literal: a message that is not a record literal at the call, or whose `op` is not a literal atom, names no operation the compiler can choose, and the call replies `{ tag: :error, error: :unknown_supervisor_op, ... }` with nothing done.
+
+**`:terminate_actor`** names the child by its actor reference (§15.1.4), not by its `id`. If the row with that reference no longer holds it, because the child has since ended or been restarted, the reply is `{ tag: :error, error: :not_found, ... }` and nothing is terminated. A request aimed at an old reference therefore never reaches that child's replacement. A reference that names no child of the supervisor gets the same reply. The child ends as `:terminate_child` ends it, and a child that names its own reference gets the reply `:terminate_child` gives a child that names its own `id`: `{ tag: :error, error: :language_error, ... }`, with nothing terminated.
 
 **`:set_report_sink`** names the actor that receives this supervisor's exit reports (§15.4.10.5).
 
-**Implementation status (2026-10-23).** `:terminate_actor` is not implemented. `:set_report_sink`, with the report sink of §15.4.10.5, is implemented on all four targets (trials `supervisor_exit_reports_addition`): it answers `{ tag: :error, ... }` when `sink` names no live actor or a call-only one. The other operations are, and `:get_child` finds a child by its `id` (trials `supervisors_addition/phase_d_protocol_restart_and_lookup`).
+**Implementation status (2026-11-28).** Every operation is implemented. `:terminate_actor` is in the type checker, the SIR lowering, the five emitters and their runtimes (trials `supervisors_addition/working_terminate_actor_*`); the `supervisors_addition` suite passes with it on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw. A row is matched by the identity of the child it holds (§15.1.4), after the exits already in the supervision ingress are handled (§15.4.9.4). The exit it causes is the operation's own, as `:terminate_child`'s is, and is not reported to a report sink (§15.4.10.5). The compile-time rejection of an unknown `op` (E2243) has the trials `error_enforcement_addition/supervisor_unknown_op_*`. `:set_report_sink`, with the report sink of §15.4.10.5, is implemented on all targets (trials `supervisor_exit_reports_addition`): it answers `{ tag: :error, ... }` when `sink` names no live actor or a call-only one. `:get_child` finds a child by its `id` (trials `supervisors_addition/phase_d_protocol_restart_and_lookup`).
 
 There is no `cast_supervisor`, and `cast(supervisor_ref, ...)` is invalid. `call(supervisor_ref, ...)` is invalid; ordinary actor `call()` accepts `actor_ref`, not `supervisor_ref`.
 
 ##### 15.4.8.4 Exit Propagation
 
-Links are bidirectional. A supervisor traps exits in the sense that a child's exit reaches it as a notification (§15.4.9) and never ends it. This does not let a child supervisor outlive its parent: when a supervisor ends, for any reason, it first shuts down all of its live children by the protocol of §15.4.12.2, and a child supervisor stops its own subtree before it ends. Each child's registered names are freed before the parent learns of the exit and may restart it. A subtree therefore never outlives the supervisor that started it.
+A link between two ordinary actors is bidirectional (§15.4.8.5), and a link never ends a supervisor. A supervisor traps exits in the sense that a child's exit reaches it as a notification (§15.4.9) and never ends it. This does not let a child supervisor outlive its parent: when a supervisor ends, for any reason, it first shuts down all of its live children by the protocol of §15.4.12.2, and a child supervisor stops its own subtree before it ends. Each child's registered names are freed before the parent learns of the exit and may restart it. A subtree therefore never outlives the supervisor that started it.
 
-##### 15.4.8.5 Post-Spawn Linking (`link`)
+##### 15.4.8.5 Post-Spawn Linking (`link`, `unlink`)
 
 ```
-link(target: actor_ref) -> :ok  proc[concurrency]
+link(target: actor_ref)   -> :ok  proc[concurrency]
+unlink(target: actor_ref) -> :ok  proc[concurrency]
 ```
 
-Establishes a bidirectional link between the calling ordinary actor and `target` after both are already running: if either actor subsequently dies, the other receives an exit signal. This is an actor-linking primitive, not the public supervisor child-creation path.
+`link` establishes a bidirectional link between the calling ordinary actor and `target` after both are already running. When one of the two actors ends for a reason other than `:normal`, the other is ended with the same reason (rules below). This is an actor-linking primitive, not the public supervisor child-creation path. `unlink` removes the link between the calling actor and `target`.
 
 **Rules**:
 
-- If `target` is already dead when `link` is called, the calling actor receives an exit notification immediately — it does not silently succeed.
-- `link` is idempotent: calling it multiple times between the same pair of actors has the same effect as calling it once.
-- `link` may only be called from within an actor behavior function.
+- A link is symmetric: there is one link per pair of actors, whichever of the two asked for it. `link` is idempotent: calling it multiple times between the same pair of actors has the same effect as calling it once. One `unlink`, from either actor, removes it.
+- `unlink` of an actor the caller is not linked to does nothing and answers `:ok`. `link` to oneself does nothing and answers `:ok`.
+- If `target` has already ended when `link` is called, the calling actor ends at once with `failure_reason` `(:explicit, :noproc)`; it does not silently succeed.
+- `unlink(target)` removes the link between the caller and `target` if there is one, and answers `:ok`. It does nothing if there is none. Either side of a link may call it.
+- `link` and `unlink` may only be called from within an actor behavior function. A call in `main` or in a plain function, even one that only a behavior calls, is a compile error, E2091.
 - Supervisor-owned children are created from `child_spec` rows. Their exit notifications are routed to the owning supervisor's supervision ingress (§15.4.9). Ordinary `link` does not add a child table row and does not make the target supervised by the caller.
-- A non-supervisor actor receiving an exit signal from a linked actor terminates with the linked actor's `failure_reason` as its own exit reason.
+- When a linked actor ends with the reason `:normal`, the other actor is not ended and the link is removed. This includes an actor that its supervisor stopped with `:terminate_child` or `:terminate_actor` (§15.4.8.3), which ends with `:normal`.
+- When a linked actor ends with any other reason, the other actor is ended with that same `failure_reason`. It is ended at its next dispatch boundary, before the user messages already queued for it. It then ends like any actor that failed with that reason: its supervisor is notified and applies its restart policy, monitors on it fire (§15.4.8.6), and its own links are followed.
+- A supervisor is never ended by a link.
+- There is no exit-trapping form of a link for ordinary actors: a link exit is never delivered to a behavior as a message.
+
+**Implementation status (2026-11-29).** `link` and `unlink` are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trials `links_addition/*`; the E2091 rule is covered by `error_enforcement_addition/link_in_main_trial`, `link_in_plain_function_trial` and `unlink_in_main_trial`). The following points are as implemented and await confirmation; they are not yet rules of the language:
+
+- `link` called from `main` (or from a plain function that is not an actor behaviour) is rejected at compile time with E2091 ("link may only be called from within an actor behavior function").
+- The runtime keeps no general-heap memory of its own for links and has no fixed table or built-in bound. The bookkeeping lives in each actor's own state area and is released with the actor or when the link ends; the messages that carry the changes are held the way all messages are. When an actor's memory cannot hold another half, that actor fails with `(:explicit, :reservation_exceeded)` if the program lowered its reservation, otherwise `(:explicit, :out_of_memory)` on the hosts; on the boards it fails with `(:explicit, :out_of_memory)`.
+- A failing actor's link exits are sent before its exit notice and its failure report.
+- A `link` to a target at its watch limit (§15.4.8.7) is refused: no link exists, the caller is not ended, and it receives `(:link_refused, actor_ref, :limit_reached)` in its mailbox.
+- A linked peer ends when it takes the exit message at its next dispatch boundary; casts to it succeed until then.
+- `state_area_bytes()` includes the actor's halves.
+- When an actor's state area has no room above its edge at the call, its own half is added at its next dispatch boundary.
+- Trials: `links_addition`, `failure_reason_values_addition`; the memory an ended actor returns is covered by `actor_end_memory_addition` (hosts) and `state_copy_exhaustion_addition` (boards).
 
 ##### 15.4.8.6 Monitors (`monitor`, `demonitor`)
 
@@ -9211,8 +9229,10 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 **`monitor` rules**:
 
 - Returns a `monitor_ref` immediately.
-- If `target` is already dead when `monitor` is called, a `DOWN` message is delivered to the calling actor's standard mailbox immediately with `failure_reason: :noproc`.
+- If `target` has already ended when `monitor` is called, one `DOWN` message with `failure_reason: :noproc` is delivered to the calling actor's standard mailbox. It is delivered once the runtime has recorded that the actor has ended, which may be shortly after the `monitor` call returns; it is not guaranteed to be in the mailbox when `monitor` returns.
 - When `target` subsequently dies, the runtime delivers a `DOWN` message to the monitoring actor's **standard mailbox** (not the supervision ingress).
+- If the monitoring actor handles only calls (it has no cast handling, §16.2.6.4), the `DOWN` message is delivered through its call handling: the runtime runs the behavior with the message as it does for a call made by the runtime, and discards the reply.
+- There is no internally defined bound on the number of monitors on any target. The number is limited only by the memory of the actors that hold them (see **Implementation**, below); when an actor's memory runs out, it fails with the reason its state area reports.
 - Multiple monitors on the same target are independent: each produces its own `DOWN` message and has its own `monitor_ref`.
 
 **`DOWN` message format** (delivered to standard mailbox):
@@ -9230,17 +9250,69 @@ A monitor is a **unidirectional** observation: the monitoring actor is notified 
 
 **`demonitor` rules**:
 
-- Cancels the monitor identified by `ref`; no further `DOWN` messages are delivered for it.
+- Removes the monitor identified by `ref`, so that no `DOWN` message is generated for it afterwards. A `DOWN` message already placed in the watcher's mailbox before `demonitor` ran is not removed and is still received, so a watcher must be prepared to receive a `DOWN` for a reference it has demonitored. The runtime does not filter `DOWN` messages: it delivers every one that was sent.
+- The monitored actor stops producing a `DOWN` for `ref` once it has handled the request to remove the monitor. A target that ends before it has handled that request still sends its `DOWN`.
 - Safe to call after the monitored actor has already died (idempotent for already-fired monitors).
 - A `monitor_ref` is non-transferable. Calling `demonitor` with one that the calling actor did not create returns `:ok` and has no effect.
 
-##### 15.4.8.7 Links vs. Monitors — When to Use Each
+**Comparison**: two `monitor_ref` values compare with `==` and `!=` only. There is no ordering, no arithmetic and no printing of a `monitor_ref`. Comparing two `monitor_ref` values with any other comparison operator is a compile error, E2003. Comparing a `monitor_ref` with an integer literal is a compile error, E2001.
+
+**Implementation status (2026-11-29).** `monitor` and `demonitor` are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trials `monitors_addition/*`). As implemented:
+
+- A monitor fires once and is then gone. It does not follow a supervisor restart of the watched actor: a restarted child is a new actor and the monitor on the old one is not carried over.
+- An actor stopped by `:terminate_child` or `:terminate_actor` (§15.4.8.3) gives `:down` with `failure_reason` `:normal`.
+- `monitor` called from `main` (or from a plain function that is not an actor behaviour) is rejected at compile time with E2091 ("monitor may only be called from within an actor behavior function"), because `main` is not an actor that can receive `:down`.
+- Boards report a foreign fault reason as `:unknown`.
+- The runtime keeps no general-heap memory of its own for monitors and has no fixed table or built-in bound. The bookkeeping lives in each actor's own state area and is released with the actor or when the watch ends; the messages that carry the changes are held the way all messages are. When an actor's memory cannot hold another half, that actor fails with `(:explicit, :reservation_exceeded)` if the program lowered its reservation, otherwise `(:explicit, :out_of_memory)` on the hosts; on the boards it fails with `(:explicit, :out_of_memory)`.
+- A `monitor` on a target at its watch limit (§15.4.8.7) keeps nothing on the target; the watcher receives `(:down, monitor_ref, actor_ref, :limit_reached)` at once.
+- A failing actor's `:down` messages are sent before its exit notice and its failure report.
+- A `:down` for a call-only watcher is delivered through the watcher's call handling (see the `monitor` rules above).
+- `state_area_bytes()` includes the actor's halves.
+- `monitor` answers `:down` with `:noproc` if the runtime message for a live target cannot be allocated.
+- `demonitor`: a target that ends before it has handled the unwatch still sends its `:down`, so a `:down` can arrive after `demonitor` returned. This is consistent with the rule above that a watcher must be prepared for it.
+- When an actor's state area has no room above its edge at the call, its own half is added at its next dispatch boundary.
+- Trials: `monitors_addition`, `monitor_values_addition`, `failure_reason_values_addition`; the memory an ended actor returns is covered by `actor_end_memory_addition` (hosts) and `state_copy_exhaustion_addition` (boards).
+
+**Implementation (monitors and links, §15.4.8.5-§15.4.8.8).** Each actor owns its half of every monitor and link in its own state area. A watcher holds the half "I watch B, reference R"; the target holds the half "watched by A, reference R"; a link is one half in each of the two peers. A half is released when it fires, when `demonitor` or `unlink` removes it, or together with its owner. Nothing is shared between actors, and there is no global lock, no fixed table and no built-in bound: the limit is the owning actor's memory. An actor whose state area cannot take another half fails with the reason its state area reports when it cannot grow: on the hosts `(:explicit, :reservation_exceeded)` when the program lowered the reservation, otherwise `(:explicit, :out_of_memory)`; on the boards `(:explicit, :out_of_memory)`.
+
+Every change that reaches another actor (a watch, an unwatch, a link, an unlink, and an actor's end) travels as a runtime message through the other actor's mailbox. The receiving actor's runtime handles it at a dispatch boundary and never shows it to the behaviour. A link exit is placed at the head of the peer's mailbox, so it is the next message the peer takes. The halves survive state compaction under every state policy (`:keep_state_area`, `:shrink_after_compaction`, `:compact_on_request`). Trials: `trials/links_addition`, `trials/monitors_addition`, `trials/monitor_values_addition`, `trials/failure_reason_values_addition`.
+
+##### 15.4.8.7 Watch Limit (`set_actor_watch_limit`)
+
+> **Open decisions:** the shape of a refused link, `(:link_refused, actor_ref, :limit_reached)`; the scope of a limit (one incarnation of an actor). Implemented on all five targets.
+
+```
+set_actor_watch_limit(target: actor_ref, limit: int64) -> :ok  proc[concurrency]
+```
+
+An actor keeps its half of every monitor on it and of every link it is part of in its own state area (§15.4.8.5, §15.4.8.6). `set_actor_watch_limit` bounds how many of those halves other actors may place on `target`. It is an ordinary builtin (not a keyword); it needs `proc[concurrency]`, may be called from `main` and from an actor (subject to "Who may set the limit" below), and is checked as `(target: actor_ref, limit: int64)`: a wrong argument count is E2005 ("set_actor_watch_limit expects 2 arguments: (target: actor_ref, limit: int64)"), an argument of the wrong type is a type error.
+
+**Who may set the limit.** The caller is checked at the call. The following callers may set the limit of `target`:
+
+- `target` itself, for example `set_actor_watch_limit(self(), n)` in its behaviour;
+- the supervisor of `target`, that is the actor named as its parent by `add_child(parent, child)`;
+- `main`, only when `target` has no supervisor.
+
+A call by any other caller ends the caller with `:language_error` and changes nothing; when the caller is `main`, which is not an actor, the failure is the language-level failure of §15.4.5.5. A child of a runtime-managed supervisor sets its own limit in its behaviour. On an actor that has ended, the answer is `:ok` for every caller. Trials: `trials/watch_limit_caller_addition`.
+
+- **Counted.** The halves placed by others: the monitors watching `target` plus the links `target` is part of (a link `target` itself asked for with `link` counts too). `target`'s own `link` and `monitor` calls are never refused by its own limit.
+- **No limit until the builtin is called.** `limit >= 0` allows at most that many halves; `0` refuses every new monitor and link; a negative `limit` removes the limit. Lowering the limit below the current count removes nothing; it only refuses new requests.
+- **Scope.** A limit belongs to one incarnation of an actor: a restarted child has none. Calling the builtin on an ended actor does nothing and answers `:ok`.
+- **Order.** The setting travels to `target` as a runtime message and takes effect when `target` reaches it in its mailbox. A monitor or link that the same actor sends after the call arrives after it; from different actors there is no order.
+- **A monitor at the limit.** `target` keeps nothing. The watcher receives `(:down, monitor_ref, actor_ref, :limit_reached)` at once, and its own half is dropped when it takes that message, as for every `DOWN`.
+- **A link at the limit.** No link exists and the caller is not ended. It receives `(:link_refused, actor_ref, :limit_reached)` (the atom, the target's reference, the reason) in its ordinary mailbox (a call-only actor takes it as it takes a `DOWN`) and keeps running.
+- **Atoms.** `:limit_reached` and `:link_refused` join a program's atom table when it calls the builtin.
+- **Effect.** A target with a limit keeps nothing for a refused request, so a flood of monitors and links does not grow its state area; trial `watch_limit_addition/flood_does_not_grow_state_area`.
+
+##### 15.4.8.8 Links vs. Monitors — When to Use Each
+
+**Implementation status (2026-11-29).** Monitors (§15.4.8.6) and links (§15.4.8.5) are implemented on all five targets.
 
 | | Link (`link`) | Monitor |
 |---|---|---|
 | Direction | Bidirectional | Unidirectional |
-| Effect on observer if target dies | Observer also exits (unless supervisor) | Observer receives `DOWN` message only |
-| Effect on target if observer dies | Target also exits (unless supervisor) | None |
+| Effect on observer if target dies | Observer also exits with the same reason, unless the reason is `:normal` or the observer is a supervisor | Observer receives `DOWN` message only |
+| Effect on target if observer dies | Target also exits with the same reason, unless the reason is `:normal` or the target is a supervisor | None |
 | Typical use | Peer failure coupling between ordinary actors | Client observing a server; one-shot `call` with death detection |
 
 ---
@@ -9352,7 +9424,7 @@ Every failure notification delivered to a supervisor's supervision ingress carri
 The failure reason is an **inline sum type** — a built-in language construct, not defined in any module. It is written inline wherever it appears in a type signature:
 
 ```
-:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown
+:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown
 ```
 
 | Variant | Meaning |
@@ -9362,8 +9434,13 @@ The failure reason is an **inline sum type** — a built-in language construct, 
 | `:memory_fault` | Hardware-detected memory fault (MTE tag mismatch, guard page violation) |
 | `:foreign_fault` | A guarded foreign call faulted inside a dangerous actor (§15.4.13.5); the runtime ends that actor with this reason (reason tag 5) and sends the atom in the exit-report record (Lee, 2026-10-24) |
 | `(:explicit, atom)` | Termination with a reason atom: `fail_self(reason)` or `stop_self((:explicit, reason))` (§15.1.2.3). The runtime uses `(:explicit, :killed)` for `kill_abnormal`, `(:explicit, :stack_exhausted)` for a stack that reached the end of a reservation the program lowered and `(:explicit, :stack_reserve_failed)` for a spawn whose reservation could not be made (§15.1.2.2), `(:explicit, :thread_limit)` for a spawn of a dangerous actor whose thread the host refused (§15.4.13.5), `(:explicit, :shutdown)` for a supervisor's orderly shutdown (§15.4.12.2), `(:explicit, :restart_intensity_breach)` for a supervisor that ends because it breached its restart intensity (§15.4.13.2), and `(:explicit, :identity_exhausted)` for exhausted identities (§15.1.4), and, for a runtime check that fails inside an actor (the same checks abort the process only in `main`), `(:explicit, :buf_bounds)` for a buffer index out of bounds, `(:explicit, :buf_invalid)` for an invalid buffer size, `(:explicit, :list_index)` for a list index out of range and `(:explicit, :region_alloc_failed)` for a region growth or raw allocation failure (Lee, 2026-10-22 and 2026-10-23; the access or allocation is never performed). These four are runtime atoms appended after the existing ones. `:thread_limit` is a runtime atom appended after `:restart_intensity_breach`, so no program atom moves. |
-| `:noproc` | Used only in a `DOWN` message: the monitored actor had already ended when `monitor` was called (§15.4.8.6) |
+| `:noproc` | In a `DOWN` message: the monitored actor had already ended when `monitor` was called (§15.4.8.6). The `DOWN` arrives once the runtime has recorded that the actor ended, not necessarily before `monitor` returns. As `(:explicit, :noproc)`: the reason with which an actor ends when it calls `link` on an actor that had already ended (§15.4.8.5) |
+| `:limit_reached` | In a `DOWN` message: the monitored actor had reached its watch limit (§15.4.8.7), so it kept no monitor and the `DOWN` was sent at once. Not an exit reason of any actor. |
 | `:unknown` | Runtime could not determine the reason |
+
+**Using a `failure_reason` value.** A `case` over a value of type `failure_reason` takes atom arms and must end with the typed catch-all arm `_: failure_reason ->` (E2008 otherwise); a reason of the form `(:explicit, atom)` takes the catch-all. The atoms `:normal`, `:language_error`, `:memory_fault`, `:foreign_fault`, `:noproc` and `:unknown` may be written as literals wherever a `failure_reason` is expected. `==` and `!=` are defined between a `failure_reason` and an atom, and between two `failure_reason` values. Two explicit reasons are equal when their atoms are equal, and an explicit reason equals no atom. The other comparison operators, and a comparison with a value that is not an atom, are E2003.
+
+**Implementation status (2026-11-29).** The rules above are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trial `failure_reason_values_addition`).
 
 **Note**: `:oom` is intentionally absent. Actor stacks grow without bound and without a cap (§15.1.2.2); stack growth is not a failure condition and does not produce a supervision notification, and when the machine's memory and swap run out the outcome is the host's, not a reason any actor reports. System-level host memory exhaustion that prevents stack growth fails the containment gate (§15.4.4) and aborts the process rather than delivering a per-actor exit notification.
 
@@ -9433,7 +9510,7 @@ trait Supervisor {
 }
 ```
 
-`init` is called exactly once when `spawn_registered_supervisor(supervisor_impl_type, initial_state, name)` starts the supervisor. It takes the supervisor's initial state as its single parameter. It returns the supervisor's restart strategy and the list of children to start. The runtime spawns each child in the returned list using its internal supervisor child-spawn operation and appends a **row** to the **heap-allocated internal child table** (§15.4.13.3), recording the `child_ref` and the `child_spec` data needed for restarts. Additional table rows may be created later by `call_supervisor(..., { op: :add_child, child: spec })`.
+`init` is called exactly once when `spawn_registered_supervisor(supervisor_impl_type, initial_state, name, stack_policy, state_policy)` starts the supervisor. It takes the supervisor's initial state as its single parameter. It returns the supervisor's restart strategy and the list of children to start. The runtime spawns each child in the returned list using its internal supervisor child-spawn operation and appends a **row** to the **heap-allocated internal child table** (§15.4.13.3), recording the `child_ref` and the `child_spec` data needed for restarts. Additional table rows may be created later by `call_supervisor(..., { op: :add_child, child: spec })`.
 
 ##### 15.4.13.2 Supporting Types
 
@@ -9476,7 +9553,7 @@ child_spec ::= {
 | `:temporary` | Never restart. |
 | `:transient` | Restart only if the child exited with a reason other than `:normal`. |
 
-`ChildReturn` is the child behavior's return form: `(:reply, Reply, ActorState)` for a call-only child, or `(:no_reply, ActorState)` for a cast-only child. Each behavior uses exactly one form (§15.1.2). A state-machine child gives `behavior: state_machine_behavior(ImplType)`, the runtime-provided cast-only behavior for that `StateMachine` implementation, and its `initial_state` is the value passed to `init` (§15.5.6).
+`ChildReturn` is the child behavior's return form: `(:reply, Reply, ActorState)` for a call-only child, or `(:no_reply, ActorState)` for a cast-only child. Each behavior uses exactly one form (§15.1.2).
 
 `shutdown` controls how the runtime stops a live child before replacing it:
 - `0` — kill without waiting for further messages; the child ends with `(:explicit, :killed)`, as for `kill_abnormal` (§15.4.12.2).
@@ -9750,100 +9827,6 @@ No open items. All previously deferred decisions have been resolved and their sp
 | Policy | Required `Supervisor.init/1` plus runtime-owned supervisor behavior (§15.4.13) | Restart, shutdown, and escalation logic is applied by the runtime |
 
 ---
-
-### 15.5 State-Machine Actors
-
-**Implementation status (2026-10-16).** State-machine actors are not implemented: the compilers have no `StateMachine` trait support, `spawn_state_machine` or `state_machine_behavior`. This section, and the references to it from §15.4.13.2, §15.4.10.5 and §16.2.6.4, state the design.
-
-A **state-machine actor** is a runtime-managed actor whose behavior comes from an implementation of the `StateMachine` trait. It is Silica's counterpart of Erlang/OTP's `gen_statem`, as gen_server-style behaviors (§15.1.2) correspond to `gen_server` and the `Supervisor` trait (§15.4.13) to `supervisor`. The programmer implements the trait. The runtime provides the behavior function, which keeps the event queues, applies postponement and runs the timeouts described below.
-
-#### 15.5.1 The `StateMachine` Trait
-
-```silica
-trait StateMachine {
-    fn init(initial_state: ActorState) -> (atom, ActorState, List[sm_action, mem(normal)]);
-    fn handle_event(event: sm_event, state: atom, data: ActorState) -> sm_result;
-}
-```
-
-- `init` is called exactly once, when the actor starts and before it handles any event. It returns the initial **state name**, the initial **data**, and a list of actions (§15.5.3).
-- `handle_event` is called once per event, with the current state name and data. It is a behavior function in the sense of §15.1.2: it is not recursive, it runs to completion, and its return is a scheduler yield point.
-- A state name is an atom. Atoms are fixed when the program is built (§4.1.7), so the set of possible states is known at build time.
-- The data must implement `ActorState`. Like actor state, it is moved, not copied (§15.1.1).
-- There are no state-enter calls. An implementation that needs one handles it at the transition, for example with a `:next_event` action.
-
-#### 15.5.2 Events and Results
-
-```
-sm_event ::= (:cast, ActorMessage)       -- a message taken from the mailbox
-           | (:internal, ActorMessage)   -- an event inserted by a :next_event action
-           | (:state_timeout, atom)      -- the state timeout fired; carries its content
-           | (:event_timeout, atom)      -- the event timeout fired; carries its content
-           | (:timeout, atom, atom)      -- the generic timeout with this name fired; carries its content
-```
-
-```
-sm_result ::= (:next_state, atom, ActorState, List[sm_action, mem(normal)])
-            | (:keep_state, ActorState, List[sm_action, mem(normal)])
-            | (:stop, :normal | (:explicit, atom))
-```
-
-- `:next_state` sets the state name and the data, then applies the actions. The state **changes** only when the new name differs from the current one. Returning the current name is not a change.
-- `:keep_state` keeps the state name, replaces the data, and applies the actions.
-- `:stop` ends the actor as `stop_self` does (§15.1.2.3), with the given reason, once this event has been handled.
-
-`stop_self` and `fail_self` may also be called from `handle_event`.
-
-#### 15.5.3 Actions
-
-```
-sm_action ::= :postpone
-            | (:next_event, ActorMessage)
-            | (:state_timeout, uint64, atom)       -- milliseconds, content
-            | :cancel_state_timeout
-            | (:event_timeout, uint64, atom)       -- milliseconds, content
-            | (:timeout, atom, uint64, atom)       -- name, milliseconds, content
-            | (:cancel_timeout, atom)              -- name
-```
-
-The actions in a list are applied in order, after `handle_event` or `init` returns. `:postpone` is not valid in the list `init` returns. The compiler rejects it there when it can tell; otherwise the actor fails with `failure_reason` `:language_error`.
-
-#### 15.5.4 Event Order and Postponement
-
-The runtime keeps three sources of events for each state-machine actor: the **inserted events** added by `:next_event` actions, the **postponed events**, and the **mailbox** (§16.2.2). It takes the next event as follows:
-
-1. **Inserted events first.** Events inserted by the last handled event's actions are handled next, before any other event, in the order the actions list them.
-2. **Then postponed events, after a state change.** `:postpone` keeps the current event instead of discarding it. When the state changes, every postponed event is handled again before any mailbox message, in the order they were first received. A postponed event is handled again only after a state change; postponing it again keeps it for the next change.
-3. **Then the mailbox**, in FIFO order (§16.1.3). Timeout events are placed in the mailbox when they fire.
-
-Postponement is something a behavior asks for, for one event at a time. The runtime never defers or reorders messages on its own, and the protocol typing of [silica_actor_capabilities_specification.md](silica_actor_capabilities_specification.md) does not rely on postponement.
-
-#### 15.5.5 Timeouts
-
-All timeouts use the monotonic clock (§22.14). A timeout fires no earlier than its time and may fire later.
-
-| Kind | Set by | Cancelled when | Event delivered |
-|------|--------|----------------|-----------------|
-| State timeout | `(:state_timeout, ms, content)`; setting one replaces the previous one | The state changes, or `:cancel_state_timeout` | `(:state_timeout, content)` |
-| Event timeout | `(:event_timeout, ms, content)`; setting one replaces the previous one | Any event is handled before it fires | `(:event_timeout, content)` |
-| Generic timeout | `(:timeout, name, ms, content)`; one per name, and setting one replaces the previous one with that name | `(:cancel_timeout, name)` | `(:timeout, name, content)` |
-
-- A time of `0` fires at once: the event goes into the mailbox behind the messages already there.
-- Once a timeout has been cancelled or replaced, its event is never delivered, even if it had already fired.
-- Every pending timeout ends with the actor.
-
-#### 15.5.6 Starting, Supervision and Calling
-
-```
-spawn_state_machine(state_machine_impl_type, initial_state, stack_policy [, core_id]) -> actor_ref   proc[concurrency]
-state_machine_behavior(state_machine_impl_type)                                          -- compile time
-```
-
-- `spawn_state_machine` starts the actor, which calls `init` with `initial_state`. The optional core id is as for `spawn` (§15.1.1).
-- `state_machine_behavior(ImplType)` is a compile-time built-in that denotes the runtime-provided behavior for that implementation type. A supervisor starts a state-machine child from a `child_spec` whose `behavior` is `state_machine_behavior(ImplType)` and whose `initial_state` is the value passed to `init` (§15.4.13.2).
-- A state-machine actor is **cast-only**. `cast()` delivers `(:cast, message)`. `call()` on a state-machine actor is a compile-time error. A request that needs an answer carries a reply-to `actor_ref` in its message (§16.3.4).
-- A state-machine actor is named with `register` (§20.3.1).
-- If `init` or `handle_event` fails, the actor fails and its supervisor is notified as for any actor (§15.4.10). Its inserted events, postponed events and timeouts are discarded. A restarted state machine starts again at `init`.
 
 ## 16. Message Passing
 
@@ -10202,7 +10185,7 @@ The compiler tracks the calling convention of each `actor_ref` based on:
 
 This information is used at call sites of `call()` and `cast()` to enforce the type checking rules above: E2237 (CastToCallOnlyActor) for a cast that reaches a call-only actor, E2238 (CallToCastOnlyActor) for a call that reaches a cast-only actor.
 
-**Where the convention travels.** The compiler follows the convention wherever a reference flows and it can see the flow: through variables, function parameters and results, tuple and record fields, list elements, actor state and message fields. `spawn_state_machine` and `state_machine_behavior` give cast-only references (§15.5.6). A `supervisor_ref` has no calling convention; it is used only with `call_supervisor`.
+**Where the convention travels.** The compiler follows the convention wherever a reference flows and it can see the flow: through variables, function parameters and results, tuple and record fields, list elements, actor state and message fields. A `supervisor_ref` has no calling convention; it is used only with `call_supervisor`.
 
 **Run-time check where the convention is unknown.** Some references reach a call site with no convention the compiler can determine: a reference returned by `whereis` (§20.3.1), a `child` field in a `call_supervisor` reply, a reference in an exit report (§15.4.10.5), or a reference read from a message or state field whose type does not record where it came from. The runtime records each actor's calling convention when the actor is spawned. A `call()`, `call_with_timeout()` or `cast()` through a reference whose convention is unknown at compile time compares that recorded convention with the operation before enqueuing anything. On a mismatch, nothing is enqueued and the calling actor fails with `failure_reason` `:language_error`. In `main`, which is not an actor, the mismatch is the language-level failure of §15.4.5.5: `language_error` on standard error and exit status 1. The same check covers `send`, `cast_registered` and `call_registered`. The runtime's own delivery of unwind reports to the `FailureReporter` (§15.4.13.4) makes the same comparison: a reporter whose behavior is call-only gets nothing enqueued, and the report falls back to standard error as for any failed enqueue. An actor whose behavior has no recorded convention (a runtime-managed behavior) is not checked.
 
@@ -10540,7 +10523,7 @@ decode(F, bytes: string, { ... }, r: region(L, normal)) -> (:ok, T) | (:rejected
 | sum of atoms, tagged tuples and at most one record | yes | the variant's own form; a form matching no variant is `:bad_variant`; two variants with one wire form are E2404 |
 | recursive tuple with `ref?(L, S, rec)` slots | yes | each slot the empty marker or the nested tuple; rebuilt in the caller's region, depth-limited |
 | `actor_ref` | yes, this node only | the identity of §15.1.4 with node name and creation; a foreign node or creation is `:foreign_actor` |
-| function types, `proc[...]`, `lifetime`, `region`, `ref` outside a slot, `buf`, `device_window`, `dangerous_actor_ref`, `device_actor_ref`, `supervisor_ref`, `timer_ref`, `core_id`, `core_set`, SIMD vectors | **no** | E2401 |
+| function types, `proc[...]`, `lifetime`, `region`, `ref` outside a slot, `buf`, `device_window`, `dangerous_actor_ref`, `device_actor_ref`, `supervisor_ref`, `timer_ref`, `core_id`, SIMD vectors | **no** | E2401 |
 
 A list or scalar variant of a sum, and a record with no fields, cannot be written as a value in this
 language today and are E2401 naming the component.
@@ -12711,7 +12694,7 @@ call_registered(name: atom, message: ActorMessage) -> Reply          proc[concur
 
 The **ordinary registry** maps a name to a live ordinary actor. Names are atoms, and atoms are fixed when the program is built (§4.1.7), so every name a program can use is known at build time. FFI workers and device workers have their own registries, with their own rules ([silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4.9, [silica_device_actor_specification.md](silica_device_actor_specification.md)). Names held by supervisors, through `spawn_registered_supervisor`, are in the same namespace.
 
-- **`register`** names an actor that is already running, whether it was started by `spawn`, `spawn_state_machine` or a supervisor.
+- **`register`** names an actor that is already running, whether it was started by `spawn` or a supervisor.
   - `:name_taken`: the name is held by a live actor or supervisor.
   - `:already_registered`: the actor already holds a name. An actor holds at most one name in the ordinary registry.
   - `:actor_not_found`: the actor has ended.
@@ -12750,7 +12733,9 @@ monitor(target: actor_ref) -> monitor_ref   proc[concurrency]
 demonitor(ref: monitor_ref) -> :ok          proc[concurrency]
 ```
 
-Monitors are specified in §15.4.8.6 and §15.4.8.7. When the target ends, the monitoring actor receives `(:down, monitor_ref, actor_ref, failure_reason)`.
+Monitors are specified in §15.4.8.6, §15.4.8.7 and §15.4.8.8. When the target ends, the monitoring actor receives `(:down, monitor_ref, actor_ref, failure_reason)`. Links (`link`, `unlink`) are specified in §15.4.8.5.
+
+**Implementation status (2026-11-29).** `monitor`, `demonitor`, `link` and `unlink` are implemented on all five targets (details in §15.4.8.5 and §15.4.8.6).
 
 ### 20.4 Networking
 
@@ -14941,7 +14926,7 @@ buffer_capacity(buffer) -> int
 
 #### Spawning Actors
 ```
-spawn(initial_state, behavior, stack_policy [, core_id]) -> actor_ref proc[concurrency]
+spawn(initial_state, behavior, stack_policy, state_policy [, core_id]) -> actor_ref proc[concurrency]
 ```
 
 Creates a new actor with the given initial state and behavior function. The behavior function has type `(Msg, State) -> (:reply, Reply, State) | (:no_reply, State)`.
@@ -15025,7 +15010,7 @@ kill_abnormal(target: actor_ref | atom) -> :ok          proc[concurrency]
 **Note**: `call()` and `cast()` may be used from within actor behavior functions (and elsewhere) when the enclosing `sequence` declares the required effects (see §15.1.2, §16.1).
 
 **Core id parameter:**
-The `spawn()` function accepts an optional argument after the stack policy: a **`uint64`** logical core id, or **`core_id(n)`** with **`n: uint64`**. Lists of ids, `core_set`, `performance_cores`, and `efficiency_cores` are not accepted; use topology builtins to pick an id, then pass it here.
+The `spawn()` function accepts an optional last argument, after the stack policy and the state policy: a **`uint64`** logical core id, or **`core_id(n)`** with **`n: uint64`**. Lists of ids, `performance_cores`, and `efficiency_cores` are not accepted; use topology builtins to pick an id, then pass it here.
 
 **Stack policy parameter:**
 Every spawn form takes a `stack_policy(reserve, release)` value (§15.1.2.2) as its last required argument, before the optional core id. `reserve` lowers the actor's stack reservation from the default, which is the machine's memory plus swap, and is what a program that spawns millions of actors uses; `0` takes the default. `release` names one of the five release algorithms of §15.1.2.2, which decide how much committed stack the actor keeps while idle. There is no spawn without a stack policy.
@@ -15144,7 +15129,7 @@ Get CPU topology information as a JSON string.
 ```
 type numa_info = {
     id: int,
-    cores: List[int64,normal],
+    cores: List[uint64,normal],
     memory_ranges: List[memory_range,normal]
 }
 
@@ -15163,7 +15148,7 @@ type cache_level = {
     size_kb: int,
     line_size: int,
     associativity: int,
-    shared_cores: List[int64,normal]
+    shared_cores: List[uint64,normal]
 }
 
 type cpu_topology = {
@@ -15173,7 +15158,7 @@ type cpu_topology = {
 }
 
 type core_info = {
-    id: int,
+    id: uint64,
     core_type: core_type,  // efficiency | performance
     capabilities: List[string,normal],
     frequency_mhz: int
@@ -15196,9 +15181,9 @@ These built-ins are part of the actor runtime and scheduler surface. **Every fun
 ```
 // CPU topology and status discovery
 get_cpu_topology() -> cpu_topology
-get_efficiency_cores() -> List[int64,normal]
-get_performance_cores() -> List[int64,normal]
-get_core_capabilities(core_id: int64) -> core_info
+get_efficiency_cores() -> List[uint64,normal]
+get_performance_cores() -> List[uint64,normal]
+get_core_capabilities(core_id: uint64) -> :no_such_core | core_info
 
 // Actor placement. Every actor is pinned from spawn until it terminates (§15.1.2).
 // Each of the following moves the actor to another core; none of them unpins it.
@@ -15243,11 +15228,11 @@ The `pin_actor_*` helpers and `remove_actor` return a tuple `(int64, affinity_er
 
 **`get_core_capabilities(core_id)` result contract:**
 
-The static return type is `core_info`. Implementations **must** distinguish success from query failure without relying on effects or exceptions:
+The static return type is `:no_such_core | core_info`, an inline sum (§3.4.2). The atom `:no_such_core` is the answer when `core_id` names no logical core of this machine or the host cannot answer the query; otherwise the `core_info` record describes that core, its `id` equal to `core_id`, consistent with `get_cpu_topology().cores` and with `get_efficiency_cores()` / `get_performance_cores()`. The result is matched with a `case` (a record arm and an atom arm); binding it directly to the record type is a type error (E2003). No record with a sentinel `id` exists. Implementations **must** distinguish success from query failure without relying on effects or exceptions:
 
-- **Success:** `id >= 0`. The value identifies a logical core consistent with `get_cpu_topology().cores` and with `get_efficiency_cores()` / `get_performance_cores()`. `core_type` is `efficiency` or `performance`. **`capabilities`** lists implementation-defined feature **strings** (for example sysctl-derived **`optional.*`** / **`optional.arm.FEAT_*`** tokens on **Apple Silicon + macOS**—see [`cpu_topology_implementation_plan.md`](./Phase1_TODOs/cpu_topology_implementation_plan.md)). **`frequency_mhz`** is the nominal or max clock in **MHz** when the host reports it; **`0`** means **not reported** by that implementation’s discovery path (distinct from failure, which uses **`id < 0`**).
-- **Failure:** `id < 0`. Callers **must** treat the result as a failure sentinel: **do not** interpret `core_type`, `capabilities`, or `frequency_mhz` as describing a real core. Reference emitters use **`id == -1`**, with empty `capabilities`, `frequency_mhz == 0`, and `core_type` set to a placeholder encoding. Typical failure conditions include invalid or out-of-range `core_id`, host query failure, or unsupported platform for structured discovery.
-- **Allocation failure:** If the runtime cannot allocate memory for a normal or failure `core_info` value, behavior is **implementation-defined** (for example a null or invalid reference where the ABI returns a pointer).
+- **Success (the `core_info` record):** `id` equals `core_id`. `core_type` is `efficiency` or `performance`. **`capabilities`** lists implementation-defined feature **strings** (for example sysctl-derived **`optional.*`** / **`optional.arm.FEAT_*`** tokens on **Apple Silicon + macOS**—see [`cpu_topology_implementation_plan.md`](./Phase1_TODOs/cpu_topology_implementation_plan.md)). **`frequency_mhz`** is the nominal or max clock in **MHz** when the host reports it; **`0`** means **not reported** by that implementation’s discovery path (distinct from failure, which is the atom `:no_such_core`).
+- **Failure (the atom `:no_such_core`):** the result carries no `core_type`, `capabilities` or `frequency_mhz`; a program reads those fields only in the record arm of its `case`. Typical failure conditions include an invalid or out-of-range `core_id` (any `uint64` that names no core, including the largest, `18446744073709551615`), host query failure, or unsupported platform for structured discovery.
+- **Allocation failure:** If the runtime cannot allocate memory for the `core_info` record, behavior is **implementation-defined** (for example a null or invalid reference where the ABI returns a pointer).
 
 Platform-specific sysctl keys, NUMA layout, and cache-level details for **Apple Silicon on macOS** are described in [`cpu_topology_implementation_plan.md`](./Phase1_TODOs/cpu_topology_implementation_plan.md) (that document is scoped to that runtime; other platforms need their own notes).
 
@@ -15667,7 +15652,7 @@ When an actor executes guarded FFI, a platform runtime may be able to convert a 
 Supervisors are runtime-managed and are created with `spawn_registered_supervisor`:
 
 ```silica
-sup: supervisor_ref <- spawn_registered_supervisor(MySup, initial_state, :my_sup, stack_policy(0, :keep_last_message));
+sup: supervisor_ref <- spawn_registered_supervisor(MySup, initial_state, :my_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
 
 reply: {
     tag: :child_started | :ok | :children | :count | :child_info | :error,

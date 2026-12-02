@@ -1,0 +1,115 @@
+// Spec §15.4.8.5 (link) with §15.4.11.2 (failure_reason): abnormal exit of the actor that CALLED link ends the linked peer with the same reason. Actor a calls link(b) and then
+// fail_self(:boom); b only idles. The observer monitors both and prints each :down reason: a ended with (:explicit, :boom)
+// and so does b, which is ended through the link at its next dispatch boundary.
+//
+// The golden is a multiset (.scout.multiset): the runtime's note "[silica] root actor exited (no supervisor)" is written from the ending
+// actor's own thread, so its place among the program's lines is not defined. Every other line is printed by
+// one actor (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   monitoring
+//   a down: explicit boom
+//   b down: explicit boom
+//   [silica] root actor exited (no supervisor)   (once)
+//   0
+
+// Links to its peer, then fails with fail_self(:boom).
+fn node(msg: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- link(state);
+        _: atom <- fail_self(:boom)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn idle(msg: int64, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state + msg)
+}
+
+fn name_of(who: actor_ref, s: { a: actor_ref, b: actor_ref, n: int64 }) -> string {
+    case who == s.a of {
+        true -> "a down: ";
+        false -> "b down: "
+    }
+}
+
+fn observer(msg: :start | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { a: actor_ref, b: actor_ref, n: int64 }) -> (:no_reply, { a: actor_ref, b: actor_ref, n: int64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state.a);
+                _: monitor_ref <- monitor(state.b);
+                println("monitoring");
+                _: boolean <- cast(state.a, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency, device_io]
+                println(concat(name_of(who, state), reason_text(fr)));
+                _: boolean <- case state.n == 1 of {
+                    true -> cast_exit(0);
+                    false -> true
+                }
+            produces
+                pure (:no_reply, { a: state.a, b: state.b, n: state.n + 1 })
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        b: actor_ref <- spawn(0, idle, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        a: actor_ref <- spawn(b, node, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        o: actor_ref <- spawn({ a: a, b: b, n: 0 }, observer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(o, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type above spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            :noproc -> "explicit noproc";
+            :actor_not_found -> "explicit actor_not_found";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor's death).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

@@ -1,0 +1,147 @@
+// Spec §15.4.11.2 (failure_reason as a matchable type): a case over a failure_reason has atom arms and
+// must end with the typed catch-all arm `_: failure_reason -> ...`. One watcher sees four ends, one at a
+// time, each by a different route:
+//   1. stop_self(:normal)         -> :normal
+//   2. a division by zero         -> :language_error
+//   3. fail_self(:boom)           -> (:explicit, :boom): no atom arm matches, the catch-all takes it
+//   4. monitor of an ended actor  -> :noproc (the first target, already gone)
+// The :down arm prints one line from the helper reason_text (a case with arms :normal, :noproc,
+// :language_error and the catch-all) and one line from a case written directly on the pattern-bound
+// element inside the behaviour. The ends are sequenced: each :down casts the next target (the fourth is
+// monitored when :late arrives, after the first :down was handled, so the first target is long gone).
+//
+// The first target is a root actor that ends with stop_self(:normal): one note
+// "[silica] root actor exited (no supervisor)", so the golden is a multiset. The two failed targets are
+// handled by the registered reporter, which keeps their reports to itself, and write no note.
+//
+// The note is listed last only because a multiset has no order: where the runtime writes it (from the
+// ending actor's own thread) among the other lines is not defined. Every other line is printed by one actor
+// (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   monitoring three targets
+//   down: normal
+//   direct: n
+//   down: language_error
+//   direct: l
+//   down: other
+//   direct: o
+//   monitoring an ended actor
+//   down: noproc
+//   direct: p
+//   [silica] root actor exited (no supervisor)
+//   0
+
+fn leaver(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Divides its state by the message: 0 is a division by zero, a language failure.
+fn divider(msg: int64, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state / msg)
+}
+
+// fail_self(:boom) on message 0 ends the actor with (:explicit, :boom) (spec §15.1.2.3).
+fn failer(msg: int64, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        0 -> {
+            sequence proc[concurrency]
+                _: atom <- fail_self(:boom)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        _: int64 -> (:no_reply, state + msg)
+    }
+}
+
+fn reason_text(fr: failure_reason) -> string {
+    case fr of {
+        :normal -> "normal";
+        :noproc -> "noproc";
+        :language_error -> "language_error";
+        _: failure_reason -> "other"
+    }
+}
+
+fn watcher(msg: :start | :late | (:down, monitor_ref, actor_ref, failure_reason), state: { t1: actor_ref, t2: actor_ref, t3: actor_ref, n: int64 }) -> (:no_reply, { t1: actor_ref, t2: actor_ref, t3: actor_ref, n: int64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency, device_io]
+                _: monitor_ref <- monitor(state.t1);
+                _: monitor_ref <- monitor(state.t2);
+                _: monitor_ref <- monitor(state.t3);
+                println("monitoring three targets");
+                _: boolean <- cast(state.t1, 0 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :late -> {
+            sequence proc[concurrency, device_io]
+                println("monitoring an ended actor");
+                _: monitor_ref <- monitor(state.t1)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, _: actor_ref, fr: failure_reason) -> {
+            sequence proc[concurrency, device_io]
+                println(concat("down: ", reason_text(fr)));
+                direct: string <- case fr of {
+                    :normal -> "n";
+                    :noproc -> "p";
+                    :language_error -> "l";
+                    _: failure_reason -> "o"
+                };
+                println(concat("direct: ", direct));
+                _: boolean <- case state.n of {
+                    0 -> cast(state.t2, 0 impl ActorMessage {});
+                    1 -> cast(state.t3, 0 impl ActorMessage {});
+                    2 -> cast(self(), :late impl ActorMessage {});
+                    _: int64 -> cast_exit(0)
+                }
+            produces
+                pure (:no_reply, { t1: state.t1, t2: state.t2, t3: state.t3, n: state.n + 1 })
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t1: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t2: actor_ref <- spawn(10, divider, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t3: actor_ref <- spawn(10, failer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t1: t1, t2: t2, t3: t3, n: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor that ends with :normal).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

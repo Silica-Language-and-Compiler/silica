@@ -20,6 +20,7 @@
 #   committed. Remote machines are reached with public/private key ssh in batch mode, so set the key
 #   up first (ssh-keygen, then ssh-copy-id user@host).
 #   no flags            the file, if it exists; otherwise every supported platform, asking for each
+#   --check-ascomp      the trial runs also compare the generated assembly with the .ascomp goldens (off by default)
 #   --targets "<list>"  only those platforms, this run only; the file is read but not rewritten
 #   --set_targets "<l>" ask for that list and write (or replace) the file
 #   --refresh_targets   ask again for the platforms already in the file and rewrite it
@@ -81,6 +82,7 @@ while [ $# -gt 0 ]; do
         --no-fixpoint) BUILD_ARGS+=(--no-fixpoint) ;;
         --board)       TRIAL_ARGS+=(--board) ;;
         --sync)        TRIAL_ARGS+=(--sync) ;;
+        --check-ascomp) TRIAL_ARGS+=(--check-ascomp) ;;
         --skip-build)  DO_BUILD=0 ;;
         --skip-trials) DO_TRIALS=0 ;;
         --list)        LIST_ONLY=1 ;;

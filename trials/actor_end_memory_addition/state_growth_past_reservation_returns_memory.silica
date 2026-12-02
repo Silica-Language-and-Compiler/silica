@@ -1,0 +1,201 @@
+// An actor that outgrows its lowered reservation ends with reservation_exceeded and gives its memory back,
+// and the failure is detected when the new state is placed at the end of the dispatch.
+// The victim (stack_policy(262144, ...), a lowered reservation) has a proven state, a region witness and
+// either :none or one buffer of 12288 int64 (98,304 bytes). Each (:grow, driver, n) dispatch builds a new
+// buffer in its frame, binds the new state in `next`, casts (:built, n) to the driver as its last action and
+// returns `next`. The first buffer fits; for the second the old buffer (98,304 bytes, in the state area)
+// and the new one are live together, and placing the new state needs room for a copy of it as well, which
+// the reservation cannot give, although the behaviour's own frame (state area + one buffer) still fits.
+//   driver: on (:built, n) answers (:ping, driver, n); on (:pong, n) sends the next (:grow, driver, n + 1).
+//   victim: answers (:ping, driver, n) with a cast of (:pong, n) from a dispatch that returns its state as is.
+// So after (:built, 2) the driver gets no pong: the victim ended at the step that places the new state. On
+// the victim's :down the driver looks at the last message it had from the victim: (:built, n) with no pong
+// after it means the behaviour had finished and the placement failed ("placed-state step"); a pong last
+// means the behaviour's own frame failed ("behaviour frame").
+// The first victim's outcome is printed; then 20,000 victims run in sequence without printing. The victims
+// fail, so the runtime writes no root note. If the memory of a failed victim (its stack reservation and
+// the block it owns) were not returned, the process would grow by hundreds of megabytes (the peak resident
+// set size ceiling is in state_growth_past_reservation_returns_memory.max_rss_mb, trials/README.md "Peak
+// memory ceiling"; an estimate to be calibrated on a built runtime). Skipped on the boards (targets/*.skip).
+//
+// Expected output:
+//   first failure: explicit reservation_exceeded at the placed-state step
+//   done
+//   0
+
+fn rounds() -> int64 {
+    20000
+}
+
+fn victim(msg: (:grow, actor_ref, int64) | (:ping, actor_ref, int64), state: (region(L1, normal), :none | buf(L1, normal, int64, 12288))) -> (:no_reply, (region(L1, normal), :none | buf(L1, normal, int64, 12288))) {
+    case msg of {
+        (:grow, d: actor_ref, n: int64) -> {
+            sequence proc[concurrency, mem(normal)]
+                (r, _): (region(L1, normal), :none | buf(L1, normal, int64, 12288)) <- state;
+                bf: buf(L1, normal, int64, 12288) <- alloc_buf(r, 12288);
+                _: atom <- write_buf(bf, 0, n);
+                next: (region(L1, normal), :none | buf(L1, normal, int64, 12288)) <- (r, bf);
+                _: boolean <- cast(d, (:built, n) impl ActorMessage {})
+            produces
+                pure (:no_reply, next)
+            end
+        };
+        (:ping, d: actor_ref, n: int64) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(d, (:pong, n) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+// State: victims started, the region witness every victim is given, the last message from the current
+// victim (0 none, 1 built, 2 pong) and the current victim.
+fn launch(state: { n: int64, r: region(L1, normal), last: int64, v: actor_ref }) -> (:no_reply, { n: int64, r: region(L1, normal), last: int64, v: actor_ref }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        v: actor_ref <- spawn((state.r, :none), victim, stack_policy(262144, :keep_last_message), state_policy(:keep_state_area));
+        _: monitor_ref <- monitor(v);
+        _: boolean <- cast(v, (:grow, me, 1) impl ActorMessage {})
+    produces
+        pure (:no_reply, { n: state.n + 1, r: state.r, last: 0, v: v })
+    end
+}
+
+fn finish() -> boolean {
+    sequence proc[concurrency, device_io]
+        println("done");
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn give_up() -> boolean {
+    sequence proc[concurrency, device_io]
+        println("victim did not fail");
+        quit: boolean <- cast_exit(1)
+    produces
+        pure quit
+    end
+}
+
+fn ping(who: actor_ref, n: int64) -> boolean {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        sent: boolean <- cast(who, (:ping, me, n) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn grow_next(who: actor_ref, n: int64) -> boolean {
+    case n >= 6 of {
+        true -> give_up();
+        false -> grow_again(who, n + 1)
+    }
+}
+
+fn grow_again(who: actor_ref, n: int64) -> boolean {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        sent: boolean <- cast(who, (:grow, me, n) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :reservation_exceeded -> "explicit reservation_exceeded";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn where_text(last: int64) -> string {
+    case last of {
+        1 -> "placed-state step";
+        2 -> "behaviour frame";
+        _: int64 -> "start, before any step"
+    }
+}
+
+fn print_first(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown, last: int64) -> boolean {
+    sequence proc[device_io]
+        println(concat(concat("first failure: ", reason_text(fr)), concat(" at the ", where_text(last))))
+    produces
+        pure true
+    end
+}
+
+fn report_first(n: int64, last: int64, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> boolean {
+    case n == 1 of {
+        true -> print_first(fr, last);
+        false -> true
+    }
+}
+
+fn after_down(state: { n: int64, r: region(L1, normal), last: int64, v: actor_ref }) -> (:no_reply, { n: int64, r: region(L1, normal), last: int64, v: actor_ref }) {
+    case state.n == rounds() of {
+        true -> case finish() of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn driver(msg: :start | (:built, int64) | (:pong, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { n: int64, r: region(L1, normal), last: int64, v: actor_ref }) -> (:no_reply, { n: int64, r: region(L1, normal), last: int64, v: actor_ref }) {
+    case msg of {
+        :start -> launch(state);
+        (:built, n: int64) -> case ping(state.v, n) of {
+            _: boolean -> (:no_reply, { n: state.n, r: state.r, last: 1, v: state.v })
+        };
+        (:pong, n: int64) -> case grow_next(state.v, n) of {
+            _: boolean -> (:no_reply, { n: state.n, r: state.r, last: 2, v: state.v })
+        };
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> case report_first(state.n, state.last, fr) of {
+            _: boolean -> after_down(state)
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        me: actor_ref <- self();
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        d: actor_ref <- spawn({ n: 0, r: r, last: 0, v: me }, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: keeps the failure reports of the victims to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

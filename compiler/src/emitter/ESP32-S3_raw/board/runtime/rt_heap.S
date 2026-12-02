@@ -101,7 +101,8 @@ silica_rt_heap_init:
     retw
     .size   silica_rt_heap_init, . - silica_rt_heap_init
 
-// silica_rt_heap_take(size) -> zeroed payload, or 0 when no block can be found. Leaf: calls nothing.
+// silica_rt_heap_take(size) -> zeroed payload, or 0 when no block can be found. Calls nothing while
+// it holds the heap lock; when the heap has no block it empties the node free list into it and looks again.
 // a2 = request, then the block size; a3 = the link being followed; a4 = block base; a5-a7 scratch.
     .align  4
     .type   silica_rt_heap_take, @function
@@ -162,6 +163,11 @@ silica_rt_heap_take:
     movi    a3, 0
     retw
 11: HEAP_UNLOCK a8, a9
+    // no block: the message nodes on the node free list (rt_actors.S silica_rt_pools_to_heap) go back
+    // into the heap, and the search is made again when any did (a2 is still the block size; the list
+    // is empty the next time round)
+    call8   silica_rt_pools_to_heap
+    bnez    a10, 1b
 12: movi    a2, 0
     movi    a3, 0
     retw
@@ -186,6 +192,40 @@ silica_rt_alloc:
 1:  call8   silica_rt_abort_heap_exhausted   // runtime abort, status 71; allocates nothing. The heap's
     retw                                     // state goes out after the exit marker (silica_rt_heap_summary)
     .size   silica_rt_alloc, . - silica_rt_alloc
+
+// silica_rt_alloc_actor(bytes) -> a zeroed block, for a block the running actor asked for. No memory:
+// silica_rt_alloc_failed, which does not return.
+    .align  4
+    .global silica_rt_alloc_actor
+    .type   silica_rt_alloc_actor, @function
+silica_rt_alloc_actor:
+    entry   a1, 48
+    mov     a10, a2
+    call8   silica_rt_heap_take
+    beqz    a10, 1f
+    mov     a2, a10
+    movi    a3, 0
+    retw
+1:  call8   silica_rt_alloc_failed
+    retw
+    .size   silica_rt_alloc_actor, . - silica_rt_alloc_actor
+
+// silica_rt_alloc_failed(): the heap has no block for the running context. An actor ends with
+// (:explicit, :out_of_memory) (silica_rt_region_alloc_failed; what it holds goes back in its exit path,
+// and a child it was spawning with it: rt_actors.S silica_rt_actor_exit_body); main and the scheduler
+// have no actor to end: the program's abort, as silica_rt_alloc. Never returns. The caller holds no
+// lock: the exit path takes the scheduler lock.
+    .align  4
+    .global silica_rt_alloc_failed
+    .type   silica_rt_alloc_failed, @function
+silica_rt_alloc_failed:
+    entry   a1, 32
+    call8   silica_rt_current_actor
+    beqz    a10, 1f
+    call8   silica_rt_region_alloc_failed
+1:  call8   silica_rt_abort_heap_exhausted
+2:  j       2b
+    .size   silica_rt_alloc_failed, . - silica_rt_alloc_failed
 
 // silica_rt_heap_summary(): the heap's state, appended to the exit diagnostic (rt_console.S
 // silica_rt_exit, after the exit marker, so it is never part of the program's output and

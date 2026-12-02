@@ -44,12 +44,12 @@ if [ "$NO_RUN" = 0 ]; then
   # one integrate at a time: the outermost integrate takes trials/.integrate.lock and refuses a second
   until mkdir "$W/run.lock" 2>/dev/null; do sleep 10; done
   trap 'rmdir "$W/run.lock" 2>/dev/null' EXIT
-  (cd "$ROOT/trials/$S" && make integrate TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$W/logs/$tag.run1.log" 2>&1)
+  (cd "$ROOT/trials/$S" && make integrate TRIAL_CHECK_ASCOMP=1 TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$W/logs/$tag.run1.log" 2>&1)
   echo "run1: $(cat "$ROOT/trials/$S/.integrate_counts" 2>/dev/null)"
   grep -h '❌' $(find "$ROOT/trials/$S" -name .integrate_log) 2>/dev/null | grep -v 'differs from .ascomp' | head -40
   python3 "$HERE/refresh_ascomp.py" "$ROOT/trials/$S"
   if [ "${MASS_RUN2:-0}" = 1 ]; then
-    (cd "$ROOT/trials/$S" && make integrate TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$W/logs/$tag.run2.log" 2>&1)
+    (cd "$ROOT/trials/$S" && make integrate TRIAL_CHECK_ASCOMP=1 TRIAL_TARGET=host SILICA_COMPILER="$C" SILICA_TARGET_PROMPT=0 > "$W/logs/$tag.run2.log" 2>&1)
     echo "run2: $(cat "$ROOT/trials/$S/.integrate_counts" 2>/dev/null)"
     grep -h '❌' $(find "$ROOT/trials/$S" -name .integrate_log) 2>/dev/null | head -40
   fi

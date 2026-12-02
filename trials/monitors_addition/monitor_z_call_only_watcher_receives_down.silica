@@ -1,0 +1,134 @@
+// Spec §15.4.8.6 (monitor) with §16.2.6.4 (call-only actors): a call-only watcher now RECEIVES :down (before, it was dropped). The watcher's behaviour always returns (:reply, value, state);
+// a driver actor calls it to monitor two targets; t1 ends with :normal, which the watcher's behaviour sees as (:down, ref, who,
+// :normal), prints, and answers with a (:reply, ...) the runtime discards; it then makes t2 fail, and the second :down carries
+// (:explicit, :boom). t1's stop_self(:normal) gives one note; t2's fail_self gives none. (A behaviour has one calling
+// convention, so a watcher with both handlers is not expressible; the cast-style monitor trials cover delivery by cast.)
+//
+// The golden is a multiset (.scout.multiset): the runtime's note "[silica] root actor exited (no supervisor)" is written from the ending
+// actor's own thread, so its place among the program's lines is not defined. Every other line is printed by
+// one actor (or after a message from the other), so those lines come in exactly the order shown.
+//
+// Expected output (as a multiset):
+//   watching both
+//   down 1: normal
+//   down 2: explicit boom
+//   [silica] root actor exited (no supervisor)   (once)
+//   0
+
+fn leaver(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn failer(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:boom)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// A CALL-ONLY watcher (every dispatch answers (:reply, value, state), spec §16.2.6.4). It receives :down
+// too: the runtime runs the behaviour with the :down message as for a call made by the runtime and
+// drops the reply. (:watch, p) monitors p. The first :down (t1, :normal) is printed and t2 is told to
+// fail; the second (t2, (:explicit, :boom)) is printed and ends the program.
+fn watcher(msg: (:watch, actor_ref) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { t2: actor_ref, n: int64 }) -> (:reply, int64, { t2: actor_ref, n: int64 }) {
+    case msg of {
+        (:watch, p: actor_ref) -> {
+            sequence proc[concurrency]
+                _: monitor_ref <- monitor(p)
+            produces
+                pure (:reply, 1, state)
+            end
+        };
+        (:down, _: monitor_ref, who: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> case state.n == 0 of {
+            true -> {
+                sequence proc[concurrency, device_io]
+                    println(concat("down 1: ", reason_text(fr)));
+                    _: boolean <- cast(state.t2, 0 impl ActorMessage {})
+                produces
+                    pure (:reply, 0, { t2: state.t2, n: 1 })
+                end
+            };
+            false -> {
+                sequence proc[concurrency, device_io]
+                    println(concat("down 2: ", reason_text(fr)));
+                    _: boolean <- cast_exit(0)
+                produces
+                    pure (:reply, 0, { t2: state.t2, n: 2 })
+                end
+            }
+        }
+    }
+}
+
+// The driver makes the watcher monitor both targets with two calls (main cannot call an actor), then
+// ends t1.
+fn driver(msg: int64, state: { w: actor_ref, t1: actor_ref, t2: actor_ref }) -> (:no_reply, { w: actor_ref, t1: actor_ref, t2: actor_ref }) {
+    sequence proc[concurrency, device_io]
+        _: int64 <- call(state.w, (:watch, state.t1) impl ActorMessage {});
+        _: int64 <- call(state.w, (:watch, state.t2) impl ActorMessage {});
+        println("watching both");
+        _: boolean <- cast(state.t1, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        t1: actor_ref <- spawn(0, leaver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t2: actor_ref <- spawn(0, failer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        w: actor_ref <- spawn({ t2: t2, n: 0 }, watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        d: actor_ref <- spawn({ w: w, t1: t1, t2: t2 }, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, 0 impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// The failure_reason of a :down message, spelled out (spec §15.4.11.2: an inline sum type; the
+// message type above spells it inline too, because a value of the keyword type failure_reason cannot
+// be matched by case).
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :boom -> "explicit boom";
+            :killed -> "explicit killed";
+            :noproc -> "explicit noproc";
+            :actor_not_found -> "explicit actor_not_found";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It keeps every
+// report to itself, so the output holds only the program's own lines (and the runtime's note for
+// each root actor's death).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

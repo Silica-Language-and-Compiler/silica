@@ -41,6 +41,44 @@
 //   silica_rt_message_forward       a forwarding site hands the serving node's buffer on (4b, §5.2)
 //   silica_rt_reply_place           a reply into the blocked caller's stack (4c, §5.3)
 //
+// The runtime's own nodes: monitor and link halves (spec §15.4.8.5, §15.4.8.6; prims_actors_runtime_asm_b.silica,
+// the block Monitors and links). A half is a 32-byte node of this area taken with silica_rt_state_alloc and
+// given back with silica_rt_state_free (+0 next, +8 kind, +16 the other actor's identity, +24 the monitor
+// reference), chained on one list whose head is ACB #616. The list is a SECOND ROOT of the area:
+//   - the evacuation of a proven behaviour and the release-log drain leave every old node where it is, so
+//     the halves stay in place and the list is untouched;
+//   - silica_rt_state_copy_all (an unproven behaviour's dispatch end, compact_state() under
+//     :compact_on_request, a described state that became a scalar) lays a fresh area over the old one: it
+//     counts the halves (32 bytes each), adds them to the measured size, copies each into the scratch block
+//     directly above the state's copy with its link already final, stores the new head at ACB #616, and
+//     the one move to [top - 1040 - B, top - 1040) carries them; #568 counts them. The halves therefore
+//     survive under every state policy, since the policy only decides the edge afterwards.
+// The kept gap (ACB #160 low, #168 high; both 0 when there is none): under :keep_state_area a compaction
+// leaves the edge where it was, so the bytes between the old edge and the compacted end are dead until the
+// next compaction. silica_rt_state_dispatch_end records that range, and silica_rt_state_alloc takes a
+// node from its top (after the exact-size holes, before extending the edge), so an actor whose area is
+// compacted at every dispatch does not move its edge down by one half per monitor or link. Every
+// compaction sets the two words again (0, 0 under the other two policies and when there is no gap).
+//   silica_rt_state_alloc_above_edge(X0 = ACB, X1 = bytes) -> X0 = a node from an exact-size hole or the
+//        kept gap, or 0: silica_rt_state_alloc without the edge extension, callable inside a behaviour.
+//   silica_rt_state_fail_actor(X0 = ACB): the actor ends with the reason of decision 39
+//        ((:explicit, :reservation_exceeded) when the program lowered the reservation, #376, else
+//        (:explicit, :out_of_memory)); never returns. The entry the monitor and link code uses when a half,
+//        or the mailbox node an actor sends itself for one, cannot be allocated; it is jumped to with rbp naming a frame of
+//        the caller's (its [rbp - 8] is used as scratch).
+// These five pieces were written by hand in this file's style (2026-11-29), not by the translator: X27 of
+// silica_rt_state_copy_all (the halves' bytes) is kept at [rbp - 200], the unused X29/X30 save slot of the
+// routine's own frame, so the frame keeps its size.
+//
+// Memory running out in the copier and the release log (2026-11-29, the Mac's fixes, written by hand here):
+// the log's block is freed at the actor's end (silica_rt_actor_final_release) and silica_rt_state_retire
+// stores a new capacity only once realloc has given the block. The copier's table: a refused first
+// allocation answers "no table"; a refused growth marks the table (X24 = -1, the slot [rbp - 96] of the
+// frame the walk runs on, Lstc_grow), the walk winds down without entering anything more, and the root
+// frees the table and answers as for no table (the measure -1, the copy X1 = 1). An evacuation that fails
+// the actor from inside the walk (the scratch cannot be committed, a KIND 10 word) frees its table first.
+// silica_rt_message_buffer frees its block when the copy answers "no table".
+//
 // Differences from the Mac: the root-word descriptor of the dispatched behaviour's state type is at ACB
 // #600 (the Mac's #592; #592 is this target's dangerous-thread rsp) and the mailbox-buffer retain flag at
 // ACB #608 (the Mac's #600), so the control block is 616 bytes. The three phase 4 routines were added
@@ -83,6 +121,28 @@ silica_rt_state_hole_pop:
 	mov	QWORD PTR [rbp - 56], rdi
 	mov	QWORD PTR [rbp - 64], rsi
 	mov	QWORD PTR [rbp - 80], 1
+	jmp	Lsta_common
+	.globl	silica_rt_state_alloc_above_edge
+	.p2align	4
+silica_rt_state_alloc_above_edge:
+# X0 = ACB, X1 = bytes -> X0 = a node taken from above the edge (an exact-size hole, else the top of the
+# kept gap), or 0 when there is none. The edge is not moved, so this entry may be called while a
+# behaviour runs with rsp at the edge (the monitor and link halves, prims_actors_runtime_asm_b.silica).
+# X22 = 2 marks the entry below.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 176
+	mov	rbx, QWORD PTR [rbp - 56]
+	mov	QWORD PTR [rsp + 16], rbx
+	mov	rbx, QWORD PTR [rbp - 64]
+	mov	QWORD PTR [rsp + 24], rbx
+	mov	rbx, QWORD PTR [rbp - 72]
+	mov	QWORD PTR [rsp + 32], rbx
+	mov	rbx, QWORD PTR [rbp - 80]
+	mov	QWORD PTR [rsp + 40], rbx
+	mov	QWORD PTR [rbp - 56], rdi
+	mov	QWORD PTR [rbp - 64], rsi
+	mov	QWORD PTR [rbp - 80], 2
 	jmp	Lsta_common
 	.globl	silica_rt_state_alloc
 	.p2align	4
@@ -179,6 +239,23 @@ Lsta_extend:
 # No hole of this size: the pop-only entry answers 0 here. Else the node is [edge - n, edge). The pages
 # below the committed run are committed first; the lowest page of the reservation is never committed
 # (_silica_rt_stack_grow_to), so a lowered reservation that cannot hold the node answers 0.
+	cmp	QWORD PTR [rbp - 80], 1
+	je	Lsta_fail
+# The kept gap of a :keep_state_area compaction (#160 low, #168 high; the header comment): a node is
+# taken from its top while it holds one. The range is above the edge and committed.
+	mov	rax, QWORD PTR [rbp - 56]
+	mov	r10, QWORD PTR [rax + 160]
+	mov	r11, QWORD PTR [rax + 168]
+	mov	r12, r11
+	sub	r12, r10
+	cmp	r12, QWORD PTR [rbp - 64]
+	jb	Lsta_edge
+	sub	r11, QWORD PTR [rbp - 64]
+	mov	QWORD PTR [rax + 168], r11
+	mov	rdi, r11
+	jmp	Lsta_live
+Lsta_edge:
+# The entry that may not move the edge (X22 = 2) answers 0 here.
 	cmp	QWORD PTR [rbp - 80], 0
 	jne	Lsta_fail
 	mov	rax, QWORD PTR [rbp - 56]
@@ -566,7 +643,7 @@ silica_rt_message_buffer:
 	mov	r8, 0
 	call	silica_rt_message_copy
 	cmp	rsi, 0
-	jne	Lmbf_fail
+	jne	Lmbf_fail_block
 	mov	rsi, QWORD PTR [rbp - 72]
 	mov	rdx, QWORD PTR [rbp - 80]
 	jmp	Lmbf_ret
@@ -585,6 +662,15 @@ Lmbf_ret:
 	mov	QWORD PTR [rbp - 64], rbx
 	leave
 	ret
+Lmbf_fail_block:
+# The copy could not get its table: the block taken for it above goes back before the sender fails.
+	mov	rdi, QWORD PTR [rbp - 80]
+	push	rbp
+	mov	rbp, rsp
+	and	rsp, -16
+	call	free
+	mov	rsp, rbp
+	pop	rbp
 Lmbf_fail:
 	push	rbp
 	mov	rbp, rsp
@@ -856,6 +942,11 @@ Lstc_lk_hit:
 	mov	rdi, QWORD PTR [r12 + 8]
 	ret
 Lstc_insert:
+# A table whose growth was refused is marked by X24 = -1 (Lstc_grow) and takes no more entries: it stays
+# at most half full, so every probe still ends at an empty slot; the walk winds down (Lstm_word and
+# Lstc_word answer at once from then on) and its root reports the failure.
+	cmp	QWORD PTR [rbp - 96], -1
+	je	Lstc_in_ret
 	sub	rsp, 16
 	lea	rsp, [rsp - 16]
 	mov	QWORD PTR [rsp], rdi
@@ -866,6 +957,12 @@ Lstc_insert:
 	cmp	r10, QWORD PTR [rbp - 88]
 	jb	Lstc_in_room
 	call	Lstc_grow
+	cmp	QWORD PTR [rbp - 96], -1
+	jne	Lstc_in_room
+	lea	rsp, [rsp + 16]
+	add	rsp, 16
+Lstc_in_ret:
+	ret
 Lstc_in_room:
 	mov	rdi, QWORD PTR [rsp]
 	mov	rsi, QWORD PTR [rsp + 8]
@@ -926,7 +1023,7 @@ Lstc_grow:
 	pop	rbp
 	mov	rdi, rax
 	cmp	rdi, 0
-	je	Lstc_gr_done
+	je	Lstc_gr_refused
 	mov	QWORD PTR [rbp - 80], rdi
 	mov	rax, QWORD PTR [rbp - 88]
 	shl	rax, 1
@@ -961,6 +1058,11 @@ Lstc_gr_free:
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax
+	jmp	Lstc_gr_done
+Lstc_gr_refused:
+# No memory for the larger table: the old one is kept as it is (X22, X23) and the count becomes the
+# refused mark, -1, which nothing clears until the root frees the table.
+	mov	QWORD PTR [rbp - 96], -1
 Lstc_gr_done:
 	mov	rbx, QWORD PTR [rsp]
 	mov	QWORD PTR [rbp - 128], rbx
@@ -973,7 +1075,10 @@ Lstc_gr_done:
 	add	rsp, 16
 	ret
 Lstc_table_clear:
-# A new slot begins: the table forgets every node of the previous slot (P5).
+# A new slot begins: the table forgets every node of the previous slot (P5). A refused table (X24 = -1)
+# keeps its mark.
+	cmp	QWORD PTR [rbp - 96], -1
+	je	Lstc_tc_ret
 	sub	rsp, 16
 	mov	rdi, QWORD PTR [rbp - 80]
 	mov	rsi, 0
@@ -989,6 +1094,7 @@ Lstc_table_clear:
 	mov	rdi, rax
 	mov	QWORD PTR [rbp - 96], 0
 	add	rsp, 16
+Lstc_tc_ret:
 	ret
 Lstc_sum_desc:
 	cmp	rdi, 65536
@@ -1093,6 +1199,9 @@ Lstm_root_entry:
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax
+# A table whose growth was refused during the walk (X24 = -1, Lstc_grow): no measure, as for no table.
+	cmp	QWORD PTR [rbp - 96], -1
+	je	Lstm_root_notable
 	cmp	QWORD PTR [rbp - 64], 0
 	je	Lstm_root_done
 	jmp	Lstm_root_notable
@@ -1128,7 +1237,9 @@ Lstm_root_done:
 	leave
 	ret
 Lstm_word:
-# X0 = word, X1 = kind, X2 = aux.
+# X0 = word, X1 = kind, X2 = aux. Nothing more is entered once the table's growth was refused (X24 = -1).
+	cmp	QWORD PTR [rbp - 96], -1
+	je	Lstm_w_ret
 	cmp	rsi, 0
 	je	Lstm_w_ret
 	cmp	rsi, 1
@@ -1698,6 +1809,10 @@ Lstc_run_go:
 	mov	rdx, QWORD PTR [rax + 24]
 	mov	rdi, QWORD PTR [rbp - 112]
 	call	Lstc_word
+# A table whose growth was refused during the walk (X24 = -1, Lstc_grow): the copy is incomplete; the
+# table goes back and the answer is the one for no table (X0 = the value as given, X1 = 1).
+	cmp	QWORD PTR [rbp - 96], -1
+	je	Lstc_run_refused
 	mov	QWORD PTR [rbp - 112], rdi
 	mov	rdi, QWORD PTR [rbp - 80]
 	push	rbp
@@ -1710,6 +1825,14 @@ Lstc_run_go:
 	mov	rdi, QWORD PTR [rbp - 112]
 	mov	rsi, 0
 	jmp	Lstc_run_done
+Lstc_run_refused:
+	mov	rdi, QWORD PTR [rbp - 80]
+	push	rbp
+	mov	rbp, rsp
+	and	rsp, -16
+	call	free
+	mov	rsp, rbp
+	pop	rbp
 Lstc_run_notable:
 	mov	rdi, QWORD PTR [rbp - 112]
 	mov	rsi, 1
@@ -1803,11 +1926,23 @@ Lstc_bump_evac_ret:
 	add	rsp, 32
 	ret
 Lstc_bump_exhausted:
+# The evacuation's table (X22) goes back before the actor fails: the walk is abandoned here.
+	mov	rdi, QWORD PTR [rbp - 80]
+	push	rbp
+	mov	rbp, rsp
+	and	rsp, -16
+	call	free
+	mov	rsp, rbp
+	pop	rbp
 	mov	rax, QWORD PTR [rbp - 64]
 	mov	rdi, QWORD PTR [rax + 16]
 	jmp	Lstc_fail_actor
 Lstc_word:
-# X0 = word, X1 = kind, X2 = aux -> X0 = the copied word.
+# X0 = word, X1 = kind, X2 = aux -> X0 = the copied word. Once the table's growth was refused (X24 = -1)
+# the word is answered as it is and nothing more is entered or bumped through here: the walkers already
+# running finish their own nodes (bytes the measure counted) and the root reports the failure.
+	cmp	QWORD PTR [rbp - 96], -1
+	je	Lstc_w_ret
 	cmp	rsi, 0
 	je	Lstc_w_ret
 	cmp	rsi, 1
@@ -1834,6 +1969,14 @@ Lstc_opaque:
 	mov	rax, QWORD PTR [rbp - 64]
 	cmp	QWORD PTR [rax + 8], 0
 	je	Lstc_bump_overrun
+	mov	rdi, QWORD PTR [rbp - 80]
+	push	rbp
+	mov	rbp, rsp
+	and	rsp, -16
+	call	free
+	mov	rsp, rbp
+	pop	rbp
+	mov	rax, QWORD PTR [rbp - 64]
 	mov	rdi, QWORD PTR [rax + 16]
 	jmp	Lstc_fail_actor
 Lstc_w_agg:
@@ -2678,6 +2821,10 @@ silica_rt_state_copy_all:
 # just below the lower of the committed run's bottom and the new area's bottom (so the block overlaps
 # neither a source nor its destination), moved to [top - 1040 - B, top - 1040), the 129 heads are zeroed,
 # #528 = the compacted end, #568 = B. The caller applies the state policy to the edge (§4.7).
+# The monitor and link halves (the list at ACB #616, 32-byte nodes of the old area; the header comment) are
+# the area's second root: X27 = their bytes ([rbp - 200]), added to B; each is copied into the scratch
+# directly above the state's copy, its link written as the final address of the next, and the new head
+# stored at #616 before the one move, which carries them to the top of the new area.
 	push	rbp
 	mov	rbp, rsp
 	sub	rsp, 208
@@ -2710,6 +2857,18 @@ silica_rt_state_copy_all:
 	mov	rax, QWORD PTR [rbp - 80]
 	and	rax, -16
 	mov	QWORD PTR [rbp - 80], rax
+	xor	r10d, r10d
+	mov	rax, QWORD PTR [rbp - 56]
+	mov	r11, QWORD PTR [rax + 616]
+Lsca_half_count:
+	cmp	r11, 0
+	je	Lsca_half_counted
+	add	r10, 32
+	mov	r11, QWORD PTR [r11]
+	jmp	Lsca_half_count
+Lsca_half_counted:
+	mov	QWORD PTR [rbp - 200], r10
+	add	QWORD PTR [rbp - 80], r10
 	mov	rax, QWORD PTR [rbp - 56]
 	mov	rbx, QWORD PTR [rax + 272]
 	mov	QWORD PTR [rbp - 8], rbx
@@ -2767,6 +2926,36 @@ Lsca_committed:
 	cmp	rsi, 0
 	jne	Lsca_notable
 	mov	QWORD PTR [rbp - 112], rdi
+# The halves: r10 the scratch cursor (the state's copy ends at X25 + B - X27), r11 the relocation delta,
+# r12 the old node, r13 the final address of the copy after this one (0 after the last).
+	cmp	QWORD PTR [rbp - 200], 0
+	je	Lsca_half_done
+	mov	r10, QWORD PTR [rbp - 80]
+	sub	r10, QWORD PTR [rbp - 200]
+	add	r10, QWORD PTR [rbp - 104]
+	mov	r11, QWORD PTR [rbp - 88]
+	sub	r11, QWORD PTR [rbp - 104]
+	mov	rax, QWORD PTR [rbp - 56]
+	mov	r12, QWORD PTR [rax + 616]
+	lea	r13, [r10 + r11]
+	mov	QWORD PTR [rax + 616], r13
+Lsca_half_copy:
+	mov	rax, QWORD PTR [r12 + 8]
+	mov	QWORD PTR [r10 + 8], rax
+	mov	rax, QWORD PTR [r12 + 16]
+	mov	QWORD PTR [r10 + 16], rax
+	mov	rax, QWORD PTR [r12 + 24]
+	mov	QWORD PTR [r10 + 24], rax
+	mov	r12, QWORD PTR [r12]
+	lea	r13, [r10 + r11 + 32]
+	xor	eax, eax
+	cmp	r12, 0
+	cmove	r13, rax
+	mov	QWORD PTR [r10], r13
+	add	r10, 32
+	cmp	r12, 0
+	jne	Lsca_half_copy
+Lsca_half_done:
 	mov	rdi, QWORD PTR [rbp - 88]
 	mov	rsi, QWORD PTR [rbp - 104]
 	mov	rdx, QWORD PTR [rbp - 80]
@@ -2908,8 +3097,6 @@ silica_rt_state_retire:
 	cmovae	rax, r11
 	mov	r11, rax
 	mov	rax, QWORD PTR [rbp - 72]
-	mov	QWORD PTR [rax + 552], r11
-	mov	rax, QWORD PTR [rbp - 72]
 	mov	rdi, QWORD PTR [rax + 536]
 	mov	rax, r11
 	shl	rax, 4
@@ -2925,6 +3112,14 @@ silica_rt_state_retire:
 	je	Lstr_oom
 	mov	rax, QWORD PTR [rbp - 72]
 	mov	QWORD PTR [rax + 536], rdi
+# The new capacity (the same doubling, 64 entries first) is stored only now that the block has it; a
+# refused growth leaves block, count and capacity as they were.
+	mov	r11, QWORD PTR [rax + 552]
+	shl	r11, 1
+	mov	r12, 64
+	cmp	r11, 64
+	cmovb	r11, r12
+	mov	QWORD PTR [rax + 552], r11
 Lstr_append:
 	mov	rax, QWORD PTR [rbp - 72]
 	mov	r10, QWORD PTR [rax + 544]
@@ -3272,21 +3467,27 @@ Lsde_rt_next:
 Lsde_policy_go:
 	cmp	QWORD PTR [rbp - 96], 0
 	je	Lsde_done
+# A compaction ran: the kept gap of the last one (#160, #168) is gone with the old layout.
+	mov	rax, QWORD PTR [rbp - 56]
+	mov	QWORD PTR [rax + 160], 0
+	mov	QWORD PTR [rax + 168], 0
 	mov	rax, QWORD PTR [rbp - 56]
 	mov	r10, QWORD PTR [rax + 576]
 	cmp	r10, 0
 	jne	Lsde_shrink
 # :keep_state_area: the edge never moves up (the area keeps its largest size); it moves down only when
 # the compacted state is larger than the old area. The gap above the old edge is reclaimed by the next
-# compaction; it is above the edge, so the stack measurer never scans it.
+# compaction; it is above the edge, so the stack measurer never scans it. Until then it is recorded as
+# the kept gap [old edge, compacted end) (#160, #168), from which silica_rt_state_alloc serves the
+# runtime's own nodes (the monitor and link halves; the header comment).
 	mov	rax, QWORD PTR [rbp - 56]
 	mov	r10, QWORD PTR [rax + 528]
 	cmp	r10, QWORD PTR [rbp - 80]
-	mov	rax, QWORD PTR [rbp - 80]
-	cmovb	rax, r10
-	mov	r10, rax
-	mov	rax, QWORD PTR [rbp - 56]
-	mov	QWORD PTR [rax + 528], r10
+	jbe	Lsde_done
+	mov	rbx, QWORD PTR [rbp - 80]
+	mov	QWORD PTR [rax + 160], rbx
+	mov	QWORD PTR [rax + 168], r10
+	mov	QWORD PTR [rax + 528], rbx
 	jmp	Lsde_done
 Lsde_shrink:
 # :shrink_after_compaction / :compact_on_request: the edge is the compacted end; the pages between the
@@ -3353,6 +3554,8 @@ Lsde_done:
 	ret
 Lsde_no_room:
 	mov	rdi, QWORD PTR [rbp - 56]
+	.globl	silica_rt_state_fail_actor
+silica_rt_state_fail_actor:
 Lstc_fail_actor:
 # X0 = ACB: the state does not fit the reservation, or the runtime's own table or log could not be
 # allocated (decision 39): (:explicit, :reservation_exceeded) when the program lowered the reservation
