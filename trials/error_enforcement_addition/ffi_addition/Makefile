@@ -119,8 +119,8 @@ link-fail:
 			echo "❌❌ $(MSG_PREFIX)$$case: missing link golden $$(basename "$$golden")"; ko=$$((ko + 1)); failed=1; \
 			$(INTEGRATE_DOT_FAIL); \
 		else \
-			sed -E -e 's/\(symbol ([^)]+)\+0x[0-9A-Fa-f]+\)/(symbol \1+0xADDR)/g' -e 's/\((\.[a-z._]+)\+0x[0-9A-Fa-f]+\)/(\1+0xADDR)/g' "$$cur" > "$$cur_norm"; \
-			sed -E -e 's/\(symbol ([^)]+)\+0x[0-9A-Fa-f]+\)/(symbol \1+0xADDR)/g' -e 's/\((\.[a-z._]+)\+0x[0-9A-Fa-f]+\)/(\1+0xADDR)/g' "$$golden" > "$$golden_norm"; \
+			sed -E -e 's/\(symbol ([^)]+)\+0x[0-9A-Fa-f]+\)/(symbol \1+0xADDR)/g' -e 's/\((\.[a-z._]+)\+0x[0-9A-Fa-f]+\)/(\1+0xADDR)/g' -e '/^ld: warning: passed two min versions/d' -e 's/^ +(ltmp[0-9]+ )?in /       in /' "$$cur" > "$$cur_norm"; \
+			sed -E -e 's/\(symbol ([^)]+)\+0x[0-9A-Fa-f]+\)/(symbol \1+0xADDR)/g' -e 's/\((\.[a-z._]+)\+0x[0-9A-Fa-f]+\)/(\1+0xADDR)/g' -e '/^ld: warning: passed two min versions/d' -e 's/^ +(ltmp[0-9]+ )?in /       in /' "$$golden" > "$$golden_norm"; \
 			if ! diff -q "$$cur_norm" "$$golden_norm" > /dev/null 2>&1; then \
 				echo "❌❌ $(MSG_PREFIX)$$case: .cur_link_fail differs from $$(basename "$$golden")"; \
 				$(INTEGRATE_DOT_FAIL); \
