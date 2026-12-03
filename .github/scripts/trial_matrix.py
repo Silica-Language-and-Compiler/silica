@@ -42,8 +42,8 @@ RUNNERS = {
     "apple_silicon_mac": "macos-latest",
     "linux_aarch64": "ubuntu-24.04-arm",
     "linux_x86_64": "ubuntu-24.04",
-    "ESP32-S3_raw": "macos-latest",
-    "STM32-L476RG_raw": "macos-latest",
+    "ESP32-S3_raw": "ubuntu-24.04-arm",
+    "STM32-L476RG_raw": "ubuntu-24.04-arm",
 }
 
 # On the matching runner, "host" is that machine. ESP32-S3_raw is the board
@@ -57,11 +57,13 @@ TRIAL_TARGET = {
     "STM32-L476RG_raw": "STM32-L476RG_raw",
 }
 
-# Targets whose compiler may not be released yet. Their rows carry
+# Both board targets are optional because their Linux-hosted cross compilers
+# (linux-aarch64) may not be released yet. Their rows carry
 # skip_without_release, and the workflow skips the shard (install, run,
 # collect) when the latest release has no compiler for the emit target,
 # instead of failing it.
 OPTIONAL_RELEASE = {
+    "ESP32-S3_raw": "ESP32-S3_raw",
     "STM32-L476RG_raw": "STM32-L476RG_raw",
 }
 
