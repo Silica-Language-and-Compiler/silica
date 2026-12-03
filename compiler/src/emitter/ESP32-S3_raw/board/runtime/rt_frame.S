@@ -49,6 +49,9 @@
 //                          fresh chunk appended to the chain, which becomes the bottom of this frame's
 //                          dynamic part; the callee's chunks go back. A value with nothing new restores
 //                          SP = p (the callee's frames are dead).
+//   silica_rt_frame_clear  VRG_ARG = e, the running frame's SP at entry: every byte of the auxiliary
+//                          stack between SP and e is cleared, across chunks (memory is cleared when it
+//                          is released; see the routine).
 //
 // Frame depth: every routine here runs on the caller's machine chunk inside the runtime reserve
 // (tools/main_stack_bound.py: silica_rt_dyn_alloc__stack_bound and siblings below).
@@ -646,3 +649,56 @@ silica_rt_in_aux_chain:
 9:  movi    a2, 0
     retw
     .size   silica_rt_in_aux_chain, . - silica_rt_in_aux_chain
+
+// silica_rt_frame_clear: memory is cleared when it is released. The epilogue of a function that is not
+// main, returns a frame-free scalar and may hold nodes in its frame (emitter_core
+// frame_clear_on_return_asm, the hosted emitters' rule) calls it just before its caller drops
+// [SP, pre-call SP) (xt_frame postcall_sp_restore_asm, silica_rt_aux_release): VRG_ARG = e, the frame's
+// SP at entry ([X29, #0] of its record). Everything the frame owns on the auxiliary stack -- its dynamic
+// part (silica_rt_dyn_alloc blocks, alloc_buf buffers, adopted callee frames) and its transient pushes --
+// lies between SP and e, in the current chunk and in the chunks appended since the frame was entered,
+// each reached from the next through CH_PREV. The walk starts at the current chunk with lo = SP: when e
+// lies in the chunk ([limit, top]) it clears [lo, e) and stops; otherwise it clears [lo, top) (a grown
+// chunk's mirror included: it copies bytes of the chunk below) and continues in the chunk below at
+// lo = CH_RET, the SP that chunk was entered from (silica_rt_aux_grow, silica_rt_aux_chunk_append). A lo
+// outside its chunk stops the walk. Nothing below a chunk's limit is written (its header, and the guard
+// band [64, 128) the data breakpoint watches); SP, the floor, the chunk chain and the watchpoint are not
+// changed. The caller's X0-X2 (this window's a2-a7) survive: a4-a6 are saved at entry and put back, a2,
+// a3 and a7 are not written. Frame: 48 bytes, then silica_rt_zero_block's 32 (tools/main_stack_bound.py
+// walks both).
+    .align  4
+    .global silica_rt_frame_clear
+    .type   silica_rt_frame_clear, @function
+silica_rt_frame_clear:
+    entry   a1, 48
+    s32i    a4, a1, 0
+    s32i    a5, a1, 4
+    s32i    a6, a1, 8
+    rur     a8, threadptr
+    l32i    a4, a8, VRG_ARG             // a4 = e
+    l32i    a5, a8, VRG_VSP             // a5 = lo
+    l32i    a6, a8, VRG_ACHUNK          // a6 = the chunk lo is in
+1:  beqz    a6, 9f
+    l32i    a8, a6, CH_LIMIT
+    l32i    a9, a6, CH_TOP
+    bltu    a5, a8, 9f                  // lo outside this chunk: stop
+    bltu    a9, a5, 9f
+    bltu    a4, a8, 2f
+    bltu    a9, a4, 2f
+    bgeu    a5, a4, 9f                  // e in this chunk: [lo, e)
+    mov     a10, a5
+    sub     a11, a4, a5
+    call8   silica_rt_zero_block
+    j       9f
+2:  bgeu    a5, a9, 3f                  // the frame continues below: [lo, top) here
+    mov     a10, a5
+    sub     a11, a9, a5
+    call8   silica_rt_zero_block
+3:  l32i    a5, a6, CH_RET
+    l32i    a6, a6, CH_PREV
+    j       1b
+9:  l32i    a4, a1, 0
+    l32i    a5, a1, 4
+    l32i    a6, a1, 8
+    retw
+    .size   silica_rt_frame_clear, . - silica_rt_frame_clear

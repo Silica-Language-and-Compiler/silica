@@ -46,6 +46,9 @@
 //                          under the copied nodes; SP and the floor settle under it. Nothing new: SP goes
 //                          back to p and the callee's chunks are released. The measure and the copy are
 //                          rt_state.S silica_rt_frame_measure / silica_rt_frame_copy (the copier).
+//   silica_rt_frame_clear  VRG_ARG = e, the running frame's SP at entry ([X29, #0] of its record): every
+//                          byte of the auxiliary stack between SP and e is cleared, across chunks
+//                          (memory is cleared when it is released; see the routine).
 // Internal (AAPCS): silica_rt_frame_alloc(r0 = bytes) -> r0 zeroed block in the running frame's dynamic
 // part; silica_rt_in_aux_chain(r0 = ptr) -> r0 0/1; silica_rt_aux_chunk_append(r0 = acb, r1 = after,
 // r2 = bytes, r3 = the SP a restore to pops it) -> r0 chunk, 0 (heap exhausted) or -1 (reservation);
@@ -475,6 +478,53 @@
 8:  bl      silica_rt_region_alloc_failed
     b.w     8b
     .size   silica_rt_frame_alloc, . - silica_rt_frame_alloc
+
+// silica_rt_frame_clear: memory is cleared when it is released. The epilogue of a function that is not
+// main, returns a frame-free scalar and may hold nodes in its frame (emitter_core
+// frame_clear_on_return_asm, the hosted emitters' rule) calls it just before its caller drops
+// [SP, pre-call SP) (arm_frame postcall_sp_restore_asm, silica_rt_aux_release): VRG_ARG = e, the frame's
+// SP at entry. Everything the frame owns on the auxiliary stack -- its dynamic part (silica_rt_dyn_alloc
+// blocks, alloc_buf buffers, adopted callee frames) and its transient pushes -- lies between SP and e, in
+// the current chunk and in the chunks appended since the frame was entered, each reached from the next
+// through CH_PREV. The walk starts at the current chunk with lo = SP: when e lies in the chunk
+// ([limit, top]) it clears [lo, e) and stops; otherwise it clears [lo, top) (a grown chunk's mirror
+// included: it copies bytes of the chunk below) and continues in the chunk below at lo = CH_RET, the SP
+// that chunk was entered from (silica_rt_aux_grow, silica_rt_aux_chunk_append). A lo outside its chunk
+// stops the walk. Nothing below a chunk's limit (its header and band) is written; SP, the floor and the
+// chunk chain are not changed. Every register but r10, r11, lr is kept (the result in r0:r1 among them).
+    FUNC silica_rt_frame_clear
+    ENTRY_SAVE
+    ldr     r4, [r9, #VRG_ARG]              // r4 = e
+    ldr     r5, [r9, #VRG_VSP]              // r5 = lo
+    ldr     r6, [r9, #VRG_ACHUNK]           // r6 = the chunk lo is in
+1:  cmp     r6, #0
+    beq.w   9f
+    ldr     r7, [r6, #CH_LIMIT]
+    ldr     r8, [r6, #CH_TOP]
+    cmp     r5, r7
+    blo.w   9f                              // lo outside this chunk: stop
+    cmp     r8, r5
+    blo.w   9f
+    cmp     r4, r7
+    blo.w   2f
+    cmp     r8, r4
+    blo.w   2f
+    cmp     r5, r4                          // e in this chunk: [lo, e)
+    bhs.w   9f
+    mov     r0, r5
+    sub     r1, r4, r5
+    bl      silica_rt_zero_block
+    b.w     9f
+2:  cmp     r5, r8                          // the frame continues below: [lo, top) here
+    bhs.w   3f
+    mov     r0, r5
+    sub     r1, r8, r5
+    bl      silica_rt_zero_block
+3:  ldr     r5, [r6, #CH_RET]
+    ldr     r6, [r6, #CH_PREV]
+    b.w     1b
+9:  ENTRY_RET
+    .size   silica_rt_frame_clear, . - silica_rt_frame_clear
 
 // silica_rt_in_aux_chain(r0 = ptr) -> r0 = 1 when ptr lies in a chunk of the running context's
 // auxiliary chain, 0 otherwise. Leaf.
