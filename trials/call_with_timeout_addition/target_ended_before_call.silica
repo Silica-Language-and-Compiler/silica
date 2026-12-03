@@ -1,0 +1,72 @@
+// Spec §16.1.1.2: a target that is already dead raises actor_not_found in the caller, as call()
+// does (compare actors_addition/actor_call_after_abnormal_kill_returns_death). main removes the
+// target with remove_actor (it is marked dead at once), then casts :go to the asker, a cast-only
+// actor holding the dead reference; the asker calls it with call_with_timeout and a 2000 ms limit.
+// The call raises actor_not_found in the asker, so the asker fails with (:explicit,
+// :actor_not_found), reason_tag 4; nothing after the call runs ("not reached" never appears and
+// the program never waits the 2000 ms out).
+// Expected (order checked as a multiset: the reports are written by the FailureReporter):
+//   normal end reported       the removed target
+//   [silica] root actor exited (no supervisor)   the removed target (see cast_to_ended_actor_returns_false)
+//   the asker's failure report (reason_tag 4, (:explicit, :actor_not_found), frame #0 ..._asker)
+// exit status 0
+fn target(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg, state)
+}
+
+fn is_timeout(r: (:reply, int64) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: int64) -> false;
+        :timeout -> true
+    }
+}
+
+fn asker(msg: atom, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        r: (:reply, int64) | :timeout <- call_with_timeout(state, 1 impl ActorMessage {}, 2000);
+        print("not reached: call_with_timeout returned, timed out: ");
+        print_boolean(is_timeout(r));
+        println("");
+        _: boolean <- cast_exit(3)
+    produces pure (:no_reply, state) end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter(2);
+        t: actor_ref <- spawn(0, target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        a: actor_ref <- spawn(t, asker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- remove_actor(t);
+        _: boolean <- cast(a, :go impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces pure 0 end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Its state counts down the
+// reports main waits for; the last of them ends main's wait_for_exit() with cast_exit(0). A normal end
+// (reason_tag 0) is reported by a fixed line; an abnormal one is written to standard error as the
+// whole report.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- case contains(report, "reason_tag:      0") of {
+            true -> println("normal end reported");
+            false -> println_stderr(report)
+        };
+        left: int64 <- state - 1;
+        _: boolean <- case left == 0 of {
+            true -> cast_exit(0);
+            false -> true
+        }
+    produces pure (:no_reply, left) end
+}
+
+fn start_reporter(expected: int64) -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(expected, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}

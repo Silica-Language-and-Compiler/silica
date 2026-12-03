@@ -1474,6 +1474,11 @@ silica_rt_ccb_block:
     ldr     r1, [r4, #MSG_KIND]
     cmp     r1, #1
     bne.w   9f
+    // call_with_timeout (rt_actors.S silica_rt_call_timed_check): the limit is decided here, before
+    // anything is written into the caller's stack; a reply after it lets the caller go and is not copied
+    // (MSG_CALLER is then 0). A reply in time settles the call: the copy below is delivered.
+    mov     r0, r4
+    bl      silica_rt_call_timed_check
     ldr     r5, [r4, #MSG_CALLER]
     cmp     r5, #0
     beq.w   9f

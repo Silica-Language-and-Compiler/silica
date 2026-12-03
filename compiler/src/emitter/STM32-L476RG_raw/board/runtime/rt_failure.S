@@ -543,10 +543,12 @@ rt_end_common:
     bne.w   1f
     orr     r1, r1, #TR_INIT_DEAD
     str     r1, [r0, #SB_TRAMP_RAN]
-1:  // a call this actor was suspended in must not wake it, nor place its reply into its stack
+1:  // a call this actor was suspended in must not wake it, nor place its reply into its stack; the timer
+    // of a call_with_timeout it waited in goes too (rt_actors.S silica_rt_call_timer_cancel keeps r0)
     ldr     r0, [r4, #ACB_WAIT_NODE]
     cmp     r0, #0
     beq.w   2f
+    bl      silica_rt_call_timer_cancel
     str     r6, [r0, #MSG_CALLER]
     str     r6, [r4, #ACB_WAIT_NODE]
 2:  // a supervisor whose exit was reported synchronously already (rt_supervisors.S rt_sup_fail) reports

@@ -106,12 +106,18 @@
 // owned exit report, +32 = 2, uses +40/+48 for its arena snapshot instead). +64 = 1 marks the DOWN of a
 // monitor (an owned record). A runtime node of the monitors and links has +32 = 3, its op at +8 and
 // +104..+135 the sender's identity, the reference and the exit reason. A CALL record (chunk 15 phase
-// 4c, design §5.3) is 176 B: +40 its message buffer's block (+48 is the parked carrier actor), +56 the
-// caller's ACB, +136 reply_set (0 waiting, 1 replied, 2 target died, 4 the reply did not fit the caller's
-// lowered reservation), +144 the reply, +152 the SP the caller published (its silica_rt_actor_call_acb rsp
+// 4c, design §5.3) is 192 B (176 before call_with_timeout): +40 its message buffer's block (+48 is the
+// parked carrier actor), +56 the caller's ACB, +136 reply_set (0 waiting, 1 replied, 2 target died, 3 the
+// caller gave up (call_with_timeout, spec §16.1.1.2: set under the lock by a caller whose timer fired, or
+// before the enqueue for a limit of 0), 4 the reply did not fit the caller's lowered reservation), +144 the reply, +152 the SP the caller published (its silica_rt_actor_call_acb rsp
 // less 1024), +160 the reply's bytes (0: +144 is the value; else silica_rt_reply_place copied it into
 // the caller's stack, [+152 - +160 rounded down to 16, +152)), +168 the holders (2 at creation; caller
-// and replier each let go under the lock and the last frees the record).
+// and replier each let go under the lock and the last frees the record; 3 when a call_with_timeout timer
+// holds it too, prims_actors_timer_asm). call_with_timeout's words: +176 claimed (u32; the replier is
+// copying the reply into the caller's stack, set under the lock by silica_rt_reply_place, after which the
+// caller no longer gives up), +180 fired (u32; set under the lock by the call timer,
+// silica_rt_call_timer_fired, while reply_set is 0), +184 timed (u32; 1 for a call_with_timeout record).
+// Lock order: the record's lock (+72) is never held while the timer table's lock is taken, nor the reverse.
 // 152 B message nodes: #24 ingress_kind — 0 = structured child-exit heap payload ptr at #8 (Phase C; auto-restart reads #8);
 // non-zero = Phase B trial hook only: #8 holds inline int64 (not a pointer; sup_beh must run; skip maybe_restart).
 // Phase E e3a: child table anchors at SB #24 head ptr, #32 len (high-water row count),
@@ -1189,10 +1195,15 @@ LBB1_reply_set:
 	mov	rax, QWORD PTR [rbp - 16]
 	cmp	DWORD PTR [rax + 136], 4
 	je	LBB1_reply_wake
+# reply_set 3: a call_with_timeout caller gave up (spec §16.1.1.2): the reply is discarded (it was not
+# copied, silica_rt_reply_place), nobody is woken, only this side's hold goes.
+	cmp	DWORD PTR [rax + 136], 3
+	je	LBB1_reply_hold
 	mov	DWORD PTR [rax + 136], 1
 LBB1_reply_wake:
 	mov	rdi, QWORD PTR [rbp - 16]
 	call	silica_rt_call_wrapper_wake
+LBB1_reply_hold:
 # The replier's hold on the call record goes (design §5.3, holders at +168); the record itself only
 # when the caller let go first, after the unlock. The count is kept in [rbp-48] (no other use in this
 # frame) across the unlock: once unlocked, the record is the caller's to free.
@@ -1685,7 +1696,7 @@ silica_rt_actor_signal_call_death:
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	ebx, DWORD PTR [rax + 136]
 	test	ebx, ebx
-	jnz	LBBsig_unlock
+	jnz	LBBsig_settled
 	mov	QWORD PTR [rax + 144], 0
 # reply_set 2: the target ended before replying; the caller raises actor_not_found (§16.1.1).
 	mov	DWORD PTR [rax + 136], 2
@@ -1701,6 +1712,7 @@ silica_rt_actor_signal_call_death:
 LBBsig_wake:
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_call_wrapper_wake
+LBBsig_hold:
 # The replier side's hold on the record goes (design §5.3, +168); the record too when the caller let
 # go first, after the unlock ([rbp-16] keeps the count across it).
 	mov	rax, QWORD PTR [rbp - 8]
@@ -1715,6 +1727,19 @@ LBBsig_wake:
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	free
 	jmp	LBBsig_done
+LBBsig_settled:
+# reply_set 3: a call_with_timeout caller gave up before the target ended (spec §16.1.1.2). The
+# message buffer goes as above and the replier side's hold goes; nobody is woken.
+	cmp	ebx, 3
+	jne	LBBsig_unlock
+	cmp	DWORD PTR [rax + 32], 0
+	jne	LBBsig_hold
+	mov	rdi, QWORD PTR [rax + 40]
+	test	rdi, rdi
+	jz	LBBsig_hold
+	mov	QWORD PTR [rax + 40], 0
+	call	free
+	jmp	LBBsig_hold
 LBBsig_unlock:
 	mov	rdi, QWORD PTR [rbp - 8]
 	add	rdi, 72
@@ -1905,14 +1930,20 @@ silica_rt_actor_call_acb:
 # -> rdi = the reply, rsi = 0, rdx = 0; or rsi = 1 when the target has ended (nothing was enqueued) or
 # ended before replying (the record's reply_set is 2); rdx = 1 when a composite reply was placed in
 # this caller's stack (design §5.3): rsp is then the reply's bottom, below this frame, which is left
-# through rbp (LBB4_leave) and never popped.
+# through rbp (LBB4_leave) and never popped. rcx = 1 replied (or died), 0 timed out (call_with_timeout
+# only). Lacb_timed_entry (from silica_rt_actor_call_timed, call_with_timeout, spec §16.1.1.2) takes
+# r8 = the address of the caller's pair [timeout_ms, timer number out]; this entry passes r8 = 0 (call()).
 # Frame: [rbp-8] wrapper, [rbp-16] actor / reply, [rbp-24] message / reply_set, [rbp-32] w22 (=1) /
 # holders left, [rbp-40] the calling carrier actor when it parks (x20), [rbp-48] its carrier (x22),
-# [rbp-56] the message buffer's block (x24), [rbp-64] the reply's bytes (x23), [rbp-72] the published rsp.
+# [rbp-56] the message buffer's block (x24), [rbp-64] the reply's bytes (x23), [rbp-72] the published rsp,
+# [rbp-80] the timed pair's address (r8; 0 for call()).
+	xor	r8d, r8d
+Lacb_timed_entry:
 	push	rbp
 	mov	rbp, rsp
 	sub	rsp, 80
 	mov	QWORD PTR [rbp - 56], rcx
+	mov	QWORD PTR [rbp - 80], r8
 	call	silica_rt_report_escape_check
 	mov	QWORD PTR [rbp - 16], rdi
 	mov	rax, rdi
@@ -1924,7 +1955,7 @@ silica_rt_actor_call_acb:
 # %bb.2:
 	mov	QWORD PTR [rbp - 32], 1
 	mov	edi, 1
-	mov	esi, 176
+	mov	esi, 192
 	call	calloc
 	mov	rdi, rax
 	test	rdi, rdi
@@ -1934,7 +1965,7 @@ silica_rt_actor_call_acb:
 	mov	rax, QWORD PTR [rbp - 24]
 	mov	QWORD PTR [rdi + 8], rax
 	mov	DWORD PTR [rdi + 16], 1
-# The call record (chunk 15 phase 4c, design §5.3; 176 B): +40 the message buffer's block (a CALL
+# The call record (chunk 15 phase 4c, design §5.3; 192 B, call_with_timeout's words at +176..+187): +40 the message buffer's block (a CALL
 # record keeps the block at +40, not a cast node's +48: +48 of a call record is the parked carrier
 # actor, LBB4_wait_start; a call's buffer is never forwarded, so its byte count is not kept; freed by
 # the replier after its reply copy and dispatch end, LBB1_reply_drain_done), +152 the rsp this caller
@@ -1954,6 +1985,40 @@ silica_rt_actor_call_acb:
 	call	silica_rt_tls_current_actor_get
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 56], rdi
+# call_with_timeout (spec §16.1.1.2; call_with_timeout_notes.md): +184 = 1 marks a timed record (the
+# replier claims it before writing into this stack, silica_rt_reply_place). A limit of 0 makes the
+# record abandoned before it is enqueued (reply_set 3): the target still handles the request and its
+# reply is discarded. A limit above 0 arms a timer through the timer service before the enqueue, while
+# no replier can yet write under the published rsp: its record (prims_actors_timer_asm) names this
+# record at +56 and holds it (holders 3); its firing sets +180 (fired) unless a reply is set. No memory
+# for the timer record: the call waits without a limit, as call() does.
+	mov	rcx, QWORD PTR [rbp - 80]
+	test	rcx, rcx
+	jz	LBB4_untimed
+	mov	DWORD PTR [rax + 184], 1
+	cmp	QWORD PTR [rcx], 0
+	jne	LBB4_arm
+	mov	DWORD PTR [rax + 136], 3
+	jmp	LBB4_untimed
+LBB4_arm:
+	mov	edi, 1
+	mov	esi, 64
+	call	calloc
+	test	rax, rax
+	jz	LBB4_untimed
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rax + 56], rcx
+	mov	rdx, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rdx + 408]
+	mov	QWORD PTR [rax + 16], rdx
+	mov	QWORD PTR [rcx + 168], 3
+	mov	rsi, rax
+	mov	rcx, QWORD PTR [rbp - 80]
+	mov	rdi, QWORD PTR [rcx]
+	call	silica_rt_send_after
+	mov	rcx, QWORD PTR [rbp - 80]
+	mov	QWORD PTR [rcx + 8], rdi
+LBB4_untimed:
 # Phase E e4f: wrapper+72 is the 4 B lock word and wrapper+24 is a 4 B futex seq word.
 # Both are pre-zeroed by calloc; no init call required.
 	mov	rdi, QWORD PTR [rbp - 16]
@@ -1980,6 +2045,35 @@ LBB4_dead_locked:
 	mov	rdi, QWORD PTR [rbp - 16]
 	add	rdi, 16
 	call	silica_rt_lock_unlock
+	mov	rax, QWORD PTR [rbp - 8]
+	cmp	DWORD PTR [rax + 184], 0
+	jne	LBB4_dead_timed
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	free
+	jmp	LBB4_dead
+LBB4_dead_timed:
+# A timed record that was never enqueued: its timer is cancelled (a timer already firing lets go of
+# the record itself, silica_rt_call_timer_fired), then the caller's and the replier's holds go
+# together; the record is freed when no timer still holds it ([rbp-32] keeps the count).
+	mov	rcx, QWORD PTR [rbp - 80]
+	mov	rdi, QWORD PTR [rcx + 8]
+	test	rdi, rdi
+	jz	LBB4_dead_timed_hold
+	mov	QWORD PTR [rcx + 8], 0
+	call	silica_rt_cancel_timer
+LBB4_dead_timed_hold:
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 72
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rax + 168]
+	sub	rcx, 2
+	mov	QWORD PTR [rax + 168], rcx
+	mov	QWORD PTR [rbp - 32], rcx
+	lea	rdi, [rax + 72]
+	call	silica_rt_lock_unlock
+	cmp	QWORD PTR [rbp - 32], 0
+	jne	LBB4_dead
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	free
 	jmp	LBB4_dead
@@ -1991,6 +2085,15 @@ LBB4_wait_start:
 	mov	ebx, DWORD PTR [rax + 136]
 	test	ebx, ebx
 	jnz	LBB4_8
+# A timed record whose timer has fired is abandoned unless the replier has claimed it (it is copying
+# the reply into this stack: the wait goes on, the copy ends in bounded time).
+	cmp	DWORD PTR [rax + 184], 0
+	je	LBB4_wait_park
+	cmp	DWORD PTR [rax + 180], 0
+	je	LBB4_wait_park
+	cmp	DWORD PTR [rax + 176], 0
+	je	LBB4_abandon
+LBB4_wait_park:
 # A carrier actor calling from its behaviour parks instead of blocking its carrier (item N stage
 # 1): its context is saved first, then the wrapper names it (wrapper+48) and its status is parked,
 # all under wrapper+72, which the reply side (silica_rt_call_wrapper_wake) also holds. When resumed
@@ -2039,7 +2142,19 @@ LBB4_7: # =>This Inner Loop Header: Depth=1
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	ebx, DWORD PTR [rax + 136]
 	test	ebx, ebx
-	jz	LBB4_7
+	jnz	LBB4_8
+	cmp	DWORD PTR [rax + 184], 0
+	je	LBB4_7
+	cmp	DWORD PTR [rax + 180], 0
+	je	LBB4_7
+	cmp	DWORD PTR [rax + 176], 0
+	jne	LBB4_7
+LBB4_abandon:
+# call_with_timeout: the caller gives up (reply_set 3, under the lock): the replier will not copy into
+# this stack (silica_rt_reply_place) nor wake it (LBB1_reply_set), and a target that ends drops its
+# hold without a wake (silica_rt_actor_signal_call_death).
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	DWORD PTR [rax + 136], 3
 LBB4_8:
 # Under the record's lock: the reply, reply_set, the reply's bytes and the published rsp, then this
 # side's hold on the record goes (+168); the record is freed by whichever side lets go last (the
@@ -2080,6 +2195,9 @@ LBB4_8_free:
 LBB4_8_held:
 	cmp	QWORD PTR [rbp - 24], 4
 	je	LBB4_too_large
+	mov	ecx, 1
+	cmp	QWORD PTR [rbp - 24], 3
+	je	LBB4_timed_out
 	mov	rdi, QWORD PTR [rbp - 16]
 	xor	esi, esi
 	cmp	QWORD PTR [rbp - 24], 2
@@ -2099,6 +2217,12 @@ LBB4_too_large:
 	mov	rdi, QWORD PTR [rip + silica_rt_reservation_exceeded_atom]
 	and	rsp, -16
 	call	silica_rt_fail_self
+LBB4_timed_out:
+# reply_set 3: the caller gave up (call_with_timeout); nothing was placed in this stack.
+	xor	edi, edi
+	xor	esi, esi
+	xor	edx, edx
+	xor	ecx, ecx
 LBB4_9:
 	leave
 	ret
@@ -2113,6 +2237,7 @@ LBB4_dead_go:
 	xor	edi, edi
 	mov	esi, 1
 	xor	edx, edx
+	mov	ecx, 1
 	jmp	LBB4_9
                                         # -- End function
 	.globl	silica_rt_actor_call_registered # -- Begin function silica_rt_actor_call_registered
