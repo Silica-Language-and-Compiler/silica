@@ -15,22 +15,38 @@
 //   phase 2 handled: 20
 //   phase 2 call timed out: false
 //   phase 2 reply: 550
+// The slow target is spawned before the fast one: with two cores and round robin placement from core 0
+// (main's), the reporter, the slow target and the fast one then sit on cores 0, 1 and 0.
 // exit status 0
 
-// Number of :timeout answers among n calls with the given limit (ms); each call is a new request.
-fn timeouts(target: actor_ref, i: int64, n: int64, limit_ms: int64) -> int64 {
-    case i == n of {
-        true -> 0;
-        false -> {
-            sequence proc[concurrency]
-                limit: uint64 <- to_uint64(limit_ms);
-                request: int64 <- i + 1;
-                r: (:reply, int64) | :timeout <- call_with_timeout(target, request impl ActorMessage {}, limit);
-                rest: int64 <- timeouts(target, i + 1, n, limit_ms);
-                mine: int64 <- count_timeout(r)
-            produces pure mine + rest end
+// Number of :timeout answers among the calls numbered lo+1 .. hi with the given limit (ms); each call
+// is a new request. The range is split in halves (the left half first, so the requests go out in
+// order), which keeps the recursion about 8 frames deep for 200 calls: main's stack on a board is
+// small and fixed.
+fn one_timeout(target: actor_ref, i: int64, limit_ms: int64) -> int64 {
+    sequence proc[concurrency]
+        limit: uint64 <- to_uint64(limit_ms);
+        request: int64 <- i + 1;
+        r: (:reply, int64) | :timeout <- call_with_timeout(target, request impl ActorMessage {}, limit);
+        mine: int64 <- count_timeout(r)
+    produces pure mine end
+}
+
+// acc plus the :timeout answers among calls lo+1 .. hi. The right half takes the left half's result as
+// its acc argument, so the left half's calls are made first (an argument is evaluated before the call
+// that takes it) without a sequence block, which would have no effect to declare.
+fn count_range(target: actor_ref, lo: int64, hi: int64, limit_ms: int64, acc: int64) -> int64 {
+    case hi <= lo of {
+        true -> acc;
+        false -> case hi - lo == 1 of {
+            true -> acc + one_timeout(target, lo, limit_ms);
+            false -> count_range(target, lo + (hi - lo) / 2, hi, limit_ms, count_range(target, lo, lo + (hi - lo) / 2, limit_ms, acc))
         }
     }
+}
+
+fn timeouts(target: actor_ref, lo: int64, hi: int64, limit_ms: int64) -> int64 {
+    count_range(target, lo, hi, limit_ms, 0)
 }
 
 fn count_timeout(r: (:reply, int64) | :timeout) -> int64 {
@@ -43,6 +59,7 @@ fn count_timeout(r: (:reply, int64) | :timeout) -> int64 {
 fn main() -> int64 {
     sequence proc[concurrency, device_io]
         _: atom <- start_reporter();
+        s: actor_ref <- spawn(0, slow, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         e: actor_ref <- spawn(0, fast, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         n1: int64 <- timeouts(e, 0, 200, 0);
         print("phase 1 timeouts: ");
@@ -56,7 +73,6 @@ fn main() -> int64 {
         print("phase 1 next call: ");
         print_int64(x1);
         println("");
-        s: actor_ref <- spawn(0, slow, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         n2: int64 <- timeouts(s, 0, 20, 5);
         print("phase 2 timeouts: ");
         print_int64(n2);
@@ -99,7 +115,8 @@ fn fast(msg: int64, state: int64) -> (:reply, int64, int64) {
     }
 }
 // Busy-wait helpers for a slow target (the language has no sleep): burn a batch, then read the
-// monotonic clock; the batches keep the non-tail recursion shallow.
+// monotonic clock. A batch (500000 iterations) is short even on a slow core (tens of ms at 80 MHz), so a
+// busy-wait overshoots its deadline by little on any target.
 fn burn(i: int64, acc: int64) -> int64 {
     case i == 0 of {
         true -> acc;
@@ -110,7 +127,7 @@ fn burn(i: int64, acc: int64) -> int64 {
 fn spin_more(now: int64, deadline: int64) -> int64 {
     case now >= deadline of {
         true -> 0;
-        false -> case burn(2000000, 0) >= 0 of {
+        false -> case burn(500000, 0) >= 0 of {
             true -> spin_until(deadline);
             false -> spin_until(deadline)
         }

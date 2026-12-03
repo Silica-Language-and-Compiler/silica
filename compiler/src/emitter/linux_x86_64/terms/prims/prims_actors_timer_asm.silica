@@ -63,8 +63,18 @@
 // it (the clock, calloc/realloc/free, the identity table in silica_rt_ref_alive, the cast) is made
 // with it released, except the allocations of the heap array and the map pages.
 //
-// Not here: call_with_timeout; proactive release of a pending timer when its target ends (such a
-// timer keeps its message until its deadline, when the drop releases it, or until a cancel).
+// call_with_timeout (spec §16.1.1.2; design_documents/call_with_timeout_notes.md, "Apple emitter/runtime"
+// and "Linux x86-64 port"): a limit above 0 arms an ordinary timer record whose +56 names the call record
+// instead of carrying a message (+16 is the target's identity, so send_after's and cancel_timer's
+// liveness reads still work). silica_rt_timer_fire and silica_rt_timer_release test +56: a call timer's
+// firing marks the call record fired and wakes its caller (silica_rt_call_timer_fired); a call timer that
+// will not fire lets go of the record (silica_rt_call_timer_drop). Either way the timer's hold on the call
+// record (one of its holders, +168) goes exactly once. The caller cancels its timer after a reply or the
+// target's end (silica_rt_cancel_timer). The call record's lock (+72) is taken by the service thread only
+// with the table's lock released, so the table's lock stays a leaf.
+//
+// Not here: proactive release of a pending timer when its target ends (such a timer keeps its message
+// until its deadline, when the drop releases it, or until a cancel).
 
 export emit_actor_timer_runtime_asm/0;
 
@@ -145,7 +155,8 @@ Ltp_none_ret:
 	leave
 	ret
 # silica_rt_timer_release(rdi = record): a timer that will not be delivered frees its message's buffer
-# block (+32, when there is one) and the record.
+# block (+32, when there is one) and the record. A call timer (+56, call_with_timeout) has no message:
+# its hold on the call record goes instead (silica_rt_call_timer_drop).
 	.globl silica_rt_timer_release
 	.p2align 4
 silica_rt_timer_release:
@@ -153,7 +164,15 @@ silica_rt_timer_release:
 	mov rbp, rsp
 	sub rsp, 16
 	mov QWORD PTR [rbp - 8], rdi
-	mov rdi, QWORD PTR [rdi + 32]
+	mov rax, rdi
+	mov rdi, QWORD PTR [rax + 56]
+	test rdi, rdi
+	jz Ltr_message
+	call silica_rt_call_timer_drop
+	jmp Ltr_free
+Ltr_message:
+	mov rax, QWORD PTR [rbp - 8]
+	mov rdi, QWORD PTR [rax + 32]
 	test rdi, rdi
 	jz Ltr_free
 	call free
@@ -165,7 +184,8 @@ Ltr_free:
 # silica_rt_timer_fire(rdi = record): the cast, with the record's buffer words (bytes +48, block +32)
 # as a cast site passes them: a delivered message's node owns the block from here on, and a dropped one
 # (an ended or unknown target, a call-only one, §22.14.2) is freed by the cast itself (LBB3_7), so only
-# the record goes here either way.
+# the record goes here either way. A call timer (+56, call_with_timeout) casts nothing: it marks its
+# call record fired and wakes the caller (silica_rt_call_timer_fired).
 	.globl silica_rt_timer_fire
 	.p2align 4
 silica_rt_timer_fire:
@@ -173,12 +193,21 @@ silica_rt_timer_fire:
 	mov rbp, rsp
 	sub rsp, 16
 	mov QWORD PTR [rbp - 8], rdi
+	mov rax, rdi
+	mov rdi, QWORD PTR [rax + 56]
+	test rdi, rdi
+	jz Ltf_cast
+	call silica_rt_call_timer_fired
+	jmp Ltf_free
+Ltf_cast:
+	mov rdi, QWORD PTR [rbp - 8]
 	mov rsi, QWORD PTR [rdi + 24]
 	mov rdx, QWORD PTR [rdi + 48]
 	mov rcx, QWORD PTR [rdi + 32]
 	mov rdi, QWORD PTR [rdi + 16]
 	lea r10, [rip + silica_rt_actor_cast_flagged_buffered]
 	call silica_rt_ref_call
+Ltf_free:
 	mov rdi, QWORD PTR [rbp - 8]
 	call free
 	leave
@@ -638,6 +667,180 @@ Lct_nf_unlock:
 	lea rdi, [rip + silica_rt_timers]
 	call silica_rt_lock_unlock
 	mov edi, 1
+	leave
+	ret
+# ---- call_with_timeout (spec §16.1.1.2) ----------------------------------------------------------
+# silica_rt_call_timed_prepare(rdi = the target's reference, rsi = the message (the copy's root), rdx =
+# the mailbox buffer's bytes, rcx = its block; 0, 0 for an inline message) -> rdi = a 32 B record [+0
+# target, +8 message, +16 bytes, +24 block], the inner prim call_timed_prepare
+# (prims_actors@emit_call_timed_prepare). No memory fails the caller as a mailbox buffer's failure does
+# (silica_rt_region_alloc_failed).
+# Frame: [rbp-8] target, [rbp-16] message, [rbp-24] bytes, [rbp-32] block.
+	.globl silica_rt_call_timed_prepare
+	.p2align 4
+silica_rt_call_timed_prepare:
+	push rbp
+	mov rbp, rsp
+	sub rsp, 32
+	mov QWORD PTR [rbp - 8], rdi
+	mov QWORD PTR [rbp - 16], rsi
+	mov QWORD PTR [rbp - 24], rdx
+	mov QWORD PTR [rbp - 32], rcx
+	mov edi, 1
+	mov esi, 32
+	call calloc
+	test rax, rax
+	jz Lctp_nomem
+	mov rcx, QWORD PTR [rbp - 8]
+	mov QWORD PTR [rax], rcx
+	mov rcx, QWORD PTR [rbp - 16]
+	mov QWORD PTR [rax + 8], rcx
+	mov rcx, QWORD PTR [rbp - 24]
+	mov QWORD PTR [rax + 16], rcx
+	mov rcx, QWORD PTR [rbp - 32]
+	mov QWORD PTR [rax + 24], rcx
+	mov rdi, rax
+	leave
+	ret
+Lctp_nomem:
+	call silica_rt_region_alloc_failed
+# silica_rt_actor_call_timed(rdi = the prepared record, rsi = timeout_ms) -> rdi = the reply, rsi = 1
+# replied, 0 timed out (the outer prim call_with_timeout, prims_actors@emit_call_with_timeout). As
+# silica_rt_actor_call (prims_actors_runtime_asm): the target is held for the call, a cast-only target
+# is a convention mismatch, a dead target or one that ends before replying raises actor_not_found, a
+# block whose message is never enqueued is freed here, and a composite reply lies in THIS caller's
+# stack below the pre-call rsp: Lacb_timed_entry then returns with rsp lowered onto it and rdx = 1, and
+# this frame is left through rbp (the return address at [rbp + 8], the caller's rbp at [rbp]) with rsp
+# kept. Lacb_timed_entry answers the replied flag in rcx; the timed pair whose address goes to it in r8
+# is [rbp-64] timeout_ms and [rbp-56] the timer number (0 none). The timer is cancelled after the acb
+# returns, with rsp already below any reply (the cancel's calls run below it, never over it).
+# Frame: [rbp-8] ACB, [rbp-16] message / reply, [rbp-24] dead flag, [rbp-32] buffer bytes / placed
+# flag, [rbp-40] the block while it is still this routine's to free (zeroed once handed to the acb),
+# [rbp-48] the target's reference, [rbp-64] timeout_ms, [rbp-56] the timer number, [rbp-72] replied.
+	.globl silica_rt_actor_call_timed
+	.p2align 4
+silica_rt_actor_call_timed:
+	push rbp
+	mov rbp, rsp
+	sub rsp, 80
+	mov QWORD PTR [rbp - 64], rsi
+	mov QWORD PTR [rbp - 56], 0
+	mov rax, QWORD PTR [rdi]
+	mov QWORD PTR [rbp - 48], rax
+	mov rax, QWORD PTR [rdi + 8]
+	mov QWORD PTR [rbp - 16], rax
+	mov rax, QWORD PTR [rdi + 16]
+	mov QWORD PTR [rbp - 32], rax
+	mov rax, QWORD PTR [rdi + 24]
+	mov QWORD PTR [rbp - 40], rax
+	call free
+	mov rdi, QWORD PTR [rbp - 48]
+	call silica_rt_ref_hold
+	mov QWORD PTR [rbp - 8], rdi
+	test rdi, rdi
+	jz Lcwt_not_found
+# Spec §16.2.6.4: a cast-only target is never sent a call; nothing is enqueued and the caller fails.
+	cmp QWORD PTR [rdi + 432], 2
+	je Lcwt_conv
+	mov rsi, QWORD PTR [rbp - 16]
+	mov rdx, QWORD PTR [rbp - 32]
+	mov rcx, QWORD PTR [rbp - 40]
+	mov QWORD PTR [rbp - 40], 0
+	lea r8, [rbp - 64]
+	call Lacb_timed_entry
+	mov QWORD PTR [rbp - 16], rdi
+	mov QWORD PTR [rbp - 24], rsi
+	mov QWORD PTR [rbp - 32], rdx
+	mov QWORD PTR [rbp - 72], rcx
+	mov rdi, QWORD PTR [rbp - 8]
+	call silica_rt_acb_release
+	mov rdi, QWORD PTR [rbp - 56]
+	test rdi, rdi
+	jz Lcwt_settled
+	call silica_rt_cancel_timer
+Lcwt_settled:
+	cmp QWORD PTR [rbp - 24], 0
+	jne Lcwt_not_found
+	mov rdi, QWORD PTR [rbp - 16]
+	mov rsi, QWORD PTR [rbp - 72]
+	cmp QWORD PTR [rbp - 32], 0
+	jne Lcwt_leave
+	leave
+	ret
+Lcwt_leave:
+	mov rax, QWORD PTR [rbp + 8]
+	mov rbp, QWORD PTR [rbp]
+	jmp rax
+Lcwt_not_found:
+	mov rdi, QWORD PTR [rbp - 40]
+	test rdi, rdi
+	jz Lcwt_not_found_go
+	call free
+Lcwt_not_found_go:
+	leave
+	jmp silica_rt_actor_not_found
+Lcwt_conv:
+	call silica_rt_acb_release
+	mov rdi, QWORD PTR [rbp - 40]
+	test rdi, rdi
+	jz Lcwt_conv_go
+	call free
+Lcwt_conv_go:
+	leave
+	jmp silica_rt_convention_mismatch
+# silica_rt_call_timer_fired(rdi = call record): a call timer fired (the service thread, or send_after's
+# own fire, nothing held). Under the record's lock: no reply set yet -> +180 = 1 (fired), reply_set 3
+# (given up) unless claimed (+176), and the caller is woken (silica_rt_call_wrapper_wake: its futex word, or its carrier when it is parked); the caller
+# decides under the same lock whether to give up. Then the timer's hold goes, and the record when it was
+# the last. silica_rt_call_timer_drop(rdi = call record): a call timer that will not fire (cancelled, or
+# dropped by send_after for an ended target): only its hold goes.
+# Frame: [rbp-8] the record, [rbp-16] 1 fired / 0 drop, then the holders left.
+	.globl silica_rt_call_timer_fired
+	.p2align 4
+silica_rt_call_timer_fired:
+	mov eax, 1
+	jmp Lctf_go
+	.globl silica_rt_call_timer_drop
+	.p2align 4
+silica_rt_call_timer_drop:
+	xor eax, eax
+Lctf_go:
+	push rbp
+	mov rbp, rsp
+	sub rsp, 16
+	mov QWORD PTR [rbp - 8], rdi
+	mov QWORD PTR [rbp - 16], rax
+	add rdi, 72
+	call silica_rt_lock_lock
+	mov rax, QWORD PTR [rbp - 8]
+	cmp QWORD PTR [rbp - 16], 0
+	je Lctf_hold
+	cmp DWORD PTR [rax + 136], 0
+	jne Lctf_hold
+	mov DWORD PTR [rax + 180], 1
+# The firing settles the outcome itself (round 2 fix): unless the replier has claimed the record (it
+# is copying the reply into the caller's stack), the caller gives up here (reply_set 3), so a reply
+# that comes before the caller runs again (its carrier busy, e.g. with the target itself) is discarded
+# (silica_rt_reply_place, LBB1_reply_set) and the caller returns :timeout when it wakes.
+	cmp DWORD PTR [rax + 176], 0
+	jne Lctf_wake
+	mov DWORD PTR [rax + 136], 3
+Lctf_wake:
+	mov rdi, rax
+	call silica_rt_call_wrapper_wake
+Lctf_hold:
+	mov rax, QWORD PTR [rbp - 8]
+	mov rcx, QWORD PTR [rax + 168]
+	sub rcx, 1
+	mov QWORD PTR [rax + 168], rcx
+	mov QWORD PTR [rbp - 16], rcx
+	lea rdi, [rax + 72]
+	call silica_rt_lock_unlock
+	cmp QWORD PTR [rbp - 16], 0
+	jne Lctf_ret
+	mov rdi, QWORD PTR [rbp - 8]
+	call free
+Lctf_ret:
 	leave
 	ret
 "

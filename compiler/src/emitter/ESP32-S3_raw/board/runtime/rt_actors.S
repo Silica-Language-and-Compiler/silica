@@ -286,6 +286,10 @@
 #define MSG_CALLER       20
 #define MSG_REPLY        24
 #define MSG_INGRESS_KIND 32
+#define MSG_CALL_FLAGS   32     // a call node (kind 1): call_with_timeout's flags (CF_*). The word is
+                                //   MSG_INGRESS_KIND's, which only ingress and exit-notice nodes read. Zero
+                                //   for call(); once the node can be seen, written only under the
+                                //   scheduler lock (CF_TIMER's clear is also read without it, below)
 #define MSG_PAYLOAD_OWNED 36    // 1: the payload lies in the node's mailbox buffer (freed with it), 2: a report
 #define MSG_BUF_BLOCK    40     // the mailbox buffer (chunk 15 phase 4a: rt_state.S silica_rt_message_buffer)
 #define MSG_BUF_BYTES    44
@@ -298,6 +302,17 @@
 #define MSG_HANDLER      60     // any other node: 0, or the routine of a runtime node (monitors and links): the
                                 //   scheduler calls it at the actor's boundary (a queued call node holds 0 here)
 #define MSG_SIZE         64
+// call_with_timeout (spec §16.1.1.2; "Calls with a time limit" below). MSG_REPLY_SET is 0 waiting,
+// 1 replied, 2 the target ended, 3 the caller gave up (the node is then the target's to free: its
+// dispatch end or its exit path frees it, and nothing wakes or places a reply into the caller).
+#define CF_TIMED         1      // a call_with_timeout node
+#define CF_CLAIMED       2      // a replier claimed the caller (silica_rt_reply_claim_caller): its reply
+#define CF_CLAIMED_BIT   1      //   is being copied, or was, into the caller's chunks: no giving up now
+#define CF_FIRED         4      // the limit's timer fired while no reply was set
+#define CF_FIRED_BIT     2
+#define CF_TIMER         8      // the limit's timer record still names the node (cleared by its fire, as
+#define CF_TIMER_BIT     3      //   the fire's last touch of the node)
+#define REPLY_ABANDONED  3
 
 #define CORE_RQ_HEAD     0
 #define CORE_RQ_TAIL     12
@@ -2920,8 +2935,11 @@ silica_rt_actor_main:
     s32i    a5, a2, ACB_ACTIVE_CALL
     movi    a6, 1
     bne     a4, a6, 5f
-    // a call: the reply is in the node; wake the caller
+    // a call: the reply is in the node; wake the caller. A caller that gave up (call_with_timeout,
+    // REPLY_ABANDONED) waits for nothing: the reply is dropped and the node goes back here.
     SCHED_LOCK a8, a9
+    l32i    a5, a3, MSG_REPLY_SET
+    beqi    a5, REPLY_ABANDONED, 47f
     movi    a5, 1
     s32i    a5, a3, MSG_REPLY_SET
     l32i    a10, a3, MSG_CALLER
@@ -2929,6 +2947,9 @@ silica_rt_actor_main:
     call8   silica_rt_wake
 43: SCHED_UNLOCK a8, a9
     j       6f
+47: mov     a10, a3
+    call8   silica_rt_free_node
+    j       43b
 5:  l32i    a10, a1, 24
     call8   silica_rt_node_release_payload
     l32i    a10, a1, 24
@@ -3439,6 +3460,10 @@ silica_rt_reply_claim_caller:
     beqz    a3, 1f
     movi    a4, 1
     s32i    a4, a2, MSG_PLACING
+    l32i    a4, a2, MSG_CALL_FLAGS      // a call_with_timeout caller can no longer give up: the copy
+    movi    a5, CF_CLAIMED              // goes into its chunks (the mark stays after the copy ends)
+    or      a4, a4, a5
+    s32i    a4, a2, MSG_CALL_FLAGS
 1:  SCHED_UNLOCK a8, a9
     mov     a2, a3
     retw
@@ -3459,11 +3484,14 @@ silica_rt_reply_place_done:
     .size   silica_rt_reply_place_done, . - silica_rt_reply_place_done
 
 // silica_rt_complete_death_locked(node): the call completes with reply set 2 (the target ended
-// before replying; the caller raises actor_not_found, spec §16.1.1) and its caller is woken.
+// before replying; the caller raises actor_not_found, spec §16.1.1) and its caller is woken. A node
+// whose caller gave up (call_with_timeout, REPLY_ABANDONED) goes back here instead: nothing waits on it.
+// Both callers have given back its payload and unlinked it, and touch it no more.
     .align  4
 silica_rt_complete_death_locked:
     entry   a1, 32
     l32i    a3, a2, MSG_REPLY_SET
+    beqi    a3, REPLY_ABANDONED, 2f
     bnez    a3, 1f
     movi    a3, 0
     s32i    a3, a2, MSG_REPLY
@@ -3474,6 +3502,9 @@ silica_rt_complete_death_locked:
     beqz    a10, 1f
     call8   silica_rt_wake
 1:  retw
+2:  mov     a10, a2
+    call8   silica_rt_free_node
+    retw
     .size   silica_rt_complete_death_locked, . - silica_rt_complete_death_locked
 
 // silica_rt_actor_trap(reason tag, detail): a language-level failure (badarith, case_clause) inside
@@ -8628,6 +8659,8 @@ silica_rt_get_actor_memory_usage:
 // Record (TMR_SIZE bytes, silica_rt_alloc):
 //   +0 next   +4/+8 number   +12/+16 deadline   +20/+24 target identity   +28/+32 message
 //   +36 owned payload flag (a cast's MSG_PAYLOAD_OWNED)   +40 release thunk (0 none)
+//   +44 the call node of a call_with_timeout limit (0 for a send_after timer; "Calls with a time
+//       limit" below): such a timer carries no message, and its fire wakes the caller instead
 // A timer that will not deliver (cancelled, or its target ended, or dropped when due) runs the
 // emitter's release thunk (the message record's owned regions, as the receiver's dispatch would
 // have destroyed them), frees an owned payload copy, and frees the record (silica_rt_timer_release).
@@ -8639,6 +8672,7 @@ silica_rt_get_actor_memory_usage:
 #define TMR_MSG         28
 #define TMR_OWNED       36      // the message's mailbox buffer block (chunk 15 stage 4e), 0 inline
 #define TMR_THUNK       40      // its bytes
+#define TMR_CALL        44      // the call node of a call_with_timeout limit, 0 for send_after
 #define TMR_SIZE        48
 #define TMR_SYSTIMER_CONF  0x60023000
 #define TMR_SYSTIMER_OP    0x60023004
@@ -8821,6 +8855,7 @@ silica_rt_timer_prepare:
     s32i    a9, a8, TMR_NEXT
     s32i    a9, a8, TMR_ID
     s32i    a9, a8, TMR_ID + 4
+    s32i    a9, a8, TMR_CALL
     s32i    a2, a8, TMR_TGT
     s32i    a3, a8, TMR_TGT + 4
     s32i    a4, a8, TMR_MSG
@@ -8850,10 +8885,13 @@ silica_rt_timer_release:
 
 // silica_rt_timer_fire(rec): the cast, as silica_rt_cast_try does it (a mailbox node, enqueued by
 // identity); an ended or call-only target drops the message silently (§22.14.2). The record goes back.
+// A call_with_timeout limit (TMR_CALL) casts nothing: silica_rt_call_timer_fired tells its caller.
     .align  4
     .type   silica_rt_timer_fire, @function
 silica_rt_timer_fire:
     entry   a1, 32
+    l32i    a10, a2, TMR_CALL           // a call_with_timeout limit: the caller is told, nothing is cast
+    bnez    a10, 20f
     l32i    a10, a2, TMR_MSG
     call8   silica_rt_report_escape_check
     call8   silica_rt_alloc_node
@@ -8884,6 +8922,10 @@ silica_rt_timer_fire:
     call8   silica_rt_free_node
     mov     a10, a2
     call8   silica_rt_timer_release
+    retw
+20: call8   silica_rt_call_timer_fired
+    mov     a10, a2
+    call8   silica_rt_free
     retw
     .size   silica_rt_timer_fire, . - silica_rt_timer_fire
 
@@ -8943,6 +8985,8 @@ silica_rt_send_after:
     l32i    a4, a1, 8
     s32i    a10, a4, TMR_DL
     s32i    a11, a4, TMR_DL + 4
+    l32i    a10, a4, TMR_CALL           // a call_with_timeout limit names no target: always linked
+    bnez    a10, 5f
     l32i    a10, a4, TMR_TGT
     l32i    a11, a4, TMR_TGT + 4
     call8   silica_rt_ref_alive
@@ -8975,7 +9019,8 @@ silica_rt_send_after:
 // silica_rt_cancel_timer(X0 number) -> X0 = 0 :cancelled (pending: unlinked and released, never
 // delivered), 1 :not_found (fired, cancelled, or its target has ended: cancelled automatically).
 // The unlink and the pop both happen under the lock, so a cancel racing a firing timer yields
-// exactly one of delivered / :cancelled.
+// exactly one of delivered / :cancelled. A call_with_timeout limit (TMR_CALL) found is :cancelled
+// whatever its target (it names none; silica_rt_call_timer_settle relies on it).
     .align  4
     .global silica_rt_cancel_timer
     .type   silica_rt_cancel_timer, @function
@@ -8995,10 +9040,13 @@ silica_rt_cancel_timer:
     s32i    a5, a7, 0
     TIMER_UNLOCK a8, a9
     s32i    a4, a1, 8
+    movi    a10, 1                      // a call_with_timeout limit (cancelled by its own caller): no
+    l32i    a5, a4, TMR_CALL            // target to ask, :cancelled
+    bnez    a5, 31f
     l32i    a10, a4, TMR_TGT
     l32i    a11, a4, TMR_TGT + 4
     call8   silica_rt_ref_alive
-    s32i    a10, a1, 12
+31: s32i    a10, a1, 12
     l32i    a10, a1, 8
     call8   silica_rt_timer_release
     l32i    a2, a1, 12
@@ -9047,3 +9095,331 @@ silica_rt_timers_fire:
 8:  TIMER_UNLOCK a8, a9
 9:  retw
     .size   silica_rt_timers_fire, . - silica_rt_timers_fire
+
+// ---------------------------------------------------------------------------------------------
+// Calls with a time limit (spec §16.1.1.2): call_with_timeout(actor, message, timeout_ms) ->
+// (:reply, R) | :timeout (design: compiler/design_documents/call_with_timeout_notes.md, "ESP32-S3_raw
+// port"). The emitter lowers it to two calls, as send_after: silica_rt_call_timed_prepare keeps the
+// target and the message (its mailbox buffer copied exactly as a call's) in a 24-byte record, and
+// silica_rt_actor_call_timed makes the call with the limit.
+//
+// The call is silica_rt_actor_call's (a node in the target's mailbox, the caller suspended until the
+// target's dispatch end sets MSG_REPLY_SET and wakes it, the reply placed under its parked SP), with
+// the node's MSG_CALL_FLAGS (CF_*) and one more MSG_REPLY_SET value, REPLY_ABANDONED (3):
+//   - a limit above 0 is an ordinary timer of the list above (TMR_CALL = the node, no message),
+//     armed before the node can be seen, with CF_TIMER set. Its fire, at a scheduler loop's pass
+//     (silica_rt_timers_fire), takes the scheduler lock: no reply set yet -> CF_FIRED and the caller
+//     is woken; then it clears CF_TIMER, its last touch of the node.
+//   - the caller, at every wake and under the scheduler lock: CF_FIRED and no CF_CLAIMED -> it gives
+//     up and answers :timeout. With nothing set yet: MSG_REPLY_SET = 3, MSG_CALLER = 0 (nothing wakes
+//     it or places a reply into its chunks from here on: silica_rt_reply_claim_caller answers 0), and
+//     it touches the node no more. With a reply or a death set after the fire (the caller waited for
+//     its core, which the target may share: no dispatch is preempted), that result came after the
+//     limit and is dropped, and the caller frees the node. CF_CLAIMED (a replier copied, or is
+//     copying, the reply into its chunks: a bounded copy) -> it takes the reply once it is set.
+//     Without CF_FIRED: a reply or a death set -> as call(); else it suspends again.
+//   - a limit of 0 gives up before the node can be seen: MSG_REPLY_SET is 3 when it is enqueued, no
+//     timer is armed, and the caller never suspends, even for a fast target.
+//   - a node given up stays in the mailbox: the target still serves the message (or its exit path
+//     completes it), and the node goes back there (silica_rt_actor_main's dispatch end,
+//     silica_rt_complete_death_locked): the reply is dropped where it lies, in the replier's frames.
+//   - a call that ends with a reply or a death cancels its timer before the node goes back
+//     (silica_rt_call_timer_settle): a timer still in the list is unlinked and freed; one that
+//     silica_rt_timers_fire has already taken is firing on the other core (a core's scheduler loop
+//     does not run while one of its contexts runs), and the caller waits for CF_TIMER to clear.
+// The scheduler lock is never taken with the timer lock held, nor the timer lock with the scheduler
+// lock held: the fire runs with the timer lock released, the arm and the cancel with nothing held.
+
+// silica_rt_call_timed_prepare(X0 target identity, X1 message, X2 = a6 the buffer's bytes, X3 = its
+// block (THREADPTR + 0)) -> X0 = the record: +0/+4 target, +8/+12 message, +16 bytes, +20 block.
+    .align  4
+    .global silica_rt_call_timed_prepare
+    .type   silica_rt_call_timed_prepare, @function
+silica_rt_call_timed_prepare:
+    entry   a1, 32
+    movi    a10, 24
+    call8   silica_rt_alloc_or_null
+    bnez    a10, 77f
+    // no memory for the record: the caller ends with (:explicit, :out_of_memory); the message's
+    // buffer, which nothing else names, goes back first
+    rur     a9, threadptr
+    l32i    a10, a9, 0
+    call8   silica_rt_free              // (0 is ignored)
+    call8   silica_rt_alloc_failed
+77: s32i    a2, a10, 0
+    s32i    a3, a10, 4
+    s32i    a4, a10, 8
+    s32i    a5, a10, 12
+    s32i    a6, a10, 16
+    rur     a9, threadptr
+    l32i    a9, a9, 0
+    s32i    a9, a10, 20
+    mov     a2, a10
+    movi    a3, 0
+    retw
+    .size   silica_rt_call_timed_prepare, . - silica_rt_call_timed_prepare
+
+// silica_rt_actor_call_timed(X0 the prepared record, X1 timeout_ms) -> X0 the reply, X1 (a4:a5) 1
+// replied, 0 timed out (X0 is then 0). A target that is dead, or that ends before replying while the
+// caller waits, raises actor_not_found (§16.1.1); a cast-only target the convention mismatch. On a
+// reply SP, the floor and the auxiliary chunk come back from the node as after call(); on a timeout
+// they are left as they were (the call site's adopt then finds nothing placed).
+// Frame (80: the locals lie below the window save areas): +0 the buffer's bytes, +4/+8 the target,
+// +12 the buffer's block, +16/+20 the limit, +24/+28 the timer's number (0: none armed).
+// a6 = the node and a7 = this context throughout (kept across the CALL8s by the window rotation).
+    .align  4
+    .global silica_rt_actor_call_timed
+    .type   silica_rt_actor_call_timed, @function
+silica_rt_actor_call_timed:
+    entry   a1, 80
+    s32i    a4, a1, 16
+    s32i    a5, a1, 20
+    l32i    a8, a2, 0
+    s32i    a8, a1, 4
+    l32i    a8, a2, 4
+    s32i    a8, a1, 8
+    l32i    a8, a2, 16
+    s32i    a8, a1, 0
+    l32i    a8, a2, 20
+    s32i    a8, a1, 12
+    l32i    a4, a2, 8                   // a4:a5 = the message until the node holds it
+    l32i    a5, a2, 12
+    movi    a8, 0
+    s32i    a8, a1, 24
+    s32i    a8, a1, 28
+    mov     a10, a2                     // the prepared record has given up its words
+    call8   silica_rt_free
+    mov     a10, a4
+    call8   silica_rt_report_escape_check
+    call8   silica_rt_alloc_node_or_null
+    bnez    a10, 77f
+    l32i    a10, a1, 12                 // no memory for the node: as silica_rt_actor_call
+    call8   silica_rt_free
+    call8   silica_rt_alloc_failed
+77: mov     a6, a10                     // a6 = node
+    movi    a7, 1
+    s32i    a7, a6, MSG_KIND
+    s32i    a4, a6, MSG_PAYLOAD
+    s32i    a5, a6, MSG_PAYLOAD + 4
+    l32i    a7, a1, 12
+    s32i    a7, a6, MSG_BUF_BLOCK
+    l32i    a8, a1, 0
+    s32i    a8, a6, MSG_BUF_BYTES
+    movi    a8, 0
+    beqz    a7, 10f
+    movi    a8, 1
+10: s32i    a8, a6, MSG_PAYLOAD_OWNED
+    movi    a8, CF_TIMED
+    s32i    a8, a6, MSG_CALL_FLAGS
+    call8   silica_rt_current
+    mov     a7, a10                     // a7 = me
+    l32i    a8, a1, 16
+    l32i    a9, a1, 20
+    or      a8, a8, a9
+    bnez    a8, 11f
+    // limit 0 (§16.1.1.2: :timeout without waiting, even from a fast target): given up before the
+    // node can be seen; MSG_CALLER stays 0, so nothing wakes this context or places into its chunks
+    movi    a8, REPLY_ABANDONED
+    s32i    a8, a6, MSG_REPLY_SET
+    j       12f
+11: s32i    a7, a6, MSG_CALLER
+    // the parked SP, floor and auxiliary chunk the replier places the reply from (as
+    // silica_rt_actor_call: published before the node can be seen)
+    rur     a8, threadptr
+    l32i    a9, a8, VRG_VSP
+    s32i    a9, a6, MSG_PARK_SP
+    l32i    a9, a8, VRG_FLOOR
+    s32i    a9, a6, MSG_PARK_FLOOR
+    l32i    a9, a8, VRG_ACHUNK
+    s32i    a9, a6, MSG_PARK_CHUNK
+    // the limit's timer, armed before the node can be seen (a fire that comes first only sets
+    // CF_FIRED, and the check under the enqueue's lock below gives up at once)
+    movi    a10, TMR_SIZE
+    call8   silica_rt_alloc_or_null
+    bnez    a10, 13f
+    mov     a10, a6                     // no memory for the timer: the caller ends with
+    call8   silica_rt_node_release_payload  // (:explicit, :out_of_memory), its node and message back
+    mov     a10, a6
+    call8   silica_rt_free_node
+    call8   silica_rt_alloc_failed
+13: movi    a9, 0
+    s32i    a9, a10, TMR_NEXT
+    s32i    a9, a10, TMR_ID
+    s32i    a9, a10, TMR_ID + 4
+    s32i    a9, a10, TMR_TGT
+    s32i    a9, a10, TMR_TGT + 4
+    s32i    a9, a10, TMR_MSG
+    s32i    a9, a10, TMR_MSG + 4
+    s32i    a9, a10, TMR_OWNED
+    s32i    a9, a10, TMR_THUNK
+    s32i    a6, a10, TMR_CALL
+    movi    a9, CF_TIMED + CF_TIMER
+    s32i    a9, a6, MSG_CALL_FLAGS
+    mov     a12, a10
+    l32i    a10, a1, 16
+    l32i    a11, a1, 20
+    call8   silica_rt_send_after        // linked by deadline (TMR_CALL: no liveness check)
+    s32i    a10, a1, 24
+    s32i    a11, a1, 28
+12: SCHED_LOCK a8, a9
+    l32i    a10, a1, 4
+    l32i    a11, a1, 8
+    call8   silica_rt_idt_find_locked
+    mov     a2, a11
+    beqz    a2, 8f
+    l8ui    a4, a2, ACB_ALIVE
+    beqz    a4, 8f
+    l32i    a4, a2, ACB_CONV            // a call to a cast-only actor (§16.2.6.4): nothing enqueued
+    extui   a4, a4, 0, 2
+    beqi    a4, 2, 7f
+    movi    a4, 0
+    s32i    a4, a6, MSG_NEXT
+    l32i    a4, a2, ACB_MB_TAIL
+    beqz    a4, 1f
+    s32i    a6, a4, MSG_NEXT
+    s32i    a6, a2, ACB_MB_TAIL
+    j       2f
+1:  s32i    a6, a2, ACB_MB_HEAD
+    s32i    a6, a2, ACB_MB_TAIL
+2:  mov     a10, a2
+    call8   silica_rt_make_ready
+    l32i    a4, a6, MSG_REPLY_SET
+    bnez    a4, 14f                     // limit 0: no wait; the node is the target's from here on
+    l32i    a4, a6, MSG_CALL_FLAGS
+    bbsi    a4, CF_FIRED_BIT, 4f        // the limit passed before the call could be seen
+    s32i    a6, a7, ACB_WAIT_NODE
+3:  // suspend (under the lock, so a wake by the replier, the target's exit or the timer finds it
+    // suspended), then look again under the lock
+    movi    a4, ST_SUSPENDED
+    s8i     a4, a7, ACB_STATUS
+    SCHED_UNLOCK a8, a9
+    call8   silica_rt_yield_to_sched
+    SCHED_LOCK a8, a9
+4:  l32i    a4, a6, MSG_REPLY_SET
+    l32i    a5, a6, MSG_CALL_FLAGS
+    bbci    a5, CF_FIRED_BIT, 41f       // inside the limit
+    bbci    a5, CF_CLAIMED_BIT, 42f     // the limit passed first, and nothing was placed: give up
+41: bnez    a4, 5f                      // replied (or placed into this stack), or the target ended
+    j       3b                          // a spurious wake, or a placed reply not yet set: wait again
+42: // The limit passed before any reply or death was set (CF_FIRED is set only then) and no reply was
+    // placed into this stack. A reply or death set since, while this context waited for its core
+    // (the target may run on it), came after the limit: it is dropped with the node, which is this
+    // context's (the setter let go of it under this lock). Otherwise the node is the target's to free
+    // from here on (it may already be served: its dispatch end frees it).
+    movi    a5, 0
+    s32i    a5, a7, ACB_WAIT_NODE
+    bnez    a4, 43f
+    movi    a4, REPLY_ABANDONED
+    s32i    a4, a6, MSG_REPLY_SET
+    s32i    a5, a6, MSG_CALLER
+14: SCHED_UNLOCK a8, a9
+15: movi    a2, 0                       // :timeout
+    movi    a3, 0
+    movi    a4, 0
+    movi    a5, 0
+    retw
+43: SCHED_UNLOCK a8, a9                 // the timer fired (CF_FIRED): it names the node no more
+    mov     a10, a6
+    call8   silica_rt_free_node
+    j       15b
+5:  movi    a5, 0
+    s32i    a5, a7, ACB_WAIT_NODE
+    SCHED_UNLOCK a8, a9
+    mov     a10, a6                     // the timer lets go of the node before it goes back
+    l32i    a11, a1, 24
+    l32i    a12, a1, 28
+    call8   silica_rt_call_timer_settle
+    // the reply lies at the bottom of this frame's dynamic part (as silica_rt_actor_call)
+    rur     a8, threadptr
+    l32i    a9, a6, MSG_PARK_SP
+    s32i    a9, a8, VRG_VSP
+    l32i    a9, a6, MSG_PARK_FLOOR
+    s32i    a9, a8, VRG_FLOOR
+    l32i    a9, a6, MSG_PARK_CHUNK
+    l32i    a5, a8, VRG_ACHUNK
+    beq     a9, a5, 51f
+    s32i    a9, a7, ACB_ACUR
+    mov     a10, a9
+    call8   silica_rt_aux_publish_chunk
+51: l32i    a2, a6, MSG_REPLY
+    l32i    a3, a6, MSG_REPLY + 4
+    mov     a10, a6
+    call8   silica_rt_free_node
+    beqi    a4, 2, 9f
+    movi    a4, 1                       // X1 = 1: replied
+    movi    a5, 0
+    retw
+9:  // the target ended before replying: actor_not_found (§16.1.1), at once, not at the limit
+    call8   silica_rt_actor_not_found   // never returns
+    j       9b
+8:  SCHED_UNLOCK a8, a9
+    mov     a10, a6
+    l32i    a11, a1, 24
+    l32i    a12, a1, 28
+    call8   silica_rt_call_timer_settle
+    mov     a10, a6
+    call8   silica_rt_node_release_payload
+    mov     a10, a6
+    call8   silica_rt_free_node
+81: call8   silica_rt_actor_not_found   // an ended (or unknown) actor (§16.1.1); never returns
+    j       81b
+7:  SCHED_UNLOCK a8, a9
+    mov     a10, a6
+    l32i    a11, a1, 24
+    l32i    a12, a1, 28
+    call8   silica_rt_call_timer_settle
+    mov     a10, a6
+    call8   silica_rt_node_release_payload
+    mov     a10, a6
+    call8   silica_rt_free_node
+71: call8   silica_rt_convention_mismatch   // never returns
+    j       71b
+    .size   silica_rt_actor_call_timed, . - silica_rt_actor_call_timed
+
+// silica_rt_call_timer_settle(node, a3:a4 the timer's number; 0 none): the limit's timer lets go of
+// the node. A timer still in the list is unlinked and freed (silica_rt_cancel_timer answers 0 for a
+// call timer it finds); one that is no longer listed was taken by silica_rt_timers_fire, on the other
+// core, and its fire clears CF_TIMER as its last touch of the node: a bounded wait, with no lock held.
+    .align  4
+    .type   silica_rt_call_timer_settle, @function
+silica_rt_call_timer_settle:
+    entry   a1, 32
+    or      a8, a3, a4
+    beqz    a8, 9f
+    mov     a10, a3
+    mov     a11, a4
+    call8   silica_rt_cancel_timer
+    beqz    a10, 9f
+1:  memw
+    l32i    a8, a2, MSG_CALL_FLAGS
+    bbsi    a8, CF_TIMER_BIT, 1b
+9:  retw
+    .size   silica_rt_call_timer_settle, . - silica_rt_call_timer_settle
+
+// silica_rt_call_timer_fired(node): a call_with_timeout limit's timer fired (silica_rt_timer_fire, from
+// silica_rt_timers_fire with the timer lock released). Under the scheduler lock: no reply or death set
+// yet -> CF_FIRED, and the caller (MSG_CALLER; 0 once it has ended) is woken to give up; then CF_TIMER
+// is cleared, the last touch of the node (the caller may free it from then on). A node given up never
+// reaches here: giving up needs CF_FIRED (a limit of 0 arms no timer).
+    .align  4
+    .type   silica_rt_call_timer_fired, @function
+silica_rt_call_timer_fired:
+    entry   a1, 32
+    SCHED_LOCK a8, a9
+    l32i    a3, a2, MSG_REPLY_SET
+    bnez    a3, 1f
+    l32i    a4, a2, MSG_CALL_FLAGS
+    movi    a5, CF_FIRED
+    or      a4, a4, a5
+    s32i    a4, a2, MSG_CALL_FLAGS
+    l32i    a10, a2, MSG_CALLER
+    beqz    a10, 1f
+    call8   silica_rt_wake
+1:  l32i    a4, a2, MSG_CALL_FLAGS
+    movi    a5, ~CF_TIMER
+    and     a4, a4, a5
+    memw
+    s32i    a4, a2, MSG_CALL_FLAGS
+    SCHED_UNLOCK a8, a9
+    retw
+    .size   silica_rt_call_timer_fired, . - silica_rt_call_timer_fired
