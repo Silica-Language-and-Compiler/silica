@@ -1177,14 +1177,18 @@ silica_rt_sb_require:
     retw
     .size   silica_rt_sb_require, . - silica_rt_sb_require
 
-// silica_rt_zero_block(base, bytes): 4-byte granularity. 32 bytes a turn (eight stores) while that
-// many remain, then a word at a time.
+// silica_rt_zero_block(base, bytes): 4-byte granularity. Under 64 bytes: 32 bytes a turn (eight
+// stores) while that many remain, then a word at a time. From 64 bytes the PIE 128-bit stores (rt_start.S,
+// the PIE rule): words up to the first 16-byte boundary, q0 zeroed, 64 bytes a turn (four
+// ee.vst.128.ip), 16 bytes at a time while that many remain, then the words left.
     .align  4
     .global silica_rt_zero_block
 silica_rt_zero_block:
     entry   a1, 32
     movi    a6, 0
     add     a3, a2, a3
+    sub     a5, a3, a2
+    bgeui   a5, 64, 4f
     addi    a4, a2, 32
     bltu    a3, a4, 2f
 1:
@@ -1204,6 +1208,25 @@ silica_rt_zero_block:
     addi    a2, a2, 4
     j       2b
 3:  retw
+4:  extui   a4, a2, 0, 4            // words up to a 16-byte boundary (at most three)
+    beqz    a4, 5f
+    s32i    a6, a2, 0
+    addi    a2, a2, 4
+    j       4b
+5:  ee.zero.q q0
+    sub     a5, a3, a2
+    srli    a5, a5, 6               // the 64-byte turns; none (52 to 63 bytes left) skips them
+    beqz    a5, 7f
+6:  ee.vst.128.ip q0, a2, 16
+    ee.vst.128.ip q0, a2, 16
+    ee.vst.128.ip q0, a2, 16
+    ee.vst.128.ip q0, a2, 16
+    addi    a5, a5, -1
+    bnez    a5, 6b
+7:  addi    a4, a2, 16              // 16 bytes at a time while that many remain
+    bltu    a3, a4, 2b
+    ee.vst.128.ip q0, a2, 16
+    j       7b
     .size   silica_rt_zero_block, . - silica_rt_zero_block
 
 // silica_rt_alloc_stack(bytes) -> 64-byte aligned block, or 0 when the heap cannot give it. A fresh

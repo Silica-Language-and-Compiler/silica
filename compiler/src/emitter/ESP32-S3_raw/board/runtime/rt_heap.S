@@ -155,6 +155,8 @@ silica_rt_heap_take:
     add     a6, a4, a2
     movi    a7, 0
     mov     a4, a5
+    sub     a3, a6, a4            // the payload bytes, a multiple of 8
+    bgeui   a3, 64, 13f           // from 64 bytes the PIE stores (below)
     addi    a8, a4, 32            // 32 bytes a turn while that many remain, then a word at a time
     bltu    a6, a8, 8f
 9:
@@ -176,6 +178,32 @@ silica_rt_heap_take:
 10: mov     a2, a5
     movi    a3, 0
     retw
+    // The PIE 128-bit stores (rt_start.S, the PIE rule): the payload starts 8-aligned, so one 8-byte
+    // step brings it to a 16-byte boundary when it is not on one; then 64 bytes a turn (four
+    // ee.vst.128.ip), then 32, 16 and 8 bytes by the bits of the count left (a3).
+13: ee.zero.q q0
+    bbci    a4, 3, 14f
+    s32i    a7, a4, 0
+    s32i    a7, a4, 4
+    addi    a4, a4, 8
+    addi    a3, a3, -8
+14: srli    a8, a3, 6             // the 64-byte turns; none (56 bytes left) skips them
+    beqz    a8, 16f
+15: ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+    addi    a8, a8, -1
+    bnez    a8, 15b
+16: bbci    a3, 5, 17f
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+17: bbci    a3, 4, 18f
+    ee.vst.128.ip q0, a4, 16
+18: bbci    a3, 3, 10b
+    s32i    a7, a4, 0
+    s32i    a7, a4, 4
+    j       10b
 11: HEAP_UNLOCK a8, a9
     // no block: the message nodes on the node free list (rt_actors.S silica_rt_pools_to_heap) go back
     // into the heap, and the search is made again when any did (a2 is still the block size; the list

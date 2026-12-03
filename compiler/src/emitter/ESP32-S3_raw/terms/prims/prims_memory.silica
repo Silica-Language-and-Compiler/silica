@@ -383,20 +383,50 @@ fn emit_alloc_buf(term: { nodes: List[{ kind: int64, type_name: string, value: s
 // The zeroing of a frame buffer's elements, in native Xtensa: X4 = element 0 (8-aligned), X7 = the
 // whole request (the length word included, a multiple of 8, at least 8, under RT_ALLOC_MAX so its low
 // word is all of it). Every element byte is zeroed, both words of each 8-byte unit. The element bytes
-// n = X7 - 8 go as two s32i when n & 8, four when n & 16, eight when n & 32, then 64 bytes a turn
-// (sixteen s32i) up to the end; n = 0 stores nothing. No zero-overhead loop: a plain branch keeps
+// n = X7 - 8 under 64 go as two s32i when n & 8, four when n & 16, eight when n & 32, then 64 bytes a
+// turn (sixteen s32i) up to the end; n = 0 stores nothing. From 64 bytes the PIE 128-bit stores do it
+// (rt_start.S, the PIE rule): q0 is zeroed, one 8-byte step (two s32i) brings an element 0 that is not
+// 16-aligned to a 16-byte boundary, then 64 bytes a turn (four ee.vst.128.ip), then 32, 16 and 8 bytes
+// for the rest by the bits of the count left. No zero-overhead loop: a plain branch keeps
 // LBEG/LEND/LCOUNT out of it.
 // Registers: a4:a5 (X9, the operand temp, dead here as it was for the loop this replaces), and the
-// helpers' scratch a2, a3, a8; X4, X7 and X2 are left as they were.
+// helpers' scratch a2, a3, a8; q0, which only ever holds zero; X4, X7 and X2 are left as they were.
 fn emit_zero_frame_buf_elements() -> string {
     setup: string <- concat(xt_vr@vr_lo_load("X4", "a4"), concat(xt_vr@vr_lo_load("X7", "a5"), concat(xt_vr@xt_ins("addi", "a5, a5, -8"), xt_vr@xt_ins("movi", "a2, 0"))));
-    part8: string <- concat(xt_vr@xt_ins("bbci", "a5, 3, 1f"), concat(zero_words(0, 2), concat(xt_vr@xt_ins("addi", "a4, a4, 8"), "1:\n")));
+    concat(setup, concat(emit_zero_frame_buf_pie(), emit_zero_frame_buf_words()))
+}
+
+// n >= 64 (a5): the PIE stores; under 64 a branch to the word stores (the `4:` that opens them).
+fn emit_zero_frame_buf_pie() -> string {
+    enter: string <- concat(xt_vr@xt_ins("bltui", "a5, 64, 4f"), xt_vr@xt_ins("ee.zero.q", "q0"));
+    align: string <- concat(xt_vr@xt_ins("bbci", "a4, 3, 1f"), concat(zero_words(0, 2), concat(xt_vr@xt_ins("addi", "a4, a4, 8"), concat(xt_vr@xt_ins("addi", "a5, a5, -8"), "1:\n"))));
+    // a3 = the 64-byte turns; none skips the loop.
+    turns: string <- concat(xt_vr@xt_ins("srli", "a3, a5, 6"), xt_vr@xt_ins("beqz", "a3, 3f"));
+    body: string <- concat("2:\n", concat(pie_stores(4), concat(xt_vr@xt_ins("addi", "a3, a3, -1"), concat(xt_vr@xt_ins("bnez", "a3, 2b"), "3:\n"))));
+    rest32: string <- concat(xt_vr@xt_ins("bbci", "a5, 5, 1f"), concat(pie_stores(2), "1:\n"));
+    rest16: string <- concat(xt_vr@xt_ins("bbci", "a5, 4, 1f"), concat(pie_stores(1), "1:\n"));
+    rest8: string <- concat(xt_vr@xt_ins("bbci", "a5, 3, 1f"), concat(zero_words(0, 2), "1:\n"));
+    concat(concat(enter, align), concat(concat(turns, body), concat(concat(rest32, rest16), concat(rest8, xt_vr@xt_ins("j", "5f")))))
+}
+
+// n < 64: two s32i when n & 8, four when n & 16, eight when n & 32; the 64-byte turns find none left.
+// Ends at the `5:` both paths share.
+fn emit_zero_frame_buf_words() -> string {
+    part8: string <- concat("4:\n", concat(xt_vr@xt_ins("bbci", "a5, 3, 1f"), concat(zero_words(0, 2), concat(xt_vr@xt_ins("addi", "a4, a4, 8"), "1:\n"))));
     part16: string <- concat(xt_vr@xt_ins("bbci", "a5, 4, 2f"), concat(zero_words(0, 4), concat(xt_vr@xt_ins("addi", "a4, a4, 16"), "2:\n")));
     part32: string <- concat(xt_vr@xt_ins("bbci", "a5, 5, 3f"), concat(zero_words(0, 8), concat(xt_vr@xt_ins("addi", "a4, a4, 32"), "3:\n")));
     // a3 = the end of the 64-byte turns; none left skips the loop.
     turns: string <- concat(xt_vr@xt_ins("movi", "a3, -64"), concat(xt_vr@xt_ins("and", "a3, a5, a3"), concat(xt_vr@xt_ins("beqz", "a3, 5f"), xt_vr@xt_ins("add", "a3, a4, a3"))));
     body: string <- concat("4:\n", concat(zero_words(0, 16), concat(xt_vr@xt_ins("addi", "a4, a4, 64"), concat(xt_vr@xt_ins("bne", "a4, a3, 4b"), "5:\n"))));
-    concat(concat(setup, part8), concat(concat(part16, part32), concat(turns, body)))
+    concat(concat(part8, part16), concat(part32, concat(turns, body)))
+}
+
+// `count` 128-bit stores of q0 at a4, each advancing a4 by 16.
+fn pie_stores(count: int64) -> string {
+    case count <= 0 of {
+        true -> "";
+        false -> concat(xt_vr@xt_ins("ee.vst.128.ip", "q0, a4, 16"), pie_stores(count - 1))
+    }
 }
 
 // `count` stores of the zero in a2 at a4 + off, a4 + off + 4, ...
