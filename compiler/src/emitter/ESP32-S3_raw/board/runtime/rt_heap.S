@@ -155,6 +155,20 @@ silica_rt_heap_take:
     add     a6, a4, a2
     movi    a7, 0
     mov     a4, a5
+    addi    a8, a4, 32            // 32 bytes a turn while that many remain, then a word at a time
+    bltu    a6, a8, 8f
+9:
+    s32i    a7, a4, 0
+    s32i    a7, a4, 4
+    s32i    a7, a4, 8
+    s32i    a7, a4, 12
+    s32i    a7, a4, 16
+    s32i    a7, a4, 20
+    s32i    a7, a4, 24
+    s32i    a7, a4, 28
+    mov     a4, a8
+    addi    a8, a8, 32
+    bgeu    a6, a8, 9b
 8:  bgeu    a4, a6, 10f
     s32i    a7, a4, 0
     addi    a4, a4, 4

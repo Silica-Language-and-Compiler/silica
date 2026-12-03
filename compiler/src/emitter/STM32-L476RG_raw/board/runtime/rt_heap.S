@@ -99,16 +99,30 @@ silica_rt_arenas:
     bx      lr
     .size   silica_rt_heap_init, . - silica_rt_heap_init
 
-// silica_rt_zero_block(r0 = ptr, r1 = bytes). Clobbers r1, r2, r3.
+// silica_rt_zero_block(r0 = ptr, r1 = bytes). Clobbers r1, r2, r3. 32 bytes a turn (eight
+// stores) while that many remain, then a word at a time.
     FUNC silica_rt_zero_block
     movw    r2, #0
-    add     r1, r0, r1
     mov     r3, r0
-1:  cmp     r3, r1
-    bhs.w   2f
-    str     r2, [r3], #4
-    b.w     1b
-2:  bx      lr
+    subs    r1, r1, #32
+    blo.w   2f
+1:  str     r2, [r3]
+    str     r2, [r3, #4]
+    str     r2, [r3, #8]
+    str     r2, [r3, #12]
+    str     r2, [r3, #16]
+    str     r2, [r3, #20]
+    str     r2, [r3, #24]
+    str     r2, [r3, #28]
+    add     r3, r3, #32
+    subs    r1, r1, #32
+    bhs.w   1b
+2:  adds    r1, r1, #32                     // the bytes left, 0..31
+    beq.w   4f
+3:  str     r2, [r3], #4
+    subs    r1, r1, #4
+    bhi.w   3b
+4:  bx      lr
     .size   silica_rt_zero_block, . - silica_rt_zero_block
 
 // rt_arena_alloc(r0 = payload bytes, r1 = arena) -> r0 = payload or 0.

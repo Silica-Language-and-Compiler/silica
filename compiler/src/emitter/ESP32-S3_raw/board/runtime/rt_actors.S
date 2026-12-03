@@ -1161,18 +1161,33 @@ silica_rt_sb_require:
     retw
     .size   silica_rt_sb_require, . - silica_rt_sb_require
 
-// silica_rt_zero_block(base, bytes): 4-byte granularity.
+// silica_rt_zero_block(base, bytes): 4-byte granularity. 32 bytes a turn (eight stores) while that
+// many remain, then a word at a time.
     .align  4
     .global silica_rt_zero_block
 silica_rt_zero_block:
     entry   a1, 32
     movi    a6, 0
     add     a3, a2, a3
-1:  bgeu    a2, a3, 2f
+    addi    a4, a2, 32
+    bltu    a3, a4, 2f
+1:
+    s32i    a6, a2, 0
+    s32i    a6, a2, 4
+    s32i    a6, a2, 8
+    s32i    a6, a2, 12
+    s32i    a6, a2, 16
+    s32i    a6, a2, 20
+    s32i    a6, a2, 24
+    s32i    a6, a2, 28
+    mov     a2, a4
+    addi    a4, a4, 32
+    bgeu    a3, a4, 1b
+2:  bgeu    a2, a3, 3f
     s32i    a6, a2, 0
     addi    a2, a2, 4
-    j       1b
-2:  retw
+    j       2b
+3:  retw
     .size   silica_rt_zero_block, . - silica_rt_zero_block
 
 // silica_rt_alloc_stack(bytes) -> 64-byte aligned block, or 0 when the heap cannot give it. A fresh
