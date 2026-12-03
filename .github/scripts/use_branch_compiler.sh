@@ -10,9 +10,13 @@
 #   Host target, Linux runner: the newest (lowest number) binaries/silica-NNNNNN-<platform> file, which
 #       binaries/silica-compiler is re-pointed at. Cross (silica-NNNNNN-<target>-<platform>), seed
 #       (silica-NNNNNN-seed-<platform>), .local-prebuild and TRIAL_BUILD_ names never match.
-#   Board target: the committed link binaries/silica-compiler-<target> must resolve to an existing file
-#       whose name ends in this runner's platform (the boards run in QEMU on macOS, so
-#       -macos-applesilicon). The host link binaries/silica-compiler is checked as for a host target,
+#   Board target, macOS runner: the committed link binaries/silica-compiler-<target> must resolve to an
+#       existing file whose name ends in this runner's platform (-macos-applesilicon).
+#   Board target, Linux runner (the board shards run in QEMU on ubuntu-24.04-arm): the newest (lowest
+#       number) binaries/silica-NNNNNN-<token>-<platform> cross compiler (<token> is the target with
+#       hyphens written as underscores), which binaries/silica-compiler-<target> is re-pointed at. The
+#       committed link points at a macOS build, which cannot run there.
+#   For a board target the host link binaries/silica-compiler is set up as for a host target too,
 #       because a trial run on a board still reads it.
 #
 # Test-only: SILICA_CI_PLATFORM overrides the runner platform (a platforms.mk host-platform id such as
@@ -70,9 +74,20 @@ case "$target" in
     ESP32-S3_raw|STM32-L476RG_raw)
         link="binaries/silica-compiler-${target}"
         token="${target//-/_}"
-        [ -L "$link" ] || [ -e "$link" ] || fail "${link} is not in this branch"
-        [ -e "$link" ] || fail "${link} -> $(readlink "$link" 2>/dev/null || echo '?') does not exist in this branch"
-        board_name="$(readlink "$link" 2>/dev/null || basename "$link")"
+        case "$platform" in
+            macos-*)
+                [ -L "$link" ] || [ -e "$link" ] || fail "${link} is not in this branch"
+                [ -e "$link" ] || fail "${link} -> $(readlink "$link" 2>/dev/null || echo '?') does not exist in this branch"
+                board_name="$(readlink "$link" 2>/dev/null || basename "$link")"
+                ;;
+            *)
+                # Lowest number is the newest compiler.
+                board_name="$(find binaries -maxdepth 1 -type f -name "silica-[0-9][0-9][0-9][0-9][0-9][0-9]-${token}-${platform}" \
+                    | sort | head -n 1 | sed 's|^binaries/||')"
+                [ -n "$board_name" ] || fail "binaries/ in this branch has no silica-NNNNNN-${token}-${platform} cross compiler; build ${target} on ${platform} and commit it"
+                ln -sfn "$board_name" "$link"
+                ;;
+        esac
         case "$board_name" in
             silica-[0-9][0-9][0-9][0-9][0-9][0-9]-"${token}"-"${platform}") ;;
             *) fail "${link} -> ${board_name} is not a ${target} compiler for ${platform}; the ${target} shard runs on a ${platform} runner" ;;
