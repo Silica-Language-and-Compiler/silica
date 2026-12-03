@@ -216,14 +216,14 @@ of heap chunks that grow on demand and are released by the actor's `stack_policy
   supervisor's `init` runs on the supervisor's own stack at its first dispatch, so a wide `init`
   literal (frame-homed field by field: a ten-child `init` is a 5.7 KB frame) takes a chunk of its own
   size and gives it back under its policy. A lowered reservation (`stack_policy(n, ...)`) caps what an
-  actor's chunks may hold together; reaching it ends the actor with `(:explicit, :stack_exhausted)`.
+  actor's chunks may hold together; reaching it, with the stack or the state area, ends the actor with `(:explicit, :reservation_exceeded)`.
   The heap exhausted by growth is a runtime abort (status 71), the host's out-of-memory outcome.
 - **An overflow is always loud.** Each chunk and each of `main`'s stacks ends in a 64-byte guard band
   watched by an Xtensa data breakpoint, re-armed at every context switch and chunk change. The
   breakpoint sees stores only, which is why emitted code checks its limits as well; where the stack
   cannot grow (`main`; an actor at its lowered reservation) the runtime stores into the band on
   purpose, so the result is the debug exception (cause 1006): in an actor it ends that actor with
-  `(:explicit, :stack_exhausted)`; in `main` it is a fatal fault (`[silica] fault at 0x<pc>`, status
+  `(:explicit, :reservation_exceeded)`; in `main` it is a fatal fault (`[silica] fault at 0x<pc>`, status
   70, `exccause=1006` after the marker).
 - **The end-of-program line reports the high-water marks.** After the exit marker the runtime prints
   `[silica] stacks: machine <used>/<size> aux <used>/<size> actors <n> actor-max machine <b> aux <b>

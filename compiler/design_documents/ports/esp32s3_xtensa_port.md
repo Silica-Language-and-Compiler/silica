@@ -302,7 +302,7 @@ the previous `SP` in the header; every release compares with the chunk's top (`V
 stub's, is checked on both sides and pops as far as it needs). Growth never fails as such: a heap
 exhausted is a runtime abort, the host's out-of-memory outcome. A lowered reservation
 (`stack_policy(n, ...)`) caps what the chunks of both stacks may hold together; reaching it ends the
-actor with `(:explicit, :stack_exhausted)` by a store into the guard band, the same debug exception a
+actor with `(:explicit, :reservation_exceeded)` by a store into the guard band, the same debug exception a
 real overflow raises. `main` is not an actor: its two stacks are fixed, sized per image by
 `board/tools/main_stack_bound.py` (a static walk over the linked image, run by `build_image.sh`), and
 a limit it crosses is a fatal fault.
@@ -323,7 +323,7 @@ the behaviour has returned.
 Every switch and every chunk change re-arms the two data breakpoints (`DBREAKA0/1`) on the guard at
 the bottom of the current machine and auxiliary chunk of the context about to run, `main`'s two
 stacks included; the scheduler runs with them disarmed. A store into a band is a debug exception that
-ends that actor only, with failure reason tag 4 (`(:explicit, :stack_exhausted)`), instead of
+ends that actor only, with failure reason tag 4 (`(:explicit, :reservation_exceeded)`), instead of
 corrupting memory; with growth it is reached only through a lowered reservation.
 
 ### 8.4 Failures inside an actor

@@ -321,7 +321,7 @@ target as of 2026-10-07; board status checked against `board/runtime` that day.
   ~1.1 KB of frames after the reserve, header and band: every measured replying actor) and 512 B auxiliary
   (384 usable; measured ≤ 160); a later chunk doubles its predecessor up to 16 KB / 4 KB or holds the frame
   or slab plus 1 KB / 256 B of headroom, so a ten-child `init` (5.7 KB) takes one 6.9 KB chunk. A lowered
-  reservation caps the chunks of both stacks together and ends the actor with `(:explicit, :stack_exhausted)`
+  reservation caps the chunks of both stacks together and ends the actor with `(:explicit, :reservation_exceeded)`
   when reached; the heap exhausted is a runtime abort (71), the host's out-of-memory outcome; `main` keeps
   D's per-image fixed stacks and its fatal fault. D's stack table, per-role defaults and
   `silica_rt_spawn_reserve_failed` are gone (`build_image.sh`, `main_stack_bound.py`, which now reads
@@ -1573,7 +1573,7 @@ section; per-function sections landed 2026-10-05, item G, and these two have not
 **Failure modes.** Every stack — `main`'s two, each actor's two — ends in a 64-byte guard band watched by
 one of the two Xtensa data breakpoints, re-armed at every context switch for the context about to run. A
 store into the band is a debug exception (cause 1006). In an actor it ends only that actor with
-`(:explicit, :stack_exhausted)` (`rt_actors.S`); in `main` it is a fatal fault, exit status 70
+`(:explicit, :reservation_exceeded)` (`rt_actors.S`); in `main` it is a fatal fault, exit status 70
 (`board/README.md`, `esp32s3_port_status.md`). Neither corrupts memory, so a stack that turns out too small
 fails loudly. The one gap is §8.2.
 
@@ -2098,7 +2098,7 @@ Checked from the hosted runtime source on 2026-10-07 and again on 2026-10-16 (si
 
 - A, B: §6. A is already satisfied by the source; B: the two trials are run on each hosted path (done, 2026-11-14 check; see §17 row B).
 - The existing chunk-1 gate stays: deep recursion past 8 MB in an actor, shrink after a message under each
-  algorithm, a lowered reservation reporting `(:explicit, :stack_exhausted)`, `:stack_reserve_failed` on an
+  algorithm, a lowered reservation reporting `(:explicit, :reservation_exceeded)`, `:stack_reserve_failed` on an
   actor and a reported exit from `main`, and a foreign call from deep inside a grown stack.
 - J: a registration beyond the table fails loudly; a name-keyed lookup of the last registered child resolves.
 - The target, millions (carriers now exist; Mac measured 10^3 to 10^6 in §16, 2026-10-19/20; **still open (2026-11-14 check):** Linux counts, the zero-committed-stack probe and the `vm.max_map_count` record; no trial holds more than 1,000 actors): not gated until carriers exist. Then, in stages with each count measured on the host

@@ -54,6 +54,15 @@ absolute symbol <name>__stack_extra adds to a block's own frame), and the chain 
 like any other, so `rt_depth` covers growth. A `<name>__stack_bound` symbol declares a block's whole
 depth instead (bounded recursion, a trampoline that runs on another stack).
 
+A runtime function may check the limit and grow in its own prologue as emitted code does (rt_state.S
+CHECKED_FRAME: the descriptor copier's recursive rt_sm_val / rt_sc_val). It declares
+`<name>__stack_checked` = the bytes the check uses below its frame. For `rt_depth` such a frame counts
+as an emitted one (the runtime it calls directly bounds the reserve), and a call into it costs only its
+frame plus that check (or silica_rt_stack_grow's chain, which may run below it), so its recursion is
+not part of the reserve. A context that cannot grow (main)
+runs it in place: the functions that enter it declare `<name>__stack_bound_fixed`, the whole depth,
+which bounds `main`'s stacks and is ignored for `rt_depth`.
+
 Output (key value per line): status, machine, aux, rt_depth, and with --report the deepest chain.
 Exit status 0 even when unbounded (the caller decides); 2 on a usage or tool error.
 """
@@ -114,6 +123,8 @@ class Image:
         self.words = {}
         self.bounds = {}         # function name -> declared bound (an absolute symbol <name>__stack_bound)
         self.extras = {}         # function name -> bytes added to its frame (<name>__stack_extra)
+        self.checked = {}        # function name -> bytes its limit check uses below its frame (<name>__stack_checked)
+        self.fixed = {}          # function name -> whole depth where the stack cannot grow (<name>__stack_bound_fixed)
         self.decoded_from = set()
         self.load()
 
@@ -163,6 +174,10 @@ class Image:
                 self.bounds[parts[-1][:-len("__stack_bound")]] = int(parts[0], 16)
             if len(parts) >= 4 and parts[-1].endswith("__stack_extra") and "*ABS*" in parts:
                 self.extras[parts[-1][:-len("__stack_extra")]] = int(parts[0], 16)
+            if len(parts) >= 4 and parts[-1].endswith("__stack_checked") and "*ABS*" in parts:
+                self.checked[parts[-1][:-len("__stack_checked")]] = int(parts[0], 16)
+            if len(parts) >= 4 and parts[-1].endswith("__stack_bound_fixed") and "*ABS*" in parts:
+                self.fixed[parts[-1][:-len("__stack_bound_fixed")]] = int(parts[0], 16)
 
     def parse(self, text, keep_syms):
         for line in text.splitlines():
@@ -558,22 +573,39 @@ def main():
     for b in blocks.values():
         aux_usage(b, is_runtime)
 
-    # the runtime reserve: the deepest bounded runtime chain any emitted function calls directly
-    depth0, aux0, why0, _ = solve(blocks, lambda n: False, 0, False, img.bounds, extras=img.extras)
+    # the runtime reserve: the deepest bounded runtime chain any emitted function (or checked runtime
+    # frame) calls directly; a call into a checked frame costs its frame plus its check
+    # (the check, or silica_rt_stack_grow's chain when the frame grows from where it is: rt_state.S
+    # CHECKED_FRAME lets a frame already lower than the park point grow from there)
+    pre, _, _, _ = solve(blocks, lambda n: False, 0, False, img.bounds, extras=img.extras)
+    grow = names.get("silica_rt_stack_grow")
+    grow_depth = pre.get(grow, 0) if grow is not None else 0
+    rt_declared = dict(img.bounds)
+    for b in blocks.values():
+        if b.name in img.checked:
+            rt_declared[b.name] = b.frame + img.extras.get(b.name, 0) + max(img.checked[b.name], grow_depth)
+    depth0, aux0, why0, _ = solve(blocks, lambda n: False, 0, False, rt_declared, extras=img.extras)
     rt_depth = 0
     rt_unbounded = []
     for b in blocks.values():
-        if not is_emitted(b.name):
+        checked = b.name in img.checked
+        if not is_emitted(b.name) and not checked:
             continue
         for t, label in b.edges:
-            if t in blocks and is_runtime(blocks[t].name):
+            if t not in blocks or blocks[t].name in img.checked:
+                continue
+            # under a checked frame every callee counts, whatever the name rule calls it (the copier's
+            # local helpers are named rt_*, which the rule counts as emitted, but they check nothing)
+            if checked or is_runtime(blocks[t].name):
                 if why0.get(t):
                     rt_unbounded.append("%s -> %s: %s" % (b.name, blocks[t].name, why0[t]))
                 else:
                     rt_depth = max(rt_depth, depth0[t])
     rt_depth = (rt_depth + 15) & ~15
 
-    depth, aux, why, chain = solve(blocks, is_emitted, rt_depth, a.ignore_callx, img.bounds, set(a.exclude), img.extras)
+    main_declared = dict(img.bounds)
+    main_declared.update(img.fixed)
+    depth, aux, why, chain = solve(blocks, is_emitted, rt_depth, a.ignore_callx, main_declared, set(a.exclude), img.extras)
     root = names.get(a.root)
     if root is None:
         sys.stderr.write("main_stack_bound: no symbol %s\n" % a.root)

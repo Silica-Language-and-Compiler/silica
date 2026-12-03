@@ -394,11 +394,15 @@ silica_rt_adopt:
 // only, so a4-a7 go back at the return).
     // The copier recurses through the descriptors (rt_state.S rt_sm_val / rt_sc_val: at most 13 levels,
     // term_message_copy mc_entry caps the depth at 12, each level 96 bytes of frames plus the leaf's
-    // placement calls, under 300), so the whole depth is declared (tools/main_stack_bound.py): 13 * 96
-    // + 300 + this routine's own 112 + the two passes' 48, rounded up. The frame is 112 so that every
-    // local lies below the window spill area ([frame - 32, frame): this routine's a4-a7, then its
-    // caller's a0-a3); with 80, [64] overwrote the caller's spilled a0 (main's RETW faulted).
-    .set    silica_rt_ev_frame__stack_bound, 2560
+    // placement calls, under 300). In an actor the two recursive functions are checked frames that
+    // grow the actor's stack by a chunk when they reach the limit (rt_state.S CHECKED_FRAME), so the
+    // runtime reserve every machine chunk keeps no longer has to hold the copy. In main and the
+    // scheduler, whose stacks cannot grow, the copy runs in place, so the whole depth is declared for
+    // them (tools/main_stack_bound.py <name>__stack_bound_fixed): 13 * 96 + 300 + this routine's own
+    // 112 + the two passes' 48, rounded up. The frame is 112 so that every local lies below the window
+    // spill area ([frame - 32, frame): this routine's a4-a7, then its caller's a0-a3); with 80, [64]
+    // overwrote the caller's spilled a0 (main's RETW faulted).
+    .set    silica_rt_ev_frame__stack_bound_fixed, 2560
     .align  4
     .global silica_rt_ev_frame
     .type   silica_rt_ev_frame, @function
