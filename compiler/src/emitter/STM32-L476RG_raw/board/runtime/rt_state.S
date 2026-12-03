@@ -252,13 +252,25 @@ silica_rt_ccb_block:
     pop     {r4-r6, pc}
     .size   silica_rt_state_alloc, . - silica_rt_state_alloc
 
-// silica_rt_state_free(r0 = acb, r1 = node, r2 = bytes): the node goes on the list for its size. Leaf.
+// silica_rt_state_free(r0 = acb, r1 = node, r2 = bytes): the node is cleared when it is released, then
+// goes on the list for its size (its link, and above 1,024 bytes its size, written after). Leaf; keeps
+// every register but r3 and r12.
     FUNC silica_rt_state_free
     ldr     r3, [r0, #ACB_SCHAIN]
     cmp     r3, #0
     beq.w   9f
     cmp     r1, #0
     beq.w   9f
+    push    {r4, r5}                        // clear [node, node + bytes), a word at a time
+    movw    r4, #0
+    mov     r3, r1
+    add     r12, r1, r2
+1:  cmp     r3, r12
+    bhs.w   11f
+    str     r4, [r3], #4
+    b.w     1b
+11: pop     {r4, r5}
+    ldr     r3, [r0, #ACB_SCHAIN]
     cmp     r2, #1024
     bhi.w   2f
     lsr     r12, r2, #3

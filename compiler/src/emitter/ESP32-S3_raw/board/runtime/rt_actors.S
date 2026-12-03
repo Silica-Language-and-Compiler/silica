@@ -1010,6 +1010,18 @@ silica_rt_free_acb:
     call8   silica_rt_free
 3:  mov     a10, a2                     // the state chain and the release log go back
     call8   silica_rt_state_chain_free_all
+    // the ACB is cleared when it is released; it keeps only its place in the all-ACB chain and its
+    // dead status. Under the scheduler lock: the walkers of that chain (silica_rt_actor_idle_scan,
+    // the exit path's ACB_SUP sweep) read it under the lock and see it dead throughout
+    SCHED_LOCK a8, a9
+    l32i    a5, a2, ACB_ALL_NEXT
+    mov     a10, a2
+    movi    a11, ACB_SIZE
+    call8   silica_rt_zero_block
+    s32i    a5, a2, ACB_ALL_NEXT
+    movi    a4, ST_DEAD
+    s8i     a4, a2, ACB_STATUS
+    SCHED_UNLOCK a8, a9
 31: FREE_LOCK a8, a9
     movi    a3, silica_rt_acb_free
     l32i    a4, a3, 0
@@ -1109,12 +1121,15 @@ silica_rt_alloc_node_or_null:
     s32i    a8, a1, 0
     j       silica_rt_alloc_node_body
 
-// silica_rt_free_node(node)
+// silica_rt_free_node(node): the node is cleared when it is released, then joins the free list
     .align  4
     .global silica_rt_free_node
 silica_rt_free_node:
     entry   a1, 32
     beqz    a2, 1f
+    mov     a10, a2
+    movi    a11, MSG_SIZE
+    call8   silica_rt_zero_block
     FREE_LOCK a8, a9
     movi    a3, silica_rt_node_free
     l32i    a4, a3, 0
@@ -1191,8 +1206,8 @@ silica_rt_zero_block:
     .size   silica_rt_zero_block, . - silica_rt_zero_block
 
 // silica_rt_alloc_stack(bytes) -> 64-byte aligned block, or 0 when the heap cannot give it. A fresh
-// block comes zeroed from the heap; a reused one is not zeroed (nothing reads a stack before writing
-// it). Every block keeps a 16-byte header just below it: [-16] size, [-12] next (while it is on the
+// block comes zeroed from the heap; a reused one was cleared when it was released
+// (silica_rt_free_stack). Every block keeps a 16-byte header just below it: [-16] size, [-12] next (while it is on the
 // free list), [-8] the heap block it was cut from (silica_rt_stack_to_heap).
     .align  4
 silica_rt_alloc_stack:
@@ -1247,12 +1262,23 @@ silica_rt_stack_to_heap:
 1:  retw
     .size   silica_rt_stack_to_heap, . - silica_rt_stack_to_heap
 
-// silica_rt_free_stack(block)
+// silica_rt_free_stack(block): the chunk is cleared when it is released, before it joins the free
+// list: its header [0, 64) and its frames [128, size). The guard band [64, 128) is left alone: no
+// store ever lands there (a store into it is the data breakpoint's fault), so it holds nothing.
     .align  4
 silica_rt_free_stack:
     entry   a1, 32
     beqz    a2, 1f
-    FREE_LOCK a8, a9
+    mov     a10, a2
+    movi    a11, CH_HEADER
+    call8   silica_rt_zero_block
+    addi    a5, a2, -16
+    l32i    a11, a5, 0                  // the block's size
+    addi    a11, a11, -CH_USABLE_OFF
+    blti    a11, 1, 2f
+    addi    a10, a2, CH_USABLE_OFF
+    call8   silica_rt_zero_block
+2:  FREE_LOCK a8, a9
     movi    a3, silica_rt_stack_free
     l32i    a4, a3, 0
     addi    a5, a2, -16
@@ -1748,6 +1774,24 @@ silica_rt_chain_bytes:
 9:  mov     a2, a3
     retw
     .size   silica_rt_chain_bytes, . - silica_rt_chain_bytes
+
+// silica_rt_chain_clear(chunk, n): the frames part [CH_USABLE_OFF, size) of chunk and the chunks
+// above it, n chunks at most, is cleared (a kept chunk at a dispatch boundary: the header stays live,
+// and the guard band holds nothing).
+    .align  4
+silica_rt_chain_clear:
+    entry   a1, 32
+1:  beqz    a2, 9f
+    beqz    a3, 9f
+    addi    a10, a2, CH_USABLE_OFF
+    l32i    a11, a2, CH_SIZE
+    addi    a11, a11, -CH_USABLE_OFF
+    call8   silica_rt_zero_block
+    addi    a3, a3, -1
+    l32i    a2, a2, CH_NEXT
+    j       1b
+9:  retw
+    .size   silica_rt_chain_clear, . - silica_rt_chain_clear
 
 // silica_rt_chain_trim(&head, keep): the chain keeps its first `keep` chunks and the rest go back
 // (keep 0: the whole chain, head cleared).
@@ -2250,6 +2294,9 @@ silica_rt_actor_boundary:
 //   3 track_recent_peak   the most any of the last 32 dispatches reached (the ring)
 //   4 release_when_idle   everything, stamped; silica_rt_actor_idle_scan frees it a second later
 //   5 keep_high_water     everything
+// Every algorithm then clears the kept chunks this dispatch reached (silica_rt_chain_clear), so the
+// stack memory a message used is cleared at its boundary whether the chunk goes back or stays; a
+// chunk that goes back is cleared by silica_rt_free_stack.
     .align  4
 silica_rt_actor_release_policy:
     entry   a1, 48
@@ -2316,7 +2363,15 @@ silica_rt_actor_release_policy:
     addi    a10, a2, ACB_ACHAIN
     mov     a11, a6
     call8   silica_rt_chain_trim
-8:  l32i    a4, a2, ACB_PEAK            // the next dispatch counts from its first chunks
+8:  l32i    a4, a2, ACB_PEAK            // the kept chunks this dispatch reached are cleared
+    l32i    a10, a2, ACB_MCHAIN
+    extui   a11, a4, 0, 8
+    call8   silica_rt_chain_clear
+    l32i    a4, a2, ACB_PEAK
+    l32i    a10, a2, ACB_ACHAIN
+    extui   a11, a4, 8, 8
+    call8   silica_rt_chain_clear
+    l32i    a4, a2, ACB_PEAK            // the next dispatch counts from its first chunks
     movi    a8, 0xffff0000
     and     a4, a4, a8
     s32i    a4, a2, ACB_PEAK
@@ -3091,8 +3146,8 @@ silica_rt_run_behaviour:
 // rt_w_send (48), then the deepest of what those call: silica_rt_make_ready (32), silica_rt_rq_push
 // (32) and, in a guest image only, silica_guest_wake (512 declared, rt_guest_start.S); or rt_w_node (32),
 // silica_rt_alloc_or_null (32), silica_rt_heap_take (32) and, when the heap has no block,
-// silica_rt_pools_to_heap (32) and silica_rt_free (32). 336 bytes on bare metal, 752 as a guest;
-// 384 and 768 declared. With alive clear the routines only send: none adds a half, so none reaches the
+// silica_rt_pools_to_heap (32), silica_rt_free (32) and silica_rt_zero_block (32). 368 bytes on bare
+// metal, 752 as a guest; 384 and 768 declared. With alive clear the routines only send: none adds a half, so none reaches the
 // state chain's allocation, and a send that finds no memory is dropped (nothing here ends an actor).
 // The MEMW orders this read after the store that cleared ACB_ALIVE.
     .align  4
@@ -3118,9 +3173,9 @@ silica_rt_watch_run:
 // node's routine (MSG_HANDLER) for a live actor at its dispatch boundary (silica_rt_sched_loop), on the
 // scheduler's stack. Through a register, so the depth is declared: this frame (32), the routine (32),
 // rt_w_half_add (32), silica_rt_state_alloc (32), rt_schunk_new (32), silica_rt_alloc_or_null (32),
-// silica_rt_heap_take (32), then silica_rt_pools_to_heap (32) and silica_rt_free (32) when the heap has
-// no block: 288 bytes, the deepest of the routines' chains for a live actor (they send nothing); 320
-// declared. rt_w_half_add makes a missing first chunk itself, so silica_rt_state_alloc finds a chain
+// silica_rt_heap_take (32), then silica_rt_pools_to_heap (32), silica_rt_free (32) and
+// silica_rt_zero_block (32) when the heap has no block: 320 bytes, the deepest of the routines' chains
+// for a live actor (they send nothing); 352 declared. rt_w_half_add makes a missing first chunk itself, so silica_rt_state_alloc finds a chain
 // and silica_rt_state_chain_init allocates nothing there: no memory comes back as 0 and the routine
 // marks the actor (rt_w_fail_oom); no exit path runs inside this call.
     .align  4
@@ -3135,7 +3190,7 @@ silica_rt_node_run:
     mov     a2, a10
     retw
     .size   silica_rt_node_run, . - silica_rt_node_run
-    .set    silica_rt_node_run__stack_bound, 320
+    .set    silica_rt_node_run__stack_bound, 352
 
     .align  4
     .global silica_rt_actor_exit

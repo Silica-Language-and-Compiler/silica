@@ -405,7 +405,7 @@ silica_rt_wall_clock:
 // holder remains it is marked TR_OWN_DONE and left to silica_rt_tramp_release; while a walker holds its
 // rows (SB_CT_USERS) it is left to the last walker (SB_CT_PENDING bit 1). AAPCS.
     FUNC silica_rt_free_acb
-    push    {r4, lr}
+    push    {r4, r5, r6, lr}
     mov     r4, r0
     // The actor has ended: its pending timers are cancelled (spec §22.14.2) and their buffers given back
     // (a due timer would find no actor by the identity anyway).
@@ -418,14 +418,14 @@ silica_rt_wall_clock:
     beq.w   1f
     orr     r1, r1, #TR_OWN_DONE
     str     r1, [r0, #SB_TRAMP_RAN]
-    pop     {r4, pc}
+    pop     {r4, r5, r6, pc}
 1:  ldr     r1, [r0, #SB_CT_USERS]
     cmp     r1, #0
     beq.w   11f
     ldr     r1, [r0, #SB_CT_PENDING]
     orr     r1, r1, #2
     str     r1, [r0, #SB_CT_PENDING]
-    pop     {r4, pc}
+    pop     {r4, r5, r6, pc}
 11: movw    r1, #0
     str     r1, [r4, #ACB_SB]
     bl      silica_rt_free
@@ -435,7 +435,12 @@ silica_rt_wall_clock:
     movw    r1, #0
     str     r1, [r4, #ACB_RING]
     bl      silica_rt_free
-21: movw    r0, #ST_DEAD
+21: ldr     r5, [r4, #ACB_ALL_NEXT]         // the ACB is cleared when it is released; it keeps its place
+    mov     r0, r4                          // in the all-ACB chain
+    movw    r1, #ACB_SIZE
+    bl      silica_rt_zero_block
+    str     r5, [r4, #ACB_ALL_NEXT]
+    movw    r0, #ST_DEAD
     strb    r0, [r4, #ACB_STATUS]
     mvn     r0, #0                          // recycled: its identity no longer resolves (§15.1.4)
     str     r0, [r4, #ACB_ID]
@@ -444,7 +449,7 @@ silica_rt_wall_clock:
     ldr     r2, [r1]
     str     r2, [r4, #ACB_FREE_NEXT]
     str     r4, [r1]
-    pop     {r4, pc}
+    pop     {r4, r5, r6, pc}
     .size   silica_rt_free_acb, . - silica_rt_free_acb
 
 // silica_rt_tramp_release(r0 = acb, r1 = hold): a holder of a supervisor's ACB (TR_SPAWNER or TR_NOTICE)
@@ -494,12 +499,17 @@ silica_rt_wall_clock:
     pop     {r4, pc}
     .size   silica_rt_alloc_node_or_null, . - silica_rt_alloc_node_or_null
 
+// silica_rt_free_node(r0 = node): the node is cleared when it is released, then joins the free list.
+// Keeps r0 and r3.
     FUNC silica_rt_free_node
+    push    {r3, lr}
+    movw    r1, #MSG_SIZE
+    bl      silica_rt_zero_block            // keeps r0
     MOV32   r1, silica_rt_node_free
     ldr     r2, [r1]
     str     r2, [r0, #MSG_NEXT]
     str     r0, [r1]
-    bx      lr
+    pop     {r3, pc}
     .size   silica_rt_free_node, . - silica_rt_free_node
 
 // rt_node_release_payload(r0 = node): the message copy a cast, send or call carried (its mailbox
@@ -1019,7 +1029,30 @@ rt_publish_context:
 //   4 release_when_idle   everything, stamped (ACB_LAST_MSG, SysTick ms); silica_rt_actor_idle_scan frees
 //                         it once a second has passed without a message
 //   5 keep_high_water     everything
+// Every algorithm then clears the kept chunks this dispatch reached (rt_chain_clear), so the stack memory
+// a message used is cleared at its boundary whether the chunk goes back (silica_rt_free clears it) or
+// stays.
 // The lowered reservation (the policy word's top bits) is not enforced (rt_actors.S silica_rt_chunk_next).
+
+// rt_chain_clear(r0 = chunk, r1 = n): the frames part [CH_USABLE_OFF, CH_SIZE) of chunk and the chunks
+// above it, n chunks at most, is cleared (the header stays live). AAPCS.
+    LFUNC rt_chain_clear
+    push    {r4, r5, r6, lr}
+    mov     r4, r0
+    mov     r5, r1
+1:  cmp     r4, #0
+    beq.w   9f
+    cmp     r5, #0
+    beq.w   9f
+    add     r0, r4, #CH_USABLE_OFF
+    ldr     r1, [r4, #CH_SIZE]
+    sub     r1, r1, #CH_USABLE_OFF
+    bl      silica_rt_zero_block
+    sub     r5, r5, #1
+    ldr     r4, [r4, #CH_NEXT]
+    b.w     1b
+9:  pop     {r4, r5, r6, pc}
+    .size   rt_chain_clear, . - rt_chain_clear
 
 // rt_chain_bytes(r0 = chunk) -> r0 = the bytes of that chunk and every chunk above it. Leaf: r0, r1, r12.
     LFUNC rt_chain_bytes
@@ -1140,7 +1173,15 @@ rt_publish_context:
     mov     r1, r5
     mov     r2, r6
     bl      rt_trim_both
-8:  ldr     r0, [r4, #ACB_PEAK]             // the next dispatch counts from its first chunks
+8:  ldr     r0, [r4, #ACB_MCHAIN]           // the kept chunks this dispatch reached are cleared
+    ldr     r1, [r4, #ACB_PEAK]
+    uxtb    r1, r1
+    bl      rt_chain_clear
+    ldr     r0, [r4, #ACB_ACHAIN]
+    ldr     r1, [r4, #ACB_PEAK]
+    ubfx    r1, r1, #8, #8
+    bl      rt_chain_clear
+    ldr     r0, [r4, #ACB_PEAK]             // the next dispatch counts from its first chunks
     bic     r0, r0, #0xFF
     bic     r0, r0, #0xFF00
     str     r0, [r4, #ACB_PEAK]

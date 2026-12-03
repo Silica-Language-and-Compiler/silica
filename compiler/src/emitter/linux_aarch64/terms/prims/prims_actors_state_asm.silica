@@ -333,7 +333,23 @@ silica_rt_state_free:
 // X0 = ACB, X1 = a node of the state area, X2 = its bytes. The node's first word becomes the list link; a
 // node above 1,024 bytes keeps its size in its second word. Leaf; X8-X10. The node was handed out by
 // silica_rt_state_alloc, which committed the header's page before it read a head, and a state area
-// holding nodes is never decommitted (decision 27), so the header is committed here.
+// holding nodes is never decommitted (decision 27), so the header is committed here. The node is
+// cleared when it is released, before its link (and size) words are written.
+	mov	x9, x1
+	add	x10, x1, x2
+Lstfr_z16:
+	add	x8, x9, #16
+	cmp	x8, x10
+	b.hi	Lstfr_z8
+	stp	xzr, xzr, [x9]
+	mov	x9, x8
+	b	Lstfr_z16
+Lstfr_z8:
+	cmp	x9, x10
+	b.hs	Lstfr_zd
+	str	xzr, [x9], #8
+	b	Lstfr_z8
+Lstfr_zd:
 	ldr	x8, [x0, #272]
 	ldr	x9, [x0, #280]
 	add	x9, x8, x9
@@ -432,6 +448,60 @@ Lstrn_fail:
 	mov	x0, xzr
 Lstrn_ret:
 	ldp	x21, x22, [sp, #32]
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #48
+	ret
+	.globl	silica_rt_free_clear
+	.p2align	2
+silica_rt_free_clear:
+// X0 = a block from malloc, calloc or realloc, or 0 (nothing to do). Every runtime block is released
+// through here instead of free: its usable size (malloc_usable_size) is cleared, then the block is freed.
+// The C calling convention (X19 kept).
+	cbz	x0, Lsfc_none
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	str	x19, [sp, #16]
+	mov	x19, x0
+	bl	malloc_usable_size
+	mov	x2, x0
+	mov	x0, x19
+	mov	w1, #0
+	bl	memset
+	mov	x0, x19
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	b	free
+Lsfc_none:
+	ret
+	.globl	silica_rt_realloc_clear
+	.p2align	2
+silica_rt_realloc_clear:
+// X0 = a block or 0, X1 = the new size -> X0 = a block of that size holding the old contents (as far as
+// they fit), the old block cleared and freed (silica_rt_free_clear); or 0, the old block untouched
+// (realloc's contract). Every runtime block that grows or shrinks goes through here instead of realloc.
+	stp	x29, x30, [sp, #-48]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	str	x21, [sp, #32]
+	mov	x19, x0
+	mov	x20, x1
+	mov	x0, x1
+	bl	malloc
+	mov	x21, x0
+	cbz	x0, Lsrc_ret
+	cbz	x19, Lsrc_ret
+	mov	x0, x19
+	bl	malloc_usable_size
+	cmp	x0, x20
+	csel	x2, x0, x20, lo
+	mov	x0, x21
+	mov	x1, x19
+	bl	memcpy
+	mov	x0, x19
+	bl	silica_rt_free_clear
+Lsrc_ret:
+	mov	x0, x21
+	ldr	x21, [sp, #32]
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #48
 	ret
@@ -556,7 +626,7 @@ Lmbf_ret:
 Lmbf_fail_block:
 // The copy could not get its table: the block taken for it above goes back before the sender fails.
 	mov	x0, x22
-	bl	free
+	bl	silica_rt_free_clear
 Lmbf_fail:
 	bl	silica_rt_region_alloc_failed
 	.globl	silica_rt_message_forward
@@ -787,7 +857,7 @@ Lstc_gr_next:
 	b	Lstc_gr_loop
 Lstc_gr_free:
 	mov	x0, x26
-	bl	free
+	bl	silica_rt_free_clear
 	b	Lstc_gr_done
 Lstc_gr_refused:
 // No memory for the larger table: the old one is kept as it is (X22, X23) and the count becomes the
@@ -876,7 +946,7 @@ Lstm_root_entry:
 	mov	x0, x19
 	bl	Lstm_word
 	mov	x0, x22
-	bl	free
+	bl	silica_rt_free_clear
 // A table whose growth was refused during the walk (X24 = -1, Lstc_grow): no measure, as for no table.
 	cmn	x24, #1
 	b.eq	Lstm_root_notable
@@ -1287,13 +1357,13 @@ Lstc_run_go:
 	b.eq	Lstc_run_refused
 	mov	x26, x0
 	mov	x0, x22
-	bl	free
+	bl	silica_rt_free_clear
 	mov	x0, x26
 	mov	x1, #0
 	b	Lstc_run_done
 Lstc_run_refused:
 	mov	x0, x22
-	bl	free
+	bl	silica_rt_free_clear
 Lstc_run_notable:
 	mov	x0, x26
 	mov	x1, #1
@@ -1357,7 +1427,7 @@ Lstc_bump_evac_ret:
 Lstc_bump_exhausted:
 // The evacuation's table (X22) goes back before the actor fails: the walk is abandoned here.
 	mov	x0, x22
-	bl	free
+	bl	silica_rt_free_clear
 	ldr	x0, [x20, #16]
 	b	Lstc_fail_actor
 Lstc_word:
@@ -1391,7 +1461,7 @@ Lstc_opaque:
 	ldr	x9, [x20, #8]
 	cbz	x9, Lstc_bump_overrun
 	mov	x0, x22
-	bl	free
+	bl	silica_rt_free_clear
 	ldr	x0, [x20, #16]
 	b	Lstc_fail_actor
 Lstc_w_agg:
@@ -1938,6 +2008,15 @@ silica_rt_state_evacuate:
 	add	x0, x19, x9
 	mov	x1, x19
 	bl	memmove
+// The scratch the block moved out of is cleared where the block did not land on it: [X19, X19 +
+// min(E, edge - run bottom)).
+	ldr	x2, [x20, #40]
+	ldr	x9, [x20, #56]
+	cmp	x2, x9
+	csel	x2, x2, x9, lo
+	mov	x0, x19
+	mov	w1, #0
+	bl	memset
 	ldr	x10, [x25, #528]
 	ldr	x2, [x20, #40]
 // SD-41: X11 = the run bottom at entry (the scratch started there: entry edge - CCB +56).
@@ -2062,6 +2141,18 @@ Lsca_half_done:
 	mov	x1, x25
 	mov	x2, x22
 	bl	memcpy
+// What the compaction vacated is cleared: the old area below the compacted end, [old edge, X23) (the
+// kept gap of :keep_state_area; the other policies hand its pages back), and the scratch [X25, X24).
+	ldr	x0, [x19, #528]
+	subs	x2, x23, x0
+	b.ls	Lsca_gap_clear
+	mov	w1, #0
+	bl	memset
+Lsca_gap_clear:
+	mov	x0, x25
+	mov	w1, #0
+	mov	x2, x22
+	bl	memset
 	ldr	x8, [x19, #272]
 	ldr	x9, [x19, #280]
 	add	x0, x8, x9
@@ -2135,7 +2226,7 @@ silica_rt_state_retire:
 	csel	x10, x10, x11, hs
 	ldr	x0, [x21, #536]
 	lsl	x1, x10, #4
-	bl	realloc
+	bl	silica_rt_realloc_clear
 	cbz	x0, Lstr_oom
 	str	x0, [x21, #536]
 // The new capacity (the same doubling, 64 entries first) is stored only now that the block has it; a

@@ -26,8 +26,19 @@ status=0
 "$APP/run.sh" "$TARGET" > "$tmp" 2>&1 || status=$?
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p data
-file="data/${stamp}_${TARGET}_claim_free.txt"
-git="$(git -C "$REPO" rev-parse --short HEAD) on $(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
+# Unique name: a second run in the same UTC second gets _2, _3, ... before .txt.
+base="data/${stamp}_${TARGET}_claim_free"
+file="$base.txt"
+n=2
+while [ -e "$file" ]; do file="${base}_$n.txt"; n=$((n + 1)); done
+# SILICA_GIT_REV ("<sha> on <branch>") overrides git, for hosts whose tree is a copy or a stale checkout.
+if [ -n "${SILICA_GIT_REV:-}" ]; then
+    git="$SILICA_GIT_REV"
+elif rev=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null) && br=$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null); then
+    git="$rev on $br"
+else
+    git="unknown (not a git checkout)"
+fi
 [ -z "$NOTE" ] || git="$git ($NOTE)"
 {
     echo "# claim_free on $title"

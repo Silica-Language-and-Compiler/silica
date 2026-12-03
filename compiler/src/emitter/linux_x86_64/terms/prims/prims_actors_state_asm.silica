@@ -332,7 +332,17 @@ silica_rt_state_free:
 # X0 = ACB, X1 = a node of the state area, X2 = its bytes. The node's first word becomes the list link; a
 # node above 1,024 bytes keeps its size in its second word. Leaf; X8-X10. The node was handed out by
 # _silica_rt_state_alloc, which committed the header's page before it read a head, and a state area
-# holding nodes is never decommitted (decision 27), so the header is committed here.
+# holding nodes is never decommitted (decision 27), so the header is committed here. The node is
+# cleared when it is released, before its link (and size) words are written.
+	mov	r10, rsi
+	lea	r11, [rsi + rdx]
+Lstfr_z8:
+	cmp	r10, r11
+	jae	Lstfr_zd
+	mov	QWORD PTR [r10], 0
+	lea	r10, [r10 + 8]
+	jmp	Lstfr_z8
+Lstfr_zd:
 	mov	rbx, QWORD PTR [rdi + 272]
 	mov	QWORD PTR [rbp - 8], rbx
 	mov	r10, QWORD PTR [rdi + 280]
@@ -486,6 +496,68 @@ Lstrn_ret:
 	mov	QWORD PTR [rbp - 56], rbx
 	mov	rbx, QWORD PTR [rsp + 24]
 	mov	QWORD PTR [rbp - 64], rbx
+	leave
+	ret
+	.globl	silica_rt_free_clear
+	.p2align	4
+silica_rt_free_clear:
+# rdi = a block from malloc, calloc or realloc, or 0 (nothing to do). Every runtime block is released
+# through here instead of free: its usable size (malloc_usable_size) is cleared, then the block is freed.
+# The C calling convention (rbx kept); the libc calls are made on a 16-aligned stack.
+	test	rdi, rdi
+	jz	Lsfc_none
+	push	rbp
+	mov	rbp, rsp
+	push	rbx
+	and	rsp, -16
+	mov	rbx, rdi
+	call	malloc_usable_size
+	mov	rdx, rax
+	mov	rdi, rbx
+	xor	esi, esi
+	call	memset
+	mov	rdi, rbx
+	mov	rbx, QWORD PTR [rbp - 8]
+	leave
+	jmp	free
+Lsfc_none:
+	ret
+	.globl	silica_rt_realloc_clear
+	.p2align	4
+silica_rt_realloc_clear:
+# rdi = a block or 0, rsi = the new size -> rax = a block of that size holding the old contents (as far as
+# they fit), the old block cleared and freed (silica_rt_free_clear); or 0, the old block untouched
+# (realloc's contract). Every runtime block that grows or shrinks goes through here instead of realloc.
+	push	rbp
+	mov	rbp, rsp
+	push	rbx
+	push	r12
+	push	r13
+	and	rsp, -16
+	mov	rbx, rdi
+	mov	r12, rsi
+	mov	rdi, rsi
+	call	malloc
+	mov	r13, rax
+	test	rax, rax
+	jz	Lsrc_ret
+	test	rbx, rbx
+	jz	Lsrc_ret
+	mov	rdi, rbx
+	call	malloc_usable_size
+	mov	rdx, rax
+	cmp	rax, r12
+	cmova	rdx, r12
+	mov	rdi, r13
+	mov	rsi, rbx
+	call	memcpy
+	mov	rdi, rbx
+	call	silica_rt_free_clear
+Lsrc_ret:
+	mov	rax, r13
+	mov	r13, QWORD PTR [rbp - 24]
+	mov	r12, QWORD PTR [rbp - 16]
+	mov	rbx, QWORD PTR [rbp - 8]
 	leave
 	ret
 
@@ -682,7 +754,7 @@ Lmbf_fail_block:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	free
+	call	silica_rt_free_clear
 	mov	rsp, rbp
 	pop	rbp
 Lmbf_fail:
@@ -1068,7 +1140,7 @@ Lstc_gr_free:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	free
+	call	silica_rt_free_clear
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax
@@ -1209,7 +1281,7 @@ Lstm_root_entry:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	free
+	call	silica_rt_free_clear
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax
@@ -1832,7 +1904,7 @@ Lstc_run_go:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	free
+	call	silica_rt_free_clear
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax
@@ -1844,7 +1916,7 @@ Lstc_run_refused:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	free
+	call	silica_rt_free_clear
 	mov	rsp, rbp
 	pop	rbp
 Lstc_run_notable:
@@ -1945,7 +2017,7 @@ Lstc_bump_exhausted:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	free
+	call	silica_rt_free_clear
 	mov	rsp, rbp
 	pop	rbp
 	mov	rax, QWORD PTR [rbp - 64]
@@ -1987,7 +2059,7 @@ Lstc_opaque:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	free
+	call	silica_rt_free_clear
 	mov	rsp, rbp
 	pop	rbp
 	mov	rax, QWORD PTR [rbp - 64]
@@ -2761,6 +2833,21 @@ silica_rt_state_evacuate:
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax
+# The scratch the block moved out of is cleared where the block did not land on it: [X19, X19 +
+# min(E, edge - run bottom)).
+	mov	rax, QWORD PTR [rbp - 64]
+	mov	rdx, QWORD PTR [rax + 40]
+	mov	r10, QWORD PTR [rax + 56]
+	cmp	rdx, r10
+	cmova	rdx, r10
+	mov	rdi, QWORD PTR [rbp - 56]
+	xor	esi, esi
+	push	rbp
+	mov	rbp, rsp
+	and	rsp, -16
+	call	memset
+	mov	rsp, rbp
+	pop	rbp
 	mov	rax, QWORD PTR [rbp - 104]
 	mov	r11, QWORD PTR [rax + 528]
 	mov	rax, QWORD PTR [rbp - 64]
@@ -2980,6 +3067,30 @@ Lsca_half_done:
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax
+# What the compaction vacated is cleared: the old area below the compacted end, [old edge, X23) (the
+# kept gap of :keep_state_area; the other policies hand its pages back), and the scratch [X25, X24).
+	mov	rax, QWORD PTR [rbp - 56]
+	mov	rdi, QWORD PTR [rax + 528]
+	mov	rdx, QWORD PTR [rbp - 88]
+	sub	rdx, rdi
+	jbe	Lsca_gap_clear
+	xor	esi, esi
+	push	rbp
+	mov	rbp, rsp
+	and	rsp, -16
+	call	memset
+	mov	rsp, rbp
+	pop	rbp
+Lsca_gap_clear:
+	mov	rdi, QWORD PTR [rbp - 104]
+	xor	esi, esi
+	mov	rdx, QWORD PTR [rbp - 80]
+	push	rbp
+	mov	rbp, rsp
+	and	rsp, -16
+	call	memset
+	mov	rsp, rbp
+	pop	rbp
 	mov	rax, QWORD PTR [rbp - 56]
 	mov	rbx, QWORD PTR [rax + 272]
 	mov	QWORD PTR [rbp - 8], rbx
@@ -3118,7 +3229,7 @@ silica_rt_state_retire:
 	push	rbp
 	mov	rbp, rsp
 	and	rsp, -16
-	call	realloc
+	call	silica_rt_realloc_clear
 	mov	rsp, rbp
 	pop	rbp
 	mov	rdi, rax

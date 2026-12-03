@@ -1663,6 +1663,21 @@ fn body_may_hold_frame_nodes(nodes: List[{ kind: int64, type_name: string, value
     }
 }
 
+// Frames are cleared when they are released. A function that returns a frame-free scalar and may hold
+// nodes in its frame (body_may_hold_frame_nodes: an allocating primitive's result, alloc_buf's buffer
+// among them, or a user call's result that the frame adopted) clears everything between rsp and its frame
+// record before it returns: its caller drops [rsp, its pre-call rsp) at once (call@call_post_sp_asm), so
+// the dynamic part (buffers, blocks, adopted callee frames) and the fixed part (the slot-homed X19-X28
+// included, which need no restore) are cleared as they are released. rax is free here (the result is in
+// rdi / xmm0); the epilogue then reads only [rbp] and [rbp + 8].
+fn frame_clear_on_return_asm(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> string {
+    clears: boolean <- fs_is_program_main_name(fn_val.name) == false and reg_conventions@is_frame_free_scalar_type(fn_val.return_type) and body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1);
+    case clears of {
+        true -> "    mov rax, rsp\n1:  cmp rax, rbp\n    jae 2f\n    mov QWORD PTR [rax], 0\n    add rax, 8\n    jmp 1b\n2:\n";
+        false -> ""
+    }
+}
+
 fn frame_allocating_prim(name: string) -> boolean {
     name == "alloc_ref" or name == "alloc_rec" or name == "alloc_buf" or name == "string_concat" or name == "string_substring" or name == "string_substring_until_char"
         or name == "list_cons" or name == "list_remove_head"
@@ -2866,7 +2881,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
             true -> "";
             false -> {
                 ret: string <- case fn_epilogue_adopts(fn_val) of {
-                    true -> control@function_epilogue_tail_with_effects(fn_val.effects, true);
+                    true -> concat(frame_clear_on_return_asm(fn_val), control@function_epilogue_tail_with_effects(fn_val.effects, true));
                     false -> fn_epilogue_ret
                 };
                 concat(concat(sret_copy, behaviour_move), ret)

@@ -507,7 +507,8 @@ rt_state_alloc_in_chain:                // both entries: a2 = acb (with a chain)
     retw
     .size   silica_rt_state_alloc, . - silica_rt_state_alloc
 
-// silica_rt_state_free(a2 = acb, a3 = node, a4 = bytes): the node goes on the list for its size. Leaf.
+// silica_rt_state_free(a2 = acb, a3 = node, a4 = bytes): the node is cleared when it is released, then
+// goes on the list for its size (its link, and above 1,024 bytes its size, written after). Leaf.
     .align  4
     .global silica_rt_state_free
     .type   silica_rt_state_free, @function
@@ -516,7 +517,14 @@ silica_rt_state_free:
     l32i    a5, a2, ACB_SCHAIN
     beqz    a5, 9f
     beqz    a3, 9f
-    movi    a6, 1024
+    mov     a8, a3                      // clear [node, node + bytes), a word at a time
+    add     a9, a3, a4
+    movi    a10, 0
+1:  bgeu    a8, a9, 11f
+    s32i    a10, a8, 0
+    addi    a8, a8, 4
+    j       1b
+11: movi    a6, 1024
     bltu    a6, a4, 2f
     srli    a6, a4, 3
     addi    a6, a6, -1

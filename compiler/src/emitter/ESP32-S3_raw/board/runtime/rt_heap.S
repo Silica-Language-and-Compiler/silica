@@ -24,8 +24,8 @@
 // whose remainder can hold another header, and falls back to bumping the top of the heap. Freeing
 // puts the block back in address order and merges it with free neighbours; a block that ends at the
 // top lowers the bump pointer instead (and pulls down any free blocks left at the new top). The
-// payload is zeroed on every allocation, because reused memory is dirty and the emitted code reads
-// the high words of fresh slots as zero.
+// payload is zeroed on every allocation, because the emitted code reads the high words of fresh
+// slots as zero, and it is cleared again when the block is released (silica_rt_free).
 //
 // Since chunk 15 (chunk15_stack_memory_design.md §2.7, §9.3) emitted code never allocates here: a
 // frame's values live in its dynamic part (rt_frame.S) and an actor's state in its state chain
@@ -42,8 +42,8 @@
 //   silica_rt_alloc(size) -> ptr   8-byte aligned, zeroed; size is a 32-bit byte count; aborts when
 //                                  the heap is exhausted
 //   silica_rt_alloc_or_null(size)  the same, returning 0 instead of aborting
-//   silica_rt_free(ptr)            return a block; 0, a pointer outside the heap and a block that is
-//                                  not allocated (a double free) are ignored
+//   silica_rt_free(ptr)            return a block, its payload cleared; 0, a pointer outside the heap
+//                                  and a block that is not allocated (a double free) are ignored
 
 #define HEAP_USED 0x5A11CA1D
 
@@ -433,6 +433,9 @@ silica_rt_free:
     movi    a6, HEAP_USED
     bne     a5, a6, 8f            // not allocated (a double free, or a stale pointer): ignored
     l32i    a5, a4, 0
+    mov     a10, a2               // the payload is cleared when the block is released
+    addi    a11, a5, -8
+    call8   silica_rt_zero_block
     HEAP_LOCK a8, a9
     movi    a3, silica_rt_heap_next
     l32i    a6, a3, 0
