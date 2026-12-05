@@ -1,7 +1,7 @@
 # Target platform packs: implementation plan
 
 **Status:** Plan, 2026-12-05. Not started. Work starts after the `clear-on-release` branch merges into `main`.
-Lee answered Q1-Q4, Q11, Q12 and Q14 the same day (§8); the steps below follow those answers.
+Lee decided Q1-Q4, Q11, Q12 and Q14 the same day (§8); the steps below follow those answers.
 
 **Implements:** [target_platform_packs_design.md](target_platform_packs_design.md) §14 (the conversion plan), step by
 step. The design decides *what*; this plan says *how*, in which order, who does each piece, and how each step is
@@ -471,7 +471,7 @@ trial must pass before the next slot starts.
 | Step | Target | Depends on | Notes from the code |
 | --- | --- | --- | --- |
 | 6 | `aarch64-macos_m4` | step 4; the vector work V1, V2 and V6 (§6) | Its only behaviour beyond `macos_m1` is the SVE types through SME, which do not exist yet. Its `target.layers` lists `shared platforms/macos_m1`; its `platform_pack` falls through to `macos_os` for everything else (design §16.3). The startup check that ends with abort 71 on an M1 to M3 is a new text hook in the start sequence. |
-| 7 | `thumb2-pico2w`, chip module `rp2350` | steps 2-3 | The Thumb-2 layer targets ARMv7E-M only today (`isa/thumb2/isa_ops.silica` header, now `arm_isa.silica:18`), so it needs the `isa_level = armv8m_main` flag (design §8). The empty `emitter/RP2350_raw/` (README only) becomes this target's directory. Whether QEMU has a usable RP2350 machine is unverified (Q14). |
+| 7 | `thumb2-pico2w`, chip module `rp2350` | steps 2-3 | The Thumb-2 layer targets ARMv7E-M only today (`isa/thumb2/isa_ops.silica` header, now `arm_isa.silica:18`), so it needs the `isa_level = armv8m_main` flag (design §8). The empty `emitter/RP2350_raw/` (README only) becomes this target's directory. Gated on Lee's Pico 2 W (Q14, decided); an optional later CI shard on QEMU `mps2-an505` runs the ISA-level trials only. |
 | 8 | `x86_64-pc_uefi` | step 5 | Needs `red_zone` off in the x86-64 layer, run-time window checks (the `rt_device.S` precedent), and D4. QEMU `q35` with OVMF. |
 
 ---
@@ -524,7 +524,7 @@ Step 6 cannot be gated until V6 exists, so step 7 (Pico 2 W) comes before step 6
 
 ## 8. Open questions for Lee
 
-Lee decided Q1-Q4, Q11 and Q12 on 2026-12-05 and answered Q14 in part; the Decision column records it. The rest are recommendations.
+Lee decided Q1-Q4, Q11, Q12 and Q14 on 2026-12-05; the Decision column records it. The rest are recommendations.
 
 | # | Question | Blocks | Recommendation | Decision |
 | --- | --- | --- | --- | --- |
@@ -541,7 +541,7 @@ Lee decided Q1-Q4, Q11 and Q12 on 2026-12-05 and answered Q14 in part; the Decis
 | Q11 | Step order: step 6 (M4) needs vector work that does not exist. Do step 7 (Pico 2 W) first, or the vector work V1-V3 and V6 before step 6? | steps 6-7 | Step 7 first; it is the copy test and needs no new language feature. | **Step 7 first** (Lee 2026-12-05) |
 | Q12 | Fixed points: the skill says "no fixed point unless Lee asks", while the design's gate includes fixed points. Is the fixed point at each hosted step's gate standing permission, or asked for each time? | steps 4-5 | Ask each time, at the step's final gate. | **Standing permission** (Lee 2026-12-05) for the fixed point at each hosted step's gate |
 | Q13 | Drift that changes output on one target: keep per-ISA copies during the conversion and reconcile afterwards? | steps 3-5 | Yes. | open |
-| Q14 | Step 7's emulator: is there a QEMU machine for the RP2350? If not, its slots are gated on the board (design §11.5). | step 7 | Check during step 6; unverified now. | Lee has a Pico 2 W board (2026-12-05); whether an emulator is also wanted is open |
+| Q14 | Step 7's emulator: is there a QEMU machine for the RP2350? If not, its slots are gated on the board (design §11.5). | step 7 | Check during step 6; unverified now. | **Device is the gate** (Lee 2026-12-05): step 7 is gated on Lee's Pico 2 W. Optionally, later, a CI shard on QEMU `mps2-an505` (a generic Cortex-M33 machine) runs the ISA-level trials only, so `thumb2` layer changes cannot silently break the Pico build between board runs; it does not cover the RP2350's boot, clocks or peripherals. Upstream QEMU has no RP2350 machine as far as known (unverified for current releases). |
 
 ---
 
@@ -697,5 +697,5 @@ above, then `grep -v` of Silica comment lines); and a Python 3 normaliser for A.
 - Where the runtime copy of each board's pin table lives (the comments name a non-existent `rt_pin.S`).
 - Whether the tracked `compiler/src/silica.config.compiler`, `silica.config.p23` and `silica.target` are still read by anything.
 - Whether `trials/.iface` caches written by one compiler are rejected by another; the gate cleans them regardless.
-- Whether QEMU supports the RP2350 (Q14).
+- Whether any current QEMU release has an RP2350 machine (Q14 is decided either way: the board is the gate).
 - All `clear-on-release` facts (§2.3 item 8) were read from that branch with `git grep`, not from a checkout. The inventory must be re-measured after the merge.

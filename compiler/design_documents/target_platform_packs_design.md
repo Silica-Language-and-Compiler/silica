@@ -385,7 +385,8 @@ build when they disagree). No coupling between files may rest on a comment.
 
 Each new raw target gets an emulator before its board: `qemu-system-arm` for Cortex-M (the Nucleo precedent,
 `STM32-L476RG_raw/board/QEMU.md`), Espressif QEMU for the ESP32-S3, QEMU `q35` with OVMF firmware for
-`pc_uefi`. Agents iterate through the gated slots there, unattended and in parallel. The physical board
+`pc_uefi`. Agents iterate through the gated slots there, unattended and in parallel. Where no emulator models the chip (the RP2350), the board is the gate, and a generic emulator of the same
+core (QEMU `mps2-an505` for the Cortex-M33) can cover only the ISA-level trials. The physical board
 confirms at the end, one announced run at a time (the board-run rule). The target sheet names the emulator; a
 target with no emulator says so and its slots are gated on the board.
 
@@ -477,8 +478,10 @@ and a deliberate change is its own later commit.
 | 4 | `apple_silicon_mac` and `linux_aarch64` into `aarch64` + `macos_m1` / `linux` | The largest duplication (13,102 changed lines) goes | Fixed points on the Mac and on pix; interface frozen after this step |
 | 5 | `linux_x86_64` into `x86_64` + `linux` | Shares the `linux` pack's OS code with step 4 | Fixed point on nix |
 | 6 | New: `aarch64-macos_m4` | The first compiler created the new way: a chip-group pack (§4.1) carrying the SVE types through SME | Its conformance slots (Appendix A), including the abort 71 startup check on an M1 to M3 |
-| 7 | New: `thumb2-pico2w` | The copy test: built by an agent from step 2's pack and this document alone | Its conformance slots in QEMU, then on the board |
+| 7 | New: `thumb2-pico2w` | The copy test: built by an agent from step 2's pack and this document alone | Its conformance slots on Lee's Pico 2 W (there is no RP2350 emulator; an optional later CI shard on QEMU `mps2-an505` runs the ISA-level trials only) |
 | 8 | New: `x86_64-pc_uefi` | The discovered-board case (§9) | Its conformance slots in QEMU `q35` with OVMF |
+
+Step 7 is done before step 6, because step 6 needs the vector work first (decided 2026-12-05, Lee).
 
 After step 5 every supported compiler is a reference pack. From then on every new behaviour, the vector types of
 specification §4.7.5 and §21.2.2 included, is written once per ISA layer, and each pack's feature flags decide
