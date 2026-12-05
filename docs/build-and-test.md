@@ -40,7 +40,7 @@ A platform is an **emit target**: the directory under [compiler/src/emitter/](ht
 
 An **OS-hosted** platform can run a compiler, so it builds its own and reaches its own fixed point on its own machine. A **raw** platform cannot run a compiler at all, so the compiler that emits its code is built elsewhere and published as `binaries/silica-compiler-<emit target>`.
 
-Today each emit target is a complete copy of an emitter. The planned layout splits every target into two layers, an **ISA layer** shared by every target on one instruction set and a **platform pack** for its OS or board, so that a new chip or board needs only a pack. The design, including how new targets are created by AI agents, is [target_platform_packs_design.md](https://github.com/yenrab/silica/blob/main/compiler/design_documents/target_platform_packs_design.md); it is not implemented yet.
+Today each emit target is a complete copy of an emitter. The planned layout splits every target into two layers, an **ISA layer** shared by every target on one instruction set and a **platform pack** for its OS or board, so that a new chip or board needs only a pack. Compilers are per chip group: a chip that adds behaviours the language uses, such as the Apple M4's SME, gets its own compiler and pack, used by it and later chips. The design, including how new targets are created by AI agents, is [target_platform_packs_design.md](https://github.com/yenrab/silica/blob/main/compiler/design_documents/target_platform_packs_design.md); it is not implemented yet.
 
 ## The scripts
 

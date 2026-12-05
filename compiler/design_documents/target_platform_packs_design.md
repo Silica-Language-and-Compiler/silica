@@ -1,6 +1,6 @@
 # Target platform packs: two layers, gated slots, built for AI creation
 
-**Status:** Design, 2026-12-05. Nothing in it is implemented. Measurements are from `origin/main` at `4bd8e65545`.
+**Status:** Design, 2026-12-05, amended the same day with chip groups (§4.1, Lee). Nothing in it is implemented. Measurements are from `origin/main` at `4bd8e65545`.
 
 **Scope:** how a compiler target is put together, for hosted targets (an OS runs the program) and raw targets
 (no OS), and how a new chip or board gets a compiler with the least work, most of it done by AI agents.
@@ -38,8 +38,11 @@ A target is one ISA layer plus one platform pack: `aarch64 + macos`, `x86_64 + l
 
 **Why only two.** The other two candidate layers disappear for good reasons:
 
-- **Chip.** On a hosted target the runtime detects the chip when it starts, as it already does for the DC ZVA
-  block size, so one compiler serves M4, M5 and M6, or every Zen and Intel generation. On a raw target, chip
+- **Chip.** On a hosted target the runtime detects the chip when it starts for tuning, as it already does for the
+  DC ZVA block size. A chip that adds a behaviour Silica uses (for example the SVE types through SME on the M4)
+  begins a **chip group** with its own compiler and its own platform pack (§4.1); a group covers its first chip
+  and the later ones until another chip adds behaviours of its own. So compilers are per chip group even within a
+  family, and a group's pack is still one platform pack: the layer count stays two. On a raw target, chip
   facts are tables in the board pack, and code that several boards on one chip share is a module the board
   packs `use`. Differences that change generated code are feature flags the pack hands the ISA layer, not forks.
 - **Board.** On a hosted target the OS hides the motherboard, so no compiler ever sees it. On a raw PC the
@@ -122,7 +125,7 @@ One per OS (hosted) or per board (raw). Same interface for both kinds (§6). It 
 
 ### 3.3 Target names
 
-A target is named by its two layers: `aarch64-macos`, `aarch64-linux`, `x86_64-linux`, `x86_64-pc_uefi`,
+A target is named by its two layers: `aarch64-macos`, `aarch64-macos_m4`, `aarch64-linux`, `x86_64-linux`, `x86_64-pc_uefi`,
 `xtensa-esp32s3_ebadge`, `thumb2-nucleo_l476rg`, `thumb2-pico2w`. One compiler binary per target name, as today
 (`SILICA_COMPILER` names its target). Whether the existing directory names (`apple_silicon_mac`,
 `ESP32-S3_raw`, ...) are renamed is open (§15, D1).
@@ -134,13 +137,27 @@ A target is named by its two layers: `aarch64-macos`, `aarch64-linux`, `x86_64-l
 ### 4.1 Hosted targets
 
 - **Board: gone.** The OS hides chipset, RAM layout and PCIe from a user-space program.
-- **Chip: detected at startup.** The ISA layer's runtime reads the chip's features once, through the OS pack:
-  `sysctl` (`hw.optional.arm.*`) on macOS, `getauxval(AT_HWCAP)` / ID-register reads on Linux AArch64,
-  `cpuid` on x86-64. The precedent exists: `_silica_rt_zva_block_bytes` is read at startup and the zeroing code
-  branches on it.
-- **Using a newer chip's instructions** (SME, AVX-512) means a run-time branch on the detected feature, or a
-  baseline that ignores them. A compiler per hosted chip is not provided: it would multiply binaries, trial runs
-  and fixed points for M4/M5/M6 or Zen 4/Zen 5 for little gain.
+- **Tuning: detected at startup.** Differences that do not change what a program may say (cache line size, the
+  DC ZVA block size, core layout) are read once through the OS pack: `sysctl` (`hw.optional.arm.*`) on macOS,
+  `getauxval(AT_HWCAP)` / ID-register reads on Linux AArch64, `cpuid` on x86-64. The precedent exists:
+  `_silica_rt_zva_block_bytes` is read at startup and the zeroing code branches on it.
+- **Behaviours: chip groups (decided 2026-12-05, Lee).** A chip that adds a behaviour Silica uses, such as a type
+  or an operation the language exposes, begins a chip group. The group gets its own compiler and its own platform
+  pack; the chips before it never use that pack, and their compiler does not change. The group covers its first
+  chip and every later one until another chip adds behaviours of its own and begins the next group. Compilers
+  are therefore always per chip group, even within one chip family.
+  - **Example.** Apple Silicon has two groups today: every Apple Silicon chip (`aarch64-macos`, today's
+    `apple_silicon_mac`) and M4 and later (`aarch64-macos_m4`), whose pack provides the SVE types through SME
+    streaming mode (specification §4.7.5). An M1, M2 or M3 never uses the M4 pack. A later chip that adds
+    behaviours Silica uses begins a third group with its own compiler.
+  - **Startup check.** A program built by a group's compiler checks the group's required features at startup,
+    before its own code runs, and on an older chip stops with abort 71 naming the feature and the group (`this
+    program needs SME (Apple M4 or later)`), never with an illegal-instruction fault.
+  - **No fallback.** A behaviour a target's chip group lacks is rejected at compile time with E2220, not lowered
+    to slower code (specification §4.7.5).
+  - **Sharing between groups.** Packs of one OS share their OS code the way raw board packs share a chip module
+    (§7): the M4 pack `use`s the macOS pack's modules and adds what the group needs. The compiler still sees one
+    platform pack per target.
 
 ### 4.2 Raw targets
 
@@ -269,7 +286,7 @@ not differ at all from the pack's point of view, because the firmware describes 
 
 | New addition | Today | Two-layer design |
 | --- | --- | --- |
-| Hosted chip (M5 after M4, a new Zen) | Nothing | Nothing. A detection entry only to use new instructions |
+| Hosted chip (M5 after M4, a new Zen) | Nothing | Nothing, unless it adds behaviours Silica uses: then a new chip-group pack, built from the previous group's pack slot by slot, and its compiler (§4.1) |
 | PC motherboard, raw | n/a | Nothing (firmware discovery) |
 | Raw board, known chip | Copy a whole emitter (40,000-70,000 lines) | Board tables plus `use` of the chip module |
 | Raw chip, known instruction set | Copy a whole emitter | Chip module plus board tables |
@@ -330,7 +347,7 @@ target with no emulator says so and its slots are gated on the board.
 
 ### 11.6 A registry of existing packs
 
-A registry file (`compiler/src/platforms/REGISTRY.md` if D2 is taken as recommended) lists every ISA layer, platform pack and chip module by trait: ISA,
+A registry file (`compiler/src/platforms/REGISTRY.md` if D2 is taken as recommended; the reference packs of §16 are its first rows) lists every ISA layer, platform pack and chip module by trait: ISA,
 flags, boot style, interrupt controller, static or discovered board, emulator, status. An agent starting a new
 pack picks the closest existing one and copies **slot by slot**, never a whole pack. Example: `pico2w` takes
 `nucleo_l476rg`'s console and heap slots and rewrites boot, cores and clock.
@@ -409,6 +426,77 @@ Each step ends with a gate; no step starts before the previous gate passes.
 | D3 | Hosted run-time dispatch for optional instructions: allowed from the start, or baseline only? | Baseline only until a measurement justifies a specific use |
 | D4 | Port I/O on x86: a `peek`/`poke` access kind, or kept inside the pack's runtime? | Inside the pack until a program needs it |
 | D5 | Which pilot first if not built together? | Together; if not possible, `pico2w` first (smaller), `pc_uefi` immediately after |
+| D6 | **Decided 2026-12-05 (Lee):** do chips within a family share a compiler when a later chip adds behaviours? | No. Compilers are per chip group (§4.1): the M4 compiler and pack are for M4 and later, and a later chip that adds behaviours Silica uses gets its own. A group's programs stop with abort 71 on an older chip. A vector type or operation a target lacks is E2220, with no fallback (specification §4.7.5) |
+
+---
+
+## 16. Reference packs
+
+New packs are made by copying the nearest existing pack slot by slot (§11.6), so the first packs are built as
+**reference packs**: each is the template for one kind of future pack, and each is written to be copied. Five are
+re-expressions of targets that already work; the sixth is built from them to prove they can be copied.
+
+### 16.1 The set
+
+| # | Reference pack | Template for | What it shows with the vector types (specification §4.7.5, §21.2.2) |
+| ---: | --- | --- | --- |
+| 1 | `aarch64-macos` | A hosted OS pack | The NEON baseline: `Vec128` accepted except `Vec128Int64` multiply and int64 `min`/`max`; the SVE types E2220 |
+| 2 | `aarch64-macos_m4` | A chip-group pack that extends another pack (§4.1) | It `use`s the macOS pack's modules and adds two things only: the SME flag, which makes the SVE types accepted, and the startup check that ends with abort 71 on M1 to M3 |
+| 3 | `aarch64-linux` | The same instruction set on a different OS | The same vector flags as #1: the ISA layer is shared and the pack holds only OS differences |
+| 4 | `xtensa-esp32s3_ebadge` with chip module `esp32s3` | A raw board pack whose chip adds a vector unit | The chip module declares PIE and its limits (no 64-bit lanes, no floating point, shifts on 32-bit lanes only, arithmetic right shift only, saturating add and subtract) and reserves `q0`, which the runtime's frame clear uses (`ee.zero.q q0` and 128-bit stores); the board part adds pins and peripherals |
+| 5 | `thumb2-nucleo_l476rg` with chip module `stm32l476` | A raw board pack whose chip has no vector unit | Every vector flag absent, so every vector type is E2220; also the emulator gate (`SILICA_BOARD_EMULATOR=qemu`) |
+| 6 | `thumb2-pico2w` with chip module `rp2350` | The copy test | Built by an agent from #5 and this document alone, with its own chip module (Cortex-M33, no 128-bit SIMD) |
+
+`x86_64-linux` (the SSE2 baseline) and `x86_64-pc_uefi` (a board found at boot, §9) join the set with the x86-64
+work; they are not needed to establish the pattern.
+
+### 16.2 Why the vector types are the worked example
+
+One feature exercises every element a pack can have:
+
+| Pack element | Vector example |
+| --- | --- |
+| Feature table (§6, §8) | `:neon`, `:pie`, `:sme_streaming_sve` |
+| Code hook (§6) | The M4 group's SME check at startup |
+| Register convention (§11.7) | `q0` reserved on the ESP32-S3 |
+| Context save (ISA layer runtime, fed by the pack's flags) | Vector registers saved when an actor parks, only where the flag is present |
+| Conformance trial with both outcomes (Appendix A) | An accepted vector program with its `.scout`, and a rejected one with its E2220 `.golden_fail` |
+
+### 16.3 What each reference pack contains
+
+1. A reviewed **target sheet** (Appendix B), including the vector row with its sources (for PIE the ESP32-S3
+   Technical Reference Manual v1.8 §1.8 and the toolchain's instruction table; for NEON and SME Arm's
+   architecture documentation).
+2. A **feature table** in the flat-case style of `board_pack.silica`. Sketch for the M4 pack, where a feature the
+   pack does not name falls through to the pack it extends:
+
+   ```
+   fn has_feature(f: atom) -> boolean {
+       case f of {
+           :neon -> true;
+           :sme_streaming_sve -> true;
+           _ -> pack_macos@has_feature(f);
+       }
+   }
+   ```
+
+3. **Code hooks**, each with its invariants in its interface comment (§11.7): registers it may clobber, stack
+   alignment on entry and exit, what holds when it returns.
+4. A **conformance record** per slot from `trials/platform_conformance_addition`, with a `vector_*` trial pair per
+   pack (accepted and rejected).
+5. A **registry row** (§11.6) saying which future packs should start from it: a new Apple chip group from #2, a
+   new Espressif chip from #4, a microcontroller with no SIMD from #5, another hosted OS from #1 or #3.
+6. **Comments that say why**, so an agent copying the pack can tell a board fact it must replace from an
+   invariant it must keep.
+
+### 16.4 Order
+
+1. **#5** first: the simplest (no vector unit), and it already runs in QEMU.
+2. **#4**: adds a chip feature and a reserved register.
+3. **#1 and #3 together**: this is §14 step 2, the AArch64 extraction.
+4. **#2**: only a flag and a hook on top of #1, so the clearest chip-group example.
+5. **#6** last, by an agent given only #5 and this document. Every place it stalls is a gap in the reference packs
+   or in this document, and is fixed there before the pack is accepted.
 
 ---
 
@@ -430,7 +518,7 @@ Hosted packs skip rows marked raw; raw packs skip rows marked hosted.
 | 8 | Second core | core start-up, per-core scheduler | `actor_ring_two_cores` |
 | 9 | Faults | trap or signal to fault 70 / abort 71 | `fault_70`, `abort_71` |
 | 10 | Timers | timer wheel on the platform clock | the timer suite |
-| 11 | Feature detection (hosted) | `sysctl` / `hwcap` / `cpuid` | detected flags printed and checked against the sheet |
+| 11 | Feature detection (hosted) | `sysctl` / `hwcap` / `cpuid`; for a chip-group pack, the startup check that ends with abort 71 on an older chip | detected flags printed and checked against the sheet; the group's program run on a pre-group chip (or with the check forced) ends with abort 71 |
 | 12 | Devices (raw) | windows, generated descriptions, `map_device`, `peek`/`poke` | a device trial per window kind |
 | 13 | Pins (raw) | pin table | the pin trials, on the board |
 | 14 | Transport | the platform's links | the transport suite |
