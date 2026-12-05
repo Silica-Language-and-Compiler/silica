@@ -1,6 +1,6 @@
 # Bluetooth Low Energy transport, `(:ble_gatt)`: development plan
 
-Status: **2026-11-15. Stages 1 to 9 are closed, stage 10 is open (§6), stage 11, Linux, is deferred, and stage 12 studies the route on which Silica owns the chip, for Bluetooth and, from part 6, for Wi-Fi. The goal, the design and the
+Status: **2026-12-05 update: stage 11 (Linux) is open on Linux AArch64: the BlueZ wrapper (`compiler/stdlib/ble/silica_ble_bluez.c`) gives `linux_aarch64` the `(:bluetooth, 0)` link and the `(:ble_gatt)` carrier, and on pix both central and peripheral open and close cleanly (2026-12-02, `b0891b063e`, `fdb210e84d`); it closes when a Linux program and the board exchange the frame in each role. Linux x86-64 provides no Bluetooth carrier. 2026-11-15: Stages 1 to 9 are closed, stage 10 is open (§6), stage 11, Linux, is deferred, and stage 12 studies the route on which Silica owns the chip, for Bluetooth and, from part 6, for Wi-Fi. The goal, the design and the
 vocabulary are decided (§8: Matt Manley).** It refines §6.5 and phase 5 of
 [transport_serialization_design.md](transport_serialization_design.md) (the "transport design" below). Link naming is
 from [transport_links_design.md](transport_links_design.md) (the "links design"). The board's radio is hosted as

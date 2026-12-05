@@ -258,6 +258,8 @@ module `use`s a `device_*` module. It does not apply when the runtime starts a d
 
 ## 10. Board pack contract
 
+> **Layering (2026-12-05):** how targets are layered and how a new chip or board gets a compiler is decided in [target_platform_packs_design.md](target_platform_packs_design.md): two layers per target (ISA layer + platform pack), with chip code in shared chip modules, not a separate chip layer. The fields below become the raw half of its platform pack interface (§6 there). Where this document and that one disagree about layering, that one wins.
+
 Each pack is a per-target Silica module, `emitter/<TARGET>/board_pack.silica`, of pure, flat indexed tables that the compiler reads as data. It is part of the target, maintained with the compiler, not by programs. It is the **authoritative description of the board's on-board devices**: a program cannot describe a device the pack lists, and describes only devices the pack does not (device spec §4.9, §4.9.1). It states:
 
 | Field | Example |
@@ -283,7 +285,7 @@ From [ROADMAP.md](../../ROADMAP.md), not a schedule:
 
 1. **ESP32-S3**: Xtensa emit, IDF-style pools, peripheral bus. This path exists and went first.
 2. **QEMU virt AArch64 OS-free**: MAIR, UART MMIO, ELF, no vendor IDF. It is the first board pack of the planned bare-metal AArch64 path, which starts from ESP32-S3's board release (a raw path has no fixed point: the board cannot host a compiler).
-3. **Other AArch64 boards**: new packs, same `chip/arm64`.
+3. **Other AArch64 boards**: new packs, same `aarch64` ISA layer (see [target_platform_packs_design.md](target_platform_packs_design.md); there is no separate chip layer).
 4. Hosted Linux AArch64 can share chip lowering but **not** OS-free `Space` guarantees.
 
 Do not generalize the object layer across chips before one OS-free AArch64 image runs on QEMU.

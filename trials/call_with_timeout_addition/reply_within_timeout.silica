@@ -1,0 +1,91 @@
+// Spec §16.1.1.2: a reply that arrives within timeout_ms of the enqueue is the result (:reply, v).
+// main calls a fast target (it answers at once) with a 2000 ms limit, twice, then asks it, with a
+// plain call, how many requests it has handled; a third request to it is a plain call whose answer
+// is its own. The 2000 ms limit is never the cause of a failure on a working build: a reply that
+// takes 2 s on an idle machine is a defect.
+// Expected (by hand):
+//   first call timed out: false
+//   first reply: 50
+//   second call timed out: false
+//   second reply: 60
+//   handled before the count request: 2
+//   plain call after call_with_timeout: 70
+// exit status 0
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        e: actor_ref <- spawn(0, fast, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        r1: (:reply, int64) | :timeout <- call_with_timeout(e, 5 impl ActorMessage {}, 2000);
+        print("first call timed out: ");
+        print_boolean(is_timeout(r1));
+        println("");
+        print("first reply: ");
+        print_int64(reply_value(r1));
+        println("");
+        r2: (:reply, int64) | :timeout <- call_with_timeout(e, 6 impl ActorMessage {}, 2000);
+        print("second call timed out: ");
+        print_boolean(is_timeout(r2));
+        println("");
+        print("second reply: ");
+        print_int64(reply_value(r2));
+        println("");
+        handled: int64 <- call(e, 0 impl ActorMessage {});
+        print("handled before the count request: ");
+        print_int64(handled);
+        println("");
+        plain: int64 <- call(e, 7 impl ActorMessage {});
+        print("plain call after call_with_timeout: ");
+        print_int64(plain);
+        println("")
+    produces pure 0 end
+}
+
+// Answers of the two kinds of call_with_timeout result, as plain values.
+fn is_timeout(r: (:reply, int64) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: int64) -> false;
+        :timeout -> true
+    }
+}
+
+fn reply_value(r: (:reply, int64) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: int64) -> v;
+        :timeout -> 0
+    }
+}
+
+// The target: msg 0 answers how many requests it has handled so far, any other msg n answers n * 10;
+// every request counts.
+fn fast(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg == 0 of {
+        true -> (:reply, state, state + 1);
+        false -> (:reply, msg * 10, state + 1)
+    }
+}
+
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces pure (:no_reply, state) end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}
+

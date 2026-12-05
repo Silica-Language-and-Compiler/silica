@@ -61,7 +61,17 @@
 // it (the clock, calloc/realloc/free, the identity table in _silica_rt_ref_alive, the cast) is made
 // with it released, except the allocations of the heap array and the map pages.
 //
-// Not here: call_with_timeout; proactive release of a pending timer when its target ends (such a
+// call_with_timeout (spec §16.1.1.2; design_documents/call_with_timeout_notes.md, "Apple emitter/runtime"):
+// a limit above 0 arms an ordinary timer record whose #56 names the call record instead of carrying a
+// message (#16 is the target's identity, so send_after's and cancel_timer's liveness reads still work).
+// _silica_rt_timer_fire and _silica_rt_timer_release test #56: a call timer's firing marks the call
+// record fired and wakes its caller (_silica_rt_call_timer_fired); a call timer that will not fire lets
+// go of the record (_silica_rt_call_timer_drop). Either way the timer's hold on the call record (one of
+// its holders, +168) goes exactly once. The caller cancels its timer after a reply or the target's end
+// (_silica_rt_cancel_timer). The call record's lock (+72) is taken by the service thread only with the
+// table's lock released, so the table's lock stays a leaf.
+//
+// Not here: proactive release of a pending timer when its target ends (such a
 // timer keeps its message until its deadline, when the drop releases it, or until a cancel).
 
 export emit_actor_timer_runtime_asm/0;
@@ -146,6 +156,11 @@ _silica_rt_timer_release:
 	mov x29, sp
 	str x19, [sp, #16]
 	mov x19, x0
+	ldr x0, [x19, #56]
+	cbz x0, Ltr_message
+	bl _silica_rt_call_timer_drop
+	b Ltr_free
+Ltr_message:
 	ldr x0, [x19, #32]
 	cbz x0, Ltr_free
 	bl _silica_rt_free_clear
@@ -166,6 +181,11 @@ _silica_rt_timer_fire:
 	mov x29, sp
 	str x19, [sp, #16]
 	mov x19, x0
+	ldr x0, [x19, #56]
+	cbz x0, Ltf_cast
+	bl _silica_rt_call_timer_fired
+	b Ltf_free
+Ltf_cast:
 	ldr x0, [x19, #16]
 	ldr x1, [x19, #24]
 	ldr x2, [x19, #48]
@@ -173,6 +193,7 @@ _silica_rt_timer_fire:
 	adrp x9, _silica_rt_actor_cast_flagged_buffered@PAGE
 	add x9, x9, _silica_rt_actor_cast_flagged_buffered@PAGEOFF
 	bl _silica_rt_ref_call
+Ltf_free:
 	mov x0, x19
 	bl _silica_rt_free_clear
 	ldr x19, [sp, #16]
@@ -623,6 +644,174 @@ Lct_ret:
 	ldr x21, [sp, #32]
 	ldp x19, x20, [sp, #16]
 	ldp x29, x30, [sp], #48
+	ret
+; ---- call_with_timeout (spec §16.1.1.2) ----------------------------------------------------------
+; _silica_rt_call_timed_prepare(X0 = the target's reference, X1 = the message (the copy's root), X2 = the
+; mailbox buffer's bytes, X3 = its block; 0, 0 for an inline message) -> X0 = a 32 B record [#0 target,
+; #8 message, #16 bytes, #24 block], the inner prim call_timed_prepare (prims_actors@emit_call_timed_prepare).
+; No memory frees the block and fails the caller as a mailbox buffer's failure does
+; (_silica_rt_region_alloc_failed).
+	.globl _silica_rt_call_timed_prepare
+	.p2align 2
+_silica_rt_call_timed_prepare:
+	stp x29, x30, [sp, #-48]!
+	mov x29, sp
+	stp x19, x20, [sp, #16]
+	stp x21, x22, [sp, #32]
+	mov x19, x0
+	mov x20, x1
+	mov x21, x2
+	mov x22, x3
+	mov w0, #1
+	mov w1, #32
+	bl _silica_rt_nc_calloc
+	cbz x0, Lctp_nomem
+	stp x19, x20, [x0]
+	stp x21, x22, [x0, #16]
+	ldp x21, x22, [sp, #32]
+	ldp x19, x20, [sp, #16]
+	ldp x29, x30, [sp], #48
+	ret
+Lctp_nomem:
+; The message's buffer block is not handed on: it goes back before the caller fails.
+	cbz x22, Lctp_fail
+	mov x0, x22
+	bl _silica_rt_free_clear
+Lctp_fail:
+	bl _silica_rt_region_alloc_failed
+; _silica_rt_actor_call_timed(X0 = the prepared record, X1 = timeout_ms) -> X0 = the reply, X1 = 1
+; replied, 0 timed out (the outer prim call_with_timeout, prims_actors@emit_call_with_timeout). As
+; _silica_rt_actor_call (prims_actors_runtime_asm): the target is held for the call, a cast-only target
+; is a convention mismatch, a dead target or one that ends before replying raises actor_not_found, a
+; block whose message is never enqueued is freed here, and a composite reply lies in THIS caller's
+; stack below the pre-call SP: Lacb_timed_entry then returns with SP lowered onto it and X2 = 1, and
+; this frame is left through X29. Frame: #64 the buffer's bytes, #72 its block (zeroed once handed on),
+; #80 timeout_ms and #88 the timer number (0 none), the pair whose address goes to Lacb_timed_entry in
+; X4. The timer is cancelled after the acb returns, with SP already below any reply (the cancel's calls
+; run below it, never over it).
+	.globl _silica_rt_actor_call_timed
+	.p2align 2
+_silica_rt_actor_call_timed:
+	stp x29, x30, [sp, #-96]!
+	mov x29, sp
+	stp x19, x20, [sp, #16]
+	stp x21, x22, [sp, #32]
+	stp x23, x24, [sp, #48]
+	mov x20, x0
+	str x1, [x29, #80]
+	str xzr, [x29, #88]
+	ldr x22, [x20]
+	ldr x21, [x20, #8]
+	ldp x9, x10, [x20, #16]
+	stp x9, x10, [x29, #64]
+	mov x0, x20
+	bl _silica_rt_free_clear
+	mov x0, x22
+	bl _silica_rt_ref_hold
+	mov x19, x0
+	cbz x19, Lcwt_not_found
+	ldr x9, [x19, #432]
+	cmp x9, #2
+	b.eq Lcwt_conv
+	mov x0, x19
+	mov x1, x21
+	ldp x2, x3, [x29, #64]
+	str xzr, [x29, #72]
+	add x4, x29, #80
+	bl Lacb_timed_entry
+	mov x20, x0
+	mov x21, x1
+	mov x22, x2
+	mov x23, x3
+	mov x0, x19
+	bl _silica_rt_acb_release
+	ldr x0, [x29, #88]
+	cbz x0, Lcwt_settled
+	bl _silica_rt_cancel_timer
+Lcwt_settled:
+	cbnz x21, Lcwt_not_found
+	mov x0, x20
+	mov x1, x23
+	cbnz x22, Lcwt_leave
+	add sp, x29, #96
+Lcwt_leave:
+	mov x16, x29
+	ldp x23, x24, [x16, #48]
+	ldp x21, x22, [x16, #32]
+	ldp x19, x20, [x16, #16]
+	ldp x29, x30, [x16]
+	ret
+Lcwt_not_found:
+	ldr x0, [x29, #72]
+	cbz x0, Lcwt_not_found_go
+	bl _silica_rt_free_clear
+Lcwt_not_found_go:
+	ldp x23, x24, [sp, #48]
+	ldp x21, x22, [sp, #32]
+	ldp x19, x20, [sp, #16]
+	ldp x29, x30, [sp], #96
+	b _silica_rt_actor_not_found
+Lcwt_conv:
+	mov x0, x19
+	bl _silica_rt_acb_release
+	ldr x0, [x29, #72]
+	cbz x0, Lcwt_conv_go
+	bl _silica_rt_free_clear
+Lcwt_conv_go:
+	ldp x23, x24, [sp, #48]
+	ldp x21, x22, [sp, #32]
+	ldp x19, x20, [sp, #16]
+	ldp x29, x30, [sp], #96
+	b _silica_rt_convention_mismatch
+; _silica_rt_call_timer_fired(X0 = call record): a call timer fired (the service thread, nothing held).
+; Under the record's lock: no reply set yet -> +180 = 1 (fired); when no replier has claimed the record
+; (+176 == 0) the firing settles the outcome itself: reply_set (+136) = 3, given up, so a later reply is
+; discarded and the caller returns :timeout even if it cannot run until after the reply would have
+; landed (a caller sharing a carrier with a busy target). Then the caller is woken
+; (_silica_rt_call_wrapper_wake: its futex word, or its carrier when it is parked). Then the timer's hold goes, and the record when it was the last.
+; _silica_rt_call_timer_drop(X0 = call record): a call timer that will not fire (cancelled, or dropped
+; by send_after for an ended target): only its hold goes.
+	.globl _silica_rt_call_timer_fired
+	.p2align 2
+_silica_rt_call_timer_fired:
+	mov x1, #1
+	b Lctf_go
+	.globl _silica_rt_call_timer_drop
+	.p2align 2
+_silica_rt_call_timer_drop:
+	mov x1, #0
+Lctf_go:
+	stp x29, x30, [sp, #-32]!
+	mov x29, sp
+	stp x19, x20, [sp, #16]
+	mov x19, x0
+	mov x20, x1
+	add x0, x19, #72
+	bl _silica_rt_nc_os_unfair_lock_lock
+	cbz x20, Lctf_hold
+	ldr w9, [x19, #136]
+	cbnz w9, Lctf_hold
+	mov w9, #1
+	str w9, [x19, #180]
+	ldr w9, [x19, #176]
+	cbnz w9, Lctf_wake
+	mov w9, #3
+	str w9, [x19, #136]
+Lctf_wake:
+	mov x0, x19
+	bl _silica_rt_call_wrapper_wake
+Lctf_hold:
+	ldr x20, [x19, #168]
+	sub x20, x20, #1
+	str x20, [x19, #168]
+	add x0, x19, #72
+	bl _silica_rt_nc_os_unfair_lock_unlock
+	cbnz x20, Lctf_ret
+	mov x0, x19
+	bl _silica_rt_free_clear
+Lctf_ret:
+	ldp x19, x20, [sp, #16]
+	ldp x29, x30, [sp], #32
 	ret
 "
 }

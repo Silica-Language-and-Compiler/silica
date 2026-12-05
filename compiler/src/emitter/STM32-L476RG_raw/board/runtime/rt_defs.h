@@ -152,6 +152,9 @@
 #define MSG_CALLER       20
 #define MSG_REPLY        24
 #define MSG_INGRESS_KIND 32
+#define MSG_CALL_TIMER   32     /* a call node (kind 1): its call_with_timeout timer record while the limit is
+                                   still undecided, else 0 (rt_actors.S "call_with_timeout"); MSG_INGRESS_KIND
+                                   is a notice's (kind 2) and is never read on a call node */
 #define MSG_PAYLOAD_OWNED 36
 #define MSG_BUF_BLOCK    40
 #define MSG_BUF_BYTES    44

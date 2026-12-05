@@ -1,0 +1,143 @@
+// Spec §16.1.1.2: call_with_timeout works from an actor behaviour as well as from main. The asker is
+// a call-only actor holding a target: its message is { n, ms }; it calls the target with n and an
+// ms limit (a uint64, converted from the int64 field) and answers the reply, or 0 when the call
+// timed out (the fast target never answers 0 for n >= 1).
+//   main -> fast target, 2000 ms             (:reply, 40)
+//   main -> asker (fast target), { 6, 2000 } 60
+//   main -> asker (slow target), { 7, 50 }   0: timed out inside the actor, which goes on and answers
+//   main -> slow target directly, 50 ms      :timeout, while the slow target is still busy
+//   main -> slow target, count request       2: requests 7 and 8 were both handled
+// The slow target busy-waits 500 ms per request (10x margin over the 50 ms limit).
+// Expected (by hand):
+//   main to fast target timed out: false
+//   main to fast target reply: 40
+//   actor to fast target: 60
+//   actor to slow target (0 means timed out): 0
+//   main to slow target timed out: true
+//   slow target handled: 2
+// Spawn order: with two cores and round robin placement from core 0 (main's), the reporter, the slow
+// target, its asker, the fast target and its asker sit on cores 0, 1, 0, 1, 0: no caller shares a core
+// with the slow target it waits for.
+// exit status 0
+fn asker(msg: { n: int64, ms: int64 }, state: actor_ref) -> (:reply, int64, actor_ref) {
+    sequence proc[concurrency]
+        n: int64 <- msg.n;
+        limit: uint64 <- to_uint64(msg.ms);
+        r: (:reply, int64) | :timeout <- call_with_timeout(state, n impl ActorMessage {}, limit);
+        out: int64 <- reply_value(r)
+    produces pure (:reply, out, state) end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        s: actor_ref <- spawn(0, slow, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        asl: actor_ref <- spawn(s, asker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        e: actor_ref <- spawn(0, fast, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        ae: actor_ref <- spawn(e, asker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        r1: (:reply, int64) | :timeout <- call_with_timeout(e, 4 impl ActorMessage {}, 2000);
+        print("main to fast target timed out: ");
+        print_boolean(is_timeout(r1));
+        println("");
+        print("main to fast target reply: ");
+        print_int64(reply_value(r1));
+        println("");
+        v2: int64 <- call(ae, { n: 6, ms: 2000 } impl ActorMessage {});
+        print("actor to fast target: ");
+        print_int64(v2);
+        println("");
+        v3: int64 <- call(asl, { n: 7, ms: 50 } impl ActorMessage {});
+        print("actor to slow target (0 means timed out): ");
+        print_int64(v3);
+        println("");
+        r4: (:reply, int64) | :timeout <- call_with_timeout(s, 8 impl ActorMessage {}, 50);
+        print("main to slow target timed out: ");
+        print_boolean(is_timeout(r4));
+        println("");
+        handled: int64 <- call(s, 0 impl ActorMessage {});
+        print("slow target handled: ");
+        print_int64(handled);
+        println("")
+    produces pure 0 end
+}
+
+// Answers of the two kinds of call_with_timeout result, as plain values.
+fn is_timeout(r: (:reply, int64) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: int64) -> false;
+        :timeout -> true
+    }
+}
+
+fn reply_value(r: (:reply, int64) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: int64) -> v;
+        :timeout -> 0
+    }
+}
+
+// The target: msg 0 answers how many requests it has handled so far, any other msg n answers n * 10;
+// every request counts.
+fn fast(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg == 0 of {
+        true -> (:reply, state, state + 1);
+        false -> (:reply, msg * 10, state + 1)
+    }
+}
+// Busy-wait helpers for a slow target (the language has no sleep): burn a batch, then read the
+// monotonic clock. A batch (500000 iterations) is short even on a slow core (tens of ms at 80 MHz), so a
+// busy-wait overshoots its deadline by little on any target.
+fn burn(i: int64, acc: int64) -> int64 {
+    case i == 0 of {
+        true -> acc;
+        false -> burn(i - 1, acc + (i % 7))
+    }
+}
+
+fn spin_more(now: int64, deadline: int64) -> int64 {
+    case now >= deadline of {
+        true -> 0;
+        false -> case burn(500000, 0) >= 0 of {
+            true -> spin_until(deadline);
+            false -> spin_until(deadline)
+        }
+    }
+}
+
+fn spin_until(deadline: int64) -> int64 {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        rest: int64 <- spin_more(now, deadline)
+    produces pure rest end
+}
+// The slow target: busy-waits 500 ms (monotonic clock) and then answers as fast does.
+fn slow(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        t0: int64 <- monotonic_time();
+        _: int64 <- spin_until(t0 + 500 * 1000000)
+    produces pure fast(msg, state) end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces pure (:no_reply, state) end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}

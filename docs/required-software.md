@@ -127,8 +127,8 @@ It is installed as `binaries/silica-NNNNNN-ESP32_S3_raw-<platform>`, with its ow
   (BYU-I eBadge v4.0, ESP32-S3-MINI-1-N4R2, CP2102N bridge).
 - A USB **data** cable (charge-only cables enumerate nothing). macOS's built-in driver serves the
   CP2102N; the board appears as `/dev/cu.usbserial-*`. If the board has a power switch, it must be on.
-- The trial runner and `board/tools/run_app.sh` use the one USB serial port they find. With several, set `BOARD_PORT=/dev/cu....`
-  (an interactive trial run asks). `BOARD_MAC=<mac>` makes a run refuse any board but that one.
+- `board/tools/run_app.sh` uses the one USB serial port it finds; with several, set `BOARD_PORT=/dev/cu....`. A board trial run
+  uses every attached board of its target in parallel, one whole suite per board; `BOARD_PORT` restricts it to one board. `BOARD_MAC=<mac>` makes a run refuse any board but that one.
 
 ## Emulated NUCLEO-L476RG tools
 

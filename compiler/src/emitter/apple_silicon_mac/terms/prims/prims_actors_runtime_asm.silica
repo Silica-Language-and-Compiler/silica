@@ -97,12 +97,19 @@
 // buffer's block at +40, since its +48 is the parked carrier actor, and no byte count: a call's buffer is never
 // forwarded; it is freed by the replier at LBB1_reply_drain_done, after the reply copy and the dispatch end, or
 // by _silica_rt_actor_signal_call_death); a timer's message stays in the sender's arena until stage 4e. A CALL
-// record (chunk 15 phase 4c, design §5.3) is 176 B: +152 the
+// record (chunk 15 phase 4c, design §5.3) is 192 B (176 before call_with_timeout, 2026-12-02): +152 the
 // SP the caller published (its _silica_rt_actor_call_acb SP less 1024), +160 the reply's bytes (0: the reply
 // word at +144 is the value; else the reply was copied by _silica_rt_reply_place into the caller's stack,
 // [+152 - +160 rounded down to 16, +152)), +168 the holders (2 at creation; caller and replier each let go
 // under the lock and the last frees the record); reply_set +136: 0 waiting, 1 replied, 2 target died,
-// 4 the reply did not fit the caller's lowered reservation (3, caller abandoned, is call_with_timeout's).
+// 4 the reply did not fit the caller's lowered reservation, 3 the caller gave up (call_with_timeout, spec
+// §16.1.1.2: set under the lock by a caller whose timer fired, or before the enqueue for a limit of 0).
+// call_with_timeout's words: +176 claimed (w; the replier is copying the reply into the caller's stack,
+// set under the lock by _silica_rt_reply_place, after which the caller no longer gives up), +180 fired
+// (w; set under the lock by the call timer, _silica_rt_call_timer_fired, while reply_set is 0), +184
+// timed (w; 1 for a call_with_timeout record, 0 for call()); a timer that holds the record makes the
+// holders 3 (prims_actors_timer_asm). Lock order: the record's lock (+72) is never held while the timer
+// table's lock is taken, nor the reverse.
 // Phase E e3a: child table anchors at SB #24 head ptr, #32 len (high-water row count),
 // SB #40 sync_failure_reported (0/1; root restart-cap escalation reports before replying, thread exit skips duplicate);
 // rows are singly-linked nodes (88 B: 80 B row + next@+80), no realloc — stable row pointers (Option B).
@@ -1153,11 +1160,16 @@ LBB1_reply_set:
 	ldr	w8, [x20, #136]
 	cmp	w8, #4
 	b.eq	LBB1_reply_wake
+; reply_set 3: a call_with_timeout caller gave up (spec §16.1.1.2): the reply is discarded (it was not
+; copied, _silica_rt_reply_place), nobody is woken, only this side's hold goes.
+	cmp	w8, #3
+	b.eq	LBB1_reply_hold
 	mov	w8, #1
 	str	w8, [x20, #136]
 LBB1_reply_wake:
 	mov	x0, x20
 	bl	_silica_rt_call_wrapper_wake
+LBB1_reply_hold:
 ; The replier's hold on the call record goes (design §5.3, holders at +168); the record itself only
 ; when the caller let go first (a caller abandoned while waiting: no such path today), after the unlock.
 	ldr	x23, [x20, #168]
@@ -1627,7 +1639,7 @@ _silica_rt_actor_signal_call_death:
 	add	x0, x19, #72
 	bl	_silica_rt_nc_os_unfair_lock_lock
 	ldr	w8, [x19, #136]
-	cbnz	w8, LBBsig_unlock
+	cbnz	w8, LBBsig_settled
 	str	xzr, [x19, #144]
 ; reply_set 2: the target ended before replying; the caller raises actor_not_found (§16.1.1).
 	mov	w8, #2
@@ -1643,6 +1655,7 @@ _silica_rt_actor_signal_call_death:
 LBBsig_wake:
 	mov	x0, x19
 	bl	_silica_rt_call_wrapper_wake
+LBBsig_hold:
 ; The replier side's hold on the record goes (design §5.3, +168); the record too when the caller
 ; let go first, after the unlock.
 	ldr	x20, [x19, #168]
@@ -1654,6 +1667,18 @@ LBBsig_wake:
 	mov	x0, x19
 	bl	_silica_rt_free_clear
 	b	LBBsig_done
+LBBsig_settled:
+; reply_set 3: a call_with_timeout caller gave up before the target ended (spec §16.1.1.2). The
+; message buffer goes as above and the replier side's hold goes; nobody is woken.
+	cmp	w8, #3
+	b.ne	LBBsig_unlock
+	ldr	w8, [x19, #32]
+	cbnz	w8, LBBsig_hold
+	ldr	x0, [x19, #40]
+	cbz	x0, LBBsig_hold
+	str	xzr, [x19, #40]
+	bl	_silica_rt_free_clear
+	b	LBBsig_hold
 LBBsig_unlock:
 	add	x0, x19, #72
 	bl	_silica_rt_nc_os_unfair_lock_unlock
@@ -1833,8 +1858,12 @@ _silica_rt_actor_call_acb:
 ; X0 = the reply, X1 = 0, X2 = 0; or X1 = 1 when the target has ended (nothing was enqueued) or ended
 ; before replying (the record's reply_set is 2); X2 = 1 when a composite reply was placed in this
 ; caller's stack (design §5.3): SP is then the reply's bottom, below this frame, which is left through
-; X29 (LBB4_9_leave) and never popped.
+; X29 (LBB4_9_leave) and never popped. X3 = 1 replied (or died), 0 timed out (call_with_timeout only).
+; Lacb_timed_entry (from _silica_rt_actor_call_timed, call_with_timeout, spec §16.1.1.2) takes X4 = the
+; address of the caller's pair [timeout_ms, timer number out]; this entry passes X4 = 0 (call()).
 	.cfi_startproc
+	mov	x4, xzr
+Lacb_timed_entry:
 ; %bb.0:
 	stp	x24, x23, [sp, #-64]!           ; 16-byte Folded Spill
 	stp	x22, x21, [sp, #16]             ; 16-byte Folded Spill
@@ -1851,6 +1880,7 @@ _silica_rt_actor_call_acb:
 	.cfi_offset w23, -56
 	.cfi_offset w24, -64
 	mov	x24, x3
+	mov	x23, x4
 	bl	_silica_rt_report_escape_check
 	mov	x20, x0
 	mov	x0, #0                          ; =0x0
@@ -1860,7 +1890,7 @@ _silica_rt_actor_call_acb:
 ; %bb.2:
 	mov	w22, #1                         ; =0x1
 	mov	w0, #1                          ; =0x1
-	mov	w1, #176                        ; =0xb0
+	mov	w1, #192
 	bl	_silica_rt_nc_calloc
 	cbz	x0, LBB4_dead
 ; %bb.3:
@@ -1868,7 +1898,7 @@ _silica_rt_actor_call_acb:
 	str	x21, [x0, #8]
 	str	w22, [x0, #16]
 	str	x24, [x0, #40]
-; The call record (chunk 15 phase 4c, design §5.3; 176 B): +40 the message buffer's block (a CALL
+; The call record (chunk 15 phase 4c, design §5.3; 192 B, call_with_timeout's words at +176..+187): +40 the message buffer's block (a CALL
 ; record keeps the block at +40, not a cast node's +48: +48 of a call record is the parked carrier
 ; actor, LBB4_wait_start; a call's buffer is never forwarded, so its byte count, X2, is not kept;
 ; freed by the replier after its reply copy and dispatch end, LBB1_reply_drain_done), +152 the SP
@@ -1887,6 +1917,37 @@ _silica_rt_actor_call_acb:
 ; wrapper+56: the caller (0 in main): the owner of the stack the reply is copied into.
 	bl	_silica_rt_tls_current_actor_get
 	str	x0, [x19, #56]
+; call_with_timeout (spec §16.1.1.2; call_with_timeout_notes.md, Apple runtime): +184 = 1 marks a timed
+; record (the replier claims it before writing into this stack, _silica_rt_reply_place). A limit of 0
+; makes the record abandoned before it is enqueued (reply_set 3): the target still handles the request
+; and its reply is discarded. A limit above 0 arms a timer through the timer service before the enqueue,
+; while no replier can yet write under the published SP: its record (prims_actors_timer_asm) names this
+; record at #56 and holds it (holders 3); its firing sets +180 (fired) unless a reply is set.
+	cbz	x23, LBB4_untimed
+	mov	w9, #1
+	str	w9, [x19, #184]
+	ldr	x9, [x23]
+	cbnz	x9, LBB4_arm
+	mov	w9, #3
+	str	w9, [x19, #136]
+	b	LBB4_untimed
+LBB4_arm:
+; No memory for the timer record: the call waits without a limit, as call() does.
+	mov	w0, #1
+	mov	w1, #64
+	bl	_silica_rt_nc_calloc
+	cbz	x0, LBB4_untimed
+	mov	x22, x0
+	str	x19, [x22, #56]
+	ldr	x9, [x20, #408]
+	str	x9, [x22, #16]
+	mov	x9, #3
+	str	x9, [x19, #168]
+	ldr	x0, [x23]
+	mov	x1, x22
+	bl	_silica_rt_send_after
+	str	x0, [x23, #8]
+LBB4_untimed:
 ; Phase E e4f: wrapper+72 is an os_unfair_lock (4 B) and wrapper+24 is a 4 B futex seq word.
 ; Both are pre-zeroed by calloc; no init call required.
 	add	x0, x20, #16
@@ -1908,6 +1969,28 @@ fn actor_rt_asm_chunk_5() -> string {
 LBB4_dead_locked:
 	add	x0, x20, #16
 	bl	_silica_rt_nc_os_unfair_lock_unlock
+	ldr	w9, [x19, #184]
+	cbnz	w9, LBB4_dead_timed
+	mov	x0, x19
+	bl	_silica_rt_free_clear
+	b	LBB4_dead
+LBB4_dead_timed:
+; A timed record that was never enqueued: its timer is cancelled (a timer already firing lets go of
+; the record itself, _silica_rt_call_timer_fired), then the caller's and the replier's holds go
+; together; the record is freed when no timer still holds it.
+	ldr	x0, [x23, #8]
+	cbz	x0, LBB4_dead_timed_hold
+	str	xzr, [x23, #8]
+	bl	_silica_rt_cancel_timer
+LBB4_dead_timed_hold:
+	add	x0, x19, #72
+	bl	_silica_rt_nc_os_unfair_lock_lock
+	ldr	x22, [x19, #168]
+	sub	x22, x22, #2
+	str	x22, [x19, #168]
+	add	x0, x19, #72
+	bl	_silica_rt_nc_os_unfair_lock_unlock
+	cbnz	x22, LBB4_dead
 	mov	x0, x19
 	bl	_silica_rt_free_clear
 	b	LBB4_dead
@@ -1916,6 +1999,15 @@ LBB4_wait_start:
 	bl	_silica_rt_nc_os_unfair_lock_lock
 	ldr	w8, [x19, #136]
 	cbnz	w8, LBB4_8
+; A timed record whose timer has fired is abandoned unless the replier has claimed it (it is copying
+; the reply into this stack: the wait goes on, the copy ends in bounded time).
+	ldr	w9, [x19, #184]
+	cbz	w9, LBB4_wait_park
+	ldr	w9, [x19, #180]
+	cbz	w9, LBB4_wait_park
+	ldr	w9, [x19, #176]
+	cbz	w9, LBB4_abandon
+LBB4_wait_park:
 ; A carrier actor calling from its behaviour parks instead of blocking its carrier (item N stage
 ; 1): its context is saved first, then the wrapper names it (wrapper+48) and its status is parked,
 ; all under wrapper+72, which the reply side (_silica_rt_call_wrapper_wake) also holds. When resumed
@@ -1962,7 +2054,19 @@ LBB4_7:                                 ; =>This Inner Loop Header: Depth=1
 	add	x1, x19, #72
 	bl	_silica_rt_cv_wait
 	ldr	w8, [x19, #136]
-	cbz	w8, LBB4_7
+	cbnz	w8, LBB4_8
+	ldr	w9, [x19, #184]
+	cbz	w9, LBB4_7
+	ldr	w9, [x19, #180]
+	cbz	w9, LBB4_7
+	ldr	w9, [x19, #176]
+	cbnz	w9, LBB4_7
+LBB4_abandon:
+; call_with_timeout: the caller gives up (reply_set 3, under the lock): the replier will not copy into
+; this stack (_silica_rt_reply_place) nor wake it (LBB1_reply_set), and a target that ends drops its
+; hold without a wake (_silica_rt_actor_signal_call_death).
+	mov	w8, #3
+	str	w8, [x19, #136]
 LBB4_8:
 ; Under the record's lock: the reply, reply_set, the reply's bytes and the published SP, then this
 ; side's hold on the record goes (+168); the record is freed by whichever side lets go last (the
@@ -1985,6 +2089,9 @@ LBB4_8:
 LBB4_8_held:
 	cmp	w21, #4
 	b.eq	LBB4_too_large
+	mov	x3, #1
+	cmp	w21, #3
+	b.eq	LBB4_timed_out
 	mov	x0, x20
 	cmp	w21, #2
 	cset	x1, eq
@@ -2015,6 +2122,11 @@ LBB4_too_large:
 LBB4_too_large_reason:
 	ldr	x0, [x8]
 	bl	_silica_rt_fail_self
+LBB4_timed_out:
+	mov	x0, xzr
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
 LBB4_9:
 	add	sp, x29, #16
 LBB4_9_leave:
@@ -2034,6 +2146,7 @@ LBB4_dead_go:
 	mov	x0, #0
 	mov	x1, #1
 	mov	x2, xzr
+	mov	x3, #1
 	b	LBB4_9
 	.cfi_endproc
                                         ; -- End function

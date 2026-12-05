@@ -208,6 +208,7 @@ fn is_actor_prim(name: string) -> bool {
         or name == "kill_abnormal"
         or name == "stop_self_normal" or name == "stop_self_explicit" or name == "fail_self"
         or name == "monotonic_time" or name == "current_time" or name == "send_after" or name == "timer_cast" or name == "cancel_timer"
+        or name == "call_timed_prepare" or name == "call_with_timeout"
         or name == "failure_reason_tag" or name == "failure_reason_atom" or name == "failure_reason_key"
         or name == "failure_agent_type" or name == "failure_release" or name == "start_child" or name == "supervisor_add_child"
         or name == "supervisor_remove_child" or name == "supervisor_restart_child" or name == "supervisor_terminate_child"
@@ -1146,6 +1147,35 @@ fn emit_timer_cast(dest: string, term: { nodes: List[{ kind: int64, type_name: s
     concat(deep, concat(concat("    MOV X0, X11\n    MOV X1, X10\n", cast_buffer_args_asm(deep)), concat(asm_bl("_silica_rt_timer_prepare"), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))))
 }
 
+// call_with_timeout(actor, message, timeout_ms) (spec §16.1.1.2) is two prims, as send_after is
+// (sir_generator actor_calls build_call_timed_prepare_prim / build_call_with_timeout_prim).
+// The inner call_timed_prepare(target, message) is a message prim: X11 = the target, X10 = the message,
+// copied into a mailbox buffer exactly as a call's (`deep` is send_buffer_copy_asm's code; X2 = bytes,
+// X3 = block through cast_buffer_args_asm). _silica_rt_call_timed_prepare keeps the four words in a 32 B
+// record (prims_actors_timer_asm) and answers it as an int64, the outer prim's right operand.
+fn emit_call_timed_prepare(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    concat(deep, concat(concat("    MOV X0, X11\n    MOV X1, X10\n", cast_buffer_args_asm(deep)), concat(asm_bl("_silica_rt_call_timed_prepare"), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))))
+}
+
+// The outer call_with_timeout(timeout_ms, prepared): X9 = the limit (uint64), X10 = the prepared record.
+// _silica_rt_actor_call_timed(X0 = prepared, X1 = timeout_ms) -> X0 = the reply, X1 = 1 replied, 0 timed
+// out; a target that is dead or ends before replying raises actor_not_found inside, as call() does. A
+// composite reply lies in this frame below the pre-call SP exactly as after call() (emit_actor_call_entry),
+// so the site records the pre-call SP and always adopts (L_adopt restores the pre-call SP when nothing was
+// placed: a scalar reply, a timeout). The result is one word, the sum's representation (term_case_patterns:
+// an atom index or a tuple pointer): on a reply a 16 B block of this frame's dynamic part (L_dyn_alloc,
+// which keeps X0-X8) holding [the atom :reply, the reply word], the layout of the tuple variant
+// `(:reply, R)` (every element one word; a composite R is the pointer to its adopted copy); on a timeout
+// the atom :timeout. atom_table collect_atoms_from_term interns both atoms for this prim.
+fn emit_call_with_timeout(dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
+    reply_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":reply");
+    timeout_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":timeout");
+    call_asm: string <- concat("    MOV X0, X10\n    MOV X1, X9\n    MOV X16, SP\n    STR X16, [X29, #24]\n", concat(asm_bl("_silica_rt_actor_call_timed"), "    BL L_adopt\n"));
+    reply_asm: string <- concat("    CBZ X1, 8f\n    MOV X2, X0\n    MOV X16, #16\n    BL L_dyn_alloc\n    MOV X1, ", concat(imm_of_index(reply_idx), "\n    STR X1, [X16]\n    STR X2, [X16, #8]\n    MOV X0, X16\n    B 9f\n"));
+    timeout_asm: string <- concat("8:\n    MOV X0, ", concat(imm_of_index(timeout_idx), "\n9:\n"));
+    concat(concat(call_asm, concat(reply_asm, timeout_asm)), mov_dest_from_x0_for_type(dest, "int64"))
+}
+
 // cancel_timer(timer) -> :cancelled | :not_found (spec §22.14.2): the runtime answers 0 or 1.
 fn emit_cancel_timer_with_atoms(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
     c_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":cancelled");
@@ -1256,6 +1286,10 @@ fn emit_prim_op_with_atoms(term: { nodes: List[{ kind: int64, type_name: string,
         "actor_call_registered" -> emit_actor_call_registered(dest, term, send_buffer_copy_asm(term, outer_reg, table));
         "actor_cast" -> emit_actor_cast(dest, term, send_buffer_copy_asm(term, outer_reg, table));
         "timer_cast" -> emit_timer_cast(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        // call_with_timeout (spec §16.1.1.2): the inner prim copies the message as a call's, the outer
+        // waits with the limit and builds the (:reply, v) | :timeout value (needs the atom table).
+        "call_timed_prepare" -> emit_call_timed_prepare(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "call_with_timeout" -> emit_call_with_timeout(dest, table);
         "actor_cast_device" -> emit_actor_cast(dest, term, send_buffer_copy_asm(term, outer_reg, table));
         "actor_cast_registered" -> emit_actor_cast_registered(dest, term, send_buffer_copy_asm(term, outer_reg, table));
         "actor_cast_dangerous_registered" -> emit_actor_cast_dangerous_registered(dest, term, send_buffer_copy_asm(term, outer_reg, table));
@@ -1391,6 +1425,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "send_after" -> emit_runtime_binary(dest, term);
         "timer_cast" -> emit_timer_cast(dest, term, "");
         "cancel_timer" -> emit_runtime_unary(dest, term);
+        "call_timed_prepare" -> emit_call_timed_prepare(dest, term, "");
         "stack_policy" -> emit_stack_policy(dest, term);
         "state_policy" -> emit_state_policy(dest, term);
         "spawn_policy_join" -> emit_spawn_policy_join(dest);

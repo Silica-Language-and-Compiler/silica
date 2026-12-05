@@ -65,7 +65,13 @@ Use the entries below for **quick navigation**. Each item links to a file in thi
 
 ## [porting_for_os_free_targets.md](./porting_for_os_free_targets.md)
 
-**Porting plan** for **OS-free / raw-metal** boards: what “complete” means, present vs missing (including MMIO map and volatile load/store), device registers vs CPU GPRs vs system registers, board-pack contract, and phased bring-up.
+**Porting plan** for **OS-free / raw-metal** boards: what “complete” means, present vs missing (including MMIO map and volatile load/store), device registers vs CPU GPRs vs system registers, board-pack contract, and phased bring-up. How targets are layered and created is now in [target_platform_packs_design.md](./target_platform_packs_design.md), which wins where the two differ.
+
+---
+
+## [target_platform_packs_design.md](./target_platform_packs_design.md)
+
+**Single source of truth for how compiler targets are layered and how new ones are created** (design, 2026-12-05, not implemented). Every target, hosted or raw, is two layers: an **ISA layer** (code generation and runtime, once per instruction set) and a **platform pack** (an OS pack for hosted targets, a board pack for raw ones, same interface). Chip differences are detected at startup on hosted targets and are tables, shared chip modules and feature flags on raw ones; one `pc_uefi` pack covers raw x86-64 PCs (a Ryzen with no OS). Built for AI creation: a reviewed target sheet, slots gated by conformance trials, facts generated from vendor files, coupling enforced by the build, emulator first. Starts with the measured case (mac vs linux AArch64 differ by 13,102 lines), ends with a migration plan, open decisions, the slot checklist and the target sheet template.
 
 ---
 
@@ -288,6 +294,18 @@ Tutorial for **`sequence` blocks** (`sequence` / `produces` / `pure` / monadic s
 ## [transport_serialization_design.md](./transport_serialization_design.md)
 
 **Design for wire transport as part of the language (2026-11-05; phases 0 and 1, the builtins and the ETF derivation, implemented on Apple Silicon, see its §14)**: a compiler-derived `encode` / `decode` pair that walks the static type at each call as the message copier does, with the limits of a `decode` given as a call argument (no marker trait: decided 2026-11-05, in step with the FFI wrapper specification's `recreate`), and two closed built-in traits (`WireFormat`, one built-in implementation per wire protocol starting with BEAM ETF; `Carrier`, one per carrier kind with an actor message contract and credit-based flow control). Frames are `string`s; `decode` is a validator in the `recreate` sense. Transport and every new protocol are language, specified and shipped with the compiler, never a program library; which carriers and protocols a compiler build provides is decided per target, board or hosted, in a per-target transport pack, with a compile-time rejection for the rest (Lee, 2026-11-05). Covers the ESP32-S3 board's USB-UART, USB-Serial-JTAG, USB CDC dual-role, UART1, SPI, I2C and SD paths, Bluetooth LE on every target, the hooks the BEAM distribution protocol will need, and how CBOR, MessagePack, JSON, Protocol Buffers and a native format are added as further protocols. Status 2026-11-18: beyond phases 0 and 1 the hosted `(:tcp)`, `(:udp)` and `(:serial)` carriers, the ESP32-S3 `(:uart1)` and `(:usb_serial_jtag)` carriers and the `carried_on` links are implemented, and storage carriers (§6.8) are built through S2 (S0 and S1 on Apple Silicon, S2 verified on Linux by the full hosted run of `6e3f85e229`); S3 is not built.
+
+---
+
+## [transport_ble_plan.md](./transport_ble_plan.md)
+
+**Bluetooth LE as a carrier** (`(:ble_gatt)` on the `(:bluetooth, 0)` link): stages 1 to 9 closed on the Mac and the ESP32-S3 (2026-11-15); stage 11 opened on Linux AArch64 on 2026-12-02 through a libc-only BlueZ wrapper (central and peripheral work on pix); stage 12 studies Silica owning the radio.
+
+---
+
+## [call_with_timeout_notes.md](./call_with_timeout_notes.md)
+
+**Implementation record of `call_with_timeout`** (spec §16.1.1.2): the front end, SIR prims and the hosted and board runtime designs. Implemented on all five targets on 2026-12-02 (`5acf34150a`); trials `call_with_timeout_addition` and `error_enforcement_addition/call_with_timeout_*`.
 
 ---
 

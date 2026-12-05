@@ -132,6 +132,7 @@
 #define TMR_MSG         28      // the message word (8 B)
 #define TMR_OWNED       36      // the message's mailbox buffer block, 0 inline
 #define TMR_THUNK       40      // its bytes
+#define TMR_CALL        44      // call_with_timeout: the call node whose limit this is (0: a send_after timer)
 #define TMR_SIZE        48
 
     .section .bss.silica_rt_actors, "aw", %nobits
@@ -536,7 +537,9 @@ rt_node_release_payload:
 
 // rt_complete_death(r0 = node): a call completes with reply set 2 (the target ended before replying;
 // the caller raises actor_not_found, spec §16.1.1) and its caller is woken (the caller frees the node);
-// a caller that ended while it waited leaves the node to be freed here.
+// a caller that ended while it waited leaves the node to be freed here. A call_with_timeout whose limit
+// passed before the target ended lets its caller go with :timeout instead (spec §16.1.1.2: "ends before
+// replying within the timeout"); the node is then freed here as for a caller that ended.
     FUNC silica_rt_complete_death
     .thumb_func
 rt_complete_death:
@@ -545,6 +548,8 @@ rt_complete_death:
     ldr     r1, [r4, #MSG_REPLY_SET]
     cmp     r1, #0
     bne.w   9f
+    mov     r0, r4
+    bl      silica_rt_call_timed_check
     movw    r1, #0
     str     r1, [r4, #MSG_REPLY]
     str     r1, [r4, #MSG_REPLY + 4]
@@ -1849,7 +1854,11 @@ rt_publish_context:
     cmp     r0, #1
     bne.w   51f
     // a call: the reply is in the node; wake the caller, which frees the node. A caller that ended
-    // while it waited (its WAIT_NODE's caller cleared) leaves the node to us.
+    // while it waited (its WAIT_NODE's caller cleared) leaves the node to us. A call_with_timeout reply
+    // that comes after the limit lets the caller go with :timeout and is discarded here
+    // (silica_rt_call_timed_check clears MSG_CALLER then).
+    mov     r0, r6
+    bl      silica_rt_call_timed_check
     movw    r0, #1
     str     r0, [r6, #MSG_REPLY_SET]
     ldr     r0, [r6, #MSG_CALLER]
@@ -2541,6 +2550,7 @@ silica_rt_identity_exhausted_msg:
     FUNC silica_rt_actor_call
     ENTRY_SAVE
     bl      silica_rt_ref_acb
+    movw    r1, #0                          // no limit
     b.w     rt_call_common
     .size   silica_rt_actor_call, . - silica_rt_actor_call
 
@@ -2550,14 +2560,19 @@ silica_rt_identity_exhausted_msg:
     mov     r1, r0
     REG_TABLE r0, silica_pid_registry_ref
     bl      rt_registry_lookup
+    movw    r1, #0                          // no limit
     b.w     rt_call_common
     .size   silica_rt_actor_call_registered, . - silica_rt_actor_call_registered
 
-// rt_call_common: the body of both, entered after ENTRY_SAVE (X1 at [sp + 8], X2 at [sp + 16]) with
-// r0 = the target's ACB or 0. r4 = the block, r5 = the target, r6 = the node, r8 = the caller.
+// rt_call_common: the body of both and of call_with_timeout (silica_rt_actor_call_timed), entered after
+// ENTRY_SAVE (X1 at [sp + 8], X2 at [sp + 16]) with r0 = the target's ACB or 0 and r1 = 0 for call(), 1
+// for call_with_timeout (its limit, uint64 ms, at [sp + 0]). r4 = the block, r5 = the target (from the
+// wait on: the timed flag), r6 = the node, r7 = the timed flag (from the wait on: the reply set), r8 = the
+// caller. The call_with_timeout mechanism is described at silica_rt_call_timed_check below.
     LFUNC rt_call_common
     ldr     r4, [r9, #0]                    // X3 = the block (read before anything can switch away)
     mov     r5, r0
+    mov     r7, r1
     cmp     r5, #0
     beq.w   7f
     ldr     r0, [r5, #ACB_CONV]
@@ -2596,7 +2611,30 @@ silica_rt_identity_exhausted_msg:
     str     r1, [r6, #MSG_PARK_FLOOR]
     ldr     r1, [r9, #VRG_ACHUNK]
     str     r1, [r6, #MSG_PARK_CHUNK]
-    // onto the target's mailbox; it becomes ready
+    // call_with_timeout (spec §16.1.1.2): a limit of 0 enqueues the request with nobody waiting for it
+    // (MSG_CALLER 0, as for a caller that ended: the target still serves it, its reply is never placed and
+    // the node is freed by the target's dispatch end or exit path) and answers :timeout at once. A limit
+    // above 0 arms the call's timer now, right before the enqueue the limit is measured from.
+    cmp     r7, #0
+    beq.w   12f
+    ldr     r2, [sp, #0]
+    ldr     r3, [sp, #4]
+    orrs    r0, r2, r3
+    bne.w   11f
+    str     r0, [r6, #MSG_CALLER]
+    b.w     12f
+11: mov     r0, r6
+    bl      rt_call_timer_arm
+    cmp     r0, #0
+    bne.w   12f
+    // no memory for the timer record: the caller ends with (:explicit, :out_of_memory), as for no node;
+    // the node, not enqueued yet, and the message's buffer go back first
+    mov     r0, r6
+    bl      rt_node_release_payload
+    mov     r0, r6
+    bl      silica_rt_free_node
+    bl      silica_rt_alloc_failed
+12: // onto the target's mailbox; it becomes ready
     ldr     r1, [r5, #ACB_MB_TAIL]
     cmp     r1, #0
     beq.w   1f
@@ -2607,15 +2645,36 @@ silica_rt_identity_exhausted_msg:
     str     r6, [r5, #ACB_MB_TAIL]
 2:  mov     r0, r5
     bl      silica_rt_make_ready
+    cmp     r7, #0
+    beq.w   21f
+    ldr     r0, [r6, #MSG_CALLER]
+    cmp     r0, #0
+    bne.w   21f
+    // a limit of 0: :timeout without waiting for the reply. Nothing waits for the request either, so a
+    // loop of them is held back as a burst of casts is (rt_cast_backpressure: the caller gives the core
+    // away while the target has BP_DEPTH requests queued), lest their nodes fill the heap before the
+    // target runs. The node is not touched again: the target may have freed it.
+    mov     r0, r5
+    bl      rt_cast_backpressure
+    b.w     8f
+21: mov     r5, r7                          // r5 = the timed flag from here on
     str     r6, [r8, #ACB_WAIT_NODE]
 3:  movw    r0, #ST_SUSPENDED
     strb    r0, [r8, #ACB_STATUS]
     bl      silica_rt_yield_to_sched
+    // a WAIT_NODE cleared under a waiting caller: silica_rt_call_timed_check let it go (the limit passed
+    // first; the node is no longer this caller's and is not touched again). call() never sees it cleared:
+    // only an ending actor's exit path clears it otherwise, and that context never resumes.
+    ldr     r0, [r8, #ACB_WAIT_NODE]
+    cmp     r0, #0
+    beq.w   8f
     ldr     r7, [r6, #MSG_REPLY_SET]
     cmp     r7, #0
     beq.w   3b                              // woken without a reply: suspend again
     movw    r0, #0
     str     r0, [r8, #ACB_WAIT_NODE]
+    mov     r0, r6                          // a call_with_timeout timer still pending goes (no-op for call())
+    bl      silica_rt_call_timer_cancel
     // the reply lies at the bottom of this frame's dynamic part: SP, the floor and, when the replier
     // appended one, the auxiliary chunk come from the node (the call site adopts [SP, p))
     ldr     r0, [r6, #MSG_PARK_SP]
@@ -2632,13 +2691,27 @@ silica_rt_identity_exhausted_msg:
     ldr     r1, [r6, #MSG_REPLY + 4]
     str     r0, [sp, #0]
     str     r1, [sp, #4]
-    mov     r0, r6
+    cmp     r5, #0                          // call_with_timeout: X1 = 1, replied
+    beq.w   41f
+    movw    r0, #1
+    str     r0, [sp, #8]
+    movw    r0, #0
+    str     r0, [sp, #12]
+41: mov     r0, r6
     bl      silica_rt_free_node
     cmp     r7, #2
     bne.w   5f
     movw    r4, #0                          // the target ended before replying: its exit path gave the
     b.w     7f                              // message copy back with the node (no second free here)
 5:  ENTRY_RET
+8:  // call_with_timeout gave up: X0 = 0, X1 = 0 (timed out). SP and the floor are as the caller parked
+    // them (nothing was placed); the node and the message's buffer are the target's to free.
+    movw    r0, #0
+    str     r0, [sp, #0]
+    str     r0, [sp, #4]
+    str     r0, [sp, #8]
+    str     r0, [sp, #12]
+    ENTRY_RET
 6:  mov     r0, r4                          // a cast-only target: nothing is enqueued, the copy goes back
     bl      silica_rt_free
     bl      silica_rt_convention_mismatch
@@ -3264,7 +3337,12 @@ silica_rt_timer_head:                       // the earliest pending timer, 0 non
     LFUNC rt_timer_fire
     push    {r4-r6, lr}
     mov     r4, r0
-    ldr     r1, [r4, #TMR_TGT + 4]
+    ldr     r0, [r4, #TMR_CALL]             // a call_with_timeout timer: its limit has passed
+    cmp     r0, #0
+    beq.w   0f
+    bl      silica_rt_call_timed_check      // lets the caller go and frees the record
+    pop     {r4-r6, pc}
+0:  ldr     r1, [r4, #TMR_TGT + 4]
     ldr     r0, [r4, #TMR_TGT]
     bl      silica_rt_ref_acb
     movs    r5, r0
@@ -3436,7 +3514,8 @@ silica_rt_timer_head:                       // the earliest pending timer, 0 non
     .size   silica_rt_timers_fire, . - silica_rt_timers_fire
 
 // silica_rt_timers_purge(r0 = acb): every pending timer whose target is this (ended) actor is unlinked
-// and released. AAPCS.
+// and released. AAPCS. A call_with_timeout timer names no target (TMR_CALL set) and is skipped: its
+// caller's paths release it (silica_rt_call_timed_check, silica_rt_call_timer_cancel).
     FUNC silica_rt_timers_purge
     push    {r4-r6, lr}
     ldr     r5, [r0, #ACB_ID]               // r5:r6 = its identity (the timers hold references)
@@ -3445,6 +3524,9 @@ silica_rt_timer_head:                       // the earliest pending timer, 0 non
 1:  ldr     r0, [r4]
     cmp     r0, #0
     beq.w   9f
+    ldr     r1, [r0, #TMR_CALL]
+    cmp     r1, #0
+    bne.w   11f
     ldr     r1, [r0, #TMR_TGT]
     cmp     r1, r5
     bne.w   11f
@@ -3459,6 +3541,224 @@ silica_rt_timer_head:                       // the earliest pending timer, 0 non
     b.w     1b
 9:  pop     {r4-r6, pc}
     .size   silica_rt_timers_purge, . - silica_rt_timers_purge
+
+// ---------------------------------------------------------------------------------------------
+// call_with_timeout (2026-12-02; spec §16.1.1.2; compiler/design_documents/call_with_timeout_notes.md,
+// "STM32-L476RG_raw port"). The emitter lowers call_with_timeout(actor, message, timeout_ms) to two
+// prims: call_timed_prepare(target, message), which copies the message into a mailbox buffer as call()
+// does and keeps the four words in a 24 B record (silica_rt_call_timed_prepare), and
+// call_with_timeout(timeout_ms, prepared) (silica_rt_actor_call_timed), which runs call()'s body,
+// rt_call_common, with a limit: X0 = the reply and X1 = 1, or X0 = 0 and X1 = 0 for :timeout.
+//
+// One core and no preemption: the target runs only when the caller has given the core away, so a reply
+// is always set at the target's dispatch end, never while the caller runs, and a target that busy-waits
+// past the limit keeps the core until it returns. The question is therefore decided once, by whoever
+// comes first to the call node after the limit or with the reply, in silica_rt_call_timed_check:
+//   - the target's reply: rt_state.S silica_rt_reply_place (a composite reply, before anything is
+//     written into the caller's stack) or the dispatch end (silica_rt_actor_main), whichever comes first;
+//   - the target's end before replying (rt_complete_death);
+//   - the call's timer, when the target has not answered by the deadline (rt_timer_fire, from the
+//     scheduler loop's silica_rt_timers_fire).
+// Each of them calls silica_rt_call_timed_check(node), which does nothing once the question is decided
+// (MSG_CALL_TIMER 0, also always for call()) and otherwise decides it: the timer record leaves the timer
+// list and is freed, and the clock is read against its deadline. Before the deadline the call goes on
+// as call() (the reply is placed and delivered; an end gives actor_not_found). At or after it the
+// caller is let go: MSG_CALLER = 0 and the caller's ACB_WAIT_NODE = 0, and it is woken; the node then
+// belongs to the target exactly as the node of a caller that ended (its reply is never placed, the
+// dispatch end or the exit path frees it, with its buffer), so a late reply reaches no stack, no mailbox
+// and no later call. The waking caller finds its WAIT_NODE cleared and answers :timeout without reading
+// the node again. A deadline is now + limit + 1 ms on the SysTick millisecond, the send_after rule: the
+// limit has certainly passed when the count reaches it.
+//
+// Ownership. The timer record (TMR_SIZE, zeroed; TMR_CALL = the node, TMR_DL the deadline, TMR_ID all
+// ones, a number no timer_ref holds) is linked in the timer list and named by the node's MSG_CALL_TIMER
+// for exactly as long as the question is open; it is freed by the deciding silica_rt_call_timed_check,
+// or by silica_rt_call_timer_cancel when the caller stops waiting otherwise (its own end while it
+// waits: rt_failure.S). A limit of 0 arms nothing: the node is enqueued with MSG_CALLER 0 and the caller
+// answers :timeout at once (rt_call_common). Interrupts: SysTick only counts and nothing here runs in an
+// interrupt, so no masking is needed (one core, cooperative, as the rest of this file).
+
+// silica_rt_call_timed_prepare(X0 target, X1 message, X2 the mailbox buffer's bytes, X3 its block (TP + 0;
+// 0, 0 for an inline message)) -> X0 = the prepared record [target 8, message 8, bytes 4, block 4]. No
+// memory: the caller ends with (:explicit, :out_of_memory) after the buffer goes back.
+    FUNC silica_rt_call_timed_prepare
+    ENTRY_SAVE
+    movw    r0, #24
+    bl      silica_rt_alloc_or_null
+    cmp     r0, #0
+    bne.w   77f
+    ldr     r0, [r9, #0]
+    bl      silica_rt_free                  // (0 is ignored)
+    bl      silica_rt_alloc_failed
+77: ldr     r1, [sp, #0]
+    str     r1, [r0, #0]
+    ldr     r1, [sp, #4]
+    str     r1, [r0, #4]
+    ldr     r1, [sp, #8]
+    str     r1, [r0, #8]
+    ldr     r1, [sp, #12]
+    str     r1, [r0, #12]
+    str     r4, [r0, #16]                   // X2 = the bytes
+    ldr     r1, [r9, #0]                    // X3 = the block
+    str     r1, [r0, #20]
+    movw    r1, #0
+    ENTRY_RET_X0
+    .size   silica_rt_call_timed_prepare, . - silica_rt_call_timed_prepare
+
+// silica_rt_actor_call_timed(X0 = the prepared record, X1 = timeout_ms (uint64)) -> X0 = the reply, X1 =
+// 1 replied; or X0 = 0, X1 = 0 timed out. The record is unpacked into call()'s frame (the message in X1's
+// slot, the bytes in X2's, the block in X3) and freed; the limit takes X0's slot, where the reply goes at
+// the end. A dead or unknown target raises actor_not_found and a cast-only one is a convention mismatch,
+// as for call(). X2 comes back as the bytes (the emitted site keeps nothing in X2 across the call).
+    FUNC silica_rt_actor_call_timed
+    ENTRY_SAVE
+    mov     r12, r0
+    str     r2, [sp, #0]
+    str     r3, [sp, #4]
+    ldr     r0, [r12, #8]
+    str     r0, [sp, #8]
+    ldr     r0, [r12, #12]
+    str     r0, [sp, #12]
+    ldr     r0, [r12, #16]
+    str     r0, [sp, #16]
+    ldr     r0, [r12, #20]
+    str     r0, [r9, #0]
+    ldr     r4, [r12, #0]
+    ldr     r5, [r12, #4]
+    mov     r0, r12
+    bl      silica_rt_free
+    mov     r0, r4
+    mov     r1, r5
+    bl      silica_rt_ref_acb
+    movw    r1, #1                          // timed: the limit at [sp + 0]
+    b.w     rt_call_common
+    .size   silica_rt_actor_call_timed, . - silica_rt_actor_call_timed
+
+// rt_call_timer_arm(r0 = the call node, r2:r3 = the limit in ms, above 0) -> r0 = the timer record, linked
+// in deadline order and named by the node's MSG_CALL_TIMER, or 0 (no memory: nothing changed). AAPCS.
+    LFUNC rt_call_timer_arm
+    push    {r4-r7, lr}
+    mov     r4, r0
+    mov     r6, r2
+    mov     r7, r3
+    movw    r0, #TMR_SIZE
+    bl      silica_rt_alloc_or_null         // zeroed
+    movs    r5, r0
+    beq.w   9f
+    mvn     r0, #0
+    str     r0, [r5, #TMR_ID]
+    str     r0, [r5, #TMR_ID + 4]
+    str     r4, [r5, #TMR_CALL]
+    bl      silica_rt_now_ms
+    adds    r0, r0, r6
+    adcs    r1, r1, r7
+    bcs.w   1f
+    adds    r0, r0, #1
+    adcs    r1, r1, #0
+    bcc.w   2f
+1:  mvn     r0, #0                          // past the end of time: never due
+    mvn     r1, #0
+2:  str     r0, [r5, #TMR_DL]
+    str     r1, [r5, #TMR_DL + 4]
+    mov     r0, r5
+    bl      rt_timer_insert
+    str     r5, [r4, #MSG_CALL_TIMER]
+    mov     r0, r5
+9:  pop     {r4-r7, pc}
+    .size   rt_call_timer_arm, . - rt_call_timer_arm
+
+// rt_timer_insert(r0 = record with its deadline set): linked in deadline order, after equal deadlines
+// (silica_rt_send_after's rule). Clobbers r1-r3 and r12; keeps r0.
+    LFUNC rt_timer_insert
+    push    {r4, r5}
+    ldr     r2, [r0, #TMR_DL]
+    ldr     r3, [r0, #TMR_DL + 4]
+    MOV32   r1, silica_rt_timer_head        // r1 = the link to rewrite (TMR_NEXT is at 0)
+1:  ldr     r12, [r1]
+    cmp     r12, #0
+    beq.w   2f
+    ldr     r4, [r12, #TMR_DL]
+    ldr     r5, [r12, #TMR_DL + 4]
+    subs    r4, r2, r4
+    sbcs    r5, r3, r5
+    bcc.w   2f                              // the new deadline is earlier: insert before this one
+    mov     r1, r12
+    b.w     1b
+2:  str     r12, [r0, #TMR_NEXT]
+    str     r0, [r1]
+    pop     {r4, r5}
+    bx      lr
+    .size   rt_timer_insert, . - rt_timer_insert
+
+// rt_timer_unlink(r0 = record): taken off the timer list when it is on it (a fired record is off it
+// already). Clobbers r1, r2; keeps r0.
+    LFUNC rt_timer_unlink
+    MOV32   r1, silica_rt_timer_head
+1:  ldr     r2, [r1]
+    cmp     r2, #0
+    beq.w   9f
+    cmp     r2, r0
+    beq.w   2f
+    mov     r1, r2
+    b.w     1b
+2:  ldr     r2, [r0, #TMR_NEXT]
+    str     r2, [r1]
+9:  bx      lr
+    .size   rt_timer_unlink, . - rt_timer_unlink
+
+// silica_rt_call_timer_cancel(r0 = call node) -> r0 = the node: its call_with_timeout timer, if the
+// question is still open, is unlinked and freed without deciding anything (the caller stops waiting for
+// another reason: the target ended in time, or the caller itself ends). call()'s node has none. AAPCS.
+    FUNC silica_rt_call_timer_cancel
+    push    {r4, lr}
+    mov     r4, r0
+    ldr     r0, [r4, #MSG_CALL_TIMER]
+    cmp     r0, #0
+    beq.w   9f
+    movw    r1, #0
+    str     r1, [r4, #MSG_CALL_TIMER]
+    bl      rt_timer_unlink
+    bl      silica_rt_free
+9:  mov     r0, r4
+    pop     {r4, pc}
+    .size   silica_rt_call_timer_cancel, . - silica_rt_call_timer_cancel
+
+// silica_rt_call_timed_check(r0 = call node) -> r0 = 1 when the caller was let go (the limit passed
+// first: :timeout), 0 otherwise (call(), a question already decided, a reply or an end in time). See the
+// head of this section. AAPCS.
+    FUNC silica_rt_call_timed_check
+    push    {r4-r7, lr}
+    mov     r4, r0
+    ldr     r5, [r4, #MSG_CALL_TIMER]
+    movw    r0, #0
+    cmp     r5, #0
+    beq.w   9f
+    str     r0, [r4, #MSG_CALL_TIMER]
+    mov     r0, r5
+    bl      rt_timer_unlink
+    bl      silica_rt_now_ms
+    ldr     r2, [r5, #TMR_DL]
+    ldr     r3, [r5, #TMR_DL + 4]
+    subs    r0, r0, r2
+    sbcs    r1, r1, r3
+    ite     cs                              // now >= the deadline: the limit has passed
+    movcs   r6, #1
+    movcc   r6, #0
+    mov     r0, r5
+    bl      silica_rt_free
+    movs    r0, r6
+    beq.w   9f
+    ldr     r7, [r4, #MSG_CALLER]
+    movw    r0, #0
+    str     r0, [r4, #MSG_CALLER]
+    cmp     r7, #0
+    beq.w   8f
+    str     r0, [r7, #ACB_WAIT_NODE]
+    mov     r0, r7
+    bl      silica_rt_wake
+8:  movw    r0, #1
+9:  pop     {r4-r7, pc}
+    .size   silica_rt_call_timed_check, . - silica_rt_call_timed_check
 
 // ---------------------------------------------------------------------------------------------
 // Priorities and the dispatch-order policy (group 5, 2026-11-10; "Ready queues and dispatch-order

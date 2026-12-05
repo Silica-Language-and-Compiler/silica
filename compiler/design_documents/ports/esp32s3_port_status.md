@@ -7,6 +7,8 @@ document says how much of it the ESP32-S3 path has, how each part was verified, 
 different behaviour on the board, and what is missing — ordered so the next addition to port is easy to pick.
 It is updated by hand when a suite is run on the board or a gap closes.
 
+*[2026-12-05: the sample apps `silica_*` and the `asm_*` bring-up programs moved to the [silica-examples](https://github.com/Silica-Language-and-Compiler/silica-examples) repository (`esp32-s3/` and `general/`, `9a111fe589`); `board/apps/device_lib/` stays in this tree because trials compile it, and `board/tools/run_app.sh` finds an app in a `silica-examples` checkout beside this repository or in `SILICA_EXAMPLES_DIR`. Paths of the form `board/apps/silica_*` below are where the apps were. Since 2026-11-28 the board compiler also has monitors, links, watch limits, supervisor `:terminate_actor`, `core_id(n)` and `call_with_timeout`; their suites carry ESP32-S3 goldens (`supervisors_addition`, with `:terminate_actor`, passes on the board), while `call_with_timeout` is compiled for the board but its trials have not been run there yet. A board trial run uses every attached board, and CI runs the board trials in Espressif QEMU on Linux AArch64 runners.]*
+
 *[2026-11-01: the heap and region wording below describes the ESP32-S3 board, which keeps the heap until chunk 15 phase 9. The Apple Silicon column describes the state before chunk 15 phase 4e, which removed the implicit heap on the hosted Mac targets and made `alloc_region` allocate in the current stack frame (Lee, 2026-11-01).]*
 
 ## Related documents

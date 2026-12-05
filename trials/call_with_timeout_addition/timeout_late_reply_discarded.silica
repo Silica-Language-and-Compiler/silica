@@ -1,0 +1,125 @@
+// Spec §16.1.1.2: past timeout_ms the result is :timeout, the request is not withdrawn (the target
+// still handles it) and the reply it returns later is discarded: it never reaches the caller or any
+// later call. The target busy-waits 500 ms per request (timeout margin 10x: 50 ms).
+//   1. call_with_timeout(w, 1, 50)      -> :timeout (the stale reply would be 10)
+//   2. call(w, 2)                       -> 20: its own reply, queued behind request 1, not 10
+//   3. call_with_timeout(w, 3, 2000)    -> (:reply, 30)
+//   4. call(w, 0)                       -> 3: requests 1, 2 and 3 were all handled before it
+// Expected (by hand):
+//   first call timed out: true
+//   second call (plain): 20
+//   third call timed out: false
+//   third reply: 30
+//   handled before the count request: 3
+// exit status 0
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(0, slow, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        r1: (:reply, int64) | :timeout <- call_with_timeout(w, 1 impl ActorMessage {}, 50);
+        print("first call timed out: ");
+        print_boolean(is_timeout(r1));
+        println("");
+        second: int64 <- call(w, 2 impl ActorMessage {});
+        print("second call (plain): ");
+        print_int64(second);
+        println("");
+        r3: (:reply, int64) | :timeout <- call_with_timeout(w, 3 impl ActorMessage {}, 2000);
+        print("third call timed out: ");
+        print_boolean(is_timeout(r3));
+        println("");
+        print("third reply: ");
+        print_int64(reply_value(r3));
+        println("");
+        handled: int64 <- call(w, 0 impl ActorMessage {});
+        print("handled before the count request: ");
+        print_int64(handled);
+        println("")
+    produces pure 0 end
+}
+
+// Answers of the two kinds of call_with_timeout result, as plain values.
+fn is_timeout(r: (:reply, int64) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: int64) -> false;
+        :timeout -> true
+    }
+}
+
+fn reply_value(r: (:reply, int64) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: int64) -> v;
+        :timeout -> 0
+    }
+}
+
+// The target: msg 0 answers how many requests it has handled so far, any other msg n answers n * 10;
+// every request counts.
+fn fast(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg == 0 of {
+        true -> (:reply, state, state + 1);
+        false -> (:reply, msg * 10, state + 1)
+    }
+}
+
+
+// Busy-wait helpers for a slow target (the language has no sleep): burn a batch, then read the
+// monotonic clock. A batch (500000 iterations) is short even on a slow core (tens of ms at 80 MHz), so a
+// busy-wait overshoots its deadline by little on any target.
+fn burn(i: int64, acc: int64) -> int64 {
+    case i == 0 of {
+        true -> acc;
+        false -> burn(i - 1, acc + (i % 7))
+    }
+}
+
+fn spin_more(now: int64, deadline: int64) -> int64 {
+    case now >= deadline of {
+        true -> 0;
+        false -> case burn(500000, 0) >= 0 of {
+            true -> spin_until(deadline);
+            false -> spin_until(deadline)
+        }
+    }
+}
+
+fn spin_until(deadline: int64) -> int64 {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        rest: int64 <- spin_more(now, deadline)
+    produces pure rest end
+}
+
+
+// The slow target: busy-waits 500 ms (monotonic clock) and then answers as fast does.
+fn slow(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        t0: int64 <- monotonic_time();
+        _: int64 <- spin_until(t0 + 500 * 1000000)
+    produces pure fast(msg, state) end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces pure (:no_reply, state) end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}
+

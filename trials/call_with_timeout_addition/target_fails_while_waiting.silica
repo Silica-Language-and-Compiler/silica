@@ -1,0 +1,100 @@
+// Spec §16.1.1.2: a target that ends before replying, within the timeout, raises actor_not_found in
+// the caller, as call() does (actor_self_stop_addition/fail_self_call_death_result). The asker
+// (cast-only) calls the quitter with call_with_timeout and a 2000 ms limit; the quitter busy-waits
+// 100 ms, so the asker is certainly waiting, then calls fail_self(:gone): the dispatch is abandoned
+// and no reply is sent. The asker's call raises actor_not_found, so the asker fails with
+// (:explicit, :actor_not_found) at once, not after 2000 ms; a :timeout result would print the "not
+// reached" line and end the program with status 3.
+// Expected (order checked as a multiset: the reports are written by the FailureReporter):
+//   the quitter's failure report (reason_tag 4, (:explicit, :gone), frame #0 ..._quitter)
+//   the asker's failure report (reason_tag 4, (:explicit, :actor_not_found), frame #0 ..._asker)
+// exit status 0
+fn quitter(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        t0: int64 <- monotonic_time();
+        _: int64 <- spin_until(t0 + 100 * 1000000);
+        _: atom <- fail_self(:gone)
+    produces pure (:reply, msg, state) end
+}
+
+fn is_timeout(r: (:reply, int64) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: int64) -> false;
+        :timeout -> true
+    }
+}
+
+fn asker(msg: atom, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        r: (:reply, int64) | :timeout <- call_with_timeout(state, 1 impl ActorMessage {}, 2000);
+        print("not reached: call_with_timeout returned, timed out: ");
+        print_boolean(is_timeout(r));
+        println("");
+        _: boolean <- cast_exit(3)
+    produces pure (:no_reply, state) end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter(2);
+        q: actor_ref <- spawn(0, quitter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        a: actor_ref <- spawn(q, asker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(a, :go impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces pure 0 end
+}
+
+// Busy-wait helpers (the language has no sleep): burn a batch (500000 iterations, short even on a slow
+// core), then read the monotonic clock.
+fn burn(i: int64, acc: int64) -> int64 {
+    case i == 0 of {
+        true -> acc;
+        false -> burn(i - 1, acc + (i % 7))
+    }
+}
+
+fn spin_more(now: int64, deadline: int64) -> int64 {
+    case now >= deadline of {
+        true -> 0;
+        false -> case burn(500000, 0) >= 0 of {
+            true -> spin_until(deadline);
+            false -> spin_until(deadline)
+        }
+    }
+}
+
+fn spin_until(deadline: int64) -> int64 {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        rest: int64 <- spin_more(now, deadline)
+    produces pure rest end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Its state counts down the
+// reports main waits for; the last of them ends main's wait_for_exit() with cast_exit(0). A normal end
+// (reason_tag 0) is reported by a fixed line; an abnormal one is written to standard error as the
+// whole report.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- case contains(report, "reason_tag:      0") of {
+            true -> println("normal end reported");
+            false -> println_stderr(report)
+        };
+        left: int64 <- state - 1;
+        _: boolean <- case left == 0 of {
+            true -> cast_exit(0);
+            false -> true
+        }
+    produces pure (:no_reply, left) end
+}
+
+fn start_reporter(expected: int64) -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(expected, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}
