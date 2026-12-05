@@ -24,7 +24,8 @@ case "$TARGET" in
         clang main.o __silica_runtime.o -o claim_free -Wl,-e,main ;;
     linux_aarch64|linux_x86_64)
         for f in main __silica_runtime; do cc -c -x assembler $f.sams -o $f.o; done
-        cc main.o __silica_runtime.o -o claim_free -no-pie -rdynamic -lpthread ;;
+        # -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+        cc main.o __silica_runtime.o -o claim_free -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread ;;
     *)
         sh "$BOARD/tools/build_image.sh" -o image/claim_free main.sams __silica_runtime.sams ;;
 esac

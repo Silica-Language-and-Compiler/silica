@@ -77,6 +77,36 @@ checksum: 50005000 expected 50005000
 
 `bytes per second` is the benchmark speed: bytes claimed (and so zeroed) per second. Each cycle stores its number in the buffer's first and last element and reads the last element before storing; a claim that was not zeroed would make the checksum larger than expected. Exit status 0 means the checksum matched, 1 that it did not.
 
+## claim_free_cold_app/ (Silica): memory claim speed with cold memory
+
+`claim_free_app` claims its 8 KiB buffer at the same stack address every time, so the buffer is always in L1: a best case. `claim_free_cold_app` times the same claim and free (8 KiB `alloc_buf`, zeroed on claim, cleared on release) when the buffer's memory is in no cache level, on `apple_silicon_mac` (M4) and `linux_aarch64` (Pi 5); `linux_x86_64` also builds. No boards: the Nucleo has no cache.
+
+The program spawns 8,192 workers (`worker_count()`, the footprint is that times 8 KiB = 64 MiB) and passes one token through them in a chain. Each worker claims 8 KiB on its own stack chunk (workers spawn with an explicit 64 KiB stack reservation, `worker_reservation()`: the default reservation is machine-sized per actor and 8,192 of them exhaust the address space), so between two claims of one worker the others have claimed 64 MiB, far above the last-level caches. Claim passes alternate with control passes: the same chain, messages and claim function, with a 1-element claim. Clock reads are around whole passes (monotonic_time resolves about 1 us on the Mac). It prints WARM (same address, 10,000 cycles, minus the same loop with a 1-element claim), COLD and the raw totals:
+
+```
+COLD ns per 8 KiB claim+free = (cold claim passes total ns - cold control passes total ns) / timed claims
+```
+
+Each claim reads its buffer's last element before storing and the passes check the sums (`bad passes: 0`; exit status 0 when all are right). Caveats: the workers are visited in allocation order, so a hardware prefetcher may help the cold zeroing; and the token may hop between cores, which the control shares.
+
+```sh
+cd claim_free_cold_app
+./build.sh <target>
+./run.sh <target>
+./record.sh <target> [note]    # writes data/<UTC>_<target>_claim_free_cold.txt, same header as claim_free
+```
+
+## x86_zeroing_methods/ (C): x86-64 zeroing methods
+
+A standalone C program with GNU assembler routines (Linux x86-64 only, no Silica compiler) that times eight ways to zero a buffer: the runtime's claim clear (`rep stosq`) and release clear (8 x `MOVNTI` + `SFENCE`) as baselines, against AVX2, SSE2, `rep stosb` and AMD `CLZERO` variants, at 256 B to 16 MiB, warm and cold, alone and as a claim, write, release sequence. It prints a TSV table (median, min, max, GB/s over repeats, pinned to one core) and a summary of the fastest method per size against the baseline. Results from one CPU model do not transfer; see its README.md.
+
+```sh
+cd x86_zeroing_methods
+./build.sh
+./run.sh
+./record.sh [note]    # writes data/<UTC>_linux_x86_64_zeroing_methods.txt
+```
+
 ## measure.sh: time and RAM
 
 `./measure.sh` runs both 1000 x 1000 apps under `/usr/bin/time -l` and prints wall time, maximum resident set size and peak memory footprint. The Silica app spawns its workers with the `:keep_last_message` stack-release policy (stacks keep what the last message used).

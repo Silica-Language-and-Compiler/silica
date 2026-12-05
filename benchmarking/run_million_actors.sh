@@ -69,7 +69,8 @@ case "$(uname -s)" in
   Linux)
     cc -c -x assembler main.sams -o main.o
     cc -c -x assembler __silica_runtime.sams -o __silica_runtime.o
-    cc main.o __silica_runtime.o -o idle_actor_capacity -no-pie -rdynamic -lpthread ;;
+    # -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+    cc main.o __silica_runtime.o -o idle_actor_capacity -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread ;;
   *) echo "unsupported OS $(uname -s)" >&2; exit 2 ;;
 esac
 
