@@ -19,53 +19,52 @@
 // futex, sysconf/sysinfo) (silica-specification §15.1.2.2, revised 2026-09-17;
 // actor_growable_stack_design.md §2.1, §2.2, §4.2, §4.4, §7; Phase1_TODOs/actor_stack_growth_plan.md).
 //
-// One contiguous inaccessible reservation per actor, made at spawn: the default is the machine's
-// memory plus swap (sysconf(_SC_PHYS_PAGES) and sysinfo().totalswap, read once, page rounded) and `stack_policy(reserve, ...)`
-// lowers it. The reservation is made with nothing committed; a scalar initial state leaves it so until
-// the actor's first instruction faults, while a composite initial state has silica_rt_state_alloc
-// (prims_actors_state_asm, called by the spawn's silica_rt_state_install) commit the top chunk first,
-// since the state-area header it reads lives at top - 1040 (chunk 15 phase 3b). The synchronous fault
-// handler commits chunks below the committed run: one platform page first, doubling per fault to 1 MB,
-// then 1 MB per fault. The committed run is one mapping and the untouched remainder the second; there is
-// no guard mapping. At the message
-// boundary the actor's release algorithm decides what stays committed, and a release is an anonymous
-// MAP_FIXED remap to PROT_NONE (the same primitive as on Darwin; on Linux it also keeps the two
-// mappings merged, which matters against vm.max_map_count).
+// An actor's stack is a chain of chunks the actor maps for itself and gives back with munmap
+// (hosted_chained_stack_chunks.md, design A): no pool, no shared free list, no process-wide lock. Nothing
+// is taken at spawn: silica_rt_actor_stack_reserve only records the policy. The first time the actor is to
+// run on its own stack (a behaviour, its start trampoline, a supervisor's own work, its exit's delivering
+// phase) silica_rt_stack_dispatch_sp takes its first chunk; a function entry whose need does not fit the
+// chunk SP is in moves on to the next chunk (silica_rt_stack_grow), and no frame ever moves. Every chunk is
+// one anonymous private mapping of whole pages, zeroed when it is claimed (silica_rt_chunk_map) and cleared
+// before it is kept or unmapped (silica_rt_stack_chunks_boundary, silica_rt_chunk_unmap; spec 12.4.4:
+// neither clear is ever skipped). There is no reservation, no fault-driven growth and no measuring scan:
+// a fault at an address in a chunk is a fault, not growth. `stack_policy(reserve, ...)` is an optional cap
+// on the bytes of the actor's stack chunks and state segments together: passing it ends the actor with
+// (:explicit, :reservation_exceeded); a chunk the host refuses ends it with (:explicit, :out_of_memory).
+// At the message boundary the actor's release algorithm keeps or returns whole chunks.
 //
 // ACB fields owned by this module (the control block is 616 B on Linux: 0..271 and 392..527 are the actor
 // runtime's, actor_memory_budget_plan.md items I and N; 528..591 are the stack-based memory model's,
 // chunk15_stack_memory_design.md §2.2, the same offsets as the Mac; #592 is the dangerous actor thread's
 // own-stack SP, prims_actors_runtime_asm.silica; #600 the state descriptor and #608 the mailbox-buffer
 // retain flag, the Mac's #592 and #600, prims_actors_state_asm.silica):
-//   #272 stack base (reservation low address; 0 = none)   #280 reservation bytes
-//   #288 committed bytes (the run [top-committed, top))     #296 high-water committed bytes
-//   #304 next growth chunk bytes                           #312 release algorithm 1..5
-//   #320 retained bytes (what the algorithm holds now)     #328 32-entry usage ring (track_recent_peak)
+//   #272 1 while the actor has a stack to take (set at spawn, 0 once silica_rt_actor_stack_free has run)
+//   #280 the cap in bytes (the policy's reserve, page rounded; 0 = none): what get_actor_memory_usage
+//        reports as `reserved`                              #288, #296, #304 unused (0)
+//   #312 release algorithm 1..5
+//   #320 retained bytes (what the algorithm holds now)     #328 the reach ring (track_recent_peak; +256)
 //   #336 ring index                                        #344 last message time, monotonic ns
 //   #352 per-thread signal alt stack (64 KB mapping; 0 for a carrier actor, whose carrier has one)
 //   #360 policy as given (for children to inherit)
-//   #368 runtime SP saved while a behavior runs on the actor stack   #376 1 = reservation was lowered
+//   #368 runtime SP saved while a behavior runs on the actor stack   #376 1 = the policy gave a cap
 //   #384 pending (:explicit, atom) reason atom for the exit payload; under tag 2 the language error's
 //        detail code for the report's reason line (0 none, 1 division by zero, 2 no case arm matched)
-//   #528 the state edge (chunk15_stack_memory_design.md §2.1, §2.2, §2.4): the lowest address of the
-//        state area at the top of the reservation; top - 1040 at the reservation (the 1,040 bytes above
-//        it are the state-area header: 129 free-list heads, §2.3, never used by a frame), lower once a
-//        composite initial state has been copied in at spawn (phase 3b, prims_actors_state_asm.silica:
-//        silica_rt_state_alloc extends it by exact node sizes; the spawn block is rounded to 16 so the
-//        edge stays an SP). Every SP switch into user code starts at the edge, silica_rt_stack_measure
-//        measures down from it and silica_rt_stack_release_to keeps and zeroes relative to it; the
-//        release algorithms are otherwise unchanged. A non-empty state area is never decommitted while
-//        the actor lives (decision 27); an empty one (a scalar state) is released with the rest.
-//   #568 state bytes live: allocated minus freed in the state area (silica_rt_state_alloc / _free).
+//   #528 unused (0; it was the reservation's top)
+//   #624 the stack context (made at the first dispatch, freed with the control block): the 80-byte context
+//        and behind it (+80) the chain's anchor, a 64-byte header with no stack part whose next word is
+//        the first chunk. The actor's state is not on the stack: it lives in its own chain of segments
+//        (prims_actors_state_asm.silica: #160 the first segment, #168 the current one, #632 the segments'
+//        bytes, #640 the most #632 has been), which the release algorithms and the boundary clear never
+//        touch.
+//   #568 state bytes live: allocated minus freed in the state chain (silica_rt_state_alloc / _free).
 // Release algorithms: 1 :release_on_return, 2 :keep_last_message, 3 :track_recent_peak,
 // 4 :release_when_idle, 5 :keep_high_water. The packed stack_policy word is (reserve & ~63) | state policy
 // << 4 | algorithm: bits 0-3 the algorithm, bits 4-5 the state policy (decision 40: 0 :keep_state_area,
 // 1 :shrink_after_compaction, 2 :compact_on_request; stored at ACB #576, never inherited), the reserve above.
 //
-// Per-message usage for :keep_last_message and :track_recent_peak is measured, not guessed: the run is
-// zero at the start of every message (fresh pages are zero and the runtime zeroes what a message used
-// before the next one), so the lowest page holding a nonzero word after the behavior returns is the
-// message's depth. The scan costs the untouched pages, which are exactly the ones about to be released.
+// Per-message usage for :keep_last_message and :track_recent_peak is the deepest chain index the message
+// was given (the context's +56, set when a chunk is handed out): nothing is scanned. A kept chunk the
+// message reached is cleared whole at the boundary; a kept chunk it did not reach is already clear.
 // :release_when_idle: a carrier actor is swept by its carrier (prims_actors_carrier_asm.silica,
 // silica_rt_carrier_sweep) once the idle period has passed since its last message
 // (silica_rt_stack_idle_due, against one clock reading per sweep), or sooner, oldest first, while
@@ -109,13 +108,14 @@ silica_rt_idle_sweep_ns:
 	.globl	silica_rt_idle_stack_budget
 silica_rt_idle_stack_budget:
 	.zero	8
+// vm.max_map_count (/proc/sys/vm/max_map_count), read once by silica_rt_stack_runtime_init; 0 when unreadable.
+	.globl	silica_rt_max_map_count
+silica_rt_max_map_count:
+	.zero	8
 // The DC ZVA block in bytes (DCZID_EL0), read once at program start by silica_pid_registry_init; 0
 // when DC ZVA is prohibited and before the read. The zero loops use DC ZVA only when it is 64.
 	.globl	silica_rt_zva_block_bytes
 silica_rt_zva_block_bytes:
-	.zero	8
-// The growth lock (silica_rt_stack_grow_to): the owning thread's pointer (TPIDR_EL0), 0 when free.
-silica_rt_stack_grow_lock:
 	.zero	8
 	.data
 	.p2align	3
@@ -144,6 +144,12 @@ L_srt_idle_release_env:
 	.asciz	\"SILICA_IDLE_RELEASE_MS\"
 L_srt_idle_budget_env:
 	.asciz	\"SILICA_IDLE_STACK_BUDGET\"
+L_srt_ffi_stack_env:
+	.asciz	\"SILICA_FFI_STACK_BYTES\"
+L_srt_max_map_path:
+	.asciz	\"/proc/sys/vm/max_map_count\"
+L_srt_cmf_text:
+	.ascii	\"[silica] a stack chunk could not be mapped; vm.max_map_count is \"
 ")
 }
 
@@ -165,7 +171,7 @@ silica_rt_stack_runtime_init:
 	ldr	x8, [x19]
 	cbnz	x8, Lsri_done
 	mov	w0, #30
-	bl	sysconf
+	bl	silica_rt_nc_sysconf
 	cmp	x0, #0
 	b.gt	Lsri_have_page
 	mov	x0, #4096
@@ -175,13 +181,13 @@ Lsri_have_page:
 	add	x8, x8, :lo12:silica_rt_stack_page
 	str	x20, [x8]
 	mov	w0, #85
-	bl	sysconf
+	bl	silica_rt_nc_sysconf
 	cmp	x0, #0
 	csel	x0, x0, xzr, gt
 	mul	x9, x0, x20
 	str	x9, [sp, #32]
 	add	x0, sp, #48
-	bl	sysinfo
+	bl	silica_rt_nc_sysinfo
 	cbz	w0, Lsri_swap_ok
 	str	xzr, [sp, #112]
 	mov	w8, #1
@@ -205,12 +211,47 @@ Lsri_have_total:
 	adrp	x8, silica_rt_stack_default_reserve
 	add	x8, x8, :lo12:silica_rt_stack_default_reserve
 	str	x9, [x8]
+// vm.max_map_count, read once (hosted_chained_stack_chunks.md, design A: every stack chunk is one mapping,
+// and a refused chunk mapping names this limit, silica_rt_chunk_map_failed_note); 0 when unreadable. The
+// sysinfo area at SP+48 is free again here; X20 and X21 are reloaded below before their next use.
+	adrp	x0, L_srt_max_map_path
+	add	x0, x0, :lo12:L_srt_max_map_path
+	mov	w1, #0
+	bl	silica_rt_nc_open
+	tbnz	w0, #31, Lsri_mmc_done
+	mov	w21, w0
+	add	x1, sp, #48
+	mov	x2, #31
+	bl	silica_rt_nc_read
+	mov	x20, x0
+	mov	w0, w21
+	bl	silica_rt_nc_close
+	cmp	x20, #0
+	b.le	Lsri_mmc_done
+	add	x9, sp, #48
+	add	x10, x9, x20
+	mov	x11, xzr
+Lsri_mmc_digit:
+	cmp	x9, x10
+	b.hs	Lsri_mmc_have
+	ldrb	w12, [x9], #1
+	sub	w12, w12, #48
+	cmp	w12, #9
+	b.hi	Lsri_mmc_have
+	mov	x13, #10
+	mul	x11, x11, x13
+	add	x11, x11, x12
+	b	Lsri_mmc_digit
+Lsri_mmc_have:
+	adrp	x8, silica_rt_max_map_count
+	str	x11, [x8, :lo12:silica_rt_max_map_count]
+Lsri_mmc_done:
 // The carrier count (item N): SILICA_CARRIER_COUNT=<n> in the environment (decimal, n >= 1; unset,
 // 0 or anything else is ignored), else the machine's logical cores (hw.logicalcpu), at least 1.
 // Carriers are the only model (prims_actors_carrier_asm.silica header): there is no gate.
 	adrp	x0, L_srt_carrier_count_env
 	add	x0, x0, :lo12:L_srt_carrier_count_env
-	bl	getenv
+	bl	silica_rt_nc_getenv
 	mov	x20, xzr
 	cbz	x0, Lsri_count_sysctl
 Lsri_count_digit:
@@ -265,7 +306,7 @@ Lsri_pcore_have:
 // hour), kept in nanoseconds; and a busy carrier's sweep cadence, min(250 ms, the period / 4).
 	adrp	x0, L_srt_idle_release_env
 	add	x0, x0, :lo12:L_srt_idle_release_env
-	bl	getenv
+	bl	silica_rt_nc_getenv
 	mov	x21, xzr
 	cbz	x0, Lsri_idle_parsed
 Lsri_idle_digit:
@@ -304,7 +345,7 @@ Lsri_idle_have:
 // counting once the value passes 2^60) over the carrier count (X20), at least 16 platform pages.
 	adrp	x0, L_srt_idle_budget_env
 	add	x0, x0, :lo12:L_srt_idle_budget_env
-	bl	getenv
+	bl	silica_rt_nc_getenv
 	mov	x21, xzr
 	cbz	x0, Lsri_budget_parsed
 Lsri_budget_digit:
@@ -334,33 +375,41 @@ Lsri_budget_have:
 	adrp	x8, silica_rt_idle_stack_budget
 	add	x8, x8, :lo12:silica_rt_idle_stack_budget
 	str	x21, [x8]
+// The foreign-call stack: SILICA_FFI_STACK_BYTES=<bytes> (decimal) replaces the default; the value in
+// use is rounded up to whole pages (silica_rt_ffi_stack_bytes).
+	adrp	x0, L_srt_ffi_stack_env
+	add	x0, x0, :lo12:L_srt_ffi_stack_env
+	bl	silica_rt_nc_getenv
+	mov	x21, xzr
+	cbz	x0, Lsri_ffi_parsed
+Lsri_ffi_digit:
+	ldrb	w9, [x0], #1
+	sub	w9, w9, #48
+	cmp	w9, #9
+	b.hi	Lsri_ffi_parsed
+	mov	x10, #10
+	mul	x21, x21, x10
+	add	x21, x21, x9
+	lsr	x10, x21, #40
+	cbz	x10, Lsri_ffi_digit
+Lsri_ffi_parsed:
+	adrp	x8, silica_rt_ffi_stack_bytes
+	add	x8, x8, :lo12:silica_rt_ffi_stack_bytes
+	cbnz	x21, Lsri_ffi_have
+	ldr	x21, [x8]
+Lsri_ffi_have:
+	adrp	x9, silica_rt_stack_page
+	ldr	x9, [x9, :lo12:silica_rt_stack_page]
+	sub	x9, x9, #1
+	add	x21, x21, x9
+	bic	x21, x21, x9
+	str	x21, [x8]
 	mov	x8, #1
 	str	x8, [x19]
 Lsri_done:
 	ldr	x21, [sp, #160]
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #176
-	ret
-	.globl	silica_rt_stack_prefix_for
-	.p2align	2
-silica_rt_stack_prefix_for:
-// X0 = bytes to keep -> X0 = the smallest chunk-sequence prefix sum >= X0, X1 = the chunk after it.
-	adrp	x8, silica_rt_stack_page
-	add	x8, x8, :lo12:silica_rt_stack_page
-	ldr	x9, [x8]
-	mov	x10, xzr
-	movz	x11, #0x10, lsl #16
-Lspf_loop:
-	cmp	x10, x0
-	b.hs	Lspf_done
-	add	x10, x10, x9
-	cmp	x9, x11
-	b.hs	Lspf_loop
-	lsl	x9, x9, #1
-	b	Lspf_loop
-Lspf_done:
-	mov	x0, x10
-	mov	x1, x9
 	ret
 	.globl	silica_rt_stack_now_ns
 	.p2align	2
@@ -369,7 +418,7 @@ silica_rt_stack_now_ns:
 	mov	x29, sp
 	mov	w0, #1
 	add	x1, sp, #16
-	bl	clock_gettime
+	bl	silica_rt_nc_clock_gettime
 	ldr	x0, [sp, #16]
 	ldr	x1, [sp, #24]
 	movz	x2, #0xCA00
@@ -386,7 +435,11 @@ fn stack_asm_reserve() -> string {
 	.p2align	2
 silica_rt_actor_stack_reserve:
 // X0 = ACB, X1 = packed stack_policy (0 = inherit the spawning actor's, else the default with
-// :keep_last_message). Returns X0 = 0 on success, 1 when no reservation could be made.
+// :keep_last_message). Records the actor's stack policy and maps nothing (hosted_chained_stack_chunks.md
+// §2: the first dispatch takes the first chunk, silica_rt_stack_dispatch_sp). #272 = 1 marks an actor that
+// has a stack to take; #280 = the cap, the policy's reserve rounded up to whole pages, 0 for none, and
+// #376 = 1 when there is one. Always returns X0 = 0: nothing here can fail, so no spawn ends with
+// :stack_reserve_failed any more (the atom keeps its index).
 	stp	x29, x30, [sp, #-64]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -408,54 +461,24 @@ Lasr_have_policy:
 	mov	x21, #2
 Lasr_alg_ok:
 	and	x22, x20, #0xffffffffffffffc0
+	mov	x24, xzr
+	cbz	x22, Lasr_recorded
+	mov	x24, #1
 	adrp	x8, silica_rt_stack_page
 	add	x8, x8, :lo12:silica_rt_stack_page
 	ldr	x23, [x8]
-	mov	x24, xzr
-	cbz	x22, Lasr_default
-	mov	x24, #1
 	sub	x9, x23, #1
-	add	x22, x22, x9
+	adds	x22, x22, x9
+	csinv	x22, x22, xzr, cc
 	bic	x22, x22, x9
-	b	Lasr_try
-Lasr_default:
-	adrp	x8, silica_rt_stack_default_reserve
-	add	x8, x8, :lo12:silica_rt_stack_default_reserve
-	ldr	x22, [x8]
-Lasr_try:
-	mov	x0, xzr
-	mov	x1, x22
-	mov	w2, #0
-	movz	w3, #0x4022
-	mov	w4, #-1
-	mov	x5, xzr
-	bl	mmap
-	cmn	x0, #1
-	b.ne	Lasr_mapped
-	cbnz	x24, Lasr_fail
-// The host refused the whole-machine reservation by heuristic: reserve just under it, in
-// sixteenths, down to half of the default.
-	adrp	x8, silica_rt_stack_default_reserve
-	add	x8, x8, :lo12:silica_rt_stack_default_reserve
-	ldr	x9, [x8]
-	lsr	x10, x9, #4
-	sub	x11, x23, #1
-	add	x10, x10, x11
-	bic	x10, x10, x11
-	sub	x22, x22, x10
-	lsr	x9, x9, #1
-	cmp	x22, x9
-	b.lo	Lasr_fail
-	b	Lasr_try
-Lasr_mapped:
-	str	x0, [x19, #272]
+Lasr_recorded:
+	mov	x9, #1
+	str	x9, [x19, #272]
 	str	x22, [x19, #280]
-	add	x9, x0, x22
-	sub	x9, x9, #1040
-	str	x9, [x19, #528]
+	str	xzr, [x19, #528]
 	str	xzr, [x19, #288]
 	str	xzr, [x19, #296]
-	str	x23, [x19, #304]
+	str	xzr, [x19, #304]
 	str	x21, [x19, #312]
 	str	xzr, [x19, #320]
 	str	xzr, [x19, #328]
@@ -474,18 +497,14 @@ Lasr_mapped:
 	str	xzr, [x19, #384]
 	cmp	x21, #3
 	b.ne	Lasr_no_ring
-	mov	w0, #32
+// Two rows of 32 words; the second, from +256, holds the deepest chunk index each of the last 32
+// messages reached (silica_rt_stack_chunks_boundary). The first row is not used.
+	mov	w0, #64
 	mov	w1, #8
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	str	x0, [x19, #328]
 Lasr_no_ring:
 	mov	x0, xzr
-	b	Lasr_ret
-Lasr_fail:
-	str	xzr, [x19, #272]
-	str	xzr, [x19, #528]
-	mov	x0, #1
-Lasr_ret:
 	ldp	x23, x24, [sp, #48]
 	ldp	x21, x22, [sp, #32]
 	ldp	x19, x20, [sp, #16]
@@ -494,7 +513,7 @@ Lasr_ret:
 	.globl	silica_rt_actor_altstack_install
 	.p2align	2
 silica_rt_actor_altstack_install:
-// X0 = ACB. Every actor thread faults with SP inside its own inaccessible reservation, so the
+// X0 = ACB. A fault may be taken with SP anywhere in an actor's chunk or on a foreign call's chunk, so the
 // handler needs an alternate stack of its own on this thread (#352). A carrier installs one for
 // its thread the same way (silica_rt_altstack_install_at, the word in its own block).
 	add	x0, x0, #352
@@ -512,17 +531,21 @@ silica_rt_altstack_install_at:
 	mov	w3, #0x22
 	mov	w4, #-1
 	mov	x5, xzr
-	bl	mmap
+	bl	silica_rt_nc_mmap
 	cmn	x0, #1
 	b.eq	Lsai_ret
 	str	x0, [x19]
 	str	x0, [sp, #24]
+// The mapping is zeroed for the claim before the kernel is told of it, like every runtime mapping (spec
+// 12.4.4: the claim zeroing is not skipped for a fresh mapping).
+	mov	x1, #65536
+	bl	silica_rt_clear_claim
 	str	wzr, [sp, #32]
 	mov	x8, #65536
 	str	x8, [sp, #40]
 	add	x0, sp, #24
 	mov	x1, xzr
-	bl	sigaltstack
+	bl	silica_rt_nc_sigaltstack
 Lsai_ret:
 	ldr	x19, [sp, #16]
 	ldp	x29, x30, [sp], #48
@@ -530,27 +553,57 @@ Lsai_ret:
 	.globl	silica_rt_actor_stack_free
 	.p2align	2
 silica_rt_actor_stack_free:
-// X0 = ACB, X1 = 1 when called on the alt stack (keep it mapped). Unmaps the reservation.
-	stp	x29, x30, [sp, #-48]!
+// X0 = ACB, X1 = 1 when called on the alt stack (keep it mapped). Gives back the actor's memory: every
+// state segment and every stack chunk, each cleared with the release clear before its munmap
+// (silica_rt_state_chain_release, silica_rt_stack_chunks_drop: both go through silica_rt_chunk_unmap; spec
+// 12.4.4). The caller is not standing on a chunk of this actor. #272 goes to 0 last, so a reader of the
+// usage sees zeros only once nothing is mapped. Frame: a stack_t at [sp, #48] (ss_sp @0,
+// ss_flags (int) @8, ss_size @16).
+	stp	x29, x30, [sp, #-80]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
 	mov	x19, x0
 	mov	x20, x1
-// The monitor and link halves (the list at ACB #616) are nodes of the state area and go with the
-// reservation: every exit path has answered them (silica_rt_watch_end, prims_actors_runtime_asm.silica)
-// before it calls here.
-	ldr	x0, [x19, #272]
-	cbz	x0, Lsaf_alt
-	ldr	x1, [x19, #280]
-	bl	munmap
-	str	xzr, [x19, #272]
-	str	xzr, [x19, #528]
-Lsaf_alt:
+// The destination of a copy the actor was ended inside (the copy-under-way word, #648) goes first:
+// silica_rt_copy_abandon (prims_actors_state_asm.silica).
+	mov	x0, x19
+	bl	silica_rt_copy_abandon
+// Then the state chain: every segment and the spare cleared and unmapped
+// (silica_rt_state_chain_release). The monitor and link halves (the list at ACB #616) are nodes of it:
+// every exit path has answered them (silica_rt_watch_end, prims_actors_runtime_asm.silica) before it
+// calls here.
+	mov	x0, x19
+	bl	silica_rt_state_chain_release
 	cbnz	x20, Lsaf_ring
 	ldr	x0, [x19, #352]
 	cbz	x0, Lsaf_ring
+// The kernel is told first that the thread has no alternate stack any more (SS_DISABLE, 2), when the
+// one this thread has registered is this mapping (sigaltstack with no new stack answers the current one).
+	str	xzr, [sp, #48]
+	mov	x0, xzr
+	add	x1, sp, #48
+	bl	silica_rt_nc_sigaltstack
+	ldr	x9, [sp, #48]
+	ldr	x10, [x19, #352]
+	cmp	x9, x10
+	b.ne	Lsaf_alt_clear
+	stp	xzr, xzr, [sp, #48]
+	str	xzr, [sp, #64]
+	mov	w9, #2
+	str	w9, [sp, #56]
+	add	x0, sp, #48
+	mov	x1, xzr
+	bl	silica_rt_nc_sigaltstack
+Lsaf_alt_clear:
+// The thread's signal alternate stack is cleared with the release clear before it is unmapped, like every
+// runtime mapping (spec 12.4.4). This thread is not standing on it: a caller that is passes X1 = 1 and
+// the mapping stays, until silica_rt_thread_actor_end calls here again from the thread's own stack.
+	ldr	x0, [x19, #352]
 	mov	x1, #65536
-	bl	munmap
+	bl	silica_rt_clear_release
+	ldr	x0, [x19, #352]
+	mov	x1, #65536
+	bl	silica_rt_nc_munmap
 	str	xzr, [x19, #352]
 Lsaf_ring:
 	ldr	x0, [x19, #328]
@@ -558,361 +611,55 @@ Lsaf_ring:
 	bl	silica_rt_free_clear
 	str	xzr, [x19, #328]
 Lsaf_done:
-	str	xzr, [x19, #288]
+// The stack chunks. The stack context (#624) stays until the control
+// block is freed (silica_rt_acb_release): a holder of the block may be reading its counts
+// (silica_rt_get_actor_memory_usage_acb), which are zero from here on.
+	mov	x0, x19
+	bl	silica_rt_stack_chunks_drop
+	ldr	x9, [x19, #624]
+	cbz	x9, Lsaf_no_ctx
+	str	xzr, [x9, #56]
+Lsaf_no_ctx:
 	str	xzr, [x19, #320]
+	str	xzr, [x19, #272]
 	ldp	x19, x20, [sp, #16]
-	ldp	x29, x30, [sp], #48
+	ldp	x29, x30, [sp], #80
 	ret
 "
 }
 
 fn stack_asm_grow_release() -> string {
-    "	.globl	silica_rt_stack_grow_to
-	.p2align	2
-silica_rt_stack_grow_to:
-// X0 = ACB, X1 = faulting address inside the reservation. Commits chunks below the committed run
-// until the address is covered. X0 = 0 grown, 1 the lowered reservation is exhausted, 2 the host
-// refused the commit, 3 the address was already committed (not stack growth).
-// Two threads may grow one reservation at once: the actor's own fault handler and a replier placing a
-// reply under the parked caller's SP (prims_actors_state_asm silica_rt_reply_place). The read of #288,
-// the commit and the update run under silica_rt_stack_grow_lock, a leaf spin lock (nothing else is
-// taken under it; mprotect holds the kernel's per-process mapping lock anyway, so one process-wide lock
-// serialises nothing more). It holds the owning thread's pointer: a fault handler nested on the thread
-// that holds it (this routine's own frame faulting on the actor stack) runs unlocked, as before,
-// instead of waiting on itself. [sp, #56] = 1 when this call took the lock.
-	stp	x29, x30, [sp, #-64]!
-	mov	x29, sp
-	stp	x19, x20, [sp, #16]
-	stp	x21, x22, [sp, #32]
-	str	x23, [sp, #48]
-	mov	x19, x0
-	mov	x20, x1
-	mov	x23, xzr
-	str	xzr, [sp, #56]
-	mrs	x9, tpidr_el0
-	adrp	x10, silica_rt_stack_grow_lock
-	add	x10, x10, :lo12:silica_rt_stack_grow_lock
-	ldr	x11, [x10]
-	cmp	x11, x9
-	b.eq	Lsgt_loop
-Lsgt_lock:
-	ldaxr	x11, [x10]
-	cbnz	x11, Lsgt_lock_wait
-	stxr	w12, x9, [x10]
-	cbnz	w12, Lsgt_lock
-	mov	x11, #1
-	str	x11, [sp, #56]
-	b	Lsgt_loop
-Lsgt_lock_wait:
-	clrex
-	yield
-	b	Lsgt_lock
-Lsgt_loop:
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	ldr	x10, [x19, #288]
-	sub	x21, x9, x10
-	cmp	x20, x21
-	b.hs	Lsgt_covered
-// The lowest page of the reservation is never committed: reaching it is the end of the
-// reservation whatever mapping sits below (the remainder stays a second, inaccessible mapping).
-	ldr	x22, [x19, #304]
-	sub	x11, x21, x8
-	adrp	x12, silica_rt_stack_page
-	add	x12, x12, :lo12:silica_rt_stack_page
-	ldr	x12, [x12]
-	subs	x11, x11, x12
-	b.ls	Lsgt_exhausted
-	cmp	x22, x11
-	csel	x22, x11, x22, hi
-	sub	x0, x21, x22
-	mov	x1, x22
-	mov	w2, #3
-	bl	mprotect
-	cbnz	w0, Lsgt_commit_failed
-	mov	x23, #1
-	ldr	x10, [x19, #288]
-	add	x10, x10, x22
-	str	x10, [x19, #288]
-	ldr	x11, [x19, #296]
-	cmp	x10, x11
-	b.ls	Lsgt_no_hw
-	str	x10, [x19, #296]
-Lsgt_no_hw:
-	ldr	x11, [x19, #304]
-	movz	x12, #0x10, lsl #16
-	cmp	x11, x12
-	b.hs	Lsgt_loop
-	lsl	x11, x11, #1
-	str	x11, [x19, #304]
-	b	Lsgt_loop
-Lsgt_covered:
-	cbz	x23, Lsgt_not_ours
-	mov	x0, xzr
-	b	Lsgt_ret
-Lsgt_not_ours:
-	mov	x0, #3
-	b	Lsgt_ret
-Lsgt_exhausted:
-	mov	x0, #1
-	b	Lsgt_ret
-Lsgt_commit_failed:
-	mov	x0, #2
-Lsgt_ret:
-	ldr	x11, [sp, #56]
-	cbz	x11, Lsgt_unlocked
-	adrp	x10, silica_rt_stack_grow_lock
-	add	x10, x10, :lo12:silica_rt_stack_grow_lock
-	stlr	xzr, [x10]
-Lsgt_unlocked:
-	ldr	x23, [sp, #48]
-	ldp	x21, x22, [sp, #32]
-	ldp	x19, x20, [sp, #16]
-	ldp	x29, x30, [sp], #64
-	ret
-	.globl	silica_rt_stack_measure
-	.p2align	2
-silica_rt_stack_measure:
-// X0 = ACB -> X0 = bytes from the state edge (#528) down to the lowest page holding a nonzero word
-// (0 = none). The scan runs from the bottom of the committed run up to the edge; the state area
-// above the edge is never scanned (chunk15_stack_memory_design.md §2.4, decision 27).
-	ldr	x8, [x0, #272]
-	ldr	x9, [x0, #280]
-	add	x9, x8, x9
-	ldr	x10, [x0, #288]
-	sub	x11, x9, x10
-	ldr	x9, [x0, #528]
-	adrp	x12, silica_rt_stack_page
-	add	x12, x12, :lo12:silica_rt_stack_page
-	ldr	x12, [x12]
-Lsm_page:
-	cmp	x11, x9
-	b.hs	Lsm_none
-	mov	x13, x11
-	add	x14, x11, x12
-Lsm_word:
-	ldp	x15, x16, [x13], #16
-	orr	x15, x15, x16
-	cbnz	x15, Lsm_found
-	cmp	x13, x14
-	b.lo	Lsm_word
-	mov	x11, x14
-	b	Lsm_page
-Lsm_found:
-	sub	x0, x9, x11
-	ret
-Lsm_none:
-	mov	x0, xzr
-	ret
-	.globl	silica_rt_stack_release_to
-	.p2align	2
-silica_rt_stack_release_to:
-// X0 = ACB, X1 = bytes to keep below the state edge, X2 = bytes below the edge the last message used
-// (zeroed if kept). Releases whole chunks below the smallest chunk prefix (measured from the top,
-// so the state area above the edge is inside it) that covers the edge's offset plus X1, in the sizes
-// they grew by. While the state area holds nodes (the edge is below top - 1040: a composite state was
-// copied in at spawn, prims_actors_state_asm) it is never decommitted, whatever X1 says (decision 27;
-// chunk15_stack_memory_design.md §2.4). With an empty area X1 = 0 keeps nothing: the 1,040-byte header
-// is all zero then and comes back zero with the next page commit, so a scalar-state actor under
-// :release_on_return holds no stack between messages, as spec §15.1.2.2 promises.
-	stp	x29, x30, [sp, #-48]!
-	mov	x29, sp
-	stp	x19, x20, [sp, #16]
-	stp	x21, x22, [sp, #32]
-	mov	x19, x0
-	mov	x21, x2
-	mov	x0, x1
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	ldr	x10, [x19, #528]
-	sub	x9, x9, x10
-	cmp	x9, #1040
-	b.hi	Lsrt_keep_area
-	cbz	x0, Lsrt_zero_keep
-Lsrt_keep_area:
-	add	x0, x0, x9
-	bl	silica_rt_stack_prefix_for
-	b	Lsrt_have
-Lsrt_zero_keep:
-	mov	x0, xzr
-	adrp	x8, silica_rt_stack_page
-	add	x8, x8, :lo12:silica_rt_stack_page
-	ldr	x1, [x8]
-Lsrt_have:
-	mov	x20, x0
-	mov	x22, x1
-	ldr	x10, [x19, #288]
-	cmp	x20, x10
-	b.hs	Lsrt_zero
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	sub	x0, x9, x10
-	sub	x1, x10, x20
-	mov	w2, #0
-	movz	w3, #0x4032
-	mov	w4, #-1
-	mov	x5, xzr
-	bl	mmap
-	str	x20, [x19, #288]
-	str	x22, [x19, #304]
-	cbnz	x20, Lsrt_zero
-	ldr	x0, [x19, #352]
-	cbz	x0, Lsrt_zero
-	mov	x1, #65536
-	mov	w2, #4
-	bl	madvise
-Lsrt_zero:
-	ldr	x10, [x19, #288]
-	str	x10, [x19, #320]
-	cbz	x21, Lsrt_ret
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	ldr	x11, [x19, #528]
-	sub	x9, x9, x11
-	subs	x10, x10, x9
-	csel	x10, xzr, x10, lo
-	cmp	x21, x10
-	csel	x21, x10, x21, hi
-	cbz	x21, Lsrt_ret
-	ldr	x9, [x19, #528]
-	sub	x0, x9, x21
-	mov	x1, xzr
-	mov	x2, x21
-	bl	memset
-Lsrt_ret:
-	ldp	x21, x22, [sp, #32]
-	ldp	x19, x20, [sp, #16]
-	ldp	x29, x30, [sp], #48
-	ret
-	.globl	silica_rt_stack_trim_scratch
-	.p2align	2
-silica_rt_stack_trim_scratch:
-// X0 = ACB, X1 = bytes below top that must stay committed. SD-41 (2026-11-13): a dispatch end's scratch
-// (silica_rt_state_copy_all, silica_rt_state_evacuate) lies below the committed run, so placing it
-// commits at least one growth chunk; it is dead once its block has been moved up, and it is not frame
-// depth, so no release algorithm may keep it (:keep_high_water kept every one: the run crept down one
-// chunk per message until the reservation ended the actor). Its callers pass the state area plus the
-// run as it was before the scratch grew it; the chunks below the smallest chunk prefix covering that
-// are given back here, whatever the release algorithm (anonymous MAP_FIXED PROT_NONE remap, as in
-// silica_rt_stack_release_to), #288 = that prefix, #304 = the chunk after it. #296 (high water) keeps
-// the transient peak; #320 is set by the release algorithm that runs next. Nothing is zeroed: the
-// released pages come back zero.
-	ldr	x10, [x0, #288]
-	cmp	x1, x10
-	b.hs	Lstrim_ret
-	stp	x29, x30, [sp, #-48]!
-	mov	x29, sp
-	stp	x19, x20, [sp, #16]
-	str	x21, [sp, #32]
-	mov	x19, x0
-	mov	x0, x1
-	bl	silica_rt_stack_prefix_for
-	ldr	x10, [x19, #288]
-	cmp	x0, x10
-	b.hs	Lstrim_done
-	mov	x20, x0
-	mov	x21, x1
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	sub	x0, x9, x10
-	sub	x1, x10, x20
-	mov	w2, #0
-	movz	w3, #0x4032
-	mov	w4, #-1
-	mov	x5, xzr
-	bl	mmap
-	str	x20, [x19, #288]
-	str	x21, [x19, #304]
-Lstrim_done:
-	ldr	x21, [sp, #32]
-	ldp	x19, x20, [sp, #16]
-	ldp	x29, x30, [sp], #48
-Lstrim_ret:
-	ret
-	.globl	silica_rt_stack_on_message_return
+    "	.globl	silica_rt_stack_on_message_return
 	.p2align	2
 silica_rt_stack_on_message_return:
-// X0 = ACB. The behavior has returned and the stack is empty: apply the actor's release algorithm.
-	stp	x29, x30, [sp, #-48]!
+// X0 = ACB. The behaviour has returned and no frame is left on any chunk: the actor's release algorithm
+// is applied to its stack chunks (silica_rt_stack_chunks_boundary, which also sets the retained bytes,
+// #320). First what the algorithm needs from here: under :track_recent_peak the ring's index moves on
+// (the boundary writes this message's reach at the slot before it), and under :release_when_idle the
+// time of this message is recorded (#344) for the idle period.
+	stp	x29, x30, [sp, #-32]!
 	mov	x29, sp
-	stp	x19, x20, [sp, #16]
-	stp	x21, x22, [sp, #32]
+	str	x19, [sp, #16]
 	mov	x19, x0
 	ldr	x8, [x19, #272]
 	cbz	x8, Lsmr_ret
 	ldr	x9, [x19, #312]
-	cmp	x9, #5
-	b.eq	Lsmr_keep_all
-	cmp	x9, #4
-	b.eq	Lsmr_idle_stamp
-	cmp	x9, #1
-	b.eq	Lsmr_release_all
-	mov	x0, x19
-	bl	silica_rt_stack_measure
-	mov	x20, x0
-	ldr	x9, [x19, #312]
 	cmp	x9, #3
-	b.ne	Lsmr_keep_depth
-	ldr	x10, [x19, #328]
-	cbz	x10, Lsmr_keep_depth
+	b.ne	Lsmr_not_ring
 	ldr	x11, [x19, #336]
-	and	x12, x11, #31
-	str	x20, [x10, x12, lsl #3]
 	add	x11, x11, #1
 	str	x11, [x19, #336]
-	mov	x12, xzr
-	mov	x21, xzr
-Lsmr_ring_max:
-	ldr	x13, [x10, x12, lsl #3]
-	cmp	x13, x21
-	csel	x21, x13, x21, hi
-	add	x12, x12, #1
-	cmp	x12, #32
-	b.lo	Lsmr_ring_max
-	b	Lsmr_release_keep
-Lsmr_keep_depth:
-	mov	x21, x20
-Lsmr_release_keep:
-	mov	x0, x19
-	mov	x1, x21
-	mov	x2, x20
-	bl	silica_rt_stack_release_to
-	b	Lsmr_ret
-Lsmr_keep_all:
-	ldr	x10, [x19, #288]
-	str	x10, [x19, #320]
-	b	Lsmr_clear_used
-Lsmr_idle_stamp:
-	ldr	x10, [x19, #288]
-	str	x10, [x19, #320]
+Lsmr_not_ring:
+	cmp	x9, #4
+	b.ne	Lsmr_boundary
 	bl	silica_rt_stack_now_ns
 	str	x0, [x19, #344]
-Lsmr_clear_used:
-// :keep_high_water and :release_when_idle keep every chunk: what the last message used below the edge
-// (the measure the other algorithms keep by) is cleared, as silica_rt_stack_release_to clears it.
+Lsmr_boundary:
 	mov	x0, x19
-	bl	silica_rt_stack_measure
-	cbz	x0, Lsmr_ret
-	ldr	x9, [x19, #528]
-	mov	x2, x0
-	sub	x0, x9, x0
-	mov	w1, #0
-	bl	memset
-	b	Lsmr_ret
-Lsmr_release_all:
-	mov	x0, x19
-	mov	x1, xzr
-	mov	x2, xzr
-	bl	silica_rt_stack_release_to
+	bl	silica_rt_stack_chunks_boundary
 Lsmr_ret:
-	ldp	x21, x22, [sp, #32]
-	ldp	x19, x20, [sp, #16]
-	ldp	x29, x30, [sp], #48
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
 	ret
 	.globl	silica_rt_stack_idle_check
 	.p2align	2
@@ -929,7 +676,7 @@ silica_rt_stack_idle_check:
 	ldr	x9, [x19, #312]
 	cmp	x9, #4
 	b.ne	Lsic_none
-	ldr	x10, [x19, #288]
+	bl	silica_rt_stack_held
 	cbz	x10, Lsic_none
 	bl	silica_rt_stack_now_ns
 	ldr	x11, [x19, #344]
@@ -940,9 +687,7 @@ silica_rt_stack_idle_check:
 	cmp	x12, x13
 	b.lo	Lsic_wait
 	mov	x0, x19
-	mov	x1, xzr
-	mov	x2, xzr
-	bl	silica_rt_stack_release_to
+	bl	silica_rt_stack_idle_release
 	b	Lsic_none
 Lsic_wait:
 	sub	x12, x13, x12
@@ -1034,17 +779,17 @@ fn stack_asm_fail_and_report() -> string {
 	.p2align	2
 silica_rt_actor_fail_current:
 // X0 = the current actor's ACB, X1 = reason atom. Ends the actor with (:explicit, atom): wakes its
-// waiters, delivers the exit to its supervisor, frees what it owns and exits the thread. For a
-// dangerous actor (a thread of its own) it runs on the signal alt stack (stack exhaustion) or on
-// the actor stack (a spawn whose reservation failed). For a carrier actor it is entered on the
-// carrier's stack (the fault handler returns into it there, through the signal frame, so the
-// carrier's alternate-stack state is intact for the next fault) or on the actor's own (a failed
-// spawn inside a behaviour or a start trampoline, a duplicate child id) and ends in the carrier
-// loop; the reservation is freed first, before any waiter is woken, unless the actor has a
-// supervision block (X20 = 1): then its children are shut down in the delivering phase, each
-// waited for, and the waits park, which needs a stack the carrier loop leaves alone: the top of
-// its own reservation (every frame below it is abandoned: a fault's signal frame was unwound by
-// the kernel, a failed spawn never returns), unmapped after that phase instead.
+// waiters, delivers the exit to its supervisor, frees what it owns and exits the thread. It is entered
+// on the stack the failing code stands on: a chunk of the actor's own (a chunk that cannot be had, a
+// failed spawn inside a behaviour or a start trampoline, a duplicate child id, a copy that cannot go
+// on) or the thread's own stack (a dispatch end). No fault handler enters it: a fault outside a guarded
+// foreign call ends the process. A dangerous actor (a thread of its own) moves to its thread's signal
+// alternate stack; a carrier actor to the carrier's stack, and ends in the carrier loop. The actor's
+// memory (its stack chunks and state chain, silica_rt_actor_stack_free) is given back first, before
+// any waiter is woken, unless the actor has a supervision block (X20 = 1): then its children are
+// shut down in the delivering phase, each waited for, and the waits park, which needs a stack the
+// carrier loop leaves alone: the top of the actor's first chunk (every frame below it is abandoned: a
+// failed spawn never returns), given back after that phase instead.
 	stp	x29, x30, [sp, #-48]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -1056,15 +801,30 @@ silica_rt_actor_fail_current:
 	cbz	x21, Lafc_thread_actor
 	ldr	x9, [x19, #216]
 	cbz	x9, Lafc_carrier_stack
-	ldr	x9, [x19, #272]
+// The top of the actor's first chunk (silica_rt_stack_dispatch_sp_try: taken now when the actor holds
+// none; when it cannot be had the phase runs on the carrier's stack, where a wait does not park).
+	mov	x9, x19
+	bl	silica_rt_stack_dispatch_sp_try
 	cbz	x9, Lafc_carrier_stack
-	ldr	x9, [x19, #528]
+// The delivering phase runs at the top of the actor's stack. Entered from the carrier's own stack with
+// no saved runtime SP (#368 = 0: outside a dispatch, or a fault inside a native-stack call), it is
+// stored first, as a resume leaves it (Lcar_resume: the 48 bytes below the carrier's base), so the
+// runtime's C library calls run on the carrier's stack (silica_rt_nc_in); cleared below with the move back.
+	ldr	x10, [x19, #368]
+	cbnz	x10, Lafc_native_known
+	ldr	x10, [x21, #48]
+	sub	x10, x10, #48
+	str	x10, [x19, #368]
+Lafc_native_known:
 	mov	sp, x9
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	mov	x20, #1
 	b	Lafc_deliver
 Lafc_carrier_stack:
 	ldr	x9, [x21, #48]
 	mov	sp, x9
+	str	xzr, [x19, #368]
 	b	Lafc_on_stack
 Lafc_thread_actor:
 // Move onto the thread's alt stack (its top; nothing there is needed again) so the actor stack
@@ -1103,6 +863,10 @@ Lafc_on_stack:
 	bl	silica_rt_actor_stack_free
 	b	Lafc_ended
 Lafc_deliver:
+// The destination of a copy the actor was ended inside goes back before the delivering phase (a child
+// being started must be gone before the children are shut down): silica_rt_copy_abandon.
+	mov	x0, x19
+	bl	silica_rt_copy_abandon
 	add	x0, x19, #16
 	bl	silica_rt_lock_lock
 	mov	x8, #4
@@ -1144,6 +908,7 @@ Lafc_started_set:
 	cbz	x20, Lafc_stack_done
 	ldr	x9, [x21, #48]
 	mov	sp, x9
+	str	xzr, [x19, #368]
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
@@ -1282,7 +1047,7 @@ silica_rt_get_actor_memory_usage_acb:
 	str	x19, [sp, #16]
 	mov	x19, x0
 	mov	x0, #40
-	bl	malloc
+	bl	silica_rt_nc_malloc
 	cbz	x0, Lgmu_ret
 	movz	x8, #1, lsl #16
 	movk	x8, #7
@@ -1291,13 +1056,29 @@ silica_rt_get_actor_memory_usage_acb:
 	b.lo	Lgmu_zero
 	ldr	x8, [x19, #272]
 	cbz	x8, Lgmu_zero
+// committed and high water count the mapped stack chunks too (the stack context, #624: +40 the bytes
+// held now, +72 the most held) and the state chain's segments (#632 held now, #640 the most held);
+// retained (#320) is the stack's alone and already includes what the last boundary left mapped.
 	ldr	x8, [x19, #280]
 	str	x8, [x0, #8]
+	mov	x10, xzr
+	mov	x11, xzr
+	ldr	x9, [x19, #624]
+	cbz	x9, Lgmu_no_ctx
+	ldr	x10, [x9, #40]
+	ldr	x11, [x9, #72]
+Lgmu_no_ctx:
 	ldr	x8, [x19, #288]
+	add	x8, x8, x10
+	ldr	x10, [x19, #632]
+	add	x8, x8, x10
 	str	x8, [x0, #16]
 	ldr	x8, [x19, #320]
 	str	x8, [x0, #24]
 	ldr	x8, [x19, #296]
+	add	x8, x8, x11
+	ldr	x11, [x19, #640]
+	add	x8, x8, x11
 	str	x8, [x0, #32]
 	b	Lgmu_ret
 Lgmu_zero:
@@ -1399,11 +1180,7 @@ silica_rt_stack_room:
 // X16 = bytes emitted code is about to take below SP in one step (L_dyn_alloc, L_adopt, the evacuation's
 // scratch, a prologue whose fixed part is too large to probe inline). Returns only when [SP - X16, SP) lies
 // in the stack the thread is running on; every register is kept (X30 is the caller's link, the flags change).
-// On an actor's reservation the request is compared with the room above the reservation's floor (the base,
-// the never-committed lowest page and 256 bytes for the saves the allocation makes below its new SP); the
-// fault handler commits any address above that floor, so nothing is touched here. Too large: the actor ends
-// as it does when a touch reaches the lowest page (L_sfh_exhausted): (:explicit, :reservation_exceeded) under
-// a lowered reservation, (:explicit, :out_of_memory) under the default one. Nothing was allocated.
+// On an actor's chunk the request is compared with the room above the chunk's low word (below).
 // On any other stack (main, a thread's own stack) the bounds are the platform's: one byte is read every
 // 4,096 from SP down to SP - X16, so the stack's guard is reached before anything below it.
 	sub	sp, sp, #560
@@ -1435,23 +1212,30 @@ silica_rt_stack_room:
 	ldr	x16, [sp, #128]
 	add	x9, sp, #560
 	cbz	x0, Lsrm_probe
-	ldr	x10, [x0, #272]
+// On a mapped stack chunk (the actor's context, ACB #624, has a chunk of index 1 or more around the
+// caller's SP) the request must fit above the chunk's low word with 256 bytes to spare. The helpers that
+// take run-time-sized room on chunks (L_dyn_alloc, L_adopt) move to the next chunk before they would ask
+// for more than is there, so a request that does not fit here ends the actor with (:explicit,
+// :out_of_memory) and nothing below the chunk is touched.
+	ldr	x17, [x0, #624]
+	cbz	x17, Lsrm_probe
+	mov	x16, x9
+	bl	silica_rt_stack_chunk_in
+	mov	x10, x16
+	ldr	x16, [sp, #128]
 	cbz	x10, Lsrm_probe
-	cmp	x9, x10
-	b.lo	Lsrm_probe
-	ldr	x11, [x0, #280]
-	add	x11, x10, x11
-	cmp	x9, x11
-	b.hs	Lsrm_probe
-	adrp	x12, silica_rt_stack_page
-	add	x12, x12, :lo12:silica_rt_stack_page
-	ldr	x12, [x12]
-	add	x10, x10, x12
-	add	x10, x10, #256
-	subs	x9, x9, x10
-	b.ls	Lsrm_fail
-	cmp	x16, x9
-	b.hi	Lsrm_fail
+	ldr	x11, [x10, #48]
+	subs	x12, x9, x11
+	b.ls	Lsrm_fail_chunk
+	subs	x12, x12, #256
+	b.ls	Lsrm_fail_chunk
+	cmp	x16, x12
+	b.hi	Lsrm_fail_chunk
+	b	Lsrm_ok
+Lsrm_fail_chunk:
+	adrp	x8, silica_rt_out_of_memory_atom
+	add	x8, x8, :lo12:silica_rt_out_of_memory_atom
+	b	Lsrm_fail_reason
 Lsrm_ok:
 	ldp	q0, q1, [sp, #160]
 	ldp	q2, q3, [sp, #192]
@@ -1491,18 +1275,1872 @@ Lsrm_probe_loop:
 Lsrm_probe_last:
 	ldrb	w11, [x10]
 	b	Lsrm_ok
-Lsrm_fail:
-	ldr	x9, [x0, #376]
-	adrp	x8, silica_rt_out_of_memory_atom
-	add	x8, x8, :lo12:silica_rt_out_of_memory_atom
-	cbz	x9, Lsrm_fail_reason
-	adrp	x8, silica_rt_reservation_exceeded_atom
-	add	x8, x8, :lo12:silica_rt_reservation_exceeded_atom
 Lsrm_fail_reason:
 	ldr	x1, [x8]
 	bl	silica_rt_actor_fail_current
 	b	silica_rt_abort_region_overflow
 ")
+}
+
+// Stack chunks (hosted_chained_stack_chunks.md, stage 1, design A): the primitives the chained stacks are
+// built from. Each actor maps its own chunks and unmaps them; a chunk is zeroed on claim (cache-allocating)
+// and cleared before it is unmapped (non-temporal), spec 12.4.4.
+fn stack_asm_chunks() -> string {
+    "// Native-stack calls (hosted_chained_stack_chunks.md §9, D7). The runtime's calls into the platform's C
+// library go through silica_rt_nc_<name>: libc's stack depth is not the runtime's to bound, so while a
+// thread is on an actor's stack the call is made on the thread's native stack instead. That is the case
+// exactly when the thread's current actor has a saved runtime SP (ACB #368: stored when the dispatch
+// switches SP to the actor's stack, cleared when it switches back, when the actor parks, and when an exit
+// path moves to the carrier's or the thread's own stack): the native stack is free below that SP. For the
+// call's duration #368 is 0, so a nested call (an atexit handler, a signal handler on the alternate
+// stack) is made where it stands and cannot land on the frames of the interrupted one. On any other
+// stack the thunk is a plain tail jump.
+// The leaf block routines (memcpy, memmove, memset), pthread_getspecific / pthread_key_create (the probe
+// itself uses them) and sigsetjmp / siglongjmp (they record the caller's own stack) are called directly.
+	.globl	silica_rt_nc_probe
+	.p2align	2
+silica_rt_nc_probe:
+// -> X17 = the current actor's ACB when this thread is on that actor's stack (#368 is not 0), else 0.
+// X0-X8 and X16 are kept (the call's arguments and the thunk's link); X9-X15 change.
+	mov	x17, xzr
+	stp	x29, x30, [sp, #-96]!
+	mov	x29, sp
+	stp	x0, x1, [sp, #16]
+	stp	x2, x3, [sp, #32]
+	stp	x4, x5, [sp, #48]
+	stp	x6, x7, [sp, #64]
+	stp	x8, x16, [sp, #80]
+	bl	silica_rt_tls_current_actor_get
+	mov	x17, x0
+	ldp	x0, x1, [sp, #16]
+	ldp	x2, x3, [sp, #32]
+	ldp	x4, x5, [sp, #48]
+	ldp	x6, x7, [sp, #64]
+	ldp	x8, x16, [sp, #80]
+	ldp	x29, x30, [sp], #96
+	cbz	x17, Lncp_ret
+	ldr	x9, [x17, #368]
+	cmp	x9, #0
+	csel	x17, x17, xzr, ne
+Lncp_ret:
+	ret
+	.globl	silica_rt_nc_in
+	.p2align	2
+silica_rt_nc_in:
+// X17 = the ACB (silica_rt_nc_probe), X16 = the thunk's own link (its caller), X30 = the return into the
+// thunk. A 48-byte frame is made at the top of the free native stack: +0 the caller's X29 and link, +16
+// the caller's SP, +24 the ACB, +32 the saved runtime SP; #368 = 0; SP = X29 = the frame.
+	ldr	x9, [x17, #368]
+	and	x10, x9, #0xfffffffffffffff0
+	stp	x29, x16, [x10, #-48]!
+	mov	x11, sp
+	stp	x11, x17, [x10, #16]
+	str	x9, [x10, #32]
+	str	xzr, [x17, #368]
+	mov	sp, x10
+	mov	x29, x10
+	ret
+	.globl	silica_rt_nc_in_va
+	.p2align	2
+silica_rt_nc_in_va:
+// The same for a variadic function on a platform that passes the variable arguments on the stack: the
+// caller's first 64 bytes of outgoing stack arguments are copied under the frame, and SP is that copy.
+	ldr	x9, [x17, #368]
+	and	x10, x9, #0xfffffffffffffff0
+	stp	x29, x16, [x10, #-48]!
+	mov	x11, sp
+	stp	x11, x17, [x10, #16]
+	str	x9, [x10, #32]
+	str	xzr, [x17, #368]
+	sub	x12, x10, #64
+	ldp	x13, x14, [x11]
+	stp	x13, x14, [x12]
+	ldp	x13, x14, [x11, #16]
+	stp	x13, x14, [x12, #16]
+	ldp	x13, x14, [x11, #32]
+	stp	x13, x14, [x12, #32]
+	ldp	x13, x14, [x11, #48]
+	stp	x13, x14, [x12, #48]
+	mov	x29, x10
+	mov	sp, x12
+	ret
+	.globl	silica_rt_nc_out
+	.p2align	2
+silica_rt_nc_out:
+// The call has returned (X29 = the frame silica_rt_nc_in made; X0, X1 and D0 are the results): #368 is
+// put back, the caller's SP, X29 and link are restored, and the thunk's caller is returned to.
+	ldp	x10, x11, [x29, #16]
+	ldr	x12, [x29, #32]
+	str	x12, [x11, #368]
+	mov	x13, x29
+	ldp	x29, x30, [x13]
+	mov	sp, x10
+	ret
+	.globl	silica_rt_nc__exit
+	.p2align	2
+silica_rt_nc__exit:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	_exit
+	b	silica_rt_nc_out
+1:	b	_exit
+	.globl	silica_rt_nc_atexit
+	.p2align	2
+silica_rt_nc_atexit:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	atexit
+	b	silica_rt_nc_out
+1:	b	atexit
+	.globl	silica_rt_nc_calloc
+	.p2align	2
+silica_rt_nc_calloc:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	calloc
+	b	silica_rt_nc_out
+1:	b	calloc
+	.globl	silica_rt_nc_clock_gettime
+	.p2align	2
+silica_rt_nc_clock_gettime:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	clock_gettime
+	b	silica_rt_nc_out
+1:	b	clock_gettime
+	.globl	silica_rt_nc_close
+	.p2align	2
+silica_rt_nc_close:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	close
+	b	silica_rt_nc_out
+1:	b	close
+	.globl	silica_rt_nc_dladdr
+	.p2align	2
+silica_rt_nc_dladdr:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	dladdr
+	b	silica_rt_nc_out
+1:	b	dladdr
+	.globl	silica_rt_nc_exit
+	.p2align	2
+silica_rt_nc_exit:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	exit
+	b	silica_rt_nc_out
+1:	b	exit
+	.globl	silica_rt_nc_free
+	.p2align	2
+silica_rt_nc_free:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	free
+	b	silica_rt_nc_out
+1:	b	free
+	.globl	silica_rt_nc_getauxval
+	.p2align	2
+silica_rt_nc_getauxval:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	getauxval
+	b	silica_rt_nc_out
+1:	b	getauxval
+	.globl	silica_rt_nc_getenv
+	.p2align	2
+silica_rt_nc_getenv:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	getenv
+	b	silica_rt_nc_out
+1:	b	getenv
+	.globl	silica_rt_nc_madvise
+	.p2align	2
+silica_rt_nc_madvise:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	madvise
+	b	silica_rt_nc_out
+1:	b	madvise
+	.globl	silica_rt_nc_malloc
+	.p2align	2
+silica_rt_nc_malloc:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	malloc
+	b	silica_rt_nc_out
+1:	b	malloc
+	.globl	silica_rt_nc_malloc_usable_size
+	.p2align	2
+silica_rt_nc_malloc_usable_size:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	malloc_usable_size
+	b	silica_rt_nc_out
+1:	b	malloc_usable_size
+	.globl	silica_rt_nc_mmap
+	.p2align	2
+silica_rt_nc_mmap:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	mmap
+	b	silica_rt_nc_out
+1:	b	mmap
+	.globl	silica_rt_nc_mprotect
+	.p2align	2
+silica_rt_nc_mprotect:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	mprotect
+	b	silica_rt_nc_out
+1:	b	mprotect
+	.globl	silica_rt_nc_munmap
+	.p2align	2
+silica_rt_nc_munmap:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	munmap
+	b	silica_rt_nc_out
+1:	b	munmap
+	.globl	silica_rt_nc_open
+	.p2align	2
+silica_rt_nc_open:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	open
+	b	silica_rt_nc_out
+1:	b	open
+	.globl	silica_rt_nc_pipe2
+	.p2align	2
+silica_rt_nc_pipe2:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pipe2
+	b	silica_rt_nc_out
+1:	b	pipe2
+	.globl	silica_rt_nc_poll
+	.p2align	2
+silica_rt_nc_poll:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	poll
+	b	silica_rt_nc_out
+1:	b	poll
+	.globl	silica_rt_nc_pthread_attr_destroy
+	.p2align	2
+silica_rt_nc_pthread_attr_destroy:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_attr_destroy
+	b	silica_rt_nc_out
+1:	b	pthread_attr_destroy
+	.globl	silica_rt_nc_pthread_attr_init
+	.p2align	2
+silica_rt_nc_pthread_attr_init:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_attr_init
+	b	silica_rt_nc_out
+1:	b	pthread_attr_init
+	.globl	silica_rt_nc_pthread_attr_setstacksize
+	.p2align	2
+silica_rt_nc_pthread_attr_setstacksize:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_attr_setstacksize
+	b	silica_rt_nc_out
+1:	b	pthread_attr_setstacksize
+	.globl	silica_rt_nc_pthread_create
+	.p2align	2
+silica_rt_nc_pthread_create:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_create
+	b	silica_rt_nc_out
+1:	b	pthread_create
+	.globl	silica_rt_nc_pthread_detach
+	.p2align	2
+silica_rt_nc_pthread_detach:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_detach
+	b	silica_rt_nc_out
+1:	b	pthread_detach
+	.globl	silica_rt_nc_pthread_exit
+	.p2align	2
+silica_rt_nc_pthread_exit:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_exit
+	b	silica_rt_nc_out
+1:	b	pthread_exit
+	.globl	silica_rt_nc_pthread_self
+	.p2align	2
+silica_rt_nc_pthread_self:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_self
+	b	silica_rt_nc_out
+1:	b	pthread_self
+	.globl	silica_rt_nc_pthread_setaffinity_np
+	.p2align	2
+silica_rt_nc_pthread_setaffinity_np:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_setaffinity_np
+	b	silica_rt_nc_out
+1:	b	pthread_setaffinity_np
+	.globl	silica_rt_nc_pthread_setspecific
+	.p2align	2
+silica_rt_nc_pthread_setspecific:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	pthread_setspecific
+	b	silica_rt_nc_out
+1:	b	pthread_setspecific
+	.globl	silica_rt_nc_read
+	.p2align	2
+silica_rt_nc_read:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	read
+	b	silica_rt_nc_out
+1:	b	read
+	.globl	silica_rt_nc_select
+	.p2align	2
+silica_rt_nc_select:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	select
+	b	silica_rt_nc_out
+1:	b	select
+	.globl	silica_rt_nc_sigaction
+	.p2align	2
+silica_rt_nc_sigaction:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	sigaction
+	b	silica_rt_nc_out
+1:	b	sigaction
+	.globl	silica_rt_nc_sigaltstack
+	.p2align	2
+silica_rt_nc_sigaltstack:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	sigaltstack
+	b	silica_rt_nc_out
+1:	b	sigaltstack
+	.globl	silica_rt_nc_snprintf
+	.p2align	2
+silica_rt_nc_snprintf:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	snprintf
+	b	silica_rt_nc_out
+1:	b	snprintf
+	.globl	silica_rt_nc_sysconf
+	.p2align	2
+silica_rt_nc_sysconf:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	sysconf
+	b	silica_rt_nc_out
+1:	b	sysconf
+	.globl	silica_rt_nc_sysinfo
+	.p2align	2
+silica_rt_nc_sysinfo:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	sysinfo
+	b	silica_rt_nc_out
+1:	b	sysinfo
+	.globl	silica_rt_nc_time
+	.p2align	2
+silica_rt_nc_time:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	time
+	b	silica_rt_nc_out
+1:	b	time
+	.globl	silica_rt_nc_usleep
+	.p2align	2
+silica_rt_nc_usleep:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	usleep
+	b	silica_rt_nc_out
+1:	b	usleep
+	.globl	silica_rt_nc_write
+	.p2align	2
+silica_rt_nc_write:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	write
+	b	silica_rt_nc_out
+1:	b	write
+// Foreign calls (hosted_chained_stack_chunks.md §9; the boards' silica_rt_ffi_call, rt_ffi.S). The emitted
+// guarded sequence calls a foreign function through here with the function in X16 and its arguments in
+// place (X0-X7, X8, D0-D7; no foreign argument is passed on the stack). In an actor on stack chunks
+// (X28's context has a first chunk) the call runs on a chunk of the actor's own chain with
+// silica_rt_ffi_stack_bytes free: the chunk after the one SP is in is taken as a function entry takes
+// one (silica_rt_stack_ffi_chunk), SP goes to its stack top for the call and comes back to this frame
+// afterwards. The foreign frames therefore never share a chunk with Silica frames, a foreign stack
+// overflow reaches the chunk's guard page and is a guarded foreign fault (the recovery point,
+// silica_rt_ffi_guarded_setjmp's frame, is on the Silica chunk and is untouched), and the chunk is kept,
+// cleared and returned by the actor's release algorithm like every chunk. The context is left naming that
+// chunk: the next entry check or frame helper re-points it (§5). Anywhere else (main, a thread that is
+// not on an actor's chunk) the call is a tail jump and runs where the caller stands.
+// X29 names this frame across the call (callee-saved). Frame: +16 the function, +24 X8, +32 X0-X7,
+// +96 D0-D7.
+	.globl	silica_rt_ffi_call
+	.p2align	2
+silica_rt_ffi_call:
+	ldr	x17, [x28, #32]
+	cbnz	x17, Lffc_chunk
+	br	x16
+Lffc_chunk:
+	stp	x29, x30, [sp, #-160]!
+	mov	x29, sp
+	stp	x16, x8, [sp, #16]
+	stp	x0, x1, [sp, #32]
+	stp	x2, x3, [sp, #48]
+	stp	x4, x5, [sp, #64]
+	stp	x6, x7, [sp, #80]
+	stp	d0, d1, [sp, #96]
+	stp	d2, d3, [sp, #112]
+	stp	d4, d5, [sp, #128]
+	stp	d6, d7, [sp, #144]
+	mov	x16, sp
+	bl	silica_rt_stack_chunk_of
+	mov	x1, x16
+	mov	x9, sp
+	cbz	x1, Lffc_call
+	mov	x0, x28
+	adrp	x2, silica_rt_ffi_stack_bytes
+	ldr	x2, [x2, :lo12:silica_rt_ffi_stack_bytes]
+	bl	silica_rt_stack_ffi_chunk
+	ldr	x9, [x0, #32]
+Lffc_call:
+	ldp	x16, x8, [x29, #16]
+	ldp	x0, x1, [x29, #32]
+	ldp	x2, x3, [x29, #48]
+	ldp	x4, x5, [x29, #64]
+	ldp	x6, x7, [x29, #80]
+	ldp	d0, d1, [x29, #96]
+	ldp	d2, d3, [x29, #112]
+	ldp	d4, d5, [x29, #128]
+	ldp	d6, d7, [x29, #144]
+	mov	sp, x9
+	blr	x16
+	mov	sp, x29
+	ldp	x29, x30, [sp], #160
+	ret
+	.globl	silica_rt_clear_claim
+	.p2align	2
+silica_rt_clear_claim:
+// X0 = address (16-aligned), X1 = bytes (a multiple of 16): zeroes [X0, X0 + X1) for a claim (spec
+// 12.4.4) with stores that keep the memory in cache, since it is used at once: from 256 bytes with a
+// 64-byte DC ZVA block, STPs to a 64-byte boundary, DC ZVA per block and STPs for the tail; else STPs.
+// Leaf, no stack; clobbers X0, X8 and X9 only.
+	add	x9, x0, x1
+	cmp	x1, #256
+	b.lo	Lclc_tail
+	adrp	x8, silica_rt_zva_block_bytes
+	ldr	x8, [x8, :lo12:silica_rt_zva_block_bytes]
+	cmp	x8, #64
+	b.ne	Lclc_tail
+	tbz	x0, #4, Lclc_32
+	stp	xzr, xzr, [x0], #16
+Lclc_32:
+	tbz	x0, #5, Lclc_blocks
+	stp	xzr, xzr, [x0], #16
+	stp	xzr, xzr, [x0], #16
+Lclc_blocks:
+	and	x8, x9, #0xffffffffffffffc0
+Lclc_zva:
+	dc	zva, x0
+	add	x0, x0, #64
+	cmp	x0, x8
+	b.lo	Lclc_zva
+Lclc_tail:
+	cmp	x0, x9
+	b.hs	Lclc_ret
+	stp	xzr, xzr, [x0], #16
+	b	Lclc_tail
+Lclc_ret:
+	ret
+	.globl	silica_rt_chunk_map
+	.p2align	2
+silica_rt_chunk_map:
+// X0 = bytes (a multiple of the platform page) -> X0 = a new stack chunk, or 0 when the host refused
+// the mapping (hosted_chained_stack_chunks.md, design A: each actor maps its own chunks; the caller
+// ends the actor with :out_of_memory after silica_rt_chunk_map_failed_note). The chunk is one
+// anonymous private read/write mapping, zeroed for the claim (silica_rt_clear_claim): a fresh mapping
+// reads zero, but spec 12.4.4 does not let the claim zeroing be skipped.
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	str	x19, [sp, #16]
+	mov	x19, x0
+	mov	x1, x0
+	mov	x0, xzr
+	mov	w2, #3
+	movz	w3, #0x22
+	mov	w4, #-1
+	mov	x5, xzr
+	bl	silica_rt_nc_mmap
+	cmn	x0, #1
+	b.eq	Lcmap_fail
+	str	x0, [sp, #24]
+	mov	x1, x19
+	bl	silica_rt_clear_claim
+	ldr	x0, [sp, #24]
+	b	Lcmap_ret
+Lcmap_fail:
+	mov	x0, xzr
+Lcmap_ret:
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	ret
+	.globl	silica_rt_chunk_unmap
+	.p2align	2
+silica_rt_chunk_unmap:
+// X0 = a stack chunk's base, X1 = its bytes: the chunk is cleared with the non-temporal release clear
+// (silica_rt_clear_release, which orders the zeros with DMB ISHST; spec 12.4.4: memory is zeroed when
+// it is released) and unmapped.
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	stp	x0, x1, [sp, #16]
+// A chunk taken for foreign calls (silica_rt_stack_ffi_chunk: its low word is not the header's end) has
+// an inaccessible guard page right under low: it is made read/write again first, so the release clear
+// covers the whole mapping as for every chunk.
+	ldr	x9, [x0, #48]
+	sub	x10, x9, x0
+	cmp	x10, #64
+	b.eq	Lcum_plain
+	adrp	x1, silica_rt_stack_page
+	ldr	x1, [x1, :lo12:silica_rt_stack_page]
+	sub	x0, x9, x1
+	mov	w2, #3
+	bl	silica_rt_nc_mprotect
+	ldp	x0, x1, [sp, #16]
+Lcum_plain:
+	bl	silica_rt_clear_release
+	ldp	x0, x1, [sp, #16]
+	bl	silica_rt_nc_munmap
+	ldp	x29, x30, [sp], #32
+	ret
+	.globl	silica_rt_chunk_map_failed_note
+	.p2align	2
+silica_rt_chunk_map_failed_note:
+// A stack chunk mapping was refused: one line on standard error naming the host's mapping limit,
+// which every chunk counts against (silica_rt_max_map_count, read at start; 0 when unreadable).
+	stp	x29, x30, [sp, #-64]!
+	mov	x29, sp
+	mov	w0, #2
+	adrp	x1, L_srt_cmf_text
+	add	x1, x1, :lo12:L_srt_cmf_text
+	mov	x2, #64
+	bl	silica_rt_nc_write
+	adrp	x9, silica_rt_max_map_count
+	ldr	x9, [x9, :lo12:silica_rt_max_map_count]
+	add	x10, sp, #63
+	mov	w11, #10
+	strb	w11, [x10]
+	mov	x12, #10
+Lcmf_digit:
+	udiv	x13, x9, x12
+	msub	x14, x13, x12, x9
+	add	w14, w14, #48
+	strb	w14, [x10, #-1]!
+	mov	x9, x13
+	cbnz	x9, Lcmf_digit
+	mov	w0, #2
+	mov	x1, x10
+	add	x2, sp, #64
+	sub	x2, x2, x10
+	bl	silica_rt_nc_write
+	ldp	x29, x30, [sp], #64
+	ret
+	.data
+	.p2align	3
+// The stack context X28 points at while emitted code runs (hosted_chained_stack_chunks.md §4.1): +0 top and
+// +8 span of the current chunk (the entry check), +16 the current chunk's header, +24 the native SP
+// (0: already on the native stack), +32 the first chunk of the chain (0: this thread is not on chunks, and
+// every helper takes its contiguous path), +40 the bytes held, +48 the cap (0: none), +56 the deepest
+// chain index this message reached, +64 the ACB (0: none), +72 the most bytes held.
+// This one is the context of a thread that is not on chunks (main, and any thread while it is on its own stack):
+// top = span = ~0, so no SP fails the entry check (§10), and no first chunk.
+	.globl	silica_rt_stack_ctx_unbounded
+silica_rt_stack_ctx_unbounded:
+	.quad	-1
+	.quad	-1
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.text
+	.globl	silica_rt_stack_chunk_of
+	.p2align	2
+silica_rt_stack_chunk_of:
+// X16 = an address -> X16 = the header of the chunk of the running context (X28) whose stack part
+// [low, stack top] holds it, or 0 when no chunk of the chain does. A chunk's header (64 bytes): +0 next
+// (deeper), +8 prev (older), +16 size (the mapping's bytes), +24 index in the chain, +32 stack top (the
+// mapping's end), +40 limit (what the entry check compares with: low + the reserve), +48 low (the lowest
+// address a frame may reach: the mapping's base + 64, right above the header), +56 the owning context.
+// Every chunk's header is at its mapping's base. The chain starts at the anchor that follows the context
+// (context + 80): a header with no stack part (index 0, every bound 0, so no address is ever in it)
+// whose next word is the actor's first chunk, index 1, or 0 while the actor holds none. The top itself
+// counts: an empty chunk's SP is its stack top, and no other
+// chunk's stack part starts below its own low. The context's current chunk is tried first, then the
+// chain from the first chunk. Only X16, X17 and the flags change.
+	mov	x17, x28
+	.globl	silica_rt_stack_chunk_in
+silica_rt_stack_chunk_in:
+// The same search with the context in X17 (a routine that cannot rely on X28: silica_rt_stack_room is also
+// called from runtime code that uses X28 as a working register).
+	stp	x9, x10, [sp, #-16]!
+	mov	x10, x17
+	ldr	x17, [x10, #16]
+	cbz	x17, Lsco_chain
+	ldr	x9, [x17, #48]
+	cmp	x16, x9
+	b.lo	Lsco_chain
+	ldr	x9, [x17, #32]
+	cmp	x16, x9
+	b.ls	Lsco_done
+Lsco_chain:
+	ldr	x17, [x10, #32]
+Lsco_walk:
+	cbz	x17, Lsco_done
+	ldr	x9, [x17, #48]
+	cmp	x16, x9
+	b.lo	Lsco_next
+	ldr	x9, [x17, #32]
+	cmp	x16, x9
+	b.ls	Lsco_done
+Lsco_next:
+	ldr	x17, [x17]
+	b	Lsco_walk
+Lsco_done:
+	mov	x16, x17
+	ldp	x9, x10, [sp], #16
+	stp	xzr, xzr, [sp, #-16]
+	ret
+	.globl	silica_rt_on_actor_stack
+	.p2align	2
+silica_rt_on_actor_stack:
+// X0 = an actor's ACB (not 0), X16 = an address (a caller's SP) -> X16 = 1 when the address is on that
+// actor's own stack, else 0: in the stack part of a chunk of its context (ACB #624). The test of every
+// place that parks a carrier actor instead of blocking or spinning its carrier. X0 is kept; X9-X11, X17
+// and the flags change.
+	ldr	x17, [x0, #624]
+	cbz	x17, Loas_no
+	mov	x11, x30
+	bl	silica_rt_stack_chunk_in
+	mov	x30, x11
+	cbz	x16, Loas_no
+	mov	x16, #1
+	ret
+Loas_no:
+	mov	x16, xzr
+	ret
+	.globl	silica_rt_frame_clear_span
+	.p2align	2
+silica_rt_frame_clear_span:
+// The frame clear on return (spec 12.4.4; emitter_core frame_clear_on_return_asm) for a thread on chunks:
+// clears the frame [SP, X29), which may run through several chunks when the frame took its dynamic part
+// or adopted a callee in a deeper chunk: [SP, the stack top of SP's chunk), each older chunk's stack
+// part from its low word (whatever lies under the frame's part of an older chunk is dead with it), and
+// in X29's chunk up to X29. The frame record at X29 is never written. The stores keep the memory in
+// cache (silica_rt_clear_claim): it is reused at once. Called from the epilogue after the callee-saved
+// registers are back: X16, X17, X30 and the flags change, everything else is kept, and the routine's own
+// save area below SP is cleared before it returns.
+	mov	x16, sp
+	sub	sp, sp, #64
+	stp	x0, x1, [sp]
+	stp	x8, x9, [sp, #16]
+	stp	x10, x11, [sp, #32]
+	stp	x12, x30, [sp, #48]
+	mov	x10, x16
+	bl	silica_rt_stack_chunk_of
+	mov	x11, x16
+	cbz	x11, Lfcs_last
+Lfcs_chunk:
+	ldr	x12, [x11, #48]
+	cmp	x29, x12
+	b.lo	Lfcs_older
+	ldr	x12, [x11, #32]
+	cmp	x29, x12
+	b.ls	Lfcs_last
+Lfcs_older:
+	ldr	x12, [x11, #32]
+	mov	x0, x10
+	sub	x1, x12, x10
+	bl	silica_rt_clear_claim
+	ldr	x11, [x11, #8]
+	cbz	x11, Lfcs_done
+	ldr	x10, [x11, #48]
+	b	Lfcs_chunk
+Lfcs_last:
+	mov	x0, x10
+	sub	x1, x29, x10
+	bl	silica_rt_clear_claim
+Lfcs_done:
+	ldp	x0, x1, [sp]
+	ldp	x8, x9, [sp, #16]
+	ldp	x10, x11, [sp, #32]
+	ldp	x12, x30, [sp, #48]
+	stp	xzr, xzr, [sp]
+	stp	xzr, xzr, [sp, #16]
+	stp	xzr, xzr, [sp, #32]
+	stp	xzr, xzr, [sp, #48]
+	add	sp, sp, #64
+	ret
+	.data
+	.p2align	3
+// The reserve of a mapped chunk: the bytes under its limit for what runs below a checked function's
+// deepest SP without a check of its own (the callee's frame record, an unchecked leaf, the runtime's
+// routines; the runtime's C library calls run on the native stack and the value walkers move to
+// another chunk, prims_actors_state_asm Lstw_far). 2,048 bytes (it was 65,536 until 2026-12-04).
+	.globl	silica_rt_stack_reserve_bytes
+silica_rt_stack_reserve_bytes:
+	.quad	2048
+// The smallest chunk, and so an actor's first: 16,384 bytes, whole pages, holding the header, the
+// reserve and 14,272 bytes above the limit (it was 81,920 until 2026-12-04). Later chunks double up to
+// 262,144 (silica_rt_stack_next_chunk).
+	.globl	silica_rt_stack_chunk_min
+silica_rt_stack_chunk_min:
+	.quad	16384
+// The bytes of stack a foreign call gets on the chunk silica_rt_ffi_call takes for it: 262,144 by default;
+// SILICA_FFI_STACK_BYTES=<bytes> (decimal) replaces it (a program whose foreign code goes deeper sets it).
+// Either is rounded up to whole pages by silica_rt_stack_runtime_init, so the chunk's usable part starts
+// and ends on a page and both of its clears run whole 64-byte turns.
+	.globl	silica_rt_ffi_stack_bytes
+silica_rt_ffi_stack_bytes:
+	.quad	262144
+	.text
+	.globl	silica_rt_stack_ctx_load
+	.p2align	2
+silica_rt_stack_ctx_load:
+// X9 = the ACB about to run emitted code on the stack SP is on now (0: none) -> X28 = the stack context
+// for it: the actor's own context (ACB #624) when SP lies in the chunk that context names, which is the
+// case right after the dispatch moved SP to silica_rt_stack_dispatch_sp's answer; otherwise
+// silica_rt_stack_ctx_unbounded (the runtime's own stack, main, an actor whose first chunk could not be
+// had and that runs where the thread stands). X0-X8 and the callee-saved registers are kept; X9-X17 and
+// the flags change.
+	adrp	x28, silica_rt_stack_ctx_unbounded
+	add	x28, x28, :lo12:silica_rt_stack_ctx_unbounded
+	cbz	x9, Lscl_ret
+	ldr	x14, [x9, #624]
+	cbz	x14, Lscl_ret
+	ldr	x15, [x14, #16]
+	cbz	x15, Lscl_ret
+	mov	x13, sp
+	ldr	x12, [x15, #48]
+	cmp	x13, x12
+	b.lo	Lscl_ret
+	ldr	x12, [x15, #32]
+	cmp	x13, x12
+	b.hi	Lscl_ret
+	mov	x28, x14
+Lscl_ret:
+	ret
+	.globl	silica_rt_stack_dispatch_sp
+	.p2align	2
+silica_rt_stack_dispatch_sp:
+// X9 = an ACB whose actor is about to run on its own stack (a behaviour, its start trampoline, a
+// supervisor's own work in the dispatch loop) -> X9 = the SP to start at: the stack top of the actor's
+// first chunk, the chunk after the chain's anchor. A first chunk the last boundary kept is used as it is;
+// an actor that holds none (its first dispatch, or its release algorithm returned every chunk) takes one
+// now (silica_rt_stack_next_chunk: mapped, zeroed for the claim, counted against the cap), and with it,
+// the first time, its stack context (ACB #624: 80 bytes of context and the 64-byte anchor, zeroed, the
+// cap copied from #280). The context names the chunk (top, span, current) and its reach is at least 1, so
+// the boundary clears it. X9 = 0 only for an actor that has no stack to take (#272 = 0: its memory was
+// given back): the caller then stays on the stack it is on. When the chunk cannot be had the actor ends
+// here and this does not return: (:explicit, :reservation_exceeded) when its cap would be passed,
+// (:explicit, :out_of_memory) when the host refused the mapping (or the context). Called on the thread's
+// own stack (a carrier's, a dangerous actor's thread). X0-X8 and the callee-saved registers are kept;
+// X9-X17, X30 and the flags change.
+	mov	x11, xzr
+	b	Lsds_enter
+	.globl	silica_rt_stack_dispatch_sp_try
+	.p2align	2
+silica_rt_stack_dispatch_sp_try:
+// The same for a caller that is ending the actor already (the exit's delivering phase,
+// silica_rt_actor_fail_current): X9 = 0 also when the chunk cannot be had, and nobody is ended here.
+	mov	x11, #1
+Lsds_enter:
+	ldr	x10, [x9, #272]
+	cbz	x10, Lsds_none
+	ldr	x10, [x9, #624]
+	cbz	x10, Lsds_slow
+	ldr	x12, [x10, #80]
+	cbz	x12, Lsds_slow
+	ldr	x13, [x12, #32]
+	ldr	x14, [x12, #40]
+	sub	x14, x13, x14
+	str	x13, [x10]
+	str	x14, [x10, #8]
+	str	x12, [x10, #16]
+	ldr	x14, [x10, #56]
+	cbnz	x14, Lsds_reached
+	mov	x14, #1
+	str	x14, [x10, #56]
+Lsds_reached:
+	mov	x9, x13
+	ret
+Lsds_none:
+	mov	x9, xzr
+	ret
+Lsds_slow:
+	stp	x29, x30, [sp, #-112]!
+	mov	x29, sp
+	stp	x0, x1, [sp, #16]
+	stp	x2, x3, [sp, #32]
+	stp	x4, x5, [sp, #48]
+	stp	x6, x7, [sp, #64]
+	str	x8, [sp, #80]
+	stp	x19, x20, [sp, #96]
+	mov	x19, x9
+	mov	x20, x11
+	ldr	x0, [x19, #624]
+	cbnz	x0, Lsds_have_ctx
+	mov	w0, #1
+	mov	w1, #144
+	bl	silica_rt_nc_calloc
+	cbz	x0, Lsds_no_ctx
+	add	x9, x0, #80
+	str	x9, [x0, #16]
+	str	x9, [x0, #32]
+	ldr	x10, [x19, #280]
+	str	x10, [x0, #48]
+	str	x19, [x0, #64]
+	str	x0, [x9, #56]
+	str	x0, [x19, #624]
+Lsds_have_ctx:
+	add	x1, x0, #80
+	mov	x2, xzr
+	cbnz	x20, Lsds_try
+	bl	silica_rt_stack_next_chunk
+	b	Lsds_got
+Lsds_try:
+	bl	silica_rt_stack_next_chunk_try
+Lsds_got:
+	mov	x9, x0
+	cbz	x9, Lsds_out
+	ldr	x9, [x9, #32]
+Lsds_out:
+	ldp	x0, x1, [sp, #16]
+	ldp	x2, x3, [sp, #32]
+	ldp	x4, x5, [sp, #48]
+	ldp	x6, x7, [sp, #64]
+	ldr	x8, [sp, #80]
+	ldp	x19, x20, [sp, #96]
+	ldp	x29, x30, [sp], #112
+	ret
+Lsds_no_ctx:
+	mov	x9, xzr
+	cbnz	x20, Lsds_out
+	mov	x0, x19
+	adrp	x8, silica_rt_out_of_memory_atom
+	add	x8, x8, :lo12:silica_rt_out_of_memory_atom
+	ldr	x1, [x8]
+	bl	silica_rt_actor_fail_current
+	b	silica_rt_abort_region_overflow
+	.globl	silica_rt_stack_chunks_drop
+	.p2align	2
+silica_rt_stack_chunks_drop:
+// X0 = an ACB whose actor is not running on its chunks (an idle release, the actor's end): every chunk
+// of its chain, the first included, is cleared with the non-temporal release clear and unmapped
+// (silica_rt_chunk_unmap; spec 12.4.4), and the chain is the anchor alone again.
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	ldr	x9, [x0, #624]
+	cbz	x9, Lskd_ret
+	add	x10, x9, #80
+	ldr	x19, [x10]
+	str	xzr, [x10]
+	str	x10, [x9, #16]
+	str	xzr, [x9, #40]
+Lskd_loop:
+	cbz	x19, Lskd_ret
+	ldr	x20, [x19]
+	mov	x0, x19
+	ldr	x1, [x19, #16]
+	bl	silica_rt_chunk_unmap
+	mov	x19, x20
+	b	Lskd_loop
+Lskd_ret:
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	ret
+	.globl	silica_rt_stack_chunks_boundary
+	.p2align	2
+silica_rt_stack_chunks_boundary:
+// X0 = ACB, at the message boundary (the behaviour has returned: no frame is left on any chunk). The
+// actor's release algorithm (#312) applied to its chunks, whole chunks at a time
+// (hosted_chained_stack_chunks.md §8). reach = the deepest chain index the message was given (context
+// +56, set by silica_rt_stack_dispatch_sp and silica_rt_stack_next_chunk; cleared here for the next
+// message); the first chunk is index 1. Kept: under :release_on_return none; :keep_last_message the
+// chunks up to reach; :track_recent_peak those up to the largest reach of the last 32 messages (the
+// second row of the ring, #328 + 256, at the slot before the index silica_rt_stack_on_message_return has
+// just moved on); :release_when_idle and :keep_high_water all. A kept chunk the message reached is
+// cleared over its whole stack part (spec 12.4.4: silica_rt_clear_release); a kept chunk it did not
+// reach was cleared when it was last used and is not touched. Every chunk past the kept ones is cleared
+// and unmapped (silica_rt_chunk_unmap). The context names the anchor again, and the bytes still held are
+// the retained bytes (#320).
+	stp	x29, x30, [sp, #-64]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	stp	x21, x22, [sp, #32]
+	stp	x23, x24, [sp, #48]
+	mov	x19, x0
+	ldr	x20, [x19, #624]
+	cbz	x20, Lscb_ret
+	ldr	x21, [x20, #56]
+	str	xzr, [x20, #56]
+	ldr	x9, [x19, #312]
+	mov	x22, #-1
+	cmp	x9, #4
+	b.hs	Lscb_have_keep
+	mov	x22, xzr
+	cmp	x9, #1
+	b.ls	Lscb_have_keep
+	mov	x22, x21
+	cmp	x9, #3
+	b.ne	Lscb_have_keep
+	ldr	x10, [x19, #328]
+	cbz	x10, Lscb_have_keep
+	ldr	x11, [x19, #336]
+	sub	x11, x11, #1
+	and	x11, x11, #31
+	add	x10, x10, #256
+	str	x21, [x10, x11, lsl #3]
+	mov	x12, xzr
+	mov	x22, xzr
+Lscb_ring_max:
+	ldr	x13, [x10, x12, lsl #3]
+	cmp	x13, x22
+	csel	x22, x13, x22, hi
+	add	x12, x12, #1
+	cmp	x12, #32
+	b.lo	Lscb_ring_max
+Lscb_have_keep:
+// X21 = reach, X22 = the deepest index kept, X23 = the last chunk kept, X24 = the chunk looked at.
+	add	x23, x20, #80
+	str	x23, [x20, #16]
+	ldr	x24, [x23]
+Lscb_walk:
+	cbz	x24, Lscb_done
+	ldr	x9, [x24, #24]
+	cmp	x9, x22
+	b.hi	Lscb_cut
+	cmp	x9, x21
+	b.hi	Lscb_kept
+// The chunk's stack part, [low, stack top): everything above the header, and for a chunk taken for
+// foreign calls everything above its guard page (nothing under the guard is ever written).
+	ldr	x0, [x24, #48]
+	ldr	x1, [x24, #32]
+	sub	x1, x1, x0
+	bl	silica_rt_clear_release
+Lscb_kept:
+	mov	x23, x24
+	ldr	x24, [x24]
+	b	Lscb_walk
+Lscb_cut:
+	str	xzr, [x23]
+Lscb_drop:
+	cbz	x24, Lscb_done
+	ldr	x23, [x24]
+	ldr	x1, [x24, #16]
+	ldr	x9, [x20, #40]
+	sub	x9, x9, x1
+	str	x9, [x20, #40]
+	mov	x0, x24
+	bl	silica_rt_chunk_unmap
+	mov	x24, x23
+	b	Lscb_drop
+Lscb_done:
+	ldr	x9, [x20, #40]
+	str	x9, [x19, #320]
+Lscb_ret:
+	ldp	x23, x24, [sp, #48]
+	ldp	x21, x22, [sp, #32]
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #64
+	ret
+	.globl	silica_rt_stack_held
+	.p2align	2
+silica_rt_stack_held:
+// X0 = ACB -> X10 = the stack bytes the actor holds: its chunks (the stack context's +40). What the
+// idle-stack budget counts for an idle :release_when_idle actor (prims_actors_carrier_asm). Leaf; only
+// X10 and X11 change.
+	mov	x10, xzr
+	ldr	x11, [x0, #624]
+	cbz	x11, Lshl_ret
+	ldr	x10, [x11, #40]
+Lshl_ret:
+	ret
+	.globl	silica_rt_stack_idle_release
+	.p2align	2
+silica_rt_stack_idle_release:
+// X0 = the ACB of an idle :release_when_idle actor whose idle period has passed, or that a carrier's
+// sweep takes for its budget (the actor is not running; its lock is the caller's business): it holds
+// what a :release_on_return actor holds after a message, no chunk at all. Every chunk is cleared and
+// unmapped (silica_rt_stack_chunks_drop); its next dispatch takes a first chunk again.
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	str	x19, [sp, #16]
+	mov	x19, x0
+// Retained (#320) goes to 0 before the chunks do: a get_actor_memory_usage on another thread that
+// reads committed 0 (the context's held bytes, cleared at the start of the drop) must not read the
+// old retained while the chunks are still being cleared and unmapped.
+	str	xzr, [x19, #320]
+	bl	silica_rt_stack_chunks_drop
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	ret
+	.globl	silica_rt_stack_next_chunk
+	.p2align	2
+silica_rt_stack_next_chunk:
+// X0 = a stack context, X1 = the header of the chunk that holds the running SP, X2 = the bytes wanted
+// under the next chunk's stack top -> X0 = the header of the chunk after X1, with at least X2 bytes
+// between its stack top and its limit, and the context naming it (top, span, current chunk, the deepest
+// index reached). The chunk already linked there is reused when it is large enough (everything in it is
+// dead: it lies under the running SP in the chain). One that is too small goes back with every chunk
+// after it, and a new chunk is mapped and linked: twice the size of X1's up to 262,144 bytes, at least
+// silica_rt_stack_chunk_min, or, when X2 needs more, X2 + the reserve + the header + one page, page
+// rounded. The mapping is zeroed for the claim (silica_rt_chunk_map). When the host refuses it the
+// actor ends with (:explicit, :out_of_memory), after silica_rt_chunk_map_failed_note: this does not
+// return. C convention otherwise.
+	mov	x3, xzr
+	b	Lsnc_enter
+	.globl	silica_rt_stack_next_chunk_try
+	.p2align	2
+silica_rt_stack_next_chunk_try:
+// The same for a context that is not the running actor's (a replier placing a reply in the parked
+// caller's stack, prims_actors_state_asm silica_rt_reply_place): X0 = 0 comes back when the chunk cannot
+// be had, and nobody is ended here. The context's owner is parked in the runtime and runs no emitted
+// code until it is woken, so its chain has this one writer.
+	mov	x3, #1
+	b	Lsnc_enter
+	.globl	silica_rt_stack_ffi_chunk
+	.p2align	2
+silica_rt_stack_ffi_chunk:
+// The chunk for a foreign call (silica_rt_ffi_call): the same, with X2 = the foreign stack bytes, but the
+// chunk is one made for foreign calls: the mapping is the header's page, one guard page without access
+// (a foreign stack overflow faults there, into the guarded foreign fault path), then X2 + the reserve
+// rounded up to whole pages; low = the guard's end, limit = low + the reserve. A linked next chunk that
+// is not of this kind goes back first. Kept, cleared and returned by the release algorithm like every
+// chunk, and reused by an ordinary function entry when it is the next one. Ends the actor with
+// (:explicit, :out_of_memory) when the chunk or its guard cannot be had.
+	mov	x3, #2
+Lsnc_enter:
+	stp	x29, x30, [sp, #-80]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	stp	x21, x22, [sp, #32]
+	stp	x23, x24, [sp, #48]
+	str	x3, [sp, #64]
+	mov	x19, x0
+	mov	x20, x1
+	mov	x21, x2
+	adrp	x24, silica_rt_stack_reserve_bytes
+	ldr	x24, [x24, :lo12:silica_rt_stack_reserve_bytes]
+	ldr	x22, [x20]
+	cbz	x22, Lsnc_map
+	ldr	x9, [x22, #32]
+	ldr	x10, [x22, #40]
+	sub	x9, x9, x10
+	cmp	x9, x21
+	b.lo	Lsnc_unlink
+	ldr	x9, [sp, #64]
+	tbz	x9, #1, Lsnc_have
+	ldr	x9, [x22, #48]
+	sub	x9, x9, x22
+	cmp	x9, #64
+	b.ne	Lsnc_have
+Lsnc_unlink:
+// Every chunk after X20 is unmapped below. A context that names one of them (a callee took it and has
+// returned) is made to name X20 first, so the context names a mapped chunk at every step from here on.
+	ldr	x9, [x19, #16]
+	cbz	x9, Lsnc_cut
+	ldr	x9, [x9, #24]
+	ldr	x10, [x20, #24]
+	cmp	x9, x10
+	b.ls	Lsnc_cut
+	ldr	x9, [x20, #32]
+	ldr	x10, [x20, #40]
+	sub	x10, x9, x10
+	str	x9, [x19]
+	str	x10, [x19, #8]
+	str	x20, [x19, #16]
+Lsnc_cut:
+	str	xzr, [x20]
+Lsnc_drop:
+	cbz	x22, Lsnc_map
+	ldr	x23, [x22]
+	ldr	x1, [x22, #16]
+	ldr	x9, [x19, #40]
+	sub	x9, x9, x1
+	str	x9, [x19, #40]
+	mov	x0, x22
+	bl	silica_rt_chunk_unmap
+	mov	x22, x23
+	b	Lsnc_drop
+Lsnc_map:
+	ldr	x9, [sp, #64]
+	tbz	x9, #1, Lsnc_plain_size
+	adrp	x10, silica_rt_stack_page
+	ldr	x10, [x10, :lo12:silica_rt_stack_page]
+	sub	x11, x10, #1
+	add	x9, x21, x24
+	add	x9, x9, x11
+	bic	x9, x9, x11
+	add	x23, x9, x10, lsl #1
+	b	Lsnc_sized
+Lsnc_plain_size:
+	ldr	x9, [x20, #16]
+	lsl	x9, x9, #1
+	mov	x10, #262144
+	cmp	x9, x10
+	csel	x9, x9, x10, lo
+	adrp	x10, silica_rt_stack_chunk_min
+	ldr	x10, [x10, :lo12:silica_rt_stack_chunk_min]
+	cmp	x9, x10
+	csel	x23, x9, x10, hi
+	add	x9, x21, x24
+	add	x9, x9, #64
+	cmp	x23, x9
+	b.hs	Lsnc_sized
+	adrp	x10, silica_rt_stack_page
+	ldr	x10, [x10, :lo12:silica_rt_stack_page]
+	add	x9, x9, x10
+	sub	x11, x10, #1
+	add	x9, x9, x11
+	bic	x23, x9, x11
+Lsnc_sized:
+// The cap (context +48: the stack policy's reserve; hosted_chained_stack_chunks.md §10) is on the bytes
+// of the actor's stack chunks, a foreign call's chunk included, and of its state segments (ACB #632)
+// together: a chunk that would pass it is not mapped and the actor ends with (:explicit,
+// :reservation_exceeded). With no cap the bound is the machine's memory plus swap
+// (silica_rt_stack_default_reserve): a chunk that would pass it is not asked of the host, which would
+// grant the mapping and fail only when the claim clear touched it; the actor ends with (:explicit,
+// :out_of_memory).
+	ldr	x9, [x19, #40]
+	adds	x9, x9, x23
+	b.cs	Lsnc_fail_reason
+	ldr	x10, [x19, #64]
+	cbz	x10, Lsnc_no_state
+	ldr	x10, [x10, #632]
+	adds	x9, x9, x10
+	b.cs	Lsnc_fail_reason
+Lsnc_no_state:
+	ldr	x10, [x19, #48]
+	cbnz	x10, Lsnc_cap
+	adrp	x10, silica_rt_stack_default_reserve
+	ldr	x10, [x10, :lo12:silica_rt_stack_default_reserve]
+Lsnc_cap:
+	cmp	x9, x10
+	b.hi	Lsnc_fail_reason
+	mov	x0, x23
+	bl	silica_rt_chunk_map
+	cbz	x0, Lsnc_fail
+	mov	x22, x0
+	str	xzr, [x22]
+	str	x20, [x22, #8]
+	str	x23, [x22, #16]
+	ldr	x9, [x20, #24]
+	add	x9, x9, #1
+	str	x9, [x22, #24]
+	add	x9, x22, x23
+	str	x9, [x22, #32]
+	add	x10, x22, #64
+	ldr	x9, [sp, #64]
+	tbz	x9, #1, Lsnc_low
+	adrp	x10, silica_rt_stack_page
+	ldr	x10, [x10, :lo12:silica_rt_stack_page]
+	add	x10, x22, x10, lsl #1
+Lsnc_low:
+	str	x10, [x22, #48]
+	add	x10, x10, x24
+	str	x10, [x22, #40]
+	str	x19, [x22, #56]
+	str	x22, [x20]
+	ldr	x9, [x19, #40]
+	add	x9, x9, x23
+	str	x9, [x19, #40]
+	ldr	x10, [x19, #72]
+	cmp	x9, x10
+	csel	x10, x9, x10, hi
+	str	x10, [x19, #72]
+	ldr	x9, [sp, #64]
+	tbz	x9, #1, Lsnc_have
+	adrp	x1, silica_rt_stack_page
+	ldr	x1, [x1, :lo12:silica_rt_stack_page]
+	add	x0, x22, x1
+	mov	w2, wzr
+	bl	silica_rt_nc_mprotect
+	cbnz	w0, Lsnc_fail
+Lsnc_have:
+	ldr	x9, [x22, #32]
+	ldr	x10, [x22, #40]
+	sub	x10, x9, x10
+	str	x9, [x19]
+	str	x10, [x19, #8]
+	str	x22, [x19, #16]
+	ldr	x9, [x22, #24]
+	ldr	x10, [x19, #56]
+	cmp	x9, x10
+	csel	x10, x9, x10, hi
+	str	x10, [x19, #56]
+	mov	x0, x22
+Lsnc_ret:
+	ldp	x23, x24, [sp, #48]
+	ldp	x21, x22, [sp, #32]
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #80
+	ret
+Lsnc_fail:
+// The host refused the mapping (or the guard): X24 = 0 marks it, so the reason is :out_of_memory even
+// under a cap.
+	bl	silica_rt_chunk_map_failed_note
+	mov	x24, xzr
+Lsnc_fail_reason:
+	adrp	x8, silica_rt_out_of_memory_atom
+	add	x8, x8, :lo12:silica_rt_out_of_memory_atom
+	cbz	x24, Lsnc_fail_atom
+	ldr	x9, [x19, #48]
+	cbz	x9, Lsnc_fail_atom
+	adrp	x8, silica_rt_reservation_exceeded_atom
+	add	x8, x8, :lo12:silica_rt_reservation_exceeded_atom
+Lsnc_fail_atom:
+// X1 = the reason atom; the try entry answers X0 = 0 with it (the value walkers end their actor with it
+// themselves, prims_actors_state_asm Lstw_far).
+	ldr	x1, [x8]
+	ldr	x9, [sp, #64]
+	tbz	x9, #0, Lsnc_fail_end
+	mov	x0, xzr
+	b	Lsnc_ret
+Lsnc_fail_end:
+	ldr	x0, [x19, #64]
+	bl	silica_rt_actor_fail_current
+	b	silica_rt_abort_region_overflow
+	.globl	silica_rt_stack_take
+	.p2align	2
+silica_rt_stack_take:
+// For a runtime routine that leaves a run-time-sized block in its caller's frame (which_children's list
+// area, prims_actors_child_table_asm): X16 = the block's bytes (a multiple of 16) -> SP = the block's
+// bottom. On a contiguous stack, and where the block and 256 bytes fit above the limit of the chunk SP is
+// in, SP is lowered by X16 after silica_rt_stack_room has agreed; otherwise the block is the top X16 bytes
+// of the next chunk (silica_rt_stack_next_chunk; the actor ends when it cannot be had). The routine's own
+// frames stay where they are (they are addressed through X29), and the emitted call site adopts whatever
+// lies between SP and its pre-call SP. The context is the current actor's (ACB #624), not X28. Every
+// register but X16 is kept.
+	sub	sp, sp, #608
+	stp	x0, x1, [sp]
+	stp	x2, x3, [sp, #16]
+	stp	x4, x5, [sp, #32]
+	stp	x6, x7, [sp, #48]
+	stp	x8, x9, [sp, #64]
+	stp	x10, x11, [sp, #80]
+	stp	x12, x13, [sp, #96]
+	stp	x14, x15, [sp, #112]
+	stp	x16, x30, [sp, #128]
+	stp	x17, x19, [sp, #144]
+	stp	x20, x21, [sp, #160]
+	stp	x22, x23, [sp, #176]
+	stp	q0, q1, [sp, #192]
+	stp	q2, q3, [sp, #224]
+	stp	q4, q5, [sp, #256]
+	stp	q6, q7, [sp, #288]
+	stp	q16, q17, [sp, #320]
+	stp	q18, q19, [sp, #352]
+	stp	q20, q21, [sp, #384]
+	stp	q22, q23, [sp, #416]
+	stp	q24, q25, [sp, #448]
+	stp	q26, q27, [sp, #480]
+	stp	q28, q29, [sp, #512]
+	stp	q30, q31, [sp, #544]
+	str	x24, [sp, #576]
+	str	x18, [sp, #592]
+	mov	x22, sp
+	mov	x19, x16
+	bl	silica_rt_tls_current_actor_get
+	cbz	x0, Lstk_plain
+	ldr	x20, [x0, #624]
+	cbz	x20, Lstk_plain
+	add	x16, x22, #608
+	mov	x17, x20
+	bl	silica_rt_stack_chunk_in
+	mov	x21, x16
+	cbz	x21, Lstk_plain
+	ldr	x10, [x21, #40]
+	add	x9, x22, #608
+	subs	x9, x9, x10
+	b.lo	Lstk_next
+	add	x11, x19, #256
+	cmp	x9, x11
+	b.hs	Lstk_plain
+Lstk_next:
+	mov	x0, x20
+	mov	x1, x21
+	add	x2, x19, #64
+	bl	silica_rt_stack_next_chunk
+	ldr	x9, [x0, #32]
+	sub	x9, x9, x19
+	str	x9, [x22, #128]
+	mov	x16, x22
+	ldp	x0, x1, [x16]
+	ldp	x2, x3, [x16, #16]
+	ldp	x4, x5, [x16, #32]
+	ldp	x6, x7, [x16, #48]
+	ldp	x8, x9, [x16, #64]
+	ldp	x10, x11, [x16, #80]
+	ldp	x12, x13, [x16, #96]
+	ldp	x14, x15, [x16, #112]
+	ldr	x30, [x16, #136]
+	ldp	x17, x19, [x16, #144]
+	ldp	x20, x21, [x16, #160]
+	ldp	x22, x23, [x16, #176]
+	ldp	q0, q1, [x16, #192]
+	ldp	q2, q3, [x16, #224]
+	ldp	q4, q5, [x16, #256]
+	ldp	q6, q7, [x16, #288]
+	ldp	q16, q17, [x16, #320]
+	ldp	q18, q19, [x16, #352]
+	ldp	q20, q21, [x16, #384]
+	ldp	q22, q23, [x16, #416]
+	ldp	q24, q25, [x16, #448]
+	ldp	q26, q27, [x16, #480]
+	ldp	q28, q29, [x16, #512]
+	ldp	q30, q31, [x16, #544]
+	ldr	x24, [x16, #576]
+	ldr	x18, [x16, #592]
+	ldr	x16, [x16, #128]
+	mov	sp, x16
+	ret
+Lstk_plain:
+	mov	x16, x22
+	ldp	x0, x1, [x16]
+	ldp	x2, x3, [x16, #16]
+	ldp	x4, x5, [x16, #32]
+	ldp	x6, x7, [x16, #48]
+	ldp	x8, x9, [x16, #64]
+	ldp	x10, x11, [x16, #80]
+	ldp	x12, x13, [x16, #96]
+	ldp	x14, x15, [x16, #112]
+	ldr	x30, [x16, #136]
+	ldp	x17, x19, [x16, #144]
+	ldp	x20, x21, [x16, #160]
+	ldp	x22, x23, [x16, #176]
+	ldp	q0, q1, [x16, #192]
+	ldp	q2, q3, [x16, #224]
+	ldp	q4, q5, [x16, #256]
+	ldp	q6, q7, [x16, #288]
+	ldp	q16, q17, [x16, #320]
+	ldp	q18, q19, [x16, #352]
+	ldp	q20, q21, [x16, #384]
+	ldp	q22, q23, [x16, #416]
+	ldp	q24, q25, [x16, #448]
+	ldp	q26, q27, [x16, #480]
+	ldp	q28, q29, [x16, #512]
+	ldp	q30, q31, [x16, #544]
+	ldr	x24, [x16, #576]
+	ldr	x18, [x16, #592]
+	add	sp, x16, #608
+	ldr	x16, [x16, #128]
+	str	x30, [sp, #-16]!
+	bl	silica_rt_stack_room
+	ldr	x30, [sp], #16
+	sub	sp, sp, x16
+	ret
+	.globl	silica_rt_stack_ev_chunk
+	.p2align	2
+silica_rt_stack_ev_chunk:
+// For the evacuation (prims_memory L_ev_frame) on stack chunks: X16 = the bytes wanted under a chunk's
+// stack top, X17 = the header of the deepest chunk the evacuation uses so far -> X16 = the header of the
+// chunk after it (silica_rt_stack_next_chunk: reused, or mapped; the actor ends when it cannot be had).
+// Every other register is kept: the walk's registers are all live.
+	sub	sp, sp, #608
+	stp	x0, x1, [sp]
+	stp	x2, x3, [sp, #16]
+	stp	x4, x5, [sp, #32]
+	stp	x6, x7, [sp, #48]
+	stp	x8, x9, [sp, #64]
+	stp	x10, x11, [sp, #80]
+	stp	x12, x13, [sp, #96]
+	stp	x14, x15, [sp, #112]
+	stp	x16, x30, [sp, #128]
+	stp	x17, x19, [sp, #144]
+	stp	x20, x21, [sp, #160]
+	stp	x22, x23, [sp, #176]
+	stp	q0, q1, [sp, #192]
+	stp	q2, q3, [sp, #224]
+	stp	q4, q5, [sp, #256]
+	stp	q6, q7, [sp, #288]
+	stp	q16, q17, [sp, #320]
+	stp	q18, q19, [sp, #352]
+	stp	q20, q21, [sp, #384]
+	stp	q22, q23, [sp, #416]
+	stp	q24, q25, [sp, #448]
+	stp	q26, q27, [sp, #480]
+	stp	q28, q29, [sp, #512]
+	stp	q30, q31, [sp, #544]
+	str	x24, [sp, #576]
+	str	x18, [sp, #592]
+	mov	x0, x28
+	mov	x1, x17
+	mov	x2, x16
+	bl	silica_rt_stack_next_chunk
+	str	x0, [sp, #128]
+	mov	x16, sp
+	ldp	x0, x1, [x16]
+	ldp	x2, x3, [x16, #16]
+	ldp	x4, x5, [x16, #32]
+	ldp	x6, x7, [x16, #48]
+	ldp	x8, x9, [x16, #64]
+	ldp	x10, x11, [x16, #80]
+	ldp	x12, x13, [x16, #96]
+	ldp	x14, x15, [x16, #112]
+	ldr	x30, [x16, #136]
+	ldp	x17, x19, [x16, #144]
+	ldp	x20, x21, [x16, #160]
+	ldp	x22, x23, [x16, #176]
+	ldp	q0, q1, [x16, #192]
+	ldp	q2, q3, [x16, #224]
+	ldp	q4, q5, [x16, #256]
+	ldp	q6, q7, [x16, #288]
+	ldp	q16, q17, [x16, #320]
+	ldp	q18, q19, [x16, #352]
+	ldp	q20, q21, [x16, #384]
+	ldp	q22, q23, [x16, #416]
+	ldp	q24, q25, [x16, #448]
+	ldp	q26, q27, [x16, #480]
+	ldp	q28, q29, [x16, #512]
+	ldp	q30, q31, [x16, #544]
+	ldr	x24, [x16, #576]
+	ldr	x18, [x16, #592]
+	add	sp, x16, #608
+	ldr	x16, [x16, #128]
+	ret
+	.globl	silica_rt_stack_dyn_room
+	.p2align	2
+silica_rt_stack_dyn_room:
+// The slow path of L_dyn_alloc on stack chunks (prims_memory emit_frame_helpers): X16 = the bytes of a
+// frame allocation (a multiple of 16) that did not fit the context's chunk; X29 = the allocating frame;
+// SP = the bottom of its transient area [SP, floor), whose lowest 32 bytes are L_dyn_alloc's
+// link: its return address, X9, and at +16 the unit's transient bound (prims_memory Lstb_unit), which
+// must fit under the new floor together with the allocation.
+// Returns Z set when the allocation fits where SP is after all (the context named another chunk; it
+// names SP's chunk now): nothing was done and L_dyn_alloc goes on as on a contiguous stack. Returns Z
+// clear when the allocation was made in the next chunk (silica_rt_stack_next_chunk): the block is the
+// top X16 bytes of that chunk's stack part, the transient area was copied right under it, the floor
+// ([X29, #16]) and X16 are the block and SP is the copy's bottom. Nothing that was already placed moves:
+// the frame's dynamic part simply continues in the next chunk. Every register but X16 is kept (X0-X15,
+// X17, the callee-saved ones, Q0-Q7 and Q16-Q31); the flags are the answer.
+	sub	sp, sp, #608
+	stp	x0, x1, [sp]
+	stp	x2, x3, [sp, #16]
+	stp	x4, x5, [sp, #32]
+	stp	x6, x7, [sp, #48]
+	stp	x8, x9, [sp, #64]
+	stp	x10, x11, [sp, #80]
+	stp	x12, x13, [sp, #96]
+	stp	x14, x15, [sp, #112]
+	stp	x16, x30, [sp, #128]
+	stp	x17, x19, [sp, #144]
+	stp	x20, x21, [sp, #160]
+	stp	x22, x23, [sp, #176]
+	stp	q0, q1, [sp, #192]
+	stp	q2, q3, [sp, #224]
+	stp	q4, q5, [sp, #256]
+	stp	q6, q7, [sp, #288]
+	stp	q16, q17, [sp, #320]
+	stp	q18, q19, [sp, #352]
+	stp	q20, q21, [sp, #384]
+	stp	q22, q23, [sp, #416]
+	stp	q24, q25, [sp, #448]
+	stp	q26, q27, [sp, #480]
+	stp	q28, q29, [sp, #512]
+	stp	q30, q31, [sp, #544]
+	str	x24, [sp, #576]
+	str	x18, [sp, #592]
+	mov	x22, sp
+	mov	x19, x16
+	add	x20, x22, #608
+	add	x23, x19, #64
+	ldr	x9, [x20, #16]
+	str	x9, [x22, #584]
+	add	x23, x23, x9
+	b	Lstv_common
+	.globl	silica_rt_stack_adopt_room
+	.p2align	2
+silica_rt_stack_adopt_room:
+// The slow path of L_adopt on stack chunks: X16 = the bytes of the caller's transient area
+// [pre-call SP ([X29, #24]), floor ([X29, #16])), which did not fit under the callee's SP (the running
+// SP) in the context's chunk. Z set: it fits where SP is after all, nothing was done. Z clear: the
+// transient area was copied to the top of the next chunk, SP is its bottom and the floor is that chunk's
+// stack top; the callee's frames stay where they are, adopted. Registers as silica_rt_stack_dyn_room.
+// X15 = the unit's transient bound, which must fit under the new floor as well.
+	sub	sp, sp, #608
+	stp	x0, x1, [sp]
+	stp	x2, x3, [sp, #16]
+	stp	x4, x5, [sp, #32]
+	stp	x6, x7, [sp, #48]
+	stp	x8, x9, [sp, #64]
+	stp	x10, x11, [sp, #80]
+	stp	x12, x13, [sp, #96]
+	stp	x14, x15, [sp, #112]
+	stp	x16, x30, [sp, #128]
+	stp	x17, x19, [sp, #144]
+	stp	x20, x21, [sp, #160]
+	stp	x22, x23, [sp, #176]
+	stp	q0, q1, [sp, #192]
+	stp	q2, q3, [sp, #224]
+	stp	q4, q5, [sp, #256]
+	stp	q6, q7, [sp, #288]
+	stp	q16, q17, [sp, #320]
+	stp	q18, q19, [sp, #352]
+	stp	q20, q21, [sp, #384]
+	stp	q22, q23, [sp, #416]
+	stp	q24, q25, [sp, #448]
+	stp	q26, q27, [sp, #480]
+	stp	q28, q29, [sp, #512]
+	stp	q30, q31, [sp, #544]
+	str	x24, [sp, #576]
+	str	x18, [sp, #592]
+	mov	x22, sp
+	mov	x19, xzr
+	ldr	x20, [x29, #24]
+	add	x23, x16, #64
+	str	x15, [x22, #584]
+	add	x23, x23, x15
+Lstv_common:
+// X19 = the block's bytes (0: adoption), X20 = the transient area's start, X21 = its bytes, X22 = the
+// save area (the caller's SP is 608 above it), X23 = what must fit above the limit to stay.
+	ldr	x9, [x29, #16]
+	sub	x21, x9, x20
+	ldr	x9, [x28, #32]
+	cbz	x9, Lstv_stay
+	add	x16, x22, #608
+	bl	silica_rt_stack_chunk_of
+	mov	x24, x16
+	cbz	x24, Lstv_stay
+	ldr	x9, [x24, #32]
+	ldr	x10, [x24, #40]
+	sub	x11, x9, x10
+	str	x9, [x28]
+	str	x11, [x28, #8]
+	str	x24, [x28, #16]
+	add	x12, x22, #608
+	subs	x12, x12, x10
+	b.lo	Lstv_move
+	cmp	x12, x23
+	b.hs	Lstv_stay
+Lstv_move:
+	mov	x0, x28
+	mov	x1, x24
+	add	x2, x19, x21
+	add	x2, x2, #64
+	ldr	x9, [x22, #584]
+	add	x2, x2, x9
+	bl	silica_rt_stack_next_chunk
+	ldr	x9, [x0, #32]
+	sub	x9, x9, x19
+	str	x9, [x29, #16]
+	sub	x10, x9, x21
+	mov	x11, x10
+	add	x12, x20, x21
+Lstv_copy:
+	cmp	x20, x12
+	b.hs	Lstv_copied
+	ldr	x13, [x20], #8
+	str	x13, [x11], #8
+	b	Lstv_copy
+Lstv_copied:
+	mov	sp, x10
+	mov	x16, x22
+	ldp	x0, x1, [x16]
+	ldp	x2, x3, [x16, #16]
+	ldp	x4, x5, [x16, #32]
+	ldp	x6, x7, [x16, #48]
+	ldp	x8, x9, [x16, #64]
+	ldp	x10, x11, [x16, #80]
+	ldp	x12, x13, [x16, #96]
+	ldp	x14, x15, [x16, #112]
+	ldr	x30, [x16, #136]
+	ldp	x17, x19, [x16, #144]
+	ldp	x20, x21, [x16, #160]
+	ldp	x22, x23, [x16, #176]
+	ldp	q0, q1, [x16, #192]
+	ldp	q2, q3, [x16, #224]
+	ldp	q4, q5, [x16, #256]
+	ldp	q6, q7, [x16, #288]
+	ldp	q16, q17, [x16, #320]
+	ldp	q18, q19, [x16, #352]
+	ldp	q20, q21, [x16, #384]
+	ldp	q22, q23, [x16, #416]
+	ldp	q24, q25, [x16, #448]
+	ldp	q26, q27, [x16, #480]
+	ldp	q28, q29, [x16, #512]
+	ldp	q30, q31, [x16, #544]
+	ldr	x24, [x16, #576]
+	ldr	x18, [x16, #592]
+	ldr	x16, [x29, #16]
+	cmp	x29, #0
+	ret
+Lstv_stay:
+	mov	x16, x22
+	ldp	x0, x1, [x16]
+	ldp	x2, x3, [x16, #16]
+	ldp	x4, x5, [x16, #32]
+	ldp	x6, x7, [x16, #48]
+	ldp	x8, x9, [x16, #64]
+	ldp	x10, x11, [x16, #80]
+	ldp	x12, x13, [x16, #96]
+	ldp	x14, x15, [x16, #112]
+	ldr	x30, [x16, #136]
+	ldp	x17, x19, [x16, #144]
+	ldp	x20, x21, [x16, #160]
+	ldp	x22, x23, [x16, #176]
+	ldp	q0, q1, [x16, #192]
+	ldp	q2, q3, [x16, #224]
+	ldp	q4, q5, [x16, #256]
+	ldp	q6, q7, [x16, #288]
+	ldp	q16, q17, [x16, #320]
+	ldp	q18, q19, [x16, #352]
+	ldp	q20, q21, [x16, #384]
+	ldp	q22, q23, [x16, #416]
+	ldp	q24, q25, [x16, #448]
+	ldp	q26, q27, [x16, #480]
+	ldp	q28, q29, [x16, #512]
+	ldp	q30, q31, [x16, #544]
+	ldr	x24, [x16, #576]
+	ldr	x18, [x16, #592]
+	add	sp, x16, #608
+	ldr	x16, [x16, #128]
+	cmp	x16, x16
+	ret
+	.globl	silica_rt_stack_grow
+	.p2align	2
+silica_rt_stack_grow:
+// X16 = the bytes a function entry needs below SP: the out-of-line path of the entry check
+// (emitter_core stack_entry_check_asm), entered with the function's 32-byte frame record already pushed
+// and X29 = SP = that record. The check failed either because the context named another chunk than the
+// one SP is in (an SP restore went back into an older chunk; hosted_chained_stack_chunks.md §5) or
+// because the chunk has no room. The chunk that holds X29 is found and the context made to name it;
+// when the need fits above its limit the function goes on where it is. Otherwise the next chunk is taken
+// (silica_rt_stack_next_chunk, need + the record), the frame record is copied to that chunk's stack top
+// and X29 = SP = the copy: the prologue continues there, and the old record lies in the caller's dead
+// transient area. No frame that already exists moves. X0-X15, X19-X28 and Q0-Q7 are kept (the arguments,
+// the result buffer and an indirect callee are live at a function entry); X16, X17 and the flags
+// change. A thread that is not on chunks, or whose SP is in no chunk of its context, is left as it is.
+	sub	sp, sp, #320
+	stp	x0, x1, [sp]
+	stp	x2, x3, [sp, #16]
+	stp	x4, x5, [sp, #32]
+	stp	x6, x7, [sp, #48]
+	stp	x8, x9, [sp, #64]
+	stp	x10, x11, [sp, #80]
+	stp	x12, x13, [sp, #96]
+	stp	x14, x15, [sp, #112]
+	stp	x16, x30, [sp, #128]
+	stp	x19, x20, [sp, #144]
+	stp	x21, x22, [sp, #160]
+	stp	q0, q1, [sp, #176]
+	stp	q2, q3, [sp, #208]
+	stp	q4, q5, [sp, #240]
+	stp	q6, q7, [sp, #272]
+	mov	x19, x16
+	mov	x22, sp
+	ldr	x9, [x28, #32]
+	cbz	x9, Lsgr_back
+	mov	x16, x29
+	bl	silica_rt_stack_chunk_of
+	mov	x21, x16
+	cbz	x21, Lsgr_back
+	ldr	x9, [x21, #32]
+	ldr	x10, [x21, #40]
+	sub	x11, x9, x10
+	str	x9, [x28]
+	str	x11, [x28, #8]
+	str	x21, [x28, #16]
+	subs	x12, x29, x10
+	b.lo	Lsgr_next
+	cmp	x12, x19
+	b.hs	Lsgr_back
+Lsgr_next:
+	mov	x0, x28
+	mov	x1, x21
+	add	x2, x19, #32
+	bl	silica_rt_stack_next_chunk
+	ldr	x9, [x0, #32]
+	sub	x9, x9, #32
+	ldp	x10, x11, [x29]
+	stp	x10, x11, [x9]
+	ldp	x10, x11, [x29, #16]
+	stp	x10, x11, [x9, #16]
+	mov	x29, x9
+	mov	x17, x22
+	ldp	x0, x1, [x17]
+	ldp	x2, x3, [x17, #16]
+	ldp	x4, x5, [x17, #32]
+	ldp	x6, x7, [x17, #48]
+	ldp	x8, x9, [x17, #64]
+	ldp	x10, x11, [x17, #80]
+	ldp	x12, x13, [x17, #96]
+	ldp	x14, x15, [x17, #112]
+	ldp	x16, x30, [x17, #128]
+	ldp	x19, x20, [x17, #144]
+	ldp	x21, x22, [x17, #160]
+	ldp	q0, q1, [x17, #176]
+	ldp	q2, q3, [x17, #208]
+	ldp	q4, q5, [x17, #240]
+	ldp	q6, q7, [x17, #272]
+	mov	sp, x29
+	ret
+Lsgr_back:
+	mov	x17, x22
+	ldp	x0, x1, [x17]
+	ldp	x2, x3, [x17, #16]
+	ldp	x4, x5, [x17, #32]
+	ldp	x6, x7, [x17, #48]
+	ldp	x8, x9, [x17, #64]
+	ldp	x10, x11, [x17, #80]
+	ldp	x12, x13, [x17, #96]
+	ldp	x14, x15, [x17, #112]
+	ldp	x16, x30, [x17, #128]
+	ldp	x19, x20, [x17, #144]
+	ldp	x21, x22, [x17, #160]
+	ldp	q0, q1, [x17, #176]
+	ldp	q2, q3, [x17, #208]
+	ldp	q4, q5, [x17, #240]
+	ldp	q6, q7, [x17, #272]
+	add	sp, x17, #320
+	ret
+"
 }
 
 fn emit_actor_stack_runtime_asm(table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
@@ -1515,5 +3153,5 @@ fn emit_actor_stack_runtime_asm(table: { is_empty: boolean, index_map: { root: r
     bounds_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_bounds"));
     invalid_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_invalid"));
     list_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":list_index"));
-    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx))
+    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), concat(stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx), stack_asm_chunks()))
 }

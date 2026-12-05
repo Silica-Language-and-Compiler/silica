@@ -1,0 +1,120 @@
+// An unproven behaviour (warning W2300) whose state goes 10 records, then 100,000 records, then 10
+// records again, under state_policy(:keep_state_area). The state is a List of records { a: i, b: 1 }. Message 1
+// REPLACES the state by a fresh 10-record list, message 2 by a fresh 100,000-record list, message 3 by a
+// fresh 10-record list again (each built from the message alone, never from the old state, so the old
+// state cannot be proven dead and the dispatch end copies the live state into a compacted area, as in
+// state_unproven_stays_flat_*). The actor is spawned with :keep_high_water for its stack, so the
+// stack part of committed is constant.
+// The driver calls message 2, reads get_actor_memory_usage(w).committed (big), calls message 3, reads it
+// (first), makes 100 more calls of message 3, reads it (last), and calls message 0 for the state's sum.
+// Sum of the 10-record state: sum(a) = 55 and sum(b) = 10, total 65.
+// Under :keep_state_area the state area is never given back while the actor lives: the first boolean
+// printed is whether committed stayed bounded over the 100 further dispatches (last <= first); the
+// second whether the area was kept, not shrunk, after the state went back to 10 records
+// (first >= big).
+// The committed lines depend on the state segments being counted in committed (the runtime change "slice
+// B"); the built compiler before that change was not run on them. Marked as not settled.
+// Forms borrowed from: state_unproven_stays_flat_shrink_after_compaction (unproven rebuild, usage
+// record, print_boolean), state_grows_on_proven_path (trial_support_atom shape, call loop).
+// Expected: true, true, 65, then done, then the status line (atom index 2).
+
+use trial_support_atom;
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: 1 };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn rebuild(n: int64) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        fresh: List[{ a: int64, b: int64 }, mem(normal)] <- build(n, empty)
+    produces
+        pure fresh
+    end
+}
+
+fn sum_of(xs: List[{ a: int64, b: int64 }, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_of(xs.tail, acc + xs.head.a + xs.head.b)
+    }
+}
+
+fn keeper(msg: int64, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:reply, int64, List[{ a: int64, b: int64 }, mem(normal)]) {
+    case msg == 1 of {
+        true -> (:reply, 0, rebuild(10));
+        false -> case msg == 2 of {
+            true -> (:reply, 0, rebuild(100000));
+            false -> case msg == 3 of {
+                true -> (:reply, 0, rebuild(10));
+                false -> (:reply, sum_of(state, 0), state)
+            }
+        }
+    }
+}
+
+fn new_keeper() -> actor_ref {
+    sequence proc[concurrency]
+        first: List[{ a: int64, b: int64 }, mem(normal)] <- rebuild(10);
+        w: actor_ref <- spawn(first, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area))
+    produces
+        pure w
+    end
+}
+
+fn drive(w: actor_ref, i: int64, last: int64) -> int64 {
+    case i > last of {
+        true -> 0;
+        false -> drive_step(w, i, last)
+    }
+}
+
+fn drive_step(w: actor_ref, i: int64, last: int64) -> int64 {
+    sequence proc[concurrency]
+        _: int64 <- call(w, 3 impl ActorMessage {})
+    produces
+        pure drive(w, i + 1, last)
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- new_keeper();
+                _: int64 <- call(w, 2 impl ActorMessage {});
+                big: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- call(w, 3 impl ActorMessage {});
+                first: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- drive(w, 1, 100);
+                last: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                s: int64 <- call(w, 0 impl ActorMessage {});
+                print_boolean(last.committed <= first.committed);
+                println("");
+                print_boolean(first.committed >= big.committed);
+                println("");
+                print_int64(s);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

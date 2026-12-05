@@ -1,0 +1,137 @@
+// A lowered reserve with an UNPROVEN behaviour whose state is over it: the victim is spawned with
+// stack_policy(1048576, ...), a reserve of 1 MiB for stack chunks and state segments together, and its
+// state is a List of records { a: i, b: i }. The DRIVER (default reservation) builds a list of 15,000
+// records (about 600 KB) and casts it to the victim in (:set, List) messages (10, a bound); every
+// message REPLACES the victim's state by the received list (the old state cannot be proven dead: W2300
+// and the fallback compaction, which holds the old state, the new one and the copy at once). The first
+// compaction fits (one to-space of about 600 KB plus a page or two of stack), the second needs two of
+// them, more than 1 MiB, so the victim must end with (:explicit, :reservation_exceeded) through the
+// state cap on the second :set. The list is built by the driver, not by the victim, because the
+// recursive builder needs about 464 bytes of stack a record and would end a victim under a 1 MiB
+// reserve by its stack alone, which is not the state cap this trial is about.
+// The driver monitors the victim and arms a 5 second timer; its DOWN arm prints that reason in the form
+// the passing trials use ("explicit reservation_exceeded") and ends the program with cast_exit(0). If
+// the timer fires first the driver prints "victim did not fail" and ends with status 1, a definite
+// wrong answer. The victim fails, so no root note is written, and the FailureReporter keeps the report.
+// (state_lowered_reserve_unproven_fits is the same with 5,000 records, about 200 KB, which fit.)
+// Forms borrowed from: state_growth_passes_cap (driver, timer, reason_text, reporter).
+// Expected: explicit reservation_exceeded, then the status line (main returns 0).
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: i };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn make_list() -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        fresh: List[{ a: int64, b: int64 }, mem(normal)] <- build(15000, empty)
+    produces
+        pure fresh
+    end
+}
+
+fn grower(msg: (:set, List[{ a: int64, b: int64 }, mem(normal)]), state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    case msg of {
+        (:set, xs: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, xs)
+    }
+}
+
+fn blast(w: actor_ref, xs: List[{ a: int64, b: int64 }, mem(normal)], i: int64) -> boolean {
+    case i == 0 of {
+        true -> true;
+        false -> blast_one(w, xs, i)
+    }
+}
+
+fn blast_one(w: actor_ref, xs: List[{ a: int64, b: int64 }, mem(normal)], i: int64) -> boolean {
+    sequence proc[concurrency]
+        _: boolean <- cast(w, (:set, xs) impl ActorMessage {})
+    produces
+        pure blast(w, xs, i - 1)
+    end
+}
+
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :reservation_exceeded -> "explicit reservation_exceeded";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn say_and_exit(text: string, code: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        println(text);
+        _: boolean <- cast_exit(code)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn driver(msg: :start | :timeout | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: monitor_ref <- monitor(state);
+                xs: List[{ a: int64, b: int64 }, mem(normal)] <- make_list();
+                _: boolean <- blast(state, xs, 10);
+                _: timer_ref <- send_after(5000, me, :timeout impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :timeout -> say_and_exit("victim did not fail", 1, state);
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> say_and_exit(reason_text(fr), 0, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        v: actor_ref <- spawn(empty, grower, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(v, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: keeps the failure report of the victim to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

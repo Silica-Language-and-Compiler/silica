@@ -23,6 +23,59 @@ void silica_ffi_past_end_of_ptr(uint8_t *base, int64_t offset) {
 }
 
 
+/* The runtime defines this (a strong definition wins). The weak one only lets this object link into the
+   unguarded probe, which runs without the Silica runtime and has no arena: it reports none. */
+__attribute__((weak)) int64_t silica_rt_ffi_trial_arena_base(void) {
+    return 0;
+}
+
+/* The arena of the calling actor is 262144 bytes (256 KiB) followed by one inaccessible guard page. The
+   runtime maps it only when a fixture asks for its base (no compiled code allocates from it any more). */
+#define SILICA_TRIAL_ARENA_BYTES 262144
+
+/* A write one byte past the arena's end lands on the guard page: the guarded call ends :foreign_fault. */
+void silica_ffi_arena_past_end(void) {
+    uint8_t *base = (uint8_t *)(uintptr_t)silica_rt_ffi_trial_arena_base();
+    if (base == 0) {
+        silica_ffi_null_deref();
+        return;
+    }
+    base[SILICA_TRIAL_ARENA_BYTES] = 1;
+}
+
+/* Fills the whole arena with a non-zero pattern and returns how many bytes now read non-zero (the
+   arena size), or -1 when the actor has no arena. */
+int64_t silica_ffi_arena_fill(void) {
+    uint8_t *base = (uint8_t *)(uintptr_t)silica_rt_ffi_trial_arena_base();
+    if (base == 0) {
+        return -1;
+    }
+    memset(base, 0xA5, SILICA_TRIAL_ARENA_BYTES);
+    int64_t count = 0;
+    for (int64_t i = 0; i < SILICA_TRIAL_ARENA_BYTES; i++) {
+        if (base[i] != 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Returns how many bytes of the calling actor's fresh arena read non-zero (0 when it was cleared when
+   it was mapped), or -1 when the actor has no arena. Writes nothing. */
+int64_t silica_ffi_arena_nonzero_count(void) {
+    volatile uint8_t *base = (volatile uint8_t *)(uintptr_t)silica_rt_ffi_trial_arena_base();
+    if (base == 0) {
+        return -1;
+    }
+    int64_t count = 0;
+    for (int64_t i = 0; i < SILICA_TRIAL_ARENA_BYTES; i++) {
+        if (base[i] != 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
 void silica_ffi_sigill_probe(void) {
 #if defined(__aarch64__)
     __asm__ volatile("udf #0" ::: "memory");

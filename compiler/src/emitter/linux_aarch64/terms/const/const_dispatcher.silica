@@ -99,6 +99,27 @@ fn fn_ptr_link_label(label: string) -> string {
     }
 }
 
+// True for a decimal literal with a fraction point: digits (an optional leading '-'), one '.', and
+// a digit before it. Scans from i; `seen_digit` says a digit has been read.
+fn word_const_is_float_literal(value: string, i: int64, seen_digit: boolean) -> boolean {
+    case i >= length_bytes(value) of {
+        true -> false;
+        false -> {
+            c: string <- substring(value, i, i + 1);
+            case c == "." of {
+                true -> seen_digit;
+                false -> case c == "0" or c == "1" or c == "2" or c == "3" or c == "4" or c == "5" or c == "6" or c == "7" or c == "8" or c == "9" of {
+                    true -> word_const_is_float_literal(value, i + 1, true);
+                    false -> case c == "-" and i == 0 of {
+                        true -> word_const_is_float_literal(value, i + 1, false);
+                        false -> false
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn emit_const(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, outer_reg: string) -> string {
     case sir_term_root_node(term).type_name of {
         "char" -> const_int64@emit_const(term, dest, table, literal_table, float64_literal_table, float32_literal_table, outer_reg);
@@ -106,7 +127,17 @@ fn emit_const(term: { nodes: List[{ kind: int64, type_name: string, value: strin
             true -> const_float32@emit_const(term, dest, table, literal_table, float64_literal_table, float32_literal_table, outer_reg);
             false -> case length_bytes(dest) > 0 and substring(dest, 0, 1) == "D" of {
                 true -> const_float64@emit_const(term, dest, table, literal_table, float64_literal_table, float32_literal_table, outer_reg);
-                false -> const_int64@emit_const(term, dest, table, literal_table, float64_literal_table, float32_literal_table, outer_reg)
+                // A float literal with no float type on its node, asked for into a general register,
+                // is the float64's bits, loaded from the pool (which holds every float-looking
+                // constant); the integer path parsed "2.25" as 2. A literal that is the whole message,
+                // `call(w, 2.25 impl ActorMessage {})`, no longer arrives here: SIR lowering types it
+                // float64 (terms_actor_lowering actor_message_expected_type). What still does is a
+                // literal inside a message's tuple literal, `cast(w, (:t, 2.25) impl ActorMessage {})`,
+                // whose elements are lowered with no expected type; it gets the same float64.
+                false -> case length_bytes(dest) > 0 and substring(dest, 0, 1) == "X" and word_const_is_float_literal(sir_term_root_node(term).value, 0, false) of {
+                    true -> const_float64@emit_const(term, dest, table, literal_table, float64_literal_table, float32_literal_table, outer_reg);
+                    false -> const_int64@emit_const(term, dest, table, literal_table, float64_literal_table, float32_literal_table, outer_reg)
+                }
             }
         };
         "uint64" -> const_uint64@emit_const(term, dest, table, literal_table, float64_literal_table, float32_literal_table, outer_reg);

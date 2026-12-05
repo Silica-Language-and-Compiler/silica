@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stddef.h>
 
 int64_t silica_legacy_math_add_int64(int64_t left, int64_t right) {
     return left + right;
@@ -42,4 +43,146 @@ int64_t silica_call_only_sum(const uint8_t *data, uint64_t len) {
         sum += (int64_t)data[i];
     }
     return sum;
+}
+
+/* ---- Chained-chunk trials (append to trials/ffi_addition/fixtures/src/silica_legacy_math.c) ---- */
+
+/* Burns the caller's stack: every frame holds a 1,024-byte buffer that is filled through a volatile
+ * function pointer (so the compiler cannot shrink it to the bytes touched) and read after the recursive
+ * call (so the call is not a tail call). A frame is therefore at least 1,024 bytes on any target and a
+ * 16 KiB or 4 KiB guard page cannot be stepped over. Returns depth. */
+/* A byte fill of this file's own (no <string.h>: the Thumb-2 board fixture build has no C library headers). */
+static void *silica_ffi_fill_bytes(void *dst, int value, size_t n) {
+    volatile uint8_t *p = (volatile uint8_t *)dst;
+    for (size_t i = 0; i < n; i++) {
+        p[i] = (uint8_t)value;
+    }
+    return dst;
+}
+
+static void *(*volatile silica_ffi_fill)(void *, int, size_t) = silica_ffi_fill_bytes;
+
+int64_t silica_ffi_stack_burn(int64_t depth) {
+    uint8_t buf[1024];
+    silica_ffi_fill(buf, (int)depth, sizeof buf);
+    if (depth <= 0) {
+        return 0;
+    }
+    int64_t r = silica_ffi_stack_burn(depth - 1);
+    return r + 1 + (int64_t)(buf[0] - (uint8_t)depth);
+}
+
+/* Recurses depth frames of 1,024 bytes (filled the same way) and then writes through a null pointer: a
+ * fault deep inside foreign frames. */
+int64_t silica_ffi_fault_at_depth(int64_t depth) {
+    uint8_t buf[1024];
+    silica_ffi_fill(buf, 1, sizeof buf);
+    if (depth <= 0) {
+        volatile int *p = 0;
+        *p = 7;
+        return 0;
+    }
+    return silica_ffi_fault_at_depth(depth - 1) + (int64_t)buf[0];
+}
+
+/* Calls a null function pointer: the program counter becomes 0. The pointer is volatile so the call is
+ * not folded away. The fetch from address 0 faults (SIGSEGV or SIGBUS) with pc 0. */
+int64_t silica_ffi_call_null_function_pointer(int64_t unused) {
+    int64_t (*volatile fn)(int64_t) = (int64_t (*)(int64_t))0;
+    return fn(unused) + 1;
+}
+
+/* Eight int64 arguments, each in its own decimal digit: a + 10 b + 100 c + ... + 10^7 h. On AArch64
+ * all eight are registers; on x86-64 the last two are stack words. */
+int64_t silica_ffi_sum8(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
+    return a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * f + 1000000 * g + 10000000 * h;
+}
+
+/* Retained-buffer slots (state_segments_addition retained-buffer trials). silica_retain_slot_add keeps
+ * the pointer past the call (its sidecar entry declares retains: [data_ptr]); the other functions read
+ * what was kept on later dispatches. A forgotten slot reads as -1. */
+#define SILICA_RETAIN_SLOTS 4096
+static const uint8_t *silica_retain_slot_ptr[SILICA_RETAIN_SLOTS];
+static uint64_t silica_retain_slot_len[SILICA_RETAIN_SLOTS];
+static int64_t silica_retain_slot_addr_seen[SILICA_RETAIN_SLOTS];
+static int64_t silica_retain_slot_n = 0;
+
+int64_t silica_retain_slot_add(const uint8_t *data, uint64_t len) {
+    if (silica_retain_slot_n >= SILICA_RETAIN_SLOTS) {
+        return -1;
+    }
+    silica_retain_slot_ptr[silica_retain_slot_n] = data;
+    silica_retain_slot_len[silica_retain_slot_n] = len;
+    silica_retain_slot_addr_seen[silica_retain_slot_n] = (int64_t)(intptr_t)data;
+    return silica_retain_slot_n++;
+}
+
+int64_t silica_retain_slot_count(void) {
+    return silica_retain_slot_n;
+}
+
+/* The program is about to let the state drop the buffer: C no longer holds it. */
+int64_t silica_retain_slot_forget(int64_t i) {
+    if (i < 0 || i >= silica_retain_slot_n) {
+        return -1;
+    }
+    silica_retain_slot_ptr[i] = 0;
+    return 0;
+}
+
+/* The address slot i was given when it was kept (still reported after a forget). */
+int64_t silica_retain_slot_addr(int64_t i) {
+    if (i < 0 || i >= silica_retain_slot_n) {
+        return -1;
+    }
+    return silica_retain_slot_addr_seen[i];
+}
+
+/* Mismatches between slot i and the four bytes 11, 22, 33, 44; -1 when forgotten. */
+int64_t silica_retain_slot_check4(int64_t i) {
+    static const uint8_t want[4] = {11, 22, 33, 44};
+    if (i < 0 || i >= silica_retain_slot_n || silica_retain_slot_ptr[i] == 0) {
+        return -1;
+    }
+    if (silica_retain_slot_len[i] != 4) {
+        return 1000;
+    }
+    int64_t bad = 0;
+    for (int k = 0; k < 4; k++) {
+        if (silica_retain_slot_ptr[i][k] != want[k]) {
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* 0 when the first byte of slot i is 7 and the last is 9; 1 otherwise; -1 when forgotten. */
+int64_t silica_retain_slot_check_ends(int64_t i) {
+    if (i < 0 || i >= silica_retain_slot_n || silica_retain_slot_ptr[i] == 0) {
+        return -1;
+    }
+    uint64_t len = silica_retain_slot_len[i];
+    if (len == 0) {
+        return 1;
+    }
+    return (silica_retain_slot_ptr[i][0] == 7 && silica_retain_slot_ptr[i][len - 1] == 9) ? 0 : 1;
+}
+
+/* Slots 0 .. n-1 each hold 11, 22, 33, 44 and no two slots share an address: 0 when all of that
+ * is true, otherwise the number of mismatching bytes plus the number of equal address pairs. */
+int64_t silica_retain_slots_check4_all(int64_t n) {
+    int64_t bad = 0;
+    if (n > silica_retain_slot_n) {
+        n = silica_retain_slot_n;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        int64_t c = silica_retain_slot_check4(i);
+        bad += (c < 0) ? 1000 : c;
+        for (int64_t j = i + 1; j < n; j++) {
+            if (silica_retain_slot_ptr[i] == silica_retain_slot_ptr[j]) {
+                bad++;
+            }
+        }
+    }
+    return bad;
 }

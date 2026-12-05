@@ -26,7 +26,7 @@ which is how the port was checked without a Linux box; they cannot be linked or 
 
 ## Linking on the Pi
 
-Link normally (crt1 calls `main`; no `_main` alias) with `-no-pie`: pointer tables live in
+Link normally (crt1 calls `main`; no `_main` alias) with `-no-pie -rdynamic -Wl,-z,relro -Wl,-z,now` (relro and now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker): pointer tables live in
 `.data.rel.ro`, but the emitter still writes absolute `.quad` addresses. Raise the stack limit
 in the shell before running the compiler (`ulimit -s unlimited`); the Darwin `-stack_size`
 link flag has no Linux equivalent. `src/Makefile` does all of this when the host is

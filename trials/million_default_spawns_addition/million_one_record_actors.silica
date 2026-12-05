@@ -1,0 +1,132 @@
+// million_one_record_actors: start a million actors with the DEFAULT spawn (stack_policy(0, :keep_last_message) and
+// state_policy(:keep_state_area): no declared size), each idle after init with one small record as state (one state segment each), and confirm
+// that every one is alive. Each actor casts once to the registered collector on its first message; the
+// collector counts them, prints the count and ends the program with cast_exit(0).
+// The default spawn used to reserve a whole-machine range per actor, so this count only worked with a small
+// explicit stack policy; hosted actors now start with one small chunk and grow by chaining (spec §12).
+// Runs on macOS and linux_x86_64; linux_aarch64 (pix, less RAM) runs thirty_thousand_one_record_actors instead (targets/linux_aarch64.skip).
+//
+// Expected output:
+//   1000000 actors alive
+//   done
+
+fn target_count() -> int64 {
+    1000000
+}
+
+// Actors started per spawner message; the spawner then casts itself for the next batch.
+fn batch_size() -> int64 {
+    1000
+}
+
+// The actor that does nothing after init; its first message makes it report in.
+fn idle(msg: int64, state: { a: int64, b: int64 }) -> (:no_reply, { a: int64, b: int64 }) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:collector, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Starts n actors with the default spawn, casts each its first message, returns total + n.
+fn spawn_batch(n: int64, total: int64) -> int64 {
+    sequence proc[concurrency]
+        result: int64 <- case n <= 0 of {
+            true -> total;
+            false -> {
+                a: actor_ref <- spawn({ a: 1, b: 2 }, idle, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(a, 0 impl ActorMessage {});
+                spawn_batch(n - 1, total + 1)
+            }
+        }
+    produces
+        pure result
+    end
+}
+
+fn spawner_continue(new_total: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- case new_total >= target_count() of {
+            true -> true;
+            false -> cast_registered(:spawner, 0 impl ActorMessage {})
+        }
+    produces
+        pure sent
+    end
+}
+
+// The spawner's state is the number of actors started so far.
+fn spawner(msg: int64, total: int64) -> (:no_reply, int64) {
+    sequence
+        new_total: int64 <- spawn_batch(batch_size(), total);
+        _: boolean <- spawner_continue(new_total)
+    produces
+        pure (:no_reply, new_total)
+    end
+}
+
+fn collector_finish(count: int64) -> boolean {
+    sequence proc[concurrency, device_io]
+        _: atom <- print_int64(count);
+        _: atom <- println(" actors alive");
+        _: atom <- println("done");
+        ended: boolean <- cast_exit(0)
+    produces
+        pure ended
+    end
+}
+
+// The collector's state is the number of actors that have reported in.
+fn collector(msg: int64, count: int64) -> (:no_reply, int64) {
+    sequence
+        _: boolean <- case count + 1 >= target_count() of {
+            true -> collector_finish(count + 1);
+            false -> true
+        }
+    produces
+        pure (:no_reply, count + 1)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        _: actor_ref <- spawn_registered(0, collector, :collector, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: actor_ref <- spawn_registered(0, spawner, :spawner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast_registered(:spawner, 0 impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236).
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

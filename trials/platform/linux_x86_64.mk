@@ -29,7 +29,8 @@ override RUST_LLD := /nonexistent
 # crt1.o calls main, so no -e main. -no-pie: emitted data tables hold absolute .quad addresses
 # and the distribution's compilers default to PIE. -rdynamic: the actor failure banner resolves
 # the running behavior's name with dladdr, which on glibc sees only .dynsym.
-override LDFLAGS := -no-pie -rdynamic -lpthread $(if $(LINKER_USE_LLD),-fuse-ld=lld,)
+# -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+override LDFLAGS := -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread $(if $(LINKER_USE_LLD),-fuse-ld=lld,)
 override LDFLAGS_clang := $(LDFLAGS)
 override LDFLAGS_rust-lld :=
 override LDFLAGS_STACK :=

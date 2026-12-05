@@ -1,0 +1,136 @@
+// Many actors parked in a call at depth. 200 worker actors (messages k = 1..200) are all started by
+// cast before any is waited for. Each recurses 5,000 levels deep (non-tail, +1 per level) and from the
+// bottom calls one shared replier with k (it answers 2 * k), so up to 200 actors are parked inside a
+// call on chained stack chunks at once and are resumed as the replier answers. Each worker then calls
+// the sink actor with its result 5000 + 2k. The sink keeps count * 1000000000 + sum in its state; a
+// query message (1000001: the count, 1000002: the sum) reads it back. Main polls the count until it
+// is 200, then asks for the sum.
+//
+// Sum over k = 1..200 of (5000 + 2k) = 200 * 5000 + 2 * (200 * 201 / 2) = 1000000 + 40200 = 1040200.
+// The order the workers finish in is not observable, only the total.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 1040200, then done, then the status line (2).
+
+use trial_support_atom;
+
+fn replier_beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg * 2, state)
+}
+
+fn query_reply(msg: int64, state: int64) -> int64 {
+    case msg == 1000001 of {
+        true -> state / 1000000000;
+        false -> state % 1000000000
+    }
+}
+
+fn sink_reply(msg: int64, state: int64) -> int64 {
+    case msg < 1000000 of {
+        true -> 0;
+        false -> query_reply(msg, state)
+    }
+}
+
+fn sink_next(msg: int64, state: int64) -> int64 {
+    case msg < 1000000 of {
+        true -> state + 1000000000 + msg;
+        false -> state
+    }
+}
+
+fn sink_beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, sink_reply(msg, state), sink_next(msg, state))
+}
+
+fn fetch(peer: actor_ref, k: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(peer, k impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn descend(n: int64, k: int64, peer: actor_ref) -> int64 {
+    case n == 0 of {
+        true -> fetch(peer, k);
+        false -> {
+            below: int64 <- descend(n - 1, k, peer);
+            below + 1
+        }
+    }
+}
+
+fn push(sink: actor_ref, v: int64) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- call(sink, v impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn work(k: int64, peer: actor_ref, sink: actor_ref) -> int64 {
+    sequence
+        v: int64 <- descend(5000, k, peer);
+        r: int64 <- push(sink, v)
+    produces
+        pure r
+    end
+}
+
+fn worker_beh(msg: int64, state: { peer: actor_ref, sink: actor_ref }) -> (:no_reply, { peer: actor_ref, sink: actor_ref }) {
+    sequence
+        _: int64 <- work(msg, state.peer, state.sink)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_workers(i: int64, n: int64, peer: actor_ref, sink: actor_ref) -> int64 {
+    case i > n of {
+        true -> 0;
+        false -> {
+            sequence proc[concurrency]
+                w: actor_ref <- spawn({ peer: peer, sink: sink }, worker_beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                _: boolean <- cast(w, i impl ActorMessage {});
+                rest: int64 <- start_workers(i + 1, n, peer, sink)
+            produces
+                pure rest + 1
+            end
+        }
+    }
+}
+
+fn wait_count(sink: actor_ref, want: int64) -> int64 {
+    sequence
+        c: int64 <- fetch(sink, 1000001);
+        r: int64 <- case c == want of {
+            true -> c;
+            false -> wait_count(sink, want)
+        }
+    produces
+        pure r
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                peer: actor_ref <- spawn(0, replier_beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                sink: actor_ref <- spawn(0, sink_beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                _: int64 <- start_workers(1, 200, peer, sink);
+                _: int64 <- wait_count(sink, 200);
+                total: int64 <- call(sink, 1000002 impl ActorMessage {});
+                print_int64(total);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

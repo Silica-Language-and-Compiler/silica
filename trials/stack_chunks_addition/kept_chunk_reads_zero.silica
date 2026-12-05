@@ -1,0 +1,113 @@
+// Stack memory that a :keep_high_water actor keeps between messages reads zero when claimed again.
+// Message 1 recurses 100,000 non-tail frames deep and at every level claims an 8-element int64 buffer
+// (64 bytes) in a normal region and writes -1 into every element. Because :keep_high_water keeps the
+// committed stack, message 2 (sent as a negative depth) recurses to the same depth over the same kept
+// memory, claims a fresh 8-element buffer at every level and counts its non-zero elements; the counts
+// are summed on the way back. The sum must be 0, and the result must not depend on whether the stack is
+// one contiguous mapping or chained chunks. Form follows alloc_buf_reads_zero_after_deep_message.
+// Derivation: one boolean, true (count == 0), then done and the status line 2.
+
+use trial_support_atom;
+
+fn fill_step(r: region(L, normal), b: buf(L, normal, int64, 8), i: int64, acc: int64) -> int64 {
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, 0 - 1);
+        v: int64 <- read_buf(b, i)
+    produces
+        pure fill_loop(r, b, i + 1, acc + v)
+    end
+}
+
+fn fill_loop(r: region(L, normal), b: buf(L, normal, int64, 8), i: int64, acc: int64) -> int64 {
+    case i >= 8 of {
+        true -> acc;
+        false -> fill_step(r, b, i, acc)
+    }
+}
+
+fn count_step(r: region(L, normal), b: buf(L, normal, int64, 8), i: int64, acc: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int64 <- read_buf(b, i)
+    produces
+        pure count_loop(r, b, i + 1, case v == 0 of {
+            true -> acc;
+            false -> acc + 1
+        })
+    end
+}
+
+fn count_loop(r: region(L, normal), b: buf(L, normal, int64, 8), i: int64, acc: int64) -> int64 {
+    case i >= 8 of {
+        true -> acc;
+        false -> count_step(r, b, i, acc)
+    }
+}
+
+fn dirty(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> dirty_level(n)
+    }
+}
+
+fn dirty_level(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 8) <- alloc_buf(r, 8);
+        _: int64 <- fill_loop(r, b, 0, 0);
+        child: int64 <- dirty(n - 1);
+        total: int64 <- child + 1
+    produces
+        pure total
+    end
+}
+
+fn counted(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> counted_level(n)
+    }
+}
+
+fn counted_level(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 8) <- alloc_buf(r, 8);
+        c: int64 <- count_loop(r, b, 0, 0);
+        child: int64 <- counted(n - 1);
+        total: int64 <- child + c
+    produces
+        pure total
+    end
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- case msg > 0 of {
+        true -> dirty(msg);
+        false -> counted(0 - msg)
+    };
+    (:reply, r, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                _: int64 <- call(w, 100000 impl ActorMessage {});
+                nonzero: int64 <- call(w, 0 - 100000 impl ActorMessage {});
+                print_boolean(nonzero == 0);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

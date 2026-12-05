@@ -1,0 +1,75 @@
+// Growable stack chunks: inline prints in a recursive body. level(n) has eleven print calls of mixed types
+// (print_string, print_int64, print_boolean, print_uint64, print_float64, print_atom, println) written
+// straight in its body, in one case arm, and recurses to n - 1 without a tail call, so 2,000 levels of
+// its frame (which holds the print code's temporaries) sit on chained stack chunks. The arm runs only
+// at the chosen depths n = 2000, 1000 and 1, so the output stays short; on the way back up, the level
+// n = 1000 prints a second, shorter line (print_string, print_int64, println) after its child returned,
+// which shows that what the child's chunk work left behind did not disturb this frame. Every level adds
+// 1 to what the level below returned (level 0 returns 0, so level 2000 returns 2001), so the actor replies 2001 and main prints it.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: the three marker lines and the up line in the order printed (descending 2000, 1000, 1,
+// then the up line for 1000), then 2001, then done, then the status line (2).
+
+use trial_support_atom;
+
+fn level(n: int64) -> int64 {
+    sequence proc[device_io]
+        _: atom <- case n == 2000 or n == 1000 or n == 1 of {
+            true -> {
+                print_string("L n=");
+                print_int64(n);
+                print_string(" even=");
+                print_boolean(n % 2 == 0);
+                print_string(" u=");
+                print_uint64(42);
+                print_string(" f=");
+                print_float64(1.5);
+                print_string(" a=");
+                print_atom(:ok);
+                println("");
+                :ok
+            };
+            false -> :ok
+        };
+        below: int64 <- case n == 0 of {
+            true -> 0;
+            false -> level(n - 1)
+        };
+        _: atom <- case n == 1000 of {
+            true -> {
+                print_string("up ");
+                print_int64(below);
+                println("");
+                :ok
+            };
+            false -> :ok
+        }
+    produces
+        pure below + 1
+    end
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- level(msg);
+    (:reply, r, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                r: int64 <- call(w, 2000 impl ActorMessage {});
+                print_int64(r);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

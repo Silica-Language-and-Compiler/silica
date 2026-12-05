@@ -1,0 +1,183 @@
+// A dangerous actor's thread, mapped stack reservation and 64 KiB signal alternate stack are given back
+// (cleared, then unmapped) whichever way the actor ends, and no end faults. The three ways, 1,000 of
+// each (3,000 workers, started one after the other; round r starts way r % 3):
+//   way 0: normal return, the behaviour calls the wrapper add_raw(2, 3) and stop_self(:normal), then returns;
+//   way 1: fail_self(:badarg) after the same call;
+//   way 2: a guarded foreign fault: the fixture silica_ffi_null_deref faults (null dereference) and the
+//          guard turns it into :foreign_fault (the worker of ffi_addition/app_guarded_fault_trials
+//          dangerous_guarded_null_deref_fault; the fixture layout is the one of this suite).
+// The FailureReporter turns each worker's report into one (:ended, code) message to the driver; the code
+// is 0 for an orderly stop (:normal), 1 for :badarg, 2 for :foreign_fault and 3 for anything else. The
+// driver starts the next worker only when the report of the previous one has arrived, so at most two
+// workers are alive at once. When 3,000 reports have arrived it prints the count of each code.
+// The process memory is flat by the measure of this suite: the trial's .max_rss_mb ceiling (the thread
+// stacks, signal alternate stacks and their clears must not leave mappings behind: 3,000 leaked alternate
+// stacks alone are at least 47 MiB on Apple silicon, against the ceiling) and no fault (exit status 0,
+// every report accounted for in the counts).
+//
+// Expected output:
+//   3000 dangerous actors ended: 1000 normal, 1000 fail_self, 1000 guarded fault, 0 other
+//   0
+
+module dangerous_actor_ends_three_ways_memory_flat;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_legacy_math_add_int64"
+fn add_raw(left: int64, right: int64) -> int64;
+
+foreign c_wrapper "silica_ffi_null_deref"
+fn null_deref_raw() -> int64;
+
+fn end_normal(reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn end_fail_self(reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:badarg)
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn end_after_fault(reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: boolean <- cast(reply_to, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn finish_way(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        0 -> end_normal(reply_to);
+        1 -> end_fail_self(reply_to);
+        _: int64 -> end_after_fault(reply_to)
+    }
+}
+
+// The worker: an external_danger sequence (E4041) that calls the wrapper (way 2 calls the faulting
+// fixture, whose guard ends the actor with :foreign_fault before the next line), then ends the way msg says.
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger]
+        _: int64 <- case msg of {
+            2 -> null_deref_raw();
+            _: int64 -> add_raw(2, 3)
+        };
+        out: (:no_reply, actor_ref) <- finish_way(msg, reply_to)
+    produces
+        pure out
+    end
+}
+
+fn rounds() -> int64 {
+    3000
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+// counts: n0 normal, n1 fail_self, n2 guarded fault, n3 other
+fn launch(state: { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }) -> (:no_reply, { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, ffi_worker, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, state.started % 3 impl ActorMessage {})
+    produces
+        pure (:no_reply, { started: state.started + 1, ended: state.ended, n0: state.n0, n1: state.n1, n2: state.n2, n3: state.n3 })
+    end
+}
+
+fn finish(state: { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(concat(concat(concat(concat(concat(concat(concat(concat(number_text(state.ended), " dangerous actors ended: "), number_text(state.n0)), " normal, "), number_text(state.n1)), " fail_self, "), number_text(state.n2)), " guarded fault, "), concat(number_text(state.n3), " other")));
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn advance(state: { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }) -> (:no_reply, { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }) {
+    case state.ended == rounds() of {
+        true -> case finish(state) of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn count(state: { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }, code: int64) -> { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 } {
+    case code of {
+        0 -> { started: state.started, ended: state.ended + 1, n0: state.n0 + 1, n1: state.n1, n2: state.n2, n3: state.n3 };
+        1 -> { started: state.started, ended: state.ended + 1, n0: state.n0, n1: state.n1 + 1, n2: state.n2, n3: state.n3 };
+        2 -> { started: state.started, ended: state.ended + 1, n0: state.n0, n1: state.n1, n2: state.n2 + 1, n3: state.n3 };
+        _: int64 -> { started: state.started, ended: state.ended + 1, n0: state.n0, n1: state.n1, n2: state.n2, n3: state.n3 + 1 }
+    }
+}
+
+fn driver(msg: :start | (:ended, int64), state: { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }) -> (:no_reply, { started: int64, ended: int64, n0: int64, n1: int64, n2: int64, n3: int64 }) {
+    case msg of {
+        :start -> launch(state);
+        (:ended, code: int64) -> advance(count(state, code))
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered({ started: 0, ended: 0, n0: 0, n1: 0, n2: 0, n3: 0 }, driver, :dte_three_ways_driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes nothing: each
+// report becomes one (:ended, code) message to the driver.
+fn code_of(report: string) -> int64 {
+    case contains(report, ":foreign_fault") of {
+        true -> 2;
+        false -> case contains(report, ":badarg") of {
+            true -> 1;
+            false -> case contains(report, ":normal") of {
+                true -> 0;
+                false -> 3
+            }
+        }
+    }
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:dte_three_ways_driver, (:ended, code_of(report)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

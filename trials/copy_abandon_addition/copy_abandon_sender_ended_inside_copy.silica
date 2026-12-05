@@ -1,0 +1,244 @@
+// A capped sender ended inside the copy of its message leaves no memory behind.
+// A driver starts senders in sequence (rounds() of them). Each sender is spawned with a lowered reservation
+// (stack_policy(262144, ...), a cap over its stack chunks and state segments), builds one chain of
+// chain_len() cells once, at the top, and then burns stack with its own frames: burn(n, chain, sink) is a
+// non-tail recursion n levels deep that, at n == 0, casts (:deep, X) to the sink, X holding the chain. The cap is
+// therefore reached by the sender's frames, not by the value, and the runtime's two walks over the message
+// (the measuring walk that sizes the copy, then the copying walk) start from whatever room the frames left.
+// The by-value tuples around the chain make the copying walk need more stack per level than the measuring one:
+// the message is (:deep, X) where X is the chain wrapped in 48 nested by-value pairs (((chain, 0), 0), ... , 0), and
+// each enclosing aggregate costs the runtime's copy 16 bytes more than its measure, so the window of remaining
+// stack in which the measure passes and the copy is refused is about 80 + 16 * 48 bytes (about 7 consecutive
+// values of n on Apple silicon, measured). The record-in-the-cell spelling (cell = (int64, { next: ref?(rec) }),
+// meant to put a by-value record on the recursive path) is rejected by the checker, E2010: "alloc_rec element
+// type must be a recursive tuple, got (int64,{next: ref?(L, normal, rec)})"; and K above 48 is not usable
+// (K = 64 compiles but the sender ends with another reason even at n = 100).
+// A sender whose room is inside that window passes the measuring walk and is ended with
+// (:explicit, :reservation_exceeded) from INSIDE the copy, with the message half built. Everything the
+// half-built copy and the sender held (its stack chunks, the blocks of the partial copy) must be returned:
+// the process must not grow with the number of senders (the peak resident set size ceiling is in
+// copy_abandon_sender_ended_inside_copy.max_rss_mb, trials/README.md "Peak memory ceiling").
+// Senders below the window send, and a sender that sent ends normally at once (stop_self(:normal)); senders
+// above it are ended earlier (burn's own frames or the measuring walk reach the cap). So no sender can
+// outlive its turn, and the driver, which monitors every sender (monitor only in a behaviour, E2091), never
+// waits for ever: every sender ends with :normal or with (:explicit, :reservation_exceeded).
+//
+// THE SWEEP IS THE CALIBRATION: sender number i uses n = burn_base() + (i mod sweep()). burn_base() is well
+// under the deepest n that still sends on every hosted target (call it D), and sweep() values of n cover
+// the window above it. One source serves all hosts. Per target (the frame sizes of burn and of the runtime's
+// walks differ):
+//   Apple silicon macOS (AArch64): D = 1816 (bisected: n = 1816 sends, 1817 does not); the window where the
+//   copy is refused after the measure passed is n = 1817 .. 1823 (peak RSS of 3,000 single-n senders:
+//   26.7 MB inside, 3.2 MB outside).
+//   linux_x86_64: D = 1936 (measured); the window is 7 to 8 values just above it, n = 1937 .. 1944.
+//   linux_aarch64: NOT measured (same 16 KiB first chunk and AArch64 frames as the Mac, so probably near
+//   the Mac's D).
+//   burn_base() = 1760 and sweep() = 256 cover n = 1760 .. 2015: at least 48 below the Mac's D and 70 above
+//   the x86-64 window. Only about 8 of the 256 values of n land in the window, hence rounds() = 80,000.
+//   A target whose D is outside 1759 .. 2007: set rounds() to 1, sweep() to 1, burn_base() to a trial n and
+//   bisect the deepest n that prints "some sends delivered: yes" (D), then place the sweep so the window
+//   (D + 1 .. D + 8) lies inside it. A target where the window is missed still prints the golden (all ends
+//   are :normal or :reservation_exceeded); it just no longer detects a leak.
+//
+// Expected output (no line depends on the target):
+//   ends with another reason: 0
+//   some sends delivered: yes
+//   some sends refused: yes
+//   messages equal normal ends: yes
+//   done
+//   0
+
+fn burn_base() -> int64 {
+    1760
+}
+
+fn sweep() -> int64 {
+    256
+}
+
+fn burn_for(i: int64) -> int64 {
+    burn_base() + i % sweep()
+}
+
+fn chain_len() -> int64 {
+    300
+}
+
+fn rounds() -> int64 {
+    80000
+}
+
+fn cell(v: int64, next: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    sequence proc[mem(normal)]
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec((v, next))
+    produces
+        pure c
+    end
+}
+
+// Built by a tail call with an accumulator, so the build itself needs almost no stack (the chain is
+// 1, 2, ..., n from the head).
+fn build_chain(n: int64, acc: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    case n == 0 of {
+        true -> acc;
+        false -> build_chain(n - 1, cell(n, acc))
+    }
+}
+
+fn make_chain(n: int64) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    build_chain(n, :none)
+}
+
+fn send_deep(chain: ref?(L, normal, (int64, ref?(L, normal, rec))), sink: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        _: boolean <- cast(sink, (:deep, ((((((((((((((((((((((((((((((((((((((((((((((((chain, 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0), 0)) impl ActorMessage {})
+    produces
+        pure 0
+    end
+}
+
+// Non-tail recursion: n frames of the sender's own, then the send.
+fn burn(n: int64, chain: ref?(L, normal, (int64, ref?(L, normal, rec))), sink: actor_ref) -> int64 {
+    case n == 0 of {
+        true -> send_deep(chain, sink);
+        false -> {
+            r: int64 <- burn(n - 1, chain, sink);
+            r + 1
+        }
+    }
+}
+
+// The sender: builds the chain, burns n frames, sends, and (if it got that far) ends normally.
+fn run(n: int64, sink: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: int64 <- burn(n, make_chain(chain_len()), sink);
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, sink)
+    end
+}
+
+fn sender(msg: (:go, int64), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        (:go, n: int64) -> run(n, state)
+    }
+}
+
+// The sink counts what it receives; (:report, who) sends the count to who.
+fn sink(msg: (:deep, ((((((((((((((((((((((((((((((((((((((((((((((((ref?(L, normal, (int64, ref?(L, normal, rec))), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64)) | (:report, actor_ref), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:deep, _: ((((((((((((((((((((((((((((((((((((((((((((((((ref?(L, normal, (int64, ref?(L, normal, rec))), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64), int64)) -> (:no_reply, state + 1);
+        (:report, who: actor_ref) -> report_to(who, state)
+    }
+}
+
+fn report_to(who: actor_ref, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast(who, (:count, state) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Driver state: senders started, ends by reason (normal, reservation_exceeded, any other), the sink.
+fn launch(state: { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) -> (:no_reply, { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) {
+    sequence proc[concurrency]
+        s: actor_ref <- spawn(state.sink, sender, stack_policy(262144, :keep_last_message), state_policy(:keep_state_area));
+        _: monitor_ref <- monitor(s);
+        _: boolean <- cast(s, (:go, burn_for(state.n)) impl ActorMessage {})
+    produces
+        pure (:no_reply, { n: state.n + 1, ended: state.ended, refused: state.refused, bad: state.bad, sink: state.sink })
+    end
+}
+
+fn ask_sink(state: { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) -> (:no_reply, { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(state.sink, (:report, me) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Adds the end to the right count.
+fn tally(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown, state: { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) -> { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref } {
+    case fr of {
+        (:explicit, a: atom) -> case a == :reservation_exceeded of {
+            true -> { n: state.n, ended: state.ended, refused: state.refused + 1, bad: state.bad, sink: state.sink };
+            false -> { n: state.n, ended: state.ended, refused: state.refused, bad: state.bad + 1, sink: state.sink }
+        };
+        :normal -> { n: state.n, ended: state.ended + 1, refused: state.refused, bad: state.bad, sink: state.sink };
+        :language_error -> { n: state.n, ended: state.ended, refused: state.refused, bad: state.bad + 1, sink: state.sink };
+        :memory_fault -> { n: state.n, ended: state.ended, refused: state.refused, bad: state.bad + 1, sink: state.sink };
+        :noproc -> { n: state.n, ended: state.ended, refused: state.refused, bad: state.bad + 1, sink: state.sink };
+        :foreign_fault -> { n: state.n, ended: state.ended, refused: state.refused, bad: state.bad + 1, sink: state.sink };
+        :unknown -> { n: state.n, ended: state.ended, refused: state.refused, bad: state.bad + 1, sink: state.sink }
+    }
+}
+
+fn after_down(state: { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) -> (:no_reply, { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) {
+    case state.n == rounds() of {
+        true -> ask_sink(state);
+        false -> launch(state)
+    }
+}
+
+fn yes_no(b: boolean) -> string {
+    case b of {
+        true -> "yes";
+        false -> "no"
+    }
+}
+
+fn finish(received: int64, state: { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) -> (:no_reply, { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) {
+    sequence proc[concurrency, device_io]
+        print("ends with another reason: ");
+        print_int64(state.bad);
+        println("");
+        println(concat("some sends delivered: ", yes_no(received > 0)));
+        println(concat("some sends refused: ", yes_no(state.refused > 0)));
+        println(concat("messages equal normal ends: ", yes_no(received == state.ended)));
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn driver(msg: :start | (:count, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) -> (:no_reply, { n: int64, ended: int64, refused: int64, bad: int64, sink: actor_ref }) {
+    case msg of {
+        :start -> launch(state);
+        (:count, c: int64) -> finish(c, state);
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> after_down(tally(fr, state))
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        k: actor_ref <- spawn(0, sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        d: actor_ref <- spawn({ n: 0, ended: 0, refused: 0, bad: 0, sink: k }, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: registered before anything is started (E2236); it keeps every report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

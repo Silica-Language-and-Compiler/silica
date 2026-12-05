@@ -1,0 +1,87 @@
+// Frame evacuation in a tail loop that keeps what it binds: a self tail call over (i, acc) where acc is
+// a list of records. Each iteration binds { x, y } from a helper (mk(i) = { x: i, y: 2i }), conses it
+// onto acc, and tail calls with i - 1, 200,000 iterations, so every record must survive the loop.
+// Message 200000 replies with the sum of x + y over the list: 3 * (200000 * 200001 / 2) = 60000300000;
+// message -200000 with its length, 200000. (Compare tail_loop_accumulating_list, which conses ints.)
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 60000300000, 200000, then done, then the status line.
+
+use trial_support_atom;
+
+fn nil() -> List[{ x: int64, y: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ x: int64, y: int64 }, mem(normal)] <- empty[{ x: int64, y: int64 }, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn push(v: { x: int64, y: int64 }, acc: List[{ x: int64, y: int64 }, mem(normal)]) -> List[{ x: int64, y: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ x: int64, y: int64 }, mem(normal)] <- prepend[{ x: int64, y: int64 }, mem(normal)](v, acc)
+    produces
+        pure r
+    end
+}
+
+fn mk(i: int64) -> { x: int64, y: int64 } {
+    { x: i, y: 2 * i }
+}
+
+fn sum_list(items: List[{ x: int64, y: int64 }, mem(normal)], s: int64) -> int64 {
+    case items.is_nil of {
+        true -> s;
+        false -> sum_list(items.tail, s + items.head.x + items.head.y)
+    }
+}
+
+fn count_list(items: List[{ x: int64, y: int64 }, mem(normal)], c: int64) -> int64 {
+    case items.is_nil of {
+        true -> c;
+        false -> count_list(items.tail, c + 1)
+    }
+}
+
+fn loop(i: int64, acc: List[{ x: int64, y: int64 }, mem(normal)], mode: int64) -> int64 {
+    case i == 0 of {
+        true -> case mode == 0 of {
+            true -> sum_list(acc, 0);
+            false -> count_list(acc, 0)
+        };
+        false -> {
+            r: { x: int64, y: int64 } <- mk(i);
+            next: List[{ x: int64, y: int64 }, mem(normal)] <- push(r, acc);
+            loop(i - 1, next, mode)
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg >= 0 of {
+        true -> (:reply, loop(msg, nil(), 0), state);
+        false -> (:reply, loop(0 - msg, nil(), 1), state)
+    }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                r1: int64 <- call(w, 200000 impl ActorMessage {});
+                print_int64(r1);
+                println("");
+                r2: int64 <- call(w, 0 - 200000 impl ActorMessage {});
+                print_int64(r2);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

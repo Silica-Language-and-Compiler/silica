@@ -117,7 +117,10 @@ Shifts by a register go through `cl` with `rcx` (`X3`) saved.
 
 ## 6. Threads, signals, TLS, actor stacks
 
-- pthreads and TLS through glibc exactly as `linux_aarch64` (`pthread_key_*`, no `fs:` access).
+- pthreads and the thread's actor record through glibc exactly as `linux_aarch64` (`pthread_key_*`). The stack
+  context is the exception: three static TLS words (local-exec, `fs:silica_rt_stack_top@tpoff`,
+  `fs:silica_rt_stack_span@tpoff`, `fs:silica_rt_stack_ctx@tpoff`) read by the function-entry stack check and the
+  frame helpers, since x86-64 has no free register for it (`hosted_chained_stack_chunks.md` §4.1).
 - Locks and waits are the `linux_rt_shims_asm` futex shims with `lock cmpxchg` / `xchg`, futex syscall 202.
 - Actor stacks keep the `prims_actors_stack_asm` design: one inaccessible reservation per actor, a
   synchronous `SIGSEGV` handler on a per-thread `sigaltstack` commits chunks, releases are `MAP_FIXED`
@@ -161,7 +164,7 @@ check at startup is still to do (debug phase).
 - Sections as on `linux_aarch64` (`.text`, `.rodata`, `.data.rel.ro`, `.bss`, `.rodata.silica_modpfx`);
   `.section .note.GNU-stack,"",@progbits` closes every unit; definitions `.globl` so `-rdynamic`
   exports them for the failure banner's `dladdr`; labels keep the `L_…` spelling of the AArch64 tree.
-- Link `-no-pie -rdynamic -lpthread` through `cc` with `crt1.o` calling `main`.
+- Link `-no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread` through `cc` with `crt1.o` calling `main`; `-z relro -z now` because libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
 
 ## 9. Lint (debug phase)
 

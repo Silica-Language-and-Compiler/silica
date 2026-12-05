@@ -1,0 +1,115 @@
+// A reply larger than the room left in a mapped stack chunk. Actor A recurses 3,000 levels deep
+// (non-tail: each level adds 1 to what the level below returned and A subtracts 3000 at the end),
+// then calls actor B, which builds a list of 40,000 records { x: i, y: 2i, z: 3i } for i = 40000
+// down to 1 (each record is three words, each list cell more: well over 256 KiB) and replies it.
+// A binds the reply at that depth and walks it.
+// Sum of x + y + z = 6 * i over i = 1..40000: 6 * 40000 * 40001 / 2 = 3 * 1600040000 = 4800120000.
+// Message 0 to A replies the sum, message 1 the length, 40000.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 4800120000, 40000, then done, then the status line (2).
+
+use trial_support_atom;
+
+fn nil() -> List[{ x: int64, y: int64, z: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ x: int64, y: int64, z: int64 }, mem(normal)] <- empty[{ x: int64, y: int64, z: int64 }, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn push(v: { x: int64, y: int64, z: int64 }, acc: List[{ x: int64, y: int64, z: int64 }, mem(normal)]) -> List[{ x: int64, y: int64, z: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ x: int64, y: int64, z: int64 }, mem(normal)] <- prepend[{ x: int64, y: int64, z: int64 }, mem(normal)](v, acc)
+    produces
+        pure r
+    end
+}
+
+fn mk(i: int64) -> { x: int64, y: int64, z: int64 } {
+    { x: i, y: 2 * i, z: 3 * i }
+}
+
+fn make_list(n: int64) -> List[{ x: int64, y: int64, z: int64 }, mem(normal)] {
+    case n == 0 of {
+        true -> nil();
+        false -> {
+            rest: List[{ x: int64, y: int64, z: int64 }, mem(normal)] <- make_list(n - 1);
+            r: { x: int64, y: int64, z: int64 } <- mk(n);
+            push(r, rest)
+        }
+    }
+}
+
+fn sum_list(items: List[{ x: int64, y: int64, z: int64 }, mem(normal)], s: int64) -> int64 {
+    case items.is_nil of {
+        true -> s;
+        false -> sum_list(items.tail, s + items.head.x + items.head.y + items.head.z)
+    }
+}
+
+fn count_list(items: List[{ x: int64, y: int64, z: int64 }, mem(normal)], c: int64) -> int64 {
+    case items.is_nil of {
+        true -> c;
+        false -> count_list(items.tail, c + 1)
+    }
+}
+
+fn b_beh(msg: int64, state: int64) -> (:reply, List[{ x: int64, y: int64, z: int64 }, mem(normal)], int64) {
+    l: List[{ x: int64, y: int64, z: int64 }, mem(normal)] <- make_list(msg);
+    (:reply, l, state)
+}
+
+fn fetch(peer: actor_ref, k: int64) -> List[{ x: int64, y: int64, z: int64 }, mem(normal)] {
+    sequence proc[concurrency]
+        r: List[{ x: int64, y: int64, z: int64 }, mem(normal)] <- call(peer, k impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn leaf(peer: actor_ref, mode: int64) -> int64 {
+    l: List[{ x: int64, y: int64, z: int64 }, mem(normal)] <- fetch(peer, 40000);
+    case mode == 0 of {
+        true -> sum_list(l, 0);
+        false -> count_list(l, 0)
+    }
+}
+
+fn descend(n: int64, peer: actor_ref, mode: int64) -> int64 {
+    case n == 0 of {
+        true -> leaf(peer, mode);
+        false -> {
+            below: int64 <- descend(n - 1, peer, mode);
+            below + 1
+        }
+    }
+}
+
+fn a_beh(msg: int64, state: { peer: actor_ref }) -> (:reply, int64, { peer: actor_ref }) {
+    (:reply, descend(3000, state.peer, msg) - 3000, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                b: actor_ref <- spawn(0, b_beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                a: actor_ref <- spawn({ peer: b }, a_beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                r1: int64 <- call(a, 0 impl ActorMessage {});
+                print_int64(r1);
+                println("");
+                r2: int64 <- call(a, 1 impl ActorMessage {});
+                print_int64(r2);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

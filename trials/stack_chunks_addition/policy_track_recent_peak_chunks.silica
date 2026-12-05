@@ -1,0 +1,68 @@
+// Stack policy :track_recent_peak retains the most any of the last 32 messages used. After a deep message
+// (300,000 frames) and five shallow ones the committed stack still equals the deep one; after 32 more
+// shallow ones the deep sample has left the window: committed is above zero and below the deep value,
+// and the high-water mark is unchanged.
+// Derivation: four booleans (deep committed > 1 MiB, equal after five, shrunk after 32 more, high water
+// unchanged), all true; done; status line 2.
+
+use trial_support_atom;
+
+fn depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- depth(msg);
+    (:reply, r, state)
+}
+
+fn shallow_calls(w: actor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            sequence proc[concurrency]
+                _: int64 <- call(w, 50 impl ActorMessage {});
+                rest: int64 <- shallow_calls(w, n - 1)
+            produces
+                pure rest + 1
+            end
+        }
+    }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :track_recent_peak), state_policy(:keep_state_area));
+                _: int64 <- call(w, 300000 impl ActorMessage {});
+                deep: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- shallow_calls(w, 5);
+                mid: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- shallow_calls(w, 32);
+                after: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_boolean(deep.committed > 1048576);
+                println("");
+                print_boolean(mid.committed == deep.committed);
+                println("");
+                print_boolean(after.committed > 0 and after.committed < deep.committed);
+                println("");
+                print_boolean(after.high_water == deep.high_water);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

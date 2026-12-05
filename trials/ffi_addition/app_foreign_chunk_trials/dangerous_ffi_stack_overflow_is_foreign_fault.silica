@@ -1,0 +1,45 @@
+use trial_wait_int64;
+
+module dangerous_ffi_stack_overflow_is_foreign_fault;
+
+// A foreign call that runs past the end of its chunk ends the calling actor with :foreign_fault (reason
+// tag 5), the same as any other fault inside foreign code, and not with :reservation_exceeded or
+// :stack_exhausted: the guard page below the chunk's usable part takes the fault, the guarded handler
+// recovers on the actor's Silica stack, and the actor ends. SILICA_FFI_STACK_BYTES
+// (dangerous_ffi_stack_overflow_is_foreign_fault.env) is 64 KiB; silica_ffi_stack_burn needs 200 frames of at
+// least 1,024 bytes, over 200 KB, so the recursion reaches the guard page on every target. The worker
+// is unsupervised: the root supervisor reports it and the harness ends the run at the report's last
+// line. Nothing is printed by the program itself.
+// Expected: the failure report (reason :foreign_fault, reason_tag 5), status 0 after the marker.
+// PENDING: the report text (the call_stack frames) is derived from
+// app_guarded_fault_trials/dangerous_guarded_null_deref_fault.scout, not from a run.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_stack_burn"
+fn burn_raw(depth: int64) -> int64;
+
+fn ffi_worker(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[external_danger]
+        _: int64 <- burn_raw(msg)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(0, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 200 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

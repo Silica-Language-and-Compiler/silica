@@ -1,0 +1,60 @@
+// §15.1.2.2: a reserve given in stack_policy(reserve, ...) is only a cap over the actor's stack chunks
+// and state segments; nothing is reserved or mapped at spawn, and the first stack chunk is mapped at the
+// actor's first dispatch. A reserve of 2^62 bytes, far beyond any address space, is therefore accepted:
+// the spawn succeeds (it used to fail with :stack_reserve_failed), the actor runs and replies, and its
+// usage reads the cap as `reserved`.
+// An actor (the spawner) spawns the capped actor w itself, so the spawn happens inside an actor.
+// Each reading is a boolean, because the committed byte counts depend on the host's page and chunk size.
+//
+// Expected output, one line each:
+//   true    reserved == 2^62 right after the spawn
+//   true    committed == 0 right after the spawn: no stack is mapped before the first dispatch
+//   15      call(w, 5) on state 10 replies
+//   true    committed > 0 afterwards (:keep_high_water): the first chunk was mapped at that dispatch
+//   true    reserved is still 2^62
+//   done
+
+use trial_wait_int64;
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg + state, state)
+}
+
+fn spawner(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency, device_io]
+        w: actor_ref <- spawn(10, beh, stack_policy(4611686018427387904, :keep_high_water), state_policy(:keep_state_area));
+        before: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+        print_boolean(before.reserved == 4611686018427387904);
+        println("");
+        print_boolean(before.committed == 0);
+        println("");
+        r: int64 <- call(w, msg impl ActorMessage {});
+        print_int64(r);
+        println("");
+        after: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+        print_boolean(after.committed > 0);
+        println("");
+        print_boolean(after.reserved == 4611686018427387904);
+        println("")
+    produces
+        pure (:reply, r, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                s: actor_ref <- spawn(0, spawner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: int64 <- call(s, 5 impl ActorMessage {});
+                println("done")
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

@@ -1,0 +1,147 @@
+// The clear that runs when a state node is released stays inside the released range, for sizes of every
+// alignment and on both sides of the non-temporal threshold (4,096 bytes on linux_x86_64; 16-byte SSE2
+// stores with a scalar head and tail below it). For each size S a fresh keeper actor is spawned with the
+// state { a: string, b: string, c: string }: A is 40 bytes and C 56 bytes of a known nonzero pattern, B is
+// S bytes of 255. The sizes are every S in 1 .. 257 and then 4095, 4096, 4097, 8191, 8192 and 8193
+// (263 sizes). One message (:drop) replaces the state by { a: old a, b: "", c: old c }: the new state
+// keeps the two neighbour nodes and drops B, so B's node is released by the state update and the runtime
+// clears it. Then the driver asks for a digest of A and of C (:digest_a, :digest_c): the sum of the bytes
+// plus 16,777,216 times the position-weighted sum (byte i times i + 1), both read byte by byte with
+// byte_at. A byte of A or C that the clear of B's node changed, or that it missed on the way past, shows up
+// in either sum.
+// Expected digests (computed outside the program from the patterns, byte i of A = (37 i + 11) % 255 + 1,
+// byte i of C = (91 i + 7) % 255 + 1):
+//   A: sum 5115, weighted 110180 -> 1848513663995
+//   C: sum 6968, weighted 203918 -> 3421176339256
+// ADJACENCY: the language has no addresses, so adjacency is by construction, not observed. The spawn
+// copies the initial state into the new actor's state segments node by node in the order of the state's
+// fields (a, b, c), and state nodes are laid out one after the other in a segment (they never move except
+// in a compaction, and none runs here), so A's, B's and C's nodes are neighbours whenever they fit one
+// segment. A segment is at least one page (16 KiB on Apple silicon, 4 KiB on linux_x86_64): for
+// S = 4095 .. 8193 on a 4 KiB first segment the three nodes may fall in different segments, and those sizes
+// then check the release of a node with a segment of its own and that the other nodes are untouched,
+// not adjacency. For S = 1 .. 257 (nodes of 8 up to about 270 bytes, every length modulo 16) all three
+// nodes fit the first segment on both hosts.
+// Not observed here: that a re-claimed block of the same size reads zero (the string nodes are always
+// written in full); that is zero_fill_addition/claimed_memory_reads_zero_all_sizes_after_dirty_release.
+// Output: one line "<count> sizes checked, <bad> wrong" and done.
+// Expected: 263 sizes checked, 0 wrong; then done; then the status line (atom index 2).
+
+use trial_support_atom;
+
+fn pattern_list(i: int64, n: int64, mul: int64, add: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i < 0 of {
+        true -> acc;
+        false -> pattern_cell(i, n, mul, add, acc)
+    }
+}
+
+fn pattern_cell(i: int64, n: int64, mul: int64, add: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)]((i * mul + add) % 255 + 1, acc)
+    produces
+        pure pattern_list(i - 1, n, mul, add, ys)
+    end
+}
+
+fn pattern_string(n: int64, mul: int64, add: int64) -> string {
+    sequence proc[mem(normal), transport]
+        empty: List[int64, mem(normal)] <- [];
+        parts: List[int64, mem(normal)] <- pattern_list(n - 1, n, mul, add, empty);
+        s: string <- bytes_of(parts)
+    produces
+        pure s
+    end
+}
+
+fn digest_step(s: string, i: int64, sum: int64, weighted: int64) -> int64 {
+    case i == length_bytes(s) of {
+        true -> sum + 16777216 * weighted;
+        false -> digest_byte(s, i, sum, weighted)
+    }
+}
+
+fn digest_byte(s: string, i: int64, sum: int64, weighted: int64) -> int64 {
+    sequence proc[transport]
+        v: int64 <- byte_at(s, i)
+    produces
+        pure digest_step(s, i + 1, sum + v, weighted + (i + 1) * v)
+    end
+}
+
+fn keeper(msg: int64, state: { a: string, b: string, c: string }) -> (:reply, int64, { a: string, b: string, c: string }) {
+    case msg of {
+        0 -> (:reply, 0, { a: state.a, b: "", c: state.c });
+        1 -> (:reply, digest_step(state.a, 0, 0, 0), state);
+        _: int64 -> (:reply, digest_step(state.c, 0, 0, 0), state)
+    }
+}
+
+fn size_of(k: int64) -> int64 {
+    case k of {
+        258 -> 4095;
+        259 -> 4096;
+        260 -> 4097;
+        261 -> 8191;
+        262 -> 8192;
+        263 -> 8193;
+        _: int64 -> k
+    }
+}
+
+fn new_keeper(size: int64) -> actor_ref {
+    sequence proc[concurrency]
+        a: string <- pattern_string(40, 37, 11);
+        b: string <- pattern_string(size, 0, 254);
+        c: string <- pattern_string(56, 91, 7);
+        w: actor_ref <- spawn({ a: a, b: b, c: c }, keeper, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+    produces
+        pure w
+    end
+}
+
+// 0 when both neighbours' digests are the expected ones after B's node was released, else 1.
+fn check_size(size: int64) -> int64 {
+    sequence proc[concurrency]
+        w: actor_ref <- new_keeper(size);
+        _: int64 <- call(w, 0 impl ActorMessage {});
+        da: int64 <- call(w, 1 impl ActorMessage {});
+        dc: int64 <- call(w, 2 impl ActorMessage {})
+    produces
+        pure case da == 1848513663995 of {
+            true -> case dc == 3421176339256 of {
+                true -> 0;
+                false -> 1
+            };
+            false -> 1
+        }
+    end
+}
+
+fn check_all(k: int64, bad: int64) -> int64 {
+    case k > 263 of {
+        true -> bad;
+        false -> check_all(k + 1, bad + check_size(size_of(k)))
+    }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[device_io]
+                bad: int64 <- check_all(1, 0);
+                print_int64(263);
+                print(" sizes checked, ");
+                print_int64(bad);
+                println(" wrong");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

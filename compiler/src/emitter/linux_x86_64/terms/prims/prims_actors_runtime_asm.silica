@@ -87,10 +87,15 @@
 // and restored with a parked actor's context (prims_actors_carrier_asm.silica header).
 // 2026-11-28 +16 for monitors and links (spec §15.4.8.5, §15.4.8.6; the block Monitors and links in
 // prims_actors_runtime_asm_b.silica): #616 the actor's halves (32-byte nodes of its own state area: I watch,
-// watched by, linked to), touched only by the actor's own thread; #624 is unused (it held a list of pending
+// watched by, linked to), touched only by the actor's own thread; #624 is the actor's stack context (prims_actors_stack_asm silica_rt_stack_ctx_load; 0 until its first
+// dispatch on stack chunks; it held a list of pending
 // operations until the monitor and link code stopped allocating blocks of its own). Control block 632 B
-// now. #160 / #168 (unused since stage 4e) are the kept gap of a
-// :keep_state_area compaction (prims_actors_state_asm.silica); #176 is unused.
+// then. State chain slice B (2026-12-04): control block 648 B. #160 is the first segment of the actor's
+// state chain and #168 its current one (0: none), #632 the bytes of every state segment the actor holds
+// and #640 the most #632 has been (both read by another thread, silica_rt_get_actor_memory_usage_acb)
+// (prims_actors_state_asm.silica); #176 is unused.
+// The copy under way (2026-12-04): control block 656 B. #648 is the destination of a copy the actor could
+// be ended inside, tagged (prims_actors_state_asm: silica_rt_copy_abandon); 0 when no such copy is running.
 // spawn_linked Phase A (supervisors_implementation_development_plan): spawn_linked(X0,X1,X2,X3,X4)->X0
 // X0=init X1=beh X2=agent_type (int64) X3=row/core metadata (0 default), X4=optional supervisor trampoline.
 // Offsets: #192 supervisor actor_ref (0 root), #200 agent_type atom, #208 core_id, #216 supervision block (0 for a worker),
@@ -184,8 +189,8 @@ Lsp_entry:
 	mov	QWORD PTR [rbp - 24], rdi
 	mov	QWORD PTR [rbp - 32], 1
 	mov	edi, 1
-	mov	esi, 632
-	call	calloc
+	mov	esi, 656
+	call	silica_rt_nc_calloc
 	mov	rdi, rax
 	mov	QWORD PTR [rbp - 8], rdi
 	test	rdi, rdi
@@ -263,24 +268,24 @@ Lsp0_no_sb:
 	jnz	LBB0_adopted
 	sub	rsp, 64
 	mov	rdi, rsp
-	call	pthread_attr_init
+	call	silica_rt_nc_pthread_attr_init
 	mov	rdi, rsp
 	mov	esi, 0x20000
-	call	pthread_attr_setstacksize
+	call	silica_rt_nc_pthread_attr_setstacksize
 	lea	rdx, [rip + actor_thread_main]
 	mov	rcx, QWORD PTR [rbp - 8]
 	lea	rdi, [rcx + 144]
 	mov	rsi, rsp
-	call	pthread_create
+	call	silica_rt_nc_pthread_create
 	mov	edi, eax
 	mov	QWORD PTR [rbp - 40], rdi
 	mov	rdi, rsp
-	call	pthread_attr_destroy
+	call	silica_rt_nc_pthread_attr_destroy
 	add	rsp, 64
 	cmp	QWORD PTR [rbp - 40], 0
 	je	LBB0_3
 # %bb.2: the host refused the thread. What this spawn took goes back (identity, reservation,
-# alternate stack, control block; nothing else was taken for a dangerous actor), then the spawner
+# alternate stack, a supervisor's own supervision block, control block), then the spawner
 # fails with (:explicit, :thread_limit), or main aborts: silica_rt_spawn_thread_failed
 # (actor_memory_budget_plan.md item N, #5 option C). Never returns here.
 	mov	rdi, QWORD PTR [rbp - 8]
@@ -288,6 +293,9 @@ Lsp0_no_sb:
 	mov	rdi, QWORD PTR [rbp - 8]
 	xor	esi, esi
 	call	silica_rt_actor_stack_free
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 216]
+	call	silica_rt_sb_unref
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_free_clear
 	call	silica_rt_spawn_thread_failed
@@ -300,26 +308,41 @@ LBB0_ident_failed:
 	jne	LBB0_4
 	call	silica_rt_identity_exhausted
 LBB0_reserve_failed:
+# A supervisor's own supervision block (+216, made above for its trampoline) goes back with the control
+# block on every failure path from here on: this spawn holds its one reference.
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_idt_remove
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 216]
+	call	silica_rt_sb_unref
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_free_clear
 	call	silica_rt_spawn_reserve_failed
 LBB0_state_failed:
-# The reservation exists but cannot hold the initial state: identity, reservation and control block
-# go back, then the spawner fails (or main aborts). Never returns here.
+# The initial state could not be placed ([rbp - 64] = silica_rt_state_install's answer): identity, state
+# chain, reservation and control block go back, then the spawner fails (or main aborts): with no memory
+# for the copier's table (2) through silica_rt_spawn_state_no_table, otherwise as a state the child
+# cannot hold. Never returns here.
+	mov	QWORD PTR [rbp - 64], rdi
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_idt_remove
 	mov	rdi, QWORD PTR [rbp - 8]
 	xor	esi, esi
 	call	silica_rt_actor_stack_free
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 216]
+	call	silica_rt_sb_unref
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_free_clear
+	cmp	QWORD PTR [rbp - 64], 2
+	je	LBB0_state_no_table
 	call	silica_rt_spawn_state_too_large
+LBB0_state_no_table:
+	call	silica_rt_spawn_state_no_table
 LBB0_3:
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rdi, QWORD PTR [rax + 144]
-	call	pthread_detach
+	call	silica_rt_nc_pthread_detach
 LBB0_adopted:
 # Phase E: the supervisor trampoline (SB#48) runs in the actor's first dispatch on its carrier (or
 # on the new thread of a dangerous actor); wait until #224 is set so callers see a materialized
@@ -383,8 +406,8 @@ LBBsl_common:
 	mov	QWORD PTR [rbp - 16], rsi
 	mov	QWORD PTR [rbp - 24], rdi
 	mov	edi, 1
-	mov	esi, 632
-	call	calloc
+	mov	esi, 656
+	call	silica_rt_nc_calloc
 	mov	rdi, rax
 	mov	QWORD PTR [rbp - 8], rdi
 	test	rdi, rdi
@@ -543,19 +566,19 @@ Lslp_policy:
 	jnz	LBBsl_adopted
 	sub	rsp, 64
 	mov	rdi, rsp
-	call	pthread_attr_init
+	call	silica_rt_nc_pthread_attr_init
 	mov	rdi, rsp
 	mov	esi, 0x20000
-	call	pthread_attr_setstacksize
+	call	silica_rt_nc_pthread_attr_setstacksize
 	lea	rdx, [rip + actor_thread_main]
 	mov	rcx, QWORD PTR [rbp - 8]
 	lea	rdi, [rcx + 144]
 	mov	rsi, rsp
-	call	pthread_create
+	call	silica_rt_nc_pthread_create
 	mov	edi, eax
 	mov	QWORD PTR [rbp - 40], rdi
 	mov	rdi, rsp
-	call	pthread_attr_destroy
+	call	silica_rt_nc_pthread_attr_destroy
 	add	rsp, 64
 	cmp	QWORD PTR [rbp - 40], 0
 	je	LBBsl_3
@@ -570,6 +593,9 @@ Lslp_policy:
 	mov	rdi, QWORD PTR [rbp - 8]
 	xor	esi, esi
 	call	silica_rt_actor_stack_free
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 216]
+	call	silica_rt_sb_unref
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_free_clear
 	mov	rdi, QWORD PTR [rbp - 56]
@@ -594,22 +620,33 @@ LBBsl_ident_failed:
 	jne	LBBsl_4
 	call	silica_rt_identity_exhausted
 LBBsl_reserve_failed:
+# A supervisor child's own supervision block (+216, made above for its trampoline) goes back with the
+# control block on every failure path from here on: this spawn holds its one reference.
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_idt_remove
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 216]
+	call	silica_rt_sb_unref
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_free_clear
 	mov	rdi, QWORD PTR [rbp - 56]
 	call	silica_rt_acb_release
 	call	silica_rt_spawn_reserve_failed
 LBBsl_state_failed:
-# The reservation cannot hold the initial state: identity, reservation, control block, the hold on the
-# supervisor and a row child's reference on the supervision block go back, then the spawner fails (or
-# main aborts). Never returns here.
+# The initial state could not be placed ([rbp - 64] = silica_rt_state_install's answer): identity, state
+# chain, reservation, control block, the hold on the supervisor and a row child's reference on the
+# supervision block go back, then the spawner fails (or main aborts): with no memory for the copier's
+# table (2) through silica_rt_spawn_state_no_table, otherwise as a state the child cannot hold. Never
+# returns here.
+	mov	QWORD PTR [rbp - 64], rdi
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_idt_remove
 	mov	rdi, QWORD PTR [rbp - 8]
 	xor	esi, esi
 	call	silica_rt_actor_stack_free
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 216]
+	call	silica_rt_sb_unref
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_free_clear
 	mov	rdi, QWORD PTR [rbp - 56]
@@ -622,11 +659,15 @@ LBBsl_state_failed:
 	mov	rdi, QWORD PTR [rax + 88]
 	call	silica_rt_sb_unref
 LBBsl_state_failed_go:
+	cmp	QWORD PTR [rbp - 64], 2
+	je	LBBsl_state_no_table
 	call	silica_rt_spawn_state_too_large
+LBBsl_state_no_table:
+	call	silica_rt_spawn_state_no_table
 LBBsl_3:
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rdi, QWORD PTR [rax + 144]
-	call	pthread_detach
+	call	silica_rt_nc_pthread_detach
 LBBsl_adopted:
 # Phase E e4f: wait until the new actor has started (ACB #224 == 1: at adoption for a plain
 # actor; after its trampoline, in its first dispatch, for a supervisor child; after the TLS
@@ -721,14 +762,15 @@ fn actor_rt_asm_chunk_1() -> string {
 	test	r10, r10
 	jnz	LBB1_skip_tramp
 	mov	rdi, rax
-	mov	r10, QWORD PTR [rax + 272]
-	test	r10, r10
+	call	silica_rt_stack_dispatch_sp
+	test	r11, r11
 	jz	LBB1_sw_none_0
-	mov	r10, QWORD PTR [rax + 528]
-	mov	r11, rsp
-	mov	QWORD PTR [rax + 368], r11
-	mov	rsp, r10
+	mov	QWORD PTR [rax + 368], rsp
+	mov	rsp, r11
 LBB1_sw_none_0:
+# The thread's stack context for the stack this runs on (silica_rt_stack_ctx_load, rax = the actor: its own
+# on its reservation when stack chunks are in use, else none).
+	call	silica_rt_stack_ctx_load
 	call	rbx
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	r11, QWORD PTR [rax + 368]
@@ -938,13 +980,14 @@ LBB1_payload_not_owned:
 	jz	LBB1_ingress_no_beh
 	call	silica_rt_beh_proven_store
 	mov	rdx, rsp
-	mov	r10, QWORD PTR [rax + 272]
-	test	r10, r10
+	call	silica_rt_stack_dispatch_sp
+	test	r11, r11
 	jz	LBB1_sw_none_1
-	mov	r10, QWORD PTR [rax + 528]
-	mov	r11, rsp
-	mov	QWORD PTR [rax + 368], r11
-	mov	rsp, r10
+	mov	QWORD PTR [rax + 368], rsp
+	mov	rsp, r11
+# The thread's stack context for the stack this runs on (silica_rt_stack_ctx_load, rax = the actor: its own
+# on its reservation when stack chunks are in use, else none).
+	call	silica_rt_stack_ctx_load
 	call	rbx
 	jmp	LBB1_sw_ran_1
 LBB1_sw_none_1:
@@ -955,6 +998,9 @@ LBB1_sw_none_1:
 	sub	rsp, 16
 	mov	QWORD PTR [rsp], rbp
 	mov	rbp, rsp
+# The thread's stack context for the stack this runs on (silica_rt_stack_ctx_load, rax = the actor: its own
+# on its reservation when stack chunks are in use, else none).
+	call	silica_rt_stack_ctx_load
 	call	rbx
 	mov	rsp, rbp
 	mov	rbp, QWORD PTR [rsp]
@@ -1014,12 +1060,13 @@ LBB1_ingress_no_beh:
 	mov	rsi, rcx
 	test	r11, r11
 	jz	LBB1_ingress_restart_call
-	mov	r10, QWORD PTR [rax + 272]
-	test	r10, r10
+	call	silica_rt_stack_dispatch_sp
+	test	r11, r11
 	jz	LBB1_ingress_restart_call
-	mov	r10, QWORD PTR [rax + 528]
 	mov	QWORD PTR [rax + 368], rsp
-	mov	rsp, r10
+	mov	rsp, r11
+# The thread's stack context (silica_rt_stack_ctx_load): this work runs on the actor's first chunk.
+	call	silica_rt_stack_ctx_load
 	call	silica_rt_supervisor_restart_and_report
 	lea	rsp, [rbp - 176]
 	mov	rax, QWORD PTR [rbp - 8]
@@ -1046,13 +1093,14 @@ LBB1_ingress_user_beh:
 	jz	LBB1_ingress_no_beh
 	call	silica_rt_beh_proven_store
 	mov	rdx, rsp
-	mov	r10, QWORD PTR [rax + 272]
-	test	r10, r10
+	call	silica_rt_stack_dispatch_sp
+	test	r11, r11
 	jz	LBB1_sw_none_2
-	mov	r10, QWORD PTR [rax + 528]
-	mov	r11, rsp
-	mov	QWORD PTR [rax + 368], r11
-	mov	rsp, r10
+	mov	QWORD PTR [rax + 368], rsp
+	mov	rsp, r11
+# The thread's stack context for the stack this runs on (silica_rt_stack_ctx_load, rax = the actor: its own
+# on its reservation when stack chunks are in use, else none).
+	call	silica_rt_stack_ctx_load
 	call	rbx
 	jmp	LBB1_sw_ran_2
 LBB1_sw_none_2:
@@ -1063,6 +1111,9 @@ LBB1_sw_none_2:
 	sub	rsp, 16
 	mov	QWORD PTR [rsp], rbp
 	mov	rbp, rsp
+# The thread's stack context for the stack this runs on (silica_rt_stack_ctx_load, rax = the actor: its own
+# on its reservation when stack chunks are in use, else none).
+	call	silica_rt_stack_ctx_load
 	call	rbx
 	mov	rsp, rbp
 	mov	rbp, QWORD PTR [rsp]
@@ -1148,14 +1199,15 @@ LBB1_reply_drain:
 	mov	QWORD PTR [rbp - 64], r10
 	test	r10, r10
 	jz	LBB1_reply_drain_call
-	mov	r11, QWORD PTR [rax + 272]
+	call	silica_rt_stack_dispatch_sp
 	test	r11, r11
 	jz	LBB1_reply_drain_call
-	mov	r11, QWORD PTR [rax + 528]
 	mov	QWORD PTR [rax + 368], rsp
 	mov	rsp, r11
 	mov	rdi, rax
 	mov	rsi, rax
+# The thread's stack context (silica_rt_stack_ctx_load): this work runs on the actor's first chunk.
+	call	silica_rt_stack_ctx_load
 	call	silica_rt_supervisor_drain_ingress
 	lea	rsp, [rbp - 128]
 	mov	rax, QWORD PTR [rbp - 8]
@@ -1278,11 +1330,20 @@ LBB1_exit:
 	mov	QWORD PTR [rbp - 64], r10
 	test	r10, r10
 	jz	LBB1_exit_deliver
-	mov	r11, QWORD PTR [rax + 272]
+# The top of the actor's first chunk (taken now when the actor holds none; when it cannot be had the
+# phase runs where the thread stands).
+	call	silica_rt_stack_dispatch_sp_try
 	test	r11, r11
 	jz	LBB1_exit_deliver
-	mov	r11, QWORD PTR [rax + 528]
+# The thread is about to stand on the actor's stack: the saved runtime rsp (+368) names the carrier's
+# free stack below this frame and its result area, as a resume leaves it (Lcar_resume), so the
+# runtime's C library calls of the delivering phase run there (silica_rt_nc_in). Cleared with the move
+# back before LBB1_exit_free_stack.
+	lea	r10, [rbp - 176]
+	mov	QWORD PTR [rax + 368], r10
 	mov	rsp, r11
+# The thread's stack context (silica_rt_stack_ctx_load): this phase runs on the actor's first chunk.
+	call	silica_rt_stack_ctx_load
 LBB1_exit_deliver:
 	mov	rdi, QWORD PTR [rbp - 8]
 	call	silica_rt_registry_forget_actor
@@ -1347,6 +1408,10 @@ LBB1_exit_no_sup_drain:
 	cmp	QWORD PTR [rbp - 64], 0
 	je	LBB1_exit_free_stack
 	lea	rsp, [rbp - 192]
+# Back on the carrier's stack: no saved runtime rsp any more (a park in the delivering phase, or the
+# store above, left one), so native-stack calls are made where the thread stands.
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rax + 368], 0
 LBB1_exit_free_stack:
 	mov	rdi, QWORD PTR [rbp - 8]
 	xor	esi, esi
@@ -1405,6 +1470,7 @@ silica_rt_thread_actor_end:
 	test	rax, rax
 	jz	Ltae_no_base
 	mov	rsp, rax
+	mov	QWORD PTR [rbx + 368], 0
 	lea	rbp, [rsp + 128]
 	mov	rdi, rbx
 	xor	esi, esi
@@ -1413,13 +1479,15 @@ silica_rt_thread_actor_end:
 	call	silica_rt_actor_final_release
 	jmp	LBB1_thread_done
 Ltae_no_base:
+# On its own stack, or on the stack it could not leave: no call is redirected to the native stack from here.
+	mov	QWORD PTR [rbx + 368], 0
 # No base recorded (not reachable from a thread actor_thread_main started): the holds go and the
 # thread ends the way libc can, without its stacks.
 	mov	rdi, rbx
 	call	silica_rt_actor_final_release
 Ltae_exit:
 	xor	edi, edi
-	call	pthread_exit
+	call	silica_rt_nc_pthread_exit
 	jmp	Ltae_exit
 	.p2align	2 # functional queue dequeue; caller holds queue's lock
 silica_rt_q_dequeue_locked: # X0 = &queue (pair: front, rear). Returns X0 = node or null.
@@ -1487,7 +1555,7 @@ Lsilica_rt_actor_send_unused:
 
 fn actor_rt_asm_chunk_3() -> string {
     "	mov	esi, 152
-	call	calloc
+	call	silica_rt_nc_calloc
 	mov	rdi, rax
 	test	rdi, rdi
 	jz	LBB2_5
@@ -1605,7 +1673,7 @@ LBB3_entry:
 LBB3_conv_ok:
 	mov	edi, 1
 	mov	esi, 152
-	call	calloc
+	call	silica_rt_nc_calloc
 	mov	rdi, rax
 	test	rdi, rdi
 	jz	LBB3_7
@@ -1925,7 +1993,7 @@ silica_rt_actor_call_acb:
 	mov	QWORD PTR [rbp - 32], 1
 	mov	edi, 1
 	mov	esi, 176
-	call	calloc
+	call	silica_rt_nc_calloc
 	mov	rdi, rax
 	test	rdi, rdi
 	jz	LBB4_dead
@@ -2005,24 +2073,31 @@ LBB4_wait_start:
 	test	rax, rax
 	jz	LBB4_7
 	mov	r10, rsp
-	mov	r11, QWORD PTR [rdi + 272]
-	cmp	r10, r11
-	jb	LBB4_7
-	add	r11, QWORD PTR [rdi + 280]
-	cmp	r10, r11
-	jae	LBB4_7
+	call	silica_rt_on_actor_stack
+	test	r10, r10
+	jz	LBB4_7
 	call	silica_rt_ctx_save
 	test	rdi, rdi
 	jnz	LBB4_wait_start
+# Parking: the thread leaves the actor's stack for its carrier's base before the lock that lets another
+# carrier resume the actor is released, and the saved runtime rsp is cleared; what the tail needs is in
+# a frame at that base (nothing of the actor's stack is read after the unlock).
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rcx, QWORD PTR [rbp - 40]
+	mov	rdx, QWORD PTR [rbp - 48]
+	mov	rsp, QWORD PTR [rdx + 48]
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdx
+	mov	QWORD PTR [rcx + 368], 0
 	mov	QWORD PTR [rax + 48], rcx
 	mov	QWORD PTR [rcx + 448], 4
 	lea	rdi, [rax + 72]
 	call	silica_rt_lock_unlock
-# Back to the loop of the carrier this thread is ([rbp-48], read before the park was published: once
-# parked the actor may be moved at its next boundary and its #440 name another carrier).
-	mov	rdi, QWORD PTR [rbp - 48]
+# Back to the loop of the carrier this thread is (read before the park was published, now at [rbp-8]
+# of the frame at its base: once parked the actor may be moved at its next boundary and its #440 name
+# another carrier).
+	mov	rdi, QWORD PTR [rbp - 8]
 	jmp	silica_rt_carrier_loop_enter
 LBB4_7: # =>This Inner Loop Header: Depth=1
 # Phase E e4f: blocking wait. Earlier 1 ms timedwait_relative_np was a missed-signal
@@ -2096,8 +2171,18 @@ LBB4_leave:
 LBB4_too_large:
 # reply_set 4: the reply did not fit this caller's lowered reservation (the replier could not grow it,
 # silica_rt_reply_place); the caller fails with (:explicit, :reservation_exceeded). Never returns.
-	mov	rdi, QWORD PTR [rip + silica_rt_reservation_exceeded_atom]
+# Under a lowered reservation that is the reservation passed; under the default one the stack could not
+# be had at all: (:explicit, :out_of_memory).
 	and	rsp, -16
+	call	silica_rt_tls_current_actor_get
+	mov	rax, rdi
+	mov	rdi, QWORD PTR [rip + silica_rt_out_of_memory_atom]
+	test	rax, rax
+	jz	LBB4_too_large_reason
+	cmp	QWORD PTR [rax + 376], 0
+	je	LBB4_too_large_reason
+	mov	rdi, QWORD PTR [rip + silica_rt_reservation_exceeded_atom]
+LBB4_too_large_reason:
 	call	silica_rt_fail_self
 LBB4_9:
 	leave

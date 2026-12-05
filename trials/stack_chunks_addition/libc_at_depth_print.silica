@@ -1,0 +1,80 @@
+// Runtime library calls at depth: an actor recurses 50,000 levels deep (non-tail: each level adds 1 to
+// what the level below returned), so its frames sit on chained stack chunks. At the bottom it builds a
+// line with an int-to-string function (int_text, written here with concat and one flat case of digits,
+// as the compiler's own decimal printer is) and string concatenation, and prints it. The depth comes
+// back up the recursion as the reply and main prints it.
+//
+// Line 1 (printed by the actor at the bottom): "bottom: " ++ "50000" ++ " levels, marker " ++
+//   int_text(50000 * 3 + 7) = "bottom: 50000 levels, marker 150007".
+// Line 2 (printed by main): the bottom returns 0 and 50,000 levels each add 1: 50000.
+// The actor prints before it replies and main prints after the reply, so the order is fixed.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: the marker line, 50000, then done, then the status line (2).
+
+use trial_support_atom;
+
+fn digit_char(d: int64) -> string {
+    case d of {
+        0 -> "0";
+        1 -> "1";
+        2 -> "2";
+        3 -> "3";
+        4 -> "4";
+        5 -> "5";
+        6 -> "6";
+        7 -> "7";
+        8 -> "8";
+        9 -> "9";
+        _: int64 -> "?"
+    }
+}
+
+fn int_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit_char(n);
+        false -> concat(int_text(n / 10), digit_char(n % 10))
+    }
+}
+
+fn report_line(total: int64) -> int64 {
+    sequence proc[device_io]
+        _: atom <- println(concat(concat(concat("bottom: ", int_text(total)), " levels, marker "), int_text(total * 3 + 7)))
+    produces
+        pure 0
+    end
+}
+
+fn level(n: int64, total: int64) -> int64 {
+    case n == 0 of {
+        true -> report_line(total);
+        false -> {
+            below: int64 <- level(n - 1, total);
+            below + 1
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- level(msg, msg);
+    (:reply, r, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                r: int64 <- call(w, 50000 impl ActorMessage {});
+                print_int64(r);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

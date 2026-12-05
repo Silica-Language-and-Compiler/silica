@@ -1,0 +1,57 @@
+use trial_wait_int64;
+
+module dangerous_ffi_call_null_function_pointer;
+
+// The language has no way to jump to address 0 (no function value can be made from an integer), so the
+// jump is made in C: silica_ffi_call_null_function_pointer calls a null function pointer, so the
+// program counter becomes 0 and the instruction fetch faults (SIGSEGV or SIGBUS, with pc 0 and no
+// frame the unwinder could walk). The worker first recurses 20,000 frames in Silica (its chain holds
+// many chunks) and then makes the call as a guarded foreign call. The guarded handler recovers the
+// fault whatever the faulting pc is: the siglongjmp lands on the guarded frame on the Silica chunk and
+// the actor ends with :foreign_fault (the design gives the guarded form, not the fatal fault line and
+// status 70 of an unguarded call: only code outside a guarded foreign call is unguarded). The worker
+// is unsupervised: the root supervisor reports it and the harness ends the run at the report's last
+// line. Nothing else may happen: no hang, no second fault in the handler, no status 70.
+// Expected: the failure report (reason :foreign_fault, reason_tag 5), status 0 after the marker; the
+// same form as dangerous_ffi_guarded_fault_at_depth.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_call_null_function_pointer"
+fn call_null_raw(unused: int64) -> int64;
+
+fn silica_depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- silica_depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn ffi_worker(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[external_danger]
+        d: int64 <- silica_depth(msg);
+        _: int64 <- call_null_raw(d - msg)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(0, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 20000 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

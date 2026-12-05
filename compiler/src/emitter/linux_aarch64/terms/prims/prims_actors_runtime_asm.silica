@@ -74,9 +74,11 @@
 // and its weight class, silica_rt_rq_push). Control block 616 B.
 // 2026-11-28 +16 for monitors and links (spec §15.4.8.5, §15.4.8.6; the block Monitors and links below):
 // #616 the actor's halves (32-byte nodes of its own state area: I watch, watched by, linked to), touched
-// only by the actor's own thread; #624 is unused (it held a list of pending operations until the monitor
-// and link code stopped allocating blocks of its own). Control block 632 B now. #160 / #168 (unused since stage 4e) are the kept gap of a :keep_state_area compaction
+// only by the actor's own thread; #624 is the actor's stack context (prims_actors_stack_asm silica_rt_stack_ctx_load; 0 until its first
+// dispatch on stack chunks; it held a list of pending operations until the monitor
+// and link code stopped allocating blocks of its own). Control block 632 B then. State chain slice B (2026-12-04): control block 648 B. #160 is the first segment of the actor's state chain and #168 its current one (0: none), #632 the bytes of every state segment the actor holds and #640 the most #632 has been (both read by another thread, silica_rt_get_actor_memory_usage_acb)
 // (prims_actors_state_asm.silica header); #176 is unused.
+// The copy under way (2026-12-04): control block 656 B. #648 is the destination of a copy the actor could be ended inside, tagged (prims_actors_state_asm: silica_rt_copy_abandon); 0 when no such copy is running.
 // spawn_linked Phase A (supervisors_implementation_development_plan): spawn_linked(X0,X1,X2,X3,X4)->X0
 // X0=init X1=beh X2=agent_type (int64) X3=row/core metadata (0 default), X4=optional supervisor trampoline.
 // Offsets: #192 supervisor actor_ref (0 root), #200 agent_type atom, #208 core_id (the row pointer of a
@@ -190,8 +192,8 @@ Lsp_entry:
 	mov	x21, x0
 	mov	w22, #1 // =0x1
 	mov	w0, #1 // =0x1
-	mov	w1, #632
-	bl	calloc
+	mov	w1, #656
+	bl	silica_rt_nc_calloc
 	mov	x19, x0
 	cbz	x0, LBB0_4
 // %bb.1:
@@ -257,10 +259,10 @@ Lsp0_no_sb:
 	cbnz	x0, LBB0_adopted
 	sub	sp, sp, #64
 	mov	x0, sp
-	bl	pthread_attr_init
+	bl	silica_rt_nc_pthread_attr_init
 	mov	x0, sp
 	movz	x1, #0x2, lsl #16
-	bl	pthread_attr_setstacksize
+	bl	silica_rt_nc_pthread_attr_setstacksize
 Lloh0:
 	adrp	x2, actor_thread_main
 Lloh1:
@@ -268,14 +270,14 @@ Lloh1:
 	add	x0, x19, #144
 	mov	x1, sp
 	mov	x3, x19
-	bl	pthread_create
+	bl	silica_rt_nc_pthread_create
 	mov	w23, w0
 	mov	x0, sp
-	bl	pthread_attr_destroy
+	bl	silica_rt_nc_pthread_attr_destroy
 	add	sp, sp, #64
 	cbz	w23, LBB0_3
 // %bb.2: the host refused the thread. What this spawn took goes back (identity, reservation,
-// alternate stack, control block; nothing else was taken for a dangerous actor), then the spawner
+// alternate stack, a supervisor's own supervision block, control block), then the spawner
 // fails with (:explicit, :thread_limit), or main aborts: silica_rt_spawn_thread_failed
 // (actor_memory_budget_plan.md item N, #5 option C). Never returns here.
 	mov	x0, x19
@@ -283,6 +285,8 @@ Lloh1:
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
+	ldr	x0, [x19, #216]
+	bl	silica_rt_sb_unref
 	mov	x0, x19
 	bl	silica_rt_free_clear
 	bl	silica_rt_spawn_thread_failed
@@ -297,25 +301,38 @@ LBB0_ident_exhausted:
 	bl	silica_rt_free_clear
 	bl	silica_rt_identity_exhausted
 LBB0_reserve_failed:
+// A supervisor's own supervision block (#216, made above for its trampoline) goes back with the control
+// block on every failure path from here on: this spawn holds its one reference.
 	mov	x0, x19
 	bl	silica_rt_idt_remove
+	ldr	x0, [x19, #216]
+	bl	silica_rt_sb_unref
 	mov	x0, x19
 	bl	silica_rt_free_clear
 	bl	silica_rt_spawn_reserve_failed
 LBB0_state_failed:
-// The reservation exists but cannot hold the initial state: identity, reservation and control block
-// go back, then the spawner fails (or main aborts). Never returns here.
+// The initial state could not be placed (X21 = silica_rt_state_install's answer): identity, state
+// chain, reservation and control block go back, then the spawner fails (or main aborts): with no memory
+// for the copier's table (2) through silica_rt_spawn_state_no_table, otherwise as a state the child
+// cannot hold. Never returns here.
+	mov	x21, x0
 	mov	x0, x19
 	bl	silica_rt_idt_remove
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
+	ldr	x0, [x19, #216]
+	bl	silica_rt_sb_unref
 	mov	x0, x19
 	bl	silica_rt_free_clear
+	cmp	x21, #2
+	b.eq	LBB0_state_no_table
 	bl	silica_rt_spawn_state_too_large
+LBB0_state_no_table:
+	bl	silica_rt_spawn_state_no_table
 LBB0_3:
 	ldur	x0, [x19, #144]
-	bl	pthread_detach
+	bl	silica_rt_nc_pthread_detach
 LBB0_adopted:
 // Phase E: the supervisor trampoline (SB#48) runs in the actor's first dispatch on its carrier (or
 // on the new thread of a dangerous actor); wait until #224 is set so callers see a materialized
@@ -398,8 +415,8 @@ LBBsl_common:
 	mov	x20, x1
 	mov	x21, x0
 	mov	w0, #1
-	mov	w1, #632
-	bl	calloc
+	mov	w1, #656
+	bl	silica_rt_nc_calloc
 	mov	x19, x0
 	cbz	x0, LBBsl_4
 	stp	x21, x20, [x19]
@@ -515,10 +532,10 @@ Lslp_policy:
 	cbnz	x0, LBBsl_adopted
 	sub	sp, sp, #64
 	mov	x0, sp
-	bl	pthread_attr_init
+	bl	silica_rt_nc_pthread_attr_init
 	mov	x0, sp
 	movz	x1, #0x2, lsl #16
-	bl	pthread_attr_setstacksize
+	bl	silica_rt_nc_pthread_attr_setstacksize
 Lslp_tm0:
 	adrp	x2, actor_thread_main
 Lslp_tm1:
@@ -526,10 +543,10 @@ Lslp_tm1:
 	add	x0, x19, #144
 	mov	x1, sp
 	mov	x3, x19
-	bl	pthread_create
+	bl	silica_rt_nc_pthread_create
 	mov	w23, w0
 	mov	x0, sp
-	bl	pthread_attr_destroy
+	bl	silica_rt_nc_pthread_attr_destroy
 	add	sp, sp, #64
 	cbz	w23, LBBsl_3
 // The host refused the thread of a :dangerous row child (or of spawn_dangerous_linked). What this
@@ -543,6 +560,8 @@ Lslp_tm1:
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
+	ldr	x0, [x19, #216]
+	bl	silica_rt_sb_unref
 	mov	x0, x19
 	bl	silica_rt_free_clear
 	mov	x0, x25
@@ -569,29 +588,49 @@ LBBsl_ident_exhausted:
 	bl	silica_rt_acb_release
 	bl	silica_rt_identity_exhausted
 LBBsl_reserve_failed:
+// A supervisor child's own supervision block (#216, made above for its trampoline) goes back with the
+// control block on every failure path from here on: this spawn holds its one reference.
 	mov	x0, x19
 	bl	silica_rt_idt_remove
+	ldr	x0, [x19, #216]
+	bl	silica_rt_sb_unref
 	mov	x0, x19
 	bl	silica_rt_free_clear
 	mov	x0, x25
 	bl	silica_rt_acb_release
 	bl	silica_rt_spawn_reserve_failed
 LBBsl_state_failed:
-// The reservation cannot hold the initial state: identity, reservation, control block and the hold on
-// the supervisor go back, then the spawner fails (or main aborts). Never returns here.
+// The initial state could not be placed (X21 = silica_rt_state_install's answer): identity, state
+// chain, reservation, control block, the hold on the supervisor and a row child's reference on the
+// supervision block go back, then the spawner fails (or main aborts): with no memory for the copier's
+// table (2) through silica_rt_spawn_state_no_table, otherwise as a state the child cannot hold. Never
+// returns here.
+	mov	x21, x0
 	mov	x0, x19
 	bl	silica_rt_idt_remove
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
+	ldr	x0, [x19, #216]
+	bl	silica_rt_sb_unref
 	mov	x0, x19
 	bl	silica_rt_free_clear
 	mov	x0, x25
 	bl	silica_rt_acb_release
+	cbz	x25, LBBsl_state_failed_go
+	cmp	x24, #4096
+	b.lo	LBBsl_state_failed_go
+	ldr	x0, [x24, #88]
+	bl	silica_rt_sb_unref
+LBBsl_state_failed_go:
+	cmp	x21, #2
+	b.eq	LBBsl_state_no_table
 	bl	silica_rt_spawn_state_too_large
+LBBsl_state_no_table:
+	bl	silica_rt_spawn_state_no_table
 LBBsl_3:
 	ldur	x0, [x19, #144]
-	bl	pthread_detach
+	bl	silica_rt_nc_pthread_detach
 LBBsl_adopted:
 // Phase E e4f: wait until the new actor has started (ACB #224 == 1: at adoption for a plain
 // actor; after its trampoline, in its first dispatch, for a supervisor child; after the TLS
@@ -691,13 +730,17 @@ fn actor_rt_asm_chunk_1() -> string {
 	ldr	x9, [x19, #224]
 	cbnz	x9, LBB1_skip_tramp
 	mov	x0, x19
-	ldr	x9, [x19, #272]
+	mov	x9, x19
+	bl	silica_rt_stack_dispatch_sp
 	cbz	x9, LBB1_sw_none_0
-	ldr	x9, [x19, #528]
 	mov	x10, sp
 	str	x10, [x19, #368]
 	mov	sp, x9
 LBB1_sw_none_0:
+// X28 = the stack context of the stack this runs on (silica_rt_stack_ctx_load: the actor's own on
+// its reservation when stack chunks are in use, else the unbounded one).
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	blr	x8
 	ldr	x10, [x19, #368]
 	cbz	x10, LBB1_sw_back_0
@@ -885,12 +928,16 @@ LBB1_payload_not_owned:
 	cbz	x8, LBB1_ingress_no_beh
 	bl	silica_rt_beh_proven_store
 	mov	x2, sp
-	ldr	x9, [x19, #272]
+	mov	x9, x19
+	bl	silica_rt_stack_dispatch_sp
 	cbz	x9, LBB1_sw_none_1
-	ldr	x9, [x19, #528]
 	mov	x10, sp
 	str	x10, [x19, #368]
 	mov	sp, x9
+// X28 = the stack context of the stack this runs on (silica_rt_stack_ctx_load: the actor's own on
+// its reservation when stack chunks are in use, else the unbounded one).
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	blr	x8
 	b	LBB1_sw_ran_1
 LBB1_sw_none_1:
@@ -899,6 +946,10 @@ LBB1_sw_none_1:
 // the call puts SP back. With a reservation SP comes back from #368 below.
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
+// X28 = the stack context of the stack this runs on (silica_rt_stack_ctx_load: the actor's own on
+// its reservation when stack chunks are in use, else the unbounded one).
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	blr	x8
 	mov	sp, x29
 	ldp	x29, x30, [sp], #16
@@ -944,12 +995,15 @@ LBB1_ingress_no_beh:
 	mov	x0, x19
 	mov	x1, x25
 	cbz	x24, LBB1_ingress_restart_call
-	ldr	x9, [x19, #272]
+	mov	x9, x19
+	bl	silica_rt_stack_dispatch_sp
 	cbz	x9, LBB1_ingress_restart_call
-	ldr	x9, [x19, #528]
 	mov	x10, sp
 	str	x10, [x19, #368]
 	mov	sp, x9
+// X28 = the actor's stack context (silica_rt_stack_ctx_load): this work runs on the actor's first chunk.
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	bl	silica_rt_supervisor_restart_and_report
 	ldr	x9, [x24, #48]
 	sub	x9, x9, #48
@@ -972,12 +1026,16 @@ LBB1_ingress_user_beh:
 	cbz	x8, LBB1_ingress_no_beh
 	bl	silica_rt_beh_proven_store
 	mov	x2, sp
-	ldr	x9, [x19, #272]
+	mov	x9, x19
+	bl	silica_rt_stack_dispatch_sp
 	cbz	x9, LBB1_sw_none_2
-	ldr	x9, [x19, #528]
 	mov	x10, sp
 	str	x10, [x19, #368]
 	mov	sp, x9
+// X28 = the stack context of the stack this runs on (silica_rt_stack_ctx_load: the actor's own on
+// its reservation when stack chunks are in use, else the unbounded one).
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	blr	x8
 	b	LBB1_sw_ran_2
 LBB1_sw_none_2:
@@ -986,6 +1044,10 @@ LBB1_sw_none_2:
 // the call puts SP back. With a reservation SP comes back from #368 below.
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
+// X28 = the stack context of the stack this runs on (silica_rt_stack_ctx_load: the actor's own on
+// its reservation when stack chunks are in use, else the unbounded one).
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	blr	x8
 	mov	sp, x29
 	ldp	x29, x30, [sp], #16
@@ -1058,12 +1120,15 @@ LBB1_reply_drain:
 	cbz	x9, LBB1_reply_drain_call
 	ldr	x24, [x19, #440]
 	cbz	x24, LBB1_reply_drain_call
-	ldr	x9, [x19, #272]
+	mov	x9, x19
+	bl	silica_rt_stack_dispatch_sp
 	cbz	x9, LBB1_reply_drain_call
-	ldr	x9, [x19, #528]
 	mov	x10, sp
 	str	x10, [x19, #368]
 	mov	sp, x9
+// X28 = the actor's stack context (silica_rt_stack_ctx_load): this work runs on the actor's first chunk.
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 	bl	silica_rt_supervisor_drain_ingress
 	ldr	x9, [x24, #48]
 	mov	sp, x9
@@ -1167,10 +1232,21 @@ LBB1_exit:
 // again on the first push.
 	ldr	x24, [x19, #440]
 	cbz	x24, LBB1_exit_deliver
-	ldr	x9, [x19, #272]
+// The top of the actor's first chunk (taken now when the actor holds none; when it cannot be had the
+// phase runs where the thread stands).
+	mov	x9, x19
+	bl	silica_rt_stack_dispatch_sp_try
 	cbz	x9, LBB1_exit_deliver
-	ldr	x9, [x19, #528]
+// The thread is about to stand on the actor's stack: the saved runtime SP (#368) names the carrier's
+// free stack, the 48 bytes below its base as a resume leaves it (Lcar_resume), so the runtime's C
+// library calls of the delivering phase run there (silica_rt_nc_in). Cleared at LBB1_exit_free_stack.
+	ldr	x10, [x24, #48]
+	sub	x10, x10, #48
+	str	x10, [x19, #368]
 	mov	sp, x9
+// X28 = the actor's stack context (silica_rt_stack_ctx_load): this work runs on the actor's first chunk.
+	mov	x9, x19
+	bl	silica_rt_stack_ctx_load
 LBB1_exit_deliver:
 	mov	x0, x19
 	bl	silica_rt_registry_forget_actor
@@ -1226,6 +1302,7 @@ LBB1_exit_no_sup_drain:
 	cbz	x24, LBB1_exit_free_stack
 	ldr	x9, [x24, #48]
 	mov	sp, x9
+	str	xzr, [x19, #368]
 LBB1_exit_free_stack:
 	mov	x0, x19
 	mov	x1, xzr
@@ -1276,6 +1353,7 @@ silica_rt_thread_actor_end:
 	ldr	x9, [x19, #592]
 	cbz	x9, Ltae_no_base
 	mov	sp, x9
+	str	xzr, [x19, #368]
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
@@ -1283,13 +1361,15 @@ silica_rt_thread_actor_end:
 	bl	silica_rt_actor_final_release
 	b	LBB1_thread_done
 Ltae_no_base:
+// On its own stack, or on the stack it could not leave: no call is redirected to the native stack from here.
+	str	xzr, [x19, #368]
 // No base recorded (not reachable from a thread actor_thread_main started): the holds go and the
 // thread ends the way libc can, without its stacks.
 	mov	x0, x19
 	bl	silica_rt_actor_final_release
 Ltae_exit:
 	mov	x0, xzr
-	bl	pthread_exit
+	bl	silica_rt_nc_pthread_exit
 	b	Ltae_exit
 	.p2align	2 // functional queue dequeue; caller holds queue's lock
 silica_rt_q_dequeue_locked: // X0 = &queue (pair: front, rear). Returns X0 = node or null.
@@ -1365,7 +1445,7 @@ Lsilica_rt_actor_send_unused:
 
 fn actor_rt_asm_chunk_3() -> string {
     "	mov	w1, #152 // =0x98
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, LBB2_5
 // %bb.3:
 	mov	x20, x0
@@ -1489,7 +1569,7 @@ LBB3_entry:
 LBB3_conv_ok:
 	mov	w0, #1 // =0x1
 	mov	w1, #152 // =0x98
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, LBB3_fail
 // %bb.3:
 	mov	x20, x0
@@ -1793,7 +1873,7 @@ silica_rt_actor_call_acb:
 	mov	w22, #1 // =0x1
 	mov	w0, #1 // =0x1
 	mov	w1, #176 // =0xb0
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, LBB4_dead
 // %bb.3:
 	mov	x19, x0
@@ -1858,18 +1938,21 @@ LBB4_wait_start:
 	cbz	x20, LBB4_7
 	ldr	x9, [x20, #440]
 	cbz	x9, LBB4_7
-	mov	x9, sp
-	ldr	x10, [x20, #272]
-	cmp	x9, x10
-	b.lo	LBB4_7
-	ldr	x11, [x20, #280]
-	add	x10, x10, x11
-	cmp	x9, x10
-	b.hs	LBB4_7
+	mov	x0, x20
+	mov	x16, sp
+	bl	silica_rt_on_actor_stack
+	cbz	x16, LBB4_7
 	ldr	x22, [x20, #440]
 	mov	x0, x20
 	bl	silica_rt_ctx_save
 	cbnz	x0, LBB4_wait_start
+// Parking: the thread leaves the actor's stack for its carrier's base before the lock that lets another
+// carrier resume the actor is released, and the saved runtime SP is cleared (no native-stack call is
+// redirected, nothing of the actor is touched after the unlock).
+	ldr	x9, [x20, #440]
+	ldr	x9, [x9, #48]
+	mov	sp, x9
+	str	xzr, [x20, #368]
 	str	x20, [x19, #48]
 	mov	x9, #4
 	str	x9, [x20, #448]
@@ -1931,8 +2014,17 @@ LBB4_8_held:
 LBB4_too_large:
 // reply_set 4: the reply did not fit this caller's lowered reservation (the replier could not grow
 // it, silica_rt_reply_place); the caller fails with (:explicit, :reservation_exceeded). Never returns.
+// Under a lowered reservation that is the reservation passed; under the default one the stack could not
+// be had at all: (:explicit, :out_of_memory).
+	bl	silica_rt_tls_current_actor_get
+	adrp	x8, silica_rt_out_of_memory_atom
+	add	x8, x8, :lo12:silica_rt_out_of_memory_atom
+	cbz	x0, LBB4_too_large_reason
+	ldr	x9, [x0, #376]
+	cbz	x9, LBB4_too_large_reason
 	adrp	x8, silica_rt_reservation_exceeded_atom
 	add	x8, x8, :lo12:silica_rt_reservation_exceeded_atom
+LBB4_too_large_reason:
 	ldr	x0, [x8]
 	bl	silica_rt_fail_self
 LBB4_9:
@@ -4137,7 +4229,7 @@ Letw_try:
 	mov	w0, #2
 	add	x1, x19, #16
 	ldr	x2, [x19, #8]
-	bl	write
+	bl	silica_rt_nc_write
 	mov	x0, x19
 	bl	silica_rt_free_clear
 	adrp	x0, silica_rt_root_note_lock
@@ -4218,7 +4310,7 @@ Lrnf_texts:
 	mov	w0, #2
 	add	x1, x19, #16
 	ldr	x2, [x19, #8]
-	bl	write
+	bl	silica_rt_nc_write
 	mov	x0, x19
 	ldr	x19, [x19]
 	bl	silica_rt_free_clear
@@ -4229,7 +4321,7 @@ Lrnf_ooms:
 	adrp	x1, L_silica_exit_oom_msg
 	add	x1, x1, :lo12:L_silica_exit_oom_msg
 	mov	w2, #38
-	bl	write
+	bl	silica_rt_nc_write
 	sub	x22, x22, #1
 	b	Lrnf_ooms
 Lrnf_notes:
@@ -4238,7 +4330,7 @@ Lrnf_notes:
 	adrp	x1, L_silica_root_actor_exit
 	add	x1, x1, :lo12:L_silica_root_actor_exit
 	mov	w2, #43
-	bl	write
+	bl	silica_rt_nc_write
 	sub	x20, x20, #1
 	b	Lrnf_notes
 Lrnf_ret:
@@ -4441,7 +4533,7 @@ silica_rt_raw_alloc:
 	add	x29, sp, #16
 	mov	x19, x0
 	add	x0, x19, #16
-	bl	malloc
+	bl	silica_rt_nc_malloc
 	cbz	x0, LBBrw_oom
 	str	xzr, [x0]
 	str	x19, [x0, #8]
@@ -4492,7 +4584,7 @@ silica_rt_actor_supervision_ingress_enqueue_acb:
 	b.hs	Lsie_full
 	mov	w0, #1
 	mov	w1, #152
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, Lsie_unlock_fail
 	mov	x20, x0
 	str	x21, [x20, #8]
@@ -4574,7 +4666,7 @@ silica_rt_sb_require:
 	cbnz	x0, Lsbr_have
 	mov	w0, #1
 	mov	w1, #144
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	str	x0, [x19, #216]
 	mov	x9, #1
 	str	x9, [x0, #112]
@@ -4870,7 +4962,7 @@ silica_rt_monitor_send_down:
 	mov	x22, x3
 	mov	x23, x4
 	mov	x0, #64
-	bl	malloc
+	bl	silica_rt_nc_malloc
 	cbz	x0, Lmsd_done
 	adrp	x24, silica_rt_exit_report_words
 	add	x24, x24, :lo12:silica_rt_exit_report_words
@@ -4979,7 +5071,7 @@ silica_rt_watch_send:
 	stp	x4, x5, [sp, #16]
 	mov	w0, #1
 	mov	w1, #152
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	mov	x20, x0
 	ldp	x2, x3, [sp]
 	ldp	x4, x5, [sp, #16]
@@ -5235,7 +5327,7 @@ silica_rt_watch_self:
 	mov	x22, x3
 	mov	w0, #1
 	mov	w1, #152
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, Lwsf_ret
 	str	x20, [x0, #8]
 	mov	w9, #1
@@ -5976,7 +6068,7 @@ Lde_no_children:
 	cbz	x20, Lde_nosup
 	mov	w0, #1
 	mov	w1, #32
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, Lde_nosup
 	mov	x21, x0
 	str	x19, [x21]
@@ -6040,7 +6132,7 @@ silica_rt_sup_enqueue_exit:
 	b.hs	Lsee_full
 	mov	w0, #1
 	mov	w1, #152
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, Lsee_dead
 	mov	x22, x0
 	str	x21, [x22, #8]
@@ -6466,7 +6558,7 @@ silica_rt_report_list_add:
 	add	x29, sp, #16
 	mov	x19, x0
 	mov	x0, #16
-	bl	malloc
+	bl	silica_rt_nc_malloc
 	cbz	x0, Lrla_ret
 	mov	x20, x0
 	str	xzr, [x20]
@@ -6559,7 +6651,7 @@ silica_rt_report_unhandled:
 	mov	w0, #2
 	ldr	x1, [x19, #8]
 	ldr	x2, [x19, #16]
-	bl	write
+	bl	silica_rt_nc_write
 Lrun_free:
 	mov	x0, x19
 	bl	silica_rt_free_clear
@@ -6600,7 +6692,7 @@ Lrd_sleep:
 	cbz	x19, Lrd_print
 	sub	x19, x19, #1
 	mov	w0, #1000
-	bl	usleep
+	bl	silica_rt_nc_usleep
 	b	Lrd_wait
 Lrd_print:
 	adrp	x0, silica_rt_report_list
@@ -6617,7 +6709,7 @@ Lrd_loop:
 	mov	w0, #2
 	ldr	x1, [x22, #8]
 	ldr	x2, [x22, #16]
-	bl	write
+	bl	silica_rt_nc_write
 	mov	x0, x21
 	ldr	x21, [x21]
 	bl	silica_rt_free_clear
@@ -6753,7 +6845,7 @@ silica_rt_actor_deliver_unwind_report:
 // X28 = the text block, X19 = the text: 16 B before the text hold a link word and the text's byte
 // count when the block goes to standard error (silica_rt_exit_text_write).
 	mov	x0, #0x810
-	bl	malloc
+	bl	silica_rt_nc_malloc
 	cbz	x0, Ldup_malloc_fail
 	mov	x28, x0
 	add	x19, x0, #16
@@ -6784,7 +6876,7 @@ Ldup_fmt_b:
 	stp	x3, x4, [sp]
 	stp	x5, x6, [sp, #16]
 	str	x7, [sp, #32]
-	bl	snprintf
+	bl	silica_rt_nc_snprintf
 	add	sp, sp, #48
 	add	sp, sp, #256
 	mov	w26, w0
@@ -6813,7 +6905,7 @@ Lcs_dladdr:
 	ldr	x0, [x21, #8]
 	cbz	x0, Lcs_dladdr_null_fn
 	mov	x1, sp
-	bl	dladdr
+	bl	silica_rt_nc_dladdr
 	cbz	w0, Lcs_dladdr_failed
 	ldr	x9, [sp, #16]
 	add	sp, sp, #48
@@ -6832,7 +6924,7 @@ Lcs_f0_fmt_b:
 	add	x2, x2, :lo12:L_phase_f_cs_frame0_fmt
 	sub	sp, sp, #16
 	str	x3, [sp]
-	bl	snprintf
+	bl	silica_rt_nc_snprintf
 	add	sp, sp, #16
 	cmp	w0, #0
 	b.le	Lcs_frame1
@@ -6931,7 +7023,7 @@ Ldup_fr_try:
 // buffer goes back here.
 	sxtw	x20, w26
 	add	x0, x20, #25
-	bl	malloc
+	bl	silica_rt_nc_malloc
 	cbz	x0, Ldup_stderr_path
 	mov	x23, x0
 	mov	x9, #-1
@@ -7162,12 +7254,12 @@ silica_rt_pid_registry_beh:
 	ldr	x23, [x19, #24]  // pid actor_ref
 	mov	x0, #1
 	mov	x1, #24
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	mov	x24, x0
 	cbz	x24, L_pidreg_ret_null
 	mov	x0, #1
 	mov	x1, #16
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, L_pidreg_ret_null
 	str	x0, [x24, #8]
 	str	x20, [x24, #16]
@@ -7563,7 +7655,7 @@ silica_rt_pid_registry_init_spawn:
 	adrp	x1, silica_registry_slots
 	ldr	x1, [x1, :lo12:silica_registry_slots]
 	lsl	x1, x1, #4
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	mov	x19, x0
 	mov	x9, x19
 	adrp	x10, silica_rt_pid_registry_beh
@@ -7620,7 +7712,7 @@ silica_rt_dangerous_pid_registry_init_spawn:
 	adrp	x1, silica_registry_slots
 	ldr	x1, [x1, :lo12:silica_registry_slots]
 	lsl	x1, x1, #4
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	mov	x19, x0
 	mov	x9, x19
 	adrp	x10, silica_rt_pid_registry_beh
@@ -7666,7 +7758,7 @@ silica_rt_device_pid_registry_init_spawn:
 	adrp	x1, silica_registry_slots
 	ldr	x1, [x1, :lo12:silica_registry_slots]
 	lsl	x1, x1, #4
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	mov	x19, x0
 	mov	x9, x19
 	adrp	x10, silica_rt_pid_registry_beh
@@ -7751,7 +7843,7 @@ Lwi_set_pipe:
 	mov	x2, xzr
 	mov	x3, xzr
 	add	x4, sp, #128
-	bl	select
+	bl	silica_rt_nc_select
 	cmp	w0, #-1
 	b.eq	Lwi_select_sleep
 	cmp	w0, #0
@@ -7773,7 +7865,7 @@ Lwi_set_pipe:
 	mov	x0, xzr
 	mov	x2, #1
 	mov	x1, x21
-	bl	read
+	bl	silica_rt_nc_read
 	cmp	x0, #0
 	b.ne	Lwi_line_read_nz
 	mov	x19, xzr
@@ -7822,7 +7914,7 @@ Lwi_overflow_discard:
 	mov	x0, xzr
 	add	x1, sp, #400
 	mov	x2, #1
-	bl	read
+	bl	silica_rt_nc_read
 	cmp	x0, #0
 	b.ne	Lwi_overflow_read_nz
 	mov	x19, xzr
@@ -7841,7 +7933,7 @@ Lwi_select_sleep:
 	mov	x0, xzr
 	mov	w1, wzr
 	mov	w2, #100
-	bl	poll
+	bl	silica_rt_nc_poll
 	b	Lwi_loop
 Lwi_cast_exit:
 	adrp	x9, silica_rt_exit_request
@@ -7882,12 +7974,12 @@ silica_rt_exit_request_init:
 	add	x19, x19, :lo12:silica_rt_exit_pipe
 	mov	x0, x19
 	mov	x1, #0x80000
-	bl	pipe2
+	bl	silica_rt_nc_pipe2
 // Every death is reported once (§15.4.13.4), with or without a FailureReporter: exit waits for
 // reports still in flight and prints the pending ones (silica_rt_report_drain_at_exit).
 	adrp	x0, silica_rt_report_drain_at_exit
 	add	x0, x0, :lo12:silica_rt_report_drain_at_exit
-	bl	atexit
+	bl	silica_rt_nc_atexit
 	mov	x0, #0
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #32
@@ -7920,7 +8012,7 @@ Lce_cas:
 	ldr	w0, [x1, #4]
 	add	x1, sp, #16
 	mov	x2, #1
-	bl	write
+	bl	silica_rt_nc_write
 	mov	x0, #1
 	ldp	x29, x30, [sp], #32
 	ret
@@ -8072,7 +8164,7 @@ Lrtx_explicit:
 	adrp	x2, L_rtx_explicit
 	add	x2, x2, :lo12:L_rtx_explicit
 Lrtx_print:
-	bl	snprintf
+	bl	silica_rt_nc_snprintf
 	ldp	x29, x30, [sp], #16
 	ret
 	.cfi_endproc
@@ -8197,6 +8289,7 @@ Lbadarith_no_supervisor:
 	cbz	x23, Lbadarith_thread_end
 	ldr	x9, [x23, #48]
 	mov	sp, x9
+	str	xzr, [x19, #368]
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
@@ -8214,9 +8307,9 @@ Lbadarith_msg_a:
 Lbadarith_msg_b:
 	add	x1, x1, :lo12:L_silica_badarith_msg
 	mov	w2, #9
-	bl	write
+	bl	silica_rt_nc_write
 	mov	w0, #1
-	bl	exit
+	bl	silica_rt_nc_exit
 	b	Lbadarith_process
 	.cfi_endproc
 	.section .rodata
@@ -8306,6 +8399,7 @@ Lcaseclause_no_supervisor:
 	cbz	x23, Lcaseclause_thread_end
 	ldr	x9, [x23, #48]
 	mov	sp, x9
+	str	xzr, [x19, #368]
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
@@ -8323,9 +8417,9 @@ Lcaseclause_msg_a:
 Lcaseclause_msg_b:
 	add	x1, x1, :lo12:L_silica_case_clause_msg
 	mov	w2, #12
-	bl	write
+	bl	silica_rt_nc_write
 	mov	w0, #1
-	bl	exit
+	bl	silica_rt_nc_exit
 	b	Lcaseclause_process
 	.cfi_endproc
 	.section .rodata
@@ -8374,9 +8468,9 @@ Lnotfound_process:
 	adrp	x1, L_silica_actor_not_found_msg
 	add	x1, x1, :lo12:L_silica_actor_not_found_msg
 	mov	w2, #16
-	bl	write
+	bl	silica_rt_nc_write
 	mov	w0, #1
-	bl	exit
+	bl	silica_rt_nc_exit
 	b	Lnotfound_process
 	.cfi_endproc
 
@@ -8439,6 +8533,18 @@ Lacbrel_sub:
 	stlxr	w11, x10, [x9]
 	cbnz	w11, Lacbrel_sub
 	cbnz	x10, Lacbrel_ret
+// The last holder: the actor's stack context (#624, made by silica_rt_stack_ctx_load) goes with the block.
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	str	x19, [sp, #16]
+	mov	x19, x0
+	ldr	x0, [x19, #624]
+	cbz	x0, Lacbrel_no_ctx
+	bl	silica_rt_free_clear
+Lacbrel_no_ctx:
+	mov	x0, x19
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
 	b	silica_rt_free_clear
 Lacbrel_ret:
 	ret
@@ -8464,6 +8570,27 @@ silica_rt_actor_final_release:
 	str	xzr, [x19, #544]
 	str	xzr, [x19, #552]
 Lafr_no_log:
+// From here this thread has no current actor, and its record is not part of this control block. The
+// thread's record itself is asked for: a dangerous actor's thread, whose record is this block's #496, is
+// given the shared empty record; any other record (a carrier's, in the carrier's own block; main's) has
+// its current-actor word cleared; a thread with no record needs nothing. The C library thunks read the
+// thread's record on every call (silica_rt_nc_probe), and the block may go with the hold let go below.
+	bl	silica_rt_ensure_actor_tls_key
+	adrp	x8, silica_actor_pthread_key
+	add	x8, x8, :lo12:silica_actor_pthread_key
+	ldr	x0, [x8]
+	bl	pthread_getspecific
+	cbz	x0, Lafr_record_done
+	add	x9, x19, #496
+	cmp	x0, x9
+	b.eq	Lafr_own_thread
+	str	xzr, [x0]
+	b	Lafr_record_done
+Lafr_own_thread:
+	adrp	x0, silica_rt_tls_empty_record
+	add	x0, x0, :lo12:silica_rt_tls_empty_record
+	bl	silica_rt_tls_record_set
+Lafr_record_done:
 	mov	x0, x19
 	bl	silica_rt_idt_remove
 	mov	x0, x19
@@ -8517,10 +8644,10 @@ silica_rt_exit_payload_free:
 	b	silica_rt_acb_release
 Lepf_ret:
 	ret
-// The dead actor (never alive, never freed: its holder count can never reach 0). 632 bytes, the
+// The dead actor (never alive, never freed: its holder count can never reach 0). 656 bytes, the
 // control block's size: #392 holders, #400 notice, #408 identity -1, #520 priority 1, zeros elsewhere
 // (#528 the state edge, 0: no stack; #592 no pthread-stack SP; #600 no state descriptor; #616 no halves;
-// #624 unused).
+// #624 unused; #160, #168, #632, #640 no state chain; #648 no copy under way).
 	.data
 	.p2align	4
 	.globl	silica_rt_dead_acb
@@ -8537,6 +8664,13 @@ silica_rt_dead_acb:
 	.quad	0, 0
 	.quad	0, 0
 	.quad	0, 0, 0
+	.quad	0, 0
+	.quad	0, 0
+	.quad	0
+// The record of a thread whose actor has ended (silica_rt_actor_final_release): no current actor, no
+// carrier. Shared and never written.
+	.globl	silica_rt_tls_empty_record
+silica_rt_tls_empty_record:
 	.quad	0, 0
 	.text
 
@@ -8674,6 +8808,7 @@ Lnametaken_no_supervisor:
 	cbz	x23, Lnametaken_thread_end
 	ldr	x9, [x23, #48]
 	mov	sp, x9
+	str	xzr, [x19, #368]
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
@@ -8691,9 +8826,9 @@ Lnametaken_msg_a:
 Lnametaken_msg_b:
 	add	x1, x1, :lo12:L_silica_name_taken_msg
 	mov	w2, #15
-	bl	write
+	bl	silica_rt_nc_write
 	mov	w0, #1
-	bl	exit
+	bl	silica_rt_nc_exit
 	b	Lnametaken_process
 	.cfi_endproc
 	.section .rodata
@@ -8794,7 +8929,7 @@ silica_rt_idt_grow_locked:
 Lidtg_alloc:
 	mov	x0, x23
 	mov	x1, #8
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, Lidtg_oom
 	str	x0, [x19, #8]
 	sub	x9, x23, #1
@@ -9184,9 +9319,9 @@ Lie_main:
 	adrp	x1, L_silica_identity_exhausted_msg
 	add	x1, x1, :lo12:L_silica_identity_exhausted_msg
 	mov	w2, #19
-	bl	write
+	bl	silica_rt_nc_write
 	mov	w0, #1
-	bl	exit
+	bl	silica_rt_nc_exit
 	b	Lie_main
 ")
 }

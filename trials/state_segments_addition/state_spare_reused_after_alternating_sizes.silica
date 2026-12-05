@@ -1,0 +1,195 @@
+// The state spare segment is reused correctly when an UNPROVEN behaviour's state alternates between a
+// large list and a small one. The keeper is spawned with state_policy(:keep_state_area); its (:set, List)
+// message replaces the state by the received list (the old state cannot be proven dead, so the
+// replacement runs through the compaction path that keeps a spare segment when a large state shrinks to
+// a small one and reuses it when the state grows again). The DRIVER builds the two lists once and sends
+// them alternately in 1,000 dispatches: odd steps send the large list (5,000 records { a: i, b: i },
+// i = 1 .. 5000), even steps the small one (10 records, i = 1 .. 10).
+// After every set the driver asks for the state's sum and length and compares them with the expected
+// values:
+//   large: sum of a and b = 2 * 5000 * 5001 / 2 = 25005000, length 5000
+//   small: sum 2 * 10 * 11 / 2 = 110, length 10
+// On every small step the driver also sends :bump three times. :bump rebuilds the state with a and b
+// each one larger: three node allocations of 10 records and three releases of the old ones, which must
+// reuse the holes the previous states left. After bump k (k = 1, 2, 3) the sum is 110 + 20 * k and the
+// length stays 10; the driver checks each.
+// The driver counts every wrong value (bad), prints that count (0), then prints whether the keeper's
+// committed memory after the last step is at most its committed memory after the first large step
+// (true: bounded), then the final sum and length of the state, and done.
+// The keeper's last state is the small list after three bumps (step 1000 is even): sum 170, length 10.
+// Forms borrowed from: state_lowered_reserve_unproven_fits (driver builds the lists and sends them),
+// state_hole_reuse_flat (committed readings as a boolean).
+// Expected: 0, true, 170, 10, then done, then the status line (atom index 2).
+
+use trial_support_atom;
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: i };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn make_list(n: int64) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        fresh: List[{ a: int64, b: int64 }, mem(normal)] <- build(n, empty)
+    produces
+        pure fresh
+    end
+}
+
+fn sum_of(xs: List[{ a: int64, b: int64 }, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_of(xs.tail, acc + xs.head.a + xs.head.b)
+    }
+}
+
+fn count_of(xs: List[{ a: int64, b: int64 }, mem(normal)]) -> int64 {
+    sequence proc[mem(normal)]
+        n: int64 <- length[{ a: int64, b: int64 }, mem(normal)](xs)
+    produces
+        pure n
+    end
+}
+
+fn bump_cell(h: { a: int64, b: int64 }, rest: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: h.a + 1, b: h.b + 1 };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, rest)
+    produces
+        pure ys
+    end
+}
+
+fn bump(xs: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case xs.is_nil of {
+        true -> xs;
+        false -> bump_cell(xs.head, bump(xs.tail))
+    }
+}
+
+fn keeper(msg: (:set, List[{ a: int64, b: int64 }, mem(normal)]) | :sum | :len | :bump, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:reply, int64, List[{ a: int64, b: int64 }, mem(normal)]) {
+    case msg of {
+        (:set, xs: List[{ a: int64, b: int64 }, mem(normal)]) -> (:reply, 0, xs);
+        :sum -> (:reply, sum_of(state, 0), state);
+        :len -> (:reply, count_of(state), state);
+        :bump -> (:reply, 0, bump(state))
+    }
+}
+
+fn new_keeper() -> actor_ref {
+    sequence proc[concurrency, mem(normal)]
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        w: actor_ref <- spawn(empty, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area))
+    produces
+        pure w
+    end
+}
+
+// 1 when the keeper's state has the expected sum and length, else 0.
+fn state_is(w: actor_ref, want_sum: int64, want_len: int64) -> int64 {
+    sequence proc[concurrency]
+        s: int64 <- call(w, :sum impl ActorMessage {});
+        n: int64 <- call(w, :len impl ActorMessage {})
+    produces
+        pure case s == want_sum of {
+            true -> case n == want_len of {
+                true -> 0;
+                false -> 1
+            };
+            false -> 1
+        }
+    end
+}
+
+fn bump_checked(w: actor_ref, k: int64) -> int64 {
+    sequence proc[concurrency]
+        _: int64 <- call(w, :bump impl ActorMessage {});
+        bad: int64 <- state_is(w, 110 + 20 * k, 10)
+    produces
+        pure bad
+    end
+}
+
+fn small_step(w: actor_ref, small: List[{ a: int64, b: int64 }, mem(normal)]) -> int64 {
+    sequence proc[concurrency]
+        _: int64 <- call(w, (:set, small) impl ActorMessage {});
+        b0: int64 <- state_is(w, 110, 10);
+        b1: int64 <- bump_checked(w, 1);
+        b2: int64 <- bump_checked(w, 2);
+        b3: int64 <- bump_checked(w, 3)
+    produces
+        pure b0 + b1 + b2 + b3
+    end
+}
+
+fn large_step(w: actor_ref, big: List[{ a: int64, b: int64 }, mem(normal)]) -> int64 {
+    sequence proc[concurrency]
+        _: int64 <- call(w, (:set, big) impl ActorMessage {});
+        bad: int64 <- state_is(w, 25005000, 5000)
+    produces
+        pure bad
+    end
+}
+
+fn step(w: actor_ref, big: List[{ a: int64, b: int64 }, mem(normal)], small: List[{ a: int64, b: int64 }, mem(normal)], i: int64) -> int64 {
+    case i % 2 == 1 of {
+        true -> large_step(w, big);
+        false -> small_step(w, small)
+    }
+}
+
+fn drive(w: actor_ref, big: List[{ a: int64, b: int64 }, mem(normal)], small: List[{ a: int64, b: int64 }, mem(normal)], i: int64, bad: int64) -> int64 {
+    case i > 1000 of {
+        true -> bad;
+        false -> drive_step(w, big, small, i, bad)
+    }
+}
+
+fn drive_step(w: actor_ref, big: List[{ a: int64, b: int64 }, mem(normal)], small: List[{ a: int64, b: int64 }, mem(normal)], i: int64, bad: int64) -> int64 {
+    drive(w, big, small, i + 1, bad + step(w, big, small, i))
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- new_keeper();
+                big: List[{ a: int64, b: int64 }, mem(normal)] <- make_list(5000);
+                small: List[{ a: int64, b: int64 }, mem(normal)] <- make_list(10);
+                bad1: int64 <- large_step(w, big);
+                early: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                bad2: int64 <- drive(w, big, small, 2, 0);
+                late: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                s: int64 <- call(w, :sum impl ActorMessage {});
+                n: int64 <- call(w, :len impl ActorMessage {});
+                print_int64(bad1 + bad2);
+                println("");
+                print_boolean(late.committed <= early.committed);
+                println("");
+                print_int64(s);
+                println("");
+                print_int64(n);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}
