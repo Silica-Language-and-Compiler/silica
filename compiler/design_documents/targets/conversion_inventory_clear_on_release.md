@@ -11,7 +11,7 @@ of `origin/main`), compares with the plan's numbers, and classifies every file o
 `compiler/src/emitter/STM32-L476RG_raw/` (step 2's target) as ISA / chip / board / mixed.
 
 **Method.** Git object database only. `git archive clear-on-release compiler/src/emitter` is piped to `tar -x`
-into `/private/tmp/claude-501/inventory_scratch/tip_clear-on-release/`; no branch was checked out, nothing under
+into `programmer_tools/conversion_gate/inventory/ (scratch output in $INVENTORY_SCRATCH, default $TMPDIR/conversion_inventory) tip_clear-on-release/`; no branch was checked out, nothing under
 `/Volumes/2T/silica` was touched, nothing was built. The measurement script reproduced the plan's numbers **exactly**
 when run on `origin/main` (sizes, 13,102 / 3,497 / 37,023 / 6,643 changed lines, 18 files / 3,395 lines identical in all five,
 1,265 lines in the 16 STM32-vs-ESP32 files), so the script is the plan's method.
