@@ -16,7 +16,7 @@ Status (2026-11-12): directory created; nothing is built yet.
 
 ## Plan
 
-> **2026-12-05:** [target_platform_packs_design.md](../../../design_documents/target_platform_packs_design.md) proposes building this target as `thumb2 + pico2w` (a shared Thumb-2 ISA layer plus a `pico2w` board pack) instead of copying the Nucleo emitter, as one of its two pilots (§14 step 3). The plan below is the copy approach it would replace; that design document is the source of truth for the choice.
+> **2026-12-05:** [target_platform_packs_design.md](../../../design_documents/target_platform_packs_design.md) proposes building this target as `thumb2 + pico2w` (a shared Thumb-2 ISA layer plus a `pico2w` board pack) instead of copying the Nucleo emitter, as the copy test of its conversion plan (§14 step 7), built from the converted Nucleo pack. The plan below is the copy approach it would replace; that design document is the source of truth for the choice.
 
 1. **Port of the `STM32-L476RG_raw` (Nucleo) compiler.** This target starts as a port of that emitter and its board
    runtime to the RP2350 (Cortex-M4 to Cortex-M33: same Thumb-2 base; the differences to check are the ARMv8-M

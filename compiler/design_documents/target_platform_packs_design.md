@@ -1,6 +1,8 @@
 # Target platform packs: two layers, gated slots, built for AI creation
 
-**Status:** Design, 2026-12-05, amended the same day with chip groups (§4.1, Lee). Nothing in it is implemented. Measurements are from `origin/main` at `4bd8e65545`.
+**Status:** Design, 2026-12-05, amended the same day with chip groups (§4.1, Lee) and with the decision that the
+reference packs are the supported compilers, converted under a byte-identical gate (§14, §16, Lee). Nothing in it
+is implemented. Measurements are from `origin/main` at `4bd8e65545`.
 
 **Scope:** how a compiler target is put together, for hosted targets (an OS runs the program) and raw targets
 (no OS), and how a new chip or board gets a compiler with the least work, most of it done by AI agents.
@@ -68,7 +70,13 @@ and which is rarely created, stays human-led.
 **What it costs.** A shared layer widens the reach of each change: a fix in the aarch64 ISA layer must be
 verified on every aarch64 target. Today the same fix is made by hand in each copy, so the trade is positive,
 but each change needs more trial runs, not fewer. The pack interface will change several times during the first
-pilots; defaults for new hooks keep old packs untouched.
+conversions; defaults for new hooks keep old packs untouched.
+
+**How it is reached (decided 2026-12-05, Lee).** The reference packs are not built beside the current compilers:
+they *are* the next versions of the current compilers. Each supported target is converted in turn into an ISA
+layer plus its platform pack, under one gate: the converted compiler emits byte-identical assembly for every trial
+on that target, and hosted targets re-reach their fixed points. A conversion changes no behaviour; any change of
+behaviour is a separate later commit (§14).
 
 ---
 
@@ -269,7 +277,7 @@ This case is the strongest argument for the design: it needs no new ISA layer, o
 | Device windows | **discovered at boot**: PCIe through ECAM (ACPI MCFG), BARs per device |
 
 The raw contract assumed boards described at compile time. `pc_uefi` breaks that in three places, each recorded
-as an interface change for the pilot (§14 step 3):
+as an interface change when `pc_uefi` is built (§14 step 8):
 
 1. **Windows found at run time.** The compile-time `map_device` window check becomes a run-time check against
    the discovered windows. `rt_device.S` already does this for computed bases on the ESP32-S3.
@@ -297,7 +305,8 @@ These numbers hold only under three conditions:
 
 1. **Chip modules are real and shared** (§7).
 2. **Chip variants are flags, not forks** (§8).
-3. **The interface settles early**, through two very different pilots built together (§14 step 3) and defaults
+3. **The interface settles early**, through the conversion of the five existing targets, which between them cover a
+   static microcontroller, a chip with a vector unit, two hosted OSes and a second instruction set (§14), and defaults
    for new hooks (§6 rule 3).
 
 ---
@@ -378,7 +387,8 @@ conformance trials, registry and docs to lesser models; generated tables need no
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
 | Wider reach of each change | An ISA-layer fix must be verified on every target using it, with golden refreshes for each | The same fix is already made by hand per copy; CI runs every affected target; per-slot conformance trials localize failures |
-| Interface churn during pilots | Each interface change touches every pack | Defaults for new hooks; two very different pilots first; freeze after them |
+| Interface churn during the conversions | Each interface change touches every converted pack | Defaults for new hooks; the most different targets are converted early; freeze after step 4 of §14 |
+| Converting working compilers | A conversion bug changes generated code on a target that has a fixed point or a board release | The byte-identical assembly gate on every trial (§14), one target at a time, current names kept |
 | Compile memory | Shared layers could make units larger | Packs stay small separate modules with `.iface` files; measure per the Pi 5 memory goal before and after |
 | Run-time dispatch on hosted | A branch per use of an optional instruction | Use only where measured to pay; baseline otherwise |
 | Discovered boards (`pc_uefi`) | Compile-time window checks become run-time checks | Precedent in `rt_device.S`; fault 70 / abort 71 reporting unchanged |
@@ -397,23 +407,50 @@ conformance trials, registry and docs to lesser models; generated tables need no
 
 ---
 
-## 14. Migration plan
+## 14. Conversion plan: the supported compilers become the reference packs
 
-Each step ends with a gate; no step starts before the previous gate passes.
+**Decided 2026-12-05 (Lee):** the next versions of the current compilers are built this way. Each supported target
+is converted into an ISA layer plus a platform pack, and the converted targets are the reference packs of §16.
+There is no separate set of example packs.
 
-1. **Inventory.** Classify every file of every emitter as ISA, platform, or mixed, with line counts (method in
-   Appendix C). Output: an appendix to this document. Gate: Lee's review.
-2. **Extract the OS pack on AArch64.** Turn `apple_silicon_mac` and `linux_aarch64` into one `aarch64` ISA
-   layer plus `macos` and `linux` packs. Gate: both hosted targets reach fixed points with unchanged trial
-   results; the 13,102-line difference is gone from the ISA layer.
-3. **Two pilots built together.** `thumb2 + pico2w` (static microcontroller, replacing the planned copy of the
-   Nucleo emitter) and `x86_64 + pc_uefi` (discovered board, in QEMU q35/OVMF). Both through the full slot
-   checklist from a target sheet. Gate: both pass the conformance suite in their emulators; interface changes
-   recorded; interface frozen.
-4. **Re-express the existing raw targets.** `ESP32-S3_raw` as `xtensa + esp32s3_ebadge`, `STM32-L476RG_raw` as
-   `thumb2 + nucleo_l476rg` sharing the thumb2 layer with `pico2w`. Gate: board releases unchanged.
-5. **Re-express `linux_x86_64`** as `x86_64 + linux`, sharing the layer with `pc_uefi`. Gate: fixed point.
-6. **Measure** compile memory and the cost of a new target against §2 and §10, and record the numbers here.
+**The gate, for every conversion step.** The converted compiler emits **byte-identical assembly** for every trial
+in the tree on that target, compared with the compiler it replaces (`make integrate TRIAL_CHECK_ASCOMP=1` against
+`.sams` from the old compiler, not against possibly stale `.ascomp` goldens). Run output is unchanged, a hosted
+target re-reaches its fixed point, and a raw target's full trial run (in its emulator in CI, and on the board) is
+unchanged. A conversion changes no behaviour; a difference is either a conversion defect or a deliberate change,
+and a deliberate change is its own later commit.
+
+**Conditions.**
+
+- **After clear-on-release is merged.** That branch changes the runtimes of all five emitters; converting the same
+  files at the same time would produce conflicts.
+- **Every current name is kept:** emitter directory names, compiler binary names, golden names
+  (`golden-name-for-target`), CI shards and release assets, so releases, `silica-cli` and the trial harness see no
+  change. `emitter/<TARGET>` becomes the short file that names the target's ISA layer and pack (D2). Renaming is
+  D1 and can wait indefinitely.
+- **One target at a time.** Feature work on a target's emitter pauses while that target is converted.
+- **Compile memory is measured** before and after each step, against the goal of whole-compile memory that fits a
+  Raspberry Pi 5; a shared layer must not make units larger.
+
+**Steps.**
+
+| Step | Conversion | Why here | Gate in addition to byte-identical assembly |
+| ---: | --- | --- | --- |
+| 1 | Inventory: classify every emitter file as ISA, platform or mixed (Appendix C) | Shows the split before code moves | Lee's review |
+| 2 | `STM32-L476RG_raw` into `thumb2` + `nucleo_l476rg` (chip module `stm32l476`) | Smallest emitter (39,022 lines), runs in QEMU in CI, no fixed point: the lowest-risk place to settle the mechanics (how the ISA layer calls the pack, how the build selects an ISA directory and a pack directory) | Full run in QEMU and on the Nucleo unchanged |
+| 3 | `ESP32-S3_raw` into `xtensa` + `esp32s3_ebadge` (chip module `esp32s3`) | Adds a chip module that declares a feature (PIE) and a reserved register (`q0`) | Full run in Espressif QEMU and on the board unchanged |
+| 4 | `apple_silicon_mac` and `linux_aarch64` into `aarch64` + `macos` / `linux` | The largest duplication (13,102 changed lines) goes | Fixed points on the Mac and on pix; interface frozen after this step |
+| 5 | `linux_x86_64` into `x86_64` + `linux` | Shares the `linux` pack's OS code with step 4 | Fixed point on nix |
+| 6 | New: `aarch64-macos_m4` | The first compiler created the new way: a chip-group pack (§4.1) carrying the SVE types through SME | Its conformance slots (Appendix A), including the abort 71 startup check on an M1 to M3 |
+| 7 | New: `thumb2-pico2w` | The copy test: built by an agent from step 2's pack and this document alone | Its conformance slots in QEMU, then on the board |
+| 8 | New: `x86_64-pc_uefi` | The discovered-board case (§9) | Its conformance slots in QEMU `q35` with OVMF |
+
+After step 5 every supported compiler is a reference pack. From then on every new behaviour, the vector types of
+specification §4.7.5 and §21.2.2 included, is written once per ISA layer, and each pack's feature flags decide
+whether its target accepts it.
+
+**Measure** compile memory and the cost of each new target (steps 6 to 8) against §2 and §10, and record the
+numbers here.
 
 ---
 
@@ -425,16 +462,19 @@ Each step ends with a gate; no step starts before the previous gate passes.
 | D2 | Where do ISA layers and packs live: `compiler/src/isa/<isa>/` and `compiler/src/platforms/<pack>/`, or stay under `emitter/`? | The two new directories, with `emitter/<TARGET>` reduced to a short file naming its pair |
 | D3 | Hosted run-time dispatch for optional instructions: allowed from the start, or baseline only? | Baseline only until a measurement justifies a specific use |
 | D4 | Port I/O on x86: a `peek`/`poke` access kind, or kept inside the pack's runtime? | Inside the pack until a program needs it |
-| D5 | Which pilot first if not built together? | Together; if not possible, `pico2w` first (smaller), `pc_uefi` immediately after |
+| D5 | ~~Which pilot first?~~ | Superseded 2026-12-05: there are no separate pilots; the conversion order is §14 |
 | D6 | **Decided 2026-12-05 (Lee):** do chips within a family share a compiler when a later chip adds behaviours? | No. Compilers are per chip group (§4.1): the M4 compiler and pack are for M4 and later, and a later chip that adds behaviours Silica uses gets its own. A group's programs stop with abort 71 on an older chip. A vector type or operation a target lacks is E2220, with no fallback (specification §4.7.5) |
 
 ---
 
 ## 16. Reference packs
 
-New packs are made by copying the nearest existing pack slot by slot (§11.6), so the first packs are built as
-**reference packs**: each is the template for one kind of future pack, and each is written to be copied. Five are
-re-expressions of targets that already work; the sixth is built from them to prove they can be copied.
+New packs are made by copying the nearest existing pack slot by slot (§11.6), so the first packs are
+**reference packs**: each is the template for one kind of future pack, and each is written to be copied. They are
+not examples kept beside the real compilers: the reference packs **are the supported compilers**, produced by the
+conversion of §14 (decided 2026-12-05, Lee). Every trial run and fixed point therefore exercises them. Four come
+from converting the five existing targets (the Mac and Linux AArch64 compilers become one ISA layer with two
+packs); the M4 pack and the Pico 2 W pack are the first new packs made from them.
 
 ### 16.1 The set
 
@@ -491,12 +531,9 @@ One feature exercises every element a pack can have:
 
 ### 16.4 Order
 
-1. **#5** first: the simplest (no vector unit), and it already runs in QEMU.
-2. **#4**: adds a chip feature and a reserved register.
-3. **#1 and #3 together**: this is §14 step 2, the AArch64 extraction.
-4. **#2**: only a flag and a hook on top of #1, so the clearest chip-group example.
-5. **#6** last, by an agent given only #5 and this document. Every place it stalls is a gap in the reference packs
-   or in this document, and is fixed there before the pack is accepted.
+The order is the conversion plan of §14: the Nucleo (#5), the ESP32-S3 (#4), the Mac and Linux AArch64 together
+(#1, #3), Linux x86-64, then the new M4 pack (#2) and the Pico 2 W copy test (#6). Every place the Pico 2 W agent
+stalls is a gap in the reference packs or in this document, and is fixed there before the pack is accepted.
 
 ---
 
