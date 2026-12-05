@@ -110,6 +110,18 @@ in build_image.sh) above the chunk's limit, so the chunk is at least 2 KiB + 64 
 and the fault stack, main's auxiliary stack and the arena stay where they were. A foreign call in main
 runs on main's fixed 6 KiB machine stack (not moved, not enlarged).
 
+**Stack chunks: release and accounting.** A released stack chunk goes straight back to its arena
+(cleared on release, cleared again when the heap next hands it out); there is no stack free list. An
+actor holds only the chunks its release algorithm keeps. An idle actor with no chunks takes first chunks
+from the heap at its next dispatch; if the heap cannot give them it is ended with
+(`:explicit`, `:out_of_memory`). An idle actor's state (the control block's state word, or its state
+chain) is always kept. Every chunk added to an actor's chain counts in its high-water mark and in what
+the dispatch reached. That includes auxiliary chunks added by frame allocation, adopted call results,
+returned values and call replies, so `get_actor_memory_usage` and the exit diagnostic report them. Under
+the default algorithm, `:keep_last_message` and `:track_recent_peak` such chunks are kept until a later
+message uses less. Known difference from the specification: `committed` in `get_actor_memory_usage` does
+not include state-chain bytes on the board.
+
 Budget, measured on compiler_addition/actor_call_record_msg (a base-suite image with trial support:
 .text 30.0 KiB, .bss 2.7 KiB): SRAM1 heap 59,312 bytes, SRAM2 arena 29,696 bytes. An actor at its first
 dispatch costs 224 bytes of SRAM1 (the 208-byte ACB and its block header) plus 2,064 + 528 bytes of chunks
@@ -119,7 +131,7 @@ so 2,816 N - 22,704 - 6,864 <= 59,312 gives 31 actors (+10, +48%). An actor with
 holds a 2,064-byte state chain in SRAM1, and each queued message a 64-byte node (80 with its header) plus
 its mailbox buffer.
 
-Measured on the smoke images (2026-11-07): .text 8.5 KiB (stubs included), .bss 2.7 KiB, heap 80.9 KiB
+Measured on the smoke images (2026-11-07): .text 8.5 KiB, .bss 2.7 KiB, heap 80.9 KiB
 (`0x20002bf0-0x20016800`), SRAM2 used 3 KiB of 32 before the chunk arena. An emitted base trial on the ESP32 is ~3,300 lines
 of Xtensa; the Thumb-2 form should be 10-15 KiB, leaving ~65-70 KiB of heap. Per actor at its first
 dispatch: ACB 208 B + 2 KiB machine chunk + 512 B auxiliary chunk (+ 72 B SB and 112 B row for a
@@ -176,19 +188,34 @@ into flash). Whichever is chosen, re-measure the budget above.
 | `rt_support.S` | checked int64 add/add1/mul, `h2f`/`f2h`, `trunc_f32/f64`, `map_device_check`, memcpy/memmove/memset/memcmp/strlen (the memory functions a foreign C wrapper links against), LED + delay helpers | |
 | `rt_ffi.S` | (2026-11-10, group 7) **foreign calls** (spec §20.4; the ESP32-S3's rt_ffi.S for the AAPCS): `silica_rt_ffi_call` takes the emitter's 64-byte call block (terms/ffi_foreign.silica: six argument words, words 0-3 in r0-r3 and 4-5 on the outgoing stack, the function at +24, the result mode at +28, the struct area at +32; a composite result of more than 4 bytes comes back through the hidden pointer in r0, mode 2), in an actor on a machine chunk of the actor's own chain with `_silica_ffi_stack_size` (2 KiB, `BOARD_FFI_STACK`) free above its limit (taken through `silica_rt_stack_grow`, left through `silica_rt_chunk_return`; the SRAM2 chunk arena first, then SRAM1), with MPU region 1 making 32 bytes of that chunk's band no-access for the call (a C stack that runs through the limit, the depth reserve and the headroom faults instead of writing the heap block below); in main on main's fixed stacks, unguarded; `VRG_FFI` (register block +148) is 1 for the call, so a CPU fault in an actor's foreign code ends it with `:foreign_fault` (tag 5; the fault hook also switches the band guard off and clears `CCR.DIV_0_TRP`, which the sigfpe probe sets), a foreign fault in main is the fatal report (70); `ffi_string_in` (a frame block holding the bytes and a NUL, X0 = pointer, X1 = count), `ffi_string_out` (a fresh frame string from a tagged `_ptr`/`_len` result; the empty string for a nonzero tag or a null pointer) | a hosted-style guarded region for a fault outside any actor (main's is process-fatal, as the ESP32-S3's) |
 | `rt_float.S` | `print_f64` (soft float, the host's 15-digit algorithm with an exact FCVTZS-style double -> int64), `print_f32` (FPU, 7 digits), `print_f16` (widened; `nan`/`inf`/`-inf` as words), `f16_to_i32` (a float16 `main`'s exit code) | |
-| `rt_stubs.S` | one aborting stub per unported entry, so every program links (`tools/list_runtime_stubs.sh` regenerates the list; most entries were ported 2026-11-09/10, about 11 STUB lines remain as of 2026-11-14, not yet enumerated against use) | |
 
-A stub aborts with `[silica] abort: runtime entry not yet ported to STM32-L476RG_raw at 0x<pc>`
-(status 71) at the first use.
+There is no stub file: every `silica_rt_*` entry that emitted code or the runtime references is defined in
+the files above (`tools/list_runtime_stubs.sh` checks that: it reports a name code references that nothing
+defines).
 
-**The copier's machine stack.** The copier recurses through the descriptors (at most 13 levels;
-`term_message_copy` caps the depth at 12) on the running context's machine stack, about 80 bytes a
-level in Thumb-2 (`rt_sc_val` 56 + `rt_sc_fields` 20), under 1.2 KB in all with `ev_frame`'s own
-frame. It is not given a stack of its own and no bound is declared per image (the ESP32's
-`main_stack_bound.py` is not ported): the conservative choice was to stay inside the reserve every
-machine chunk already keeps below its limit for runtime chains, `_silica_rt_depth_reserve` (512 B,
-`--defsym _silica_rt_depth_req`) + `MCHUNK_HEADROOM` (1,024 B). A measure and a copy that disagree
-abort with "copier overrun" rather than write past the destination.
+**The copier's machine stack.** The copier (`rt_sm_val` measures, `rt_sc_val` copies) recurses once per level of
+the value, not only per level of the type: a bound `rec` reference names its own tuple's descriptor, so a linked
+value of N nodes recurses N times (56 + 32 bytes a level in the copy, 32 in the measure; the descriptor nesting
+alone is capped at 12 by `term_message_copy`). Both routines therefore run checked frames (`CHECKED_FRAME` in
+`rt_state.S`): a frame that still fits between the running context's stack limit and the top of its current
+machine chunk runs in place; otherwise `silica_rt_stack_extend` (`rt_actors.S`) decides.
+- In an actor the frame continues on the next machine chunk of the actor's chain (the same bookkeeping as
+  `silica_rt_stack_grow`), so a deep value costs heap, not stack. When no chunk can be had the copy is abandoned
+  (`rt_copy_fail` gives the mailbox block and the table back) and the actor ends with `(:explicit, :out_of_memory)`;
+  a lowered reservation is not enforced on this board, so there is no `:reservation_exceeded` here.
+- In `main` (fixed 6 KiB machine stack) and on the scheduler's 1 KiB stack the frame runs in place while
+  `STACK_FIXED_ROOM` (256 bytes, arithmetic in `rt_actors.S`) remains above the stack's bottom. The scheduler
+  never copies a value, so the room governs `main`; a `main` copy that runs out of it ends with the fatal
+  stack-overflow report (status 70, cause 1006), the report an emitted prologue under main's limit gives.
+- The Nucleo `main` stack size is unchanged (6 KiB machine stack, 2,048 bytes of auxiliary stack). The auxiliary
+  stack, where every value `main` holds lives, fills before a copy made from `main` can pass the machine stack
+  (about 40 cells of 48 bytes against the roughly 64 copier levels of 88 bytes that 6 KiB take), so a value too large
+  for `main` to hold ends with the out-of-memory abort (`[silica] abort: out of memory`, status 71), not with the
+  stack-overflow report; trial `board_deep_value_copy_addition/copy_chain_main_build_exhausts_aux_nucleo` shows it.
+  The stack-overflow report from a copy made by `main` (status 70, cause 1006) is reachable on the ESP32-S3 only
+  (`copy_chain_main_overflow_esp32s3`).
+No copy writes below its stack. A measure and a copy that disagree abort with "copier overrun" rather than write
+past the destination. There is no stub file and no `silica_rt_unsupported` routine.
 
 ## Building an image
 

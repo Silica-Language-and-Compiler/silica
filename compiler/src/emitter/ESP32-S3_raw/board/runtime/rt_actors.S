@@ -32,8 +32,8 @@
 // (set_actor_priority, §22.10) pick the next actor, in the order the program's dispatch-order policy
 // says (set_scheduler_policy, "Dispatch-order policies" below). Cross-core state (queues, status words,
 // mailboxes) is guarded by one S32C1I spinlock, silica_rt_sched_lock, held only for a few
-// instructions and never across a switch or a user call. The free lists (ACBs, message nodes,
-// stacks) have their own lock, silica_rt_free_lock, taken inside the six list routines: some
+// instructions and never across a switch or a user call. The free lists (ACBs, message nodes)
+// have their own lock, silica_rt_free_lock, taken inside the list routines: some
 // callers hold the scheduler lock and some do not, and the list routines call nothing that locks.
 //
 // Two cores. Core 0 (the PRO cpu) boots the program; core 1 (the APP cpu) is started at start-up
@@ -57,8 +57,9 @@
 // auxiliary (emitter SP) stack are each a chain of heap chunks that starts small, grows on demand
 // without limit and is released at the dispatch boundary by the actor's stack_policy algorithm, as
 // on the hosted targets; the board has no demand paging, so growth takes chunks from the heap
-// ("Growable stacks" below). An actor holds no chunk until its first dispatch, and none while idle
-// under :release_on_return. Every chunk ends in a 64-byte guard band watched by one of the two
+// ("Growable stacks" below). An actor holds no chunk until its first dispatch, and from then on only
+// what its release algorithm keeps: none while idle under :release_on_return. One that holds none takes
+// first chunks from the heap at its next dispatch. Every chunk ends in a 64-byte guard band watched by one of the two
 // Xtensa data breakpoints, re-armed at every switch and every chunk change for the context that is
 // about to run (main's two fixed stacks included); the breakpoints watch stores only, so emitted
 // code also compares its stack pointers against the running context's limits in this core's
@@ -71,8 +72,8 @@
 // reservation (stack_policy reserve > 0) caps the room an actor's chunks give its frames and slabs
 // together (silica_rt_chain_room: chunk headers, bands and the runtime reserve not counted); reaching it
 // ends the actor with (:explicit, :reservation_exceeded), tag 4, by the same store. get_actor_memory_usage
-// reports the chunks held and the most ever held. Freed chunks, ACBs and message nodes go on free
-// lists.
+// reports the chunks held and the most ever held. A released chunk goes straight back to the heap;
+// freed ACBs and message nodes go on free lists.
 //
 // Composite state (actor_memory_budget_plan.md item B). The emitted behaviour epilogue moves a
 // composite reply and a changed composite state into fresh heap blocks and calls
@@ -256,7 +257,9 @@
 #define SB_CT_USERS      56
 #define SB_CT_PENDING    60
 #define SB_SINK          64     // the report sink's identity (8 B; spec §15.4.10.5), 0 none
-#define SB_SIZE          72
+#define SB_BUF_READERS   72     // spawns of a row under way that read a row's spec buffer (rt_supervisors.S)
+#define SB_BUF_RETIRED   76     // spec buffers replaced while such a spawn was under way: 8-byte nodes (next, block)
+#define SB_SIZE          80
 #define RING_SIZE        32
 
 // \rd = the actor's lowered reservation (0 default): the policy word without its algorithm nibble.
@@ -344,7 +347,7 @@
 #define WEIGHT_LOW           1
 
 // Stack chunks (actor_memory_budget_plan.md item F). Chunk block, 64-byte aligned, from
-// silica_rt_alloc_stack: [0, 64) this header, [64, 128) the guard band the data breakpoint
+// silica_rt_alloc_stack (the heap): [0, 64) this header, [64, 128) the guard band the data breakpoint
 // watches, [128, size) frames or slabs, filled downward from the top.
 #define CH_NEXT          0      // the chunk above in the chain (0 at the chain's end)
 #define CH_PREV          4      // the chunk below (0 for the first)
@@ -383,6 +386,19 @@
 #define IDLE_RELEASE_TICKS 16000000   // :release_when_idle: one second of the 16 MHz system timer
 #define IDLE_SCAN_TICKS    4000000    // a core scans its idle actors at most every quarter second
 #define SCHED_STACK_SIZE      4096
+// What a checked copier frame (rt_state.S CHECKED_FRAME) must find between its SP and the lowest byte of
+// a stack that cannot grow (main's machine stack above its band, a core's scheduler stack) to run where
+// it is (silica_rt_stack_can_grow). The larger of two chains, plus the 16 bytes under the deepest SP that
+// a window spill writes (the caller's a0-a3; rt_vectors.S), rounded up to a multiple of 32:
+//   one level's own calls: rt_place, silica_rt_state_alloc, silica_rt_state_chain_init, rt_schunk_new,
+//     silica_rt_alloc_or_null, silica_rt_heap_take, silica_rt_pools_to_heap, silica_rt_free,
+//     silica_rt_zero_block, 9 frames of 32 = 288 (the measure's deepest, through rt_tab_put, is 272);
+//   the next level's refusal: rt_sc_fields (32) + rt_sc_val (80) down to its checked frame, then
+//     silica_rt_stack_fixed_exhausted (32) + an abort entry (32) = 176 (its silica_rt_stack_can_grow
+//     call, 32, is shallower).
+// 288 + 16 = 304 -> 320. The runtime enables no interrupt, and a level-3 handler of foreign code runs
+// on a stack of its own (rt_vectors.S), so no interrupt frame is added.
+#define STACK_FIXED_ROOM      320
 // The registries are sized per image: silica_registry_slots (emitted into __silica_runtime.sams by
 // emitter_core.silica) is the build's atom count, one slot per atom (spec §4.1.7: atoms are fixed when
 // the program is built, so the tables never overflow). The same word tells an atom from an ACB address
@@ -672,8 +688,6 @@ silica_rt_next_core:
 silica_rt_acb_free:
     .space  4
 silica_rt_node_free:
-    .space  4
-silica_rt_stack_free:
     .space  4
 silica_rt_dead_acb:                     // what a spawn returns for an actor that ended in its start
     .space  ACB_SIZE                    // (silica_rt_spawn_common): never alive, never recycled
@@ -1229,32 +1243,20 @@ silica_rt_zero_block:
     j       7b
     .size   silica_rt_zero_block, . - silica_rt_zero_block
 
-// silica_rt_alloc_stack(bytes) -> 64-byte aligned block, or 0 when the heap cannot give it. A fresh
-// block comes zeroed from the heap; a reused one was cleared when it was released
-// (silica_rt_free_stack). Every block keeps a 16-byte header just below it: [-16] size, [-12] next (while it is on the
-// free list), [-8] the heap block it was cut from (silica_rt_stack_to_heap).
+// silica_rt_alloc_stack(bytes) -> 64-byte aligned block, or 0 when the heap cannot give it. The block
+// comes zeroed from the heap. Every block keeps a 16-byte header just below it: [-16] size, [-12] 0,
+// [-8] the heap block it was cut from (silica_rt_stack_to_heap).
+// There is no stack free list: every chunk an actor gives back -- at its boundary, on the idle scan,
+// at its end -- goes to the heap (silica_rt_chunks_free_from, silica_rt_stack_to_heap), where a block
+// of any kind and size can use the memory. An idle actor that holds no chunk takes first chunks here
+// at its next dispatch (silica_rt_actor_stacks_prepare); when the heap cannot give them the scheduler
+// ends it with (:explicit, :out_of_memory) (silica_rt_sched_loop).
     .align  4
 silica_rt_alloc_stack:
     entry   a1, 32
     addi    a2, a2, 63
     movi    a3, -64
     and     a2, a2, a3                  // size rounded to 64
-    FREE_LOCK a8, a9
-    movi    a3, silica_rt_stack_free
-    l32i    a4, a3, 0                   // a4 = candidate, a3 = address of the link that points at it
-1:  beqz    a4, 5f
-    addi    a6, a4, -16                 // a6 = the candidate's header
-    l32i    a5, a6, 0
-    beq     a5, a2, 2f
-    addi    a3, a6, 4
-    l32i    a4, a6, 4
-    j       1b
-2:  l32i    a5, a6, 4                   // unlink
-    s32i    a5, a3, 0
-    FREE_UNLOCK a8, a9
-    mov     a2, a4
-    retw
-5:  FREE_UNLOCK a8, a9
     addi    a10, a2, 80                 // header + alignment slack
     call8   silica_rt_alloc_or_null
     beqz    a10, 9f
@@ -1271,11 +1273,9 @@ silica_rt_alloc_stack:
     retw
     .size   silica_rt_alloc_stack, . - silica_rt_alloc_stack
 
-// silica_rt_stack_to_heap(block): a chunk of an ended actor goes back to the heap, not to the free
-// list. The free list keeps a chunk for the next dispatch of a live actor (no zeroing, no search);
-// an ended actor's chunks kept there would hold the peak of chunks ever in use at once for good,
-// so heap_used would grow with the timing of the two cores (actors that faulted while handling a
-// message on both cores together: stack_budget_board_addition/supervisor_end_frees_child_table).
+// silica_rt_stack_to_heap(block): a chunk goes back to the heap: the heap block named in its header,
+// cleared by silica_rt_free as every released block is (the whole block: the chunk's header, its
+// guard band and its frames).
     .align  4
 silica_rt_stack_to_heap:
     entry   a1, 32
@@ -1286,44 +1286,16 @@ silica_rt_stack_to_heap:
 1:  retw
     .size   silica_rt_stack_to_heap, . - silica_rt_stack_to_heap
 
-// silica_rt_free_stack(block): the chunk is cleared when it is released, before it joins the free
-// list: its header [0, 64) and its frames [128, size). The guard band [64, 128) is left alone: no
-// store ever lands there (a store into it is the data breakpoint's fault), so it holds nothing.
-    .align  4
-silica_rt_free_stack:
-    entry   a1, 32
-    beqz    a2, 1f
-    mov     a10, a2
-    movi    a11, CH_HEADER
-    call8   silica_rt_zero_block
-    addi    a5, a2, -16
-    l32i    a11, a5, 0                  // the block's size
-    addi    a11, a11, -CH_USABLE_OFF
-    blti    a11, 1, 2f
-    addi    a10, a2, CH_USABLE_OFF
-    call8   silica_rt_zero_block
-2:  FREE_LOCK a8, a9
-    movi    a3, silica_rt_stack_free
-    l32i    a4, a3, 0
-    addi    a5, a2, -16
-    s32i    a4, a5, 4
-    s32i    a2, a3, 0
-    FREE_UNLOCK a8, a9
-1:  retw
-    .size   silica_rt_free_stack, . - silica_rt_free_stack
-
-// silica_rt_pools_to_heap() -> non-zero when anything went back. The node free list keeps the nodes
-// of delivered and dropped messages for the next message, so that a send costs no heap search; what
-// it holds is free memory that only a node can use. When the heap cannot serve a request (rt_heap.S
-// silica_rt_heap_take) the list is emptied into it (silica_rt_free merges neighbours), so memory an
-// actor gave back as message nodes serves any block: without this, an actor that ended with
-// thousands of messages queued left the heap as full as it was, and the blocks its own end needs
+// silica_rt_pools_to_heap() -> non-zero when anything went back. Called when the heap cannot serve a
+// request (rt_heap.S silica_rt_heap_take), with no heap or free-list lock held (the scheduler lock may
+// be: the free-list lock is taken inside it everywhere). The node free list gives its blocks back to
+// the heap (silica_rt_free merges neighbours), whole: it keeps the nodes of delivered and dropped
+// messages for the next message (a send then costs no heap search). Without this an actor that ended
+// with thousands of messages queued left the heap as full as it was, and the blocks its own end needs
 // (the :down of a monitor, its exit notice, its failure report) found no memory
-// (allocation_failure_ends_actor_addition/cast_out_of_memory_ends_sender). The other two lists stay:
-// the stack free list holds the chunks live actors take for their next dispatch (emptying it would
-// end an idle actor at its next message because another actor filled the heap), and the ACB free
-// list's blocks keep their place in the all-ACB chain. Called with no heap or free-list lock held
-// (the scheduler lock may be: the free-list lock is taken inside it everywhere).
+// (allocation_failure_ends_actor_addition/cast_out_of_memory_ends_sender).
+// What stays: the ACB free list, whose blocks keep their place in the all-ACB chain. Stack chunks are
+// never pooled (silica_rt_alloc_stack): a released chunk is in the heap already.
     .align  4
     .global silica_rt_pools_to_heap
     .type   silica_rt_pools_to_heap, @function
@@ -1336,12 +1308,12 @@ silica_rt_pools_to_heap:
     s32i    a6, a3, 0
     FREE_UNLOCK a8, a9
     mov     a2, a4
-1:  beqz    a4, 3f
+1:  beqz    a4, 2f
     mov     a10, a4
     l32i    a4, a4, MSG_NEXT
     call8   silica_rt_free
     j       1b
-3:  retw
+2:  retw
     .size   silica_rt_pools_to_heap, . - silica_rt_pools_to_heap
 
 // ---------------------------------------------------------------------------------------------
@@ -1632,8 +1604,11 @@ silica_rt_ctx_switch:
     wsr     a6, dbreakc1
     l8ui    a5, a3, ACB_KIND
     movi    a6, KIND_SCHED
-    beq     a5, a6, 1f
-    l32i    a5, a3, ACB_MCUR
+    bne     a5, a6, 3f
+    movi    a6, -1                      // the scheduler: no SP is at or above this limit, so a checked
+    s32i    a6, a4, VRG_MLIMIT          // runtime frame (rt_state.S CHECKED_FRAME) always asks
+    j       1f                          // silica_rt_stack_can_grow, which knows the scheduler's stack
+3:  l32i    a5, a3, ACB_MCUR
     s32i    a5, a4, VRG_MCHUNK
     l32i    a6, a5, CH_LIMIT
     s32i    a6, a4, VRG_MLIMIT
@@ -1719,8 +1694,8 @@ silica_rt_chunk_size:
     .size   silica_rt_chunk_size, . - silica_rt_chunk_size
 
 // silica_rt_chunk_take(size, prev, limit extra) -> a chunk linked after prev (whose chain above
-// must be empty), or 0 when the heap cannot give it. CH_SIZE is the block's real size (the free
-// list keys on it; silica_rt_alloc_stack rounds up to 64).
+// must be empty), or 0 when the heap cannot give it. CH_SIZE is the block's real size
+// (silica_rt_alloc_stack rounds up to 64).
     .align  4
 silica_rt_chunk_take:
     entry   a1, 48
@@ -1756,8 +1731,8 @@ silica_rt_chunk_take:
 9:  retw
     .size   silica_rt_chunk_take, . - silica_rt_chunk_take
 
-// silica_rt_chunks_to_heap_from(chunk): the same for an ended actor's chain: every chunk goes back
-// to the heap (silica_rt_stack_to_heap).
+// silica_rt_chunks_to_heap_from(chunk): an ended actor's chain: every chunk goes back to the heap
+// (silica_rt_stack_to_heap).
     .align  4
 silica_rt_chunks_to_heap_from:
     entry   a1, 32
@@ -1770,16 +1745,20 @@ silica_rt_chunks_to_heap_from:
 9:  retw
     .size   silica_rt_chunks_to_heap_from, . - silica_rt_chunks_to_heap_from
 
-// silica_rt_chunks_free_from(chunk): chunk and every chunk above it go back to the stack free
-// list (the link of the chunk below is the caller's to clear).
+// silica_rt_chunks_free_from(chunk): chunk and every chunk above it go back to the heap (the link of
+// the chunk below is the caller's to clear): the growth chunks a living actor releases. Each is the
+// heap block named in its header, freed from this frame (silica_rt_free clears it), so a release is
+// as deep as it was when the chunk was cleared here and pushed on a list: this frame,
+// silica_rt_free, silica_rt_zero_block.
     .align  4
     .global silica_rt_chunks_free_from
 silica_rt_chunks_free_from:
     entry   a1, 32
 1:  beqz    a2, 9f
     l32i    a3, a2, CH_NEXT
-    mov     a10, a2
-    call8   silica_rt_free_stack
+    addi    a4, a2, -16
+    l32i    a10, a4, 8                  // the heap block the chunk was cut from
+    call8   silica_rt_free
     mov     a2, a3
     j       1b
 9:  retw
@@ -1837,8 +1816,8 @@ silica_rt_chain_clear:
 9:  retw
     .size   silica_rt_chain_clear, . - silica_rt_chain_clear
 
-// silica_rt_chain_trim(&head, keep): the chain keeps its first `keep` chunks and the rest go back
-// (keep 0: the whole chain, head cleared).
+// silica_rt_chain_trim(&head, keep): the chain keeps its first `keep` chunks and the rest go back to
+// the heap (keep 0: the whole chain, head cleared).
     .align  4
 silica_rt_chain_trim:
     entry   a1, 32
@@ -1931,34 +1910,82 @@ silica_rt_chunk_next:
     retw
     .size   silica_rt_chunk_next, . - silica_rt_chunk_next
 
-// silica_rt_stack_can_grow(sp) -> 1 when the running context is an actor (ACB_KIND 0), whose machine
-// stack is a chain of chunks that silica_rt_stack_grow can extend, and sp lies in its current chunk;
-// 0 in main, whose stacks are fixed, in the scheduler, whose VRG_MLIMIT still names the last actor's
-// chunk, and for an actor's exit path running on the scheduler stack (silica_rt_actor_end_here). The runtime's checked
-// frames (rt_state.S rt_sm_val / rt_sc_val, the descriptor copier's recursion) call it when they find
-// themselves under the limit, before they park: in a context that cannot grow they run in place, on a
-// stack sized for the whole copy (the copier entries' __stack_bound_fixed, tools/main_stack_bound.py).
+// silica_rt_stack_can_grow(sp) -> what a checked runtime frame (rt_state.S rt_sm_val / rt_sc_val, the
+// copier's recursion) at sp does when it is not above the limit of the chunk it stands in:
+//   1  the running context is an actor (ACB_KIND 0) and sp lies in its current machine chunk: the
+//      frame moves to the next chunk (silica_rt_stack_grow);
+//   0  sp is on a stack that cannot grow -- main's machine stack (its chunk header, silica_rt_main_mchunk)
+//      or this core's scheduler stack, where the scheduler runs and where an actor's exit path runs in
+//      the actor's context (silica_rt_actor_end_here) -- with at least STACK_FIXED_ROOM bytes between sp
+//      and the stack's lowest usable byte (main: the top of its band): the frame runs where it is;
+//   2  such a stack with less room, or an sp on neither: the frame does not run
+//      (silica_rt_stack_fixed_exhausted).
+// The copier recurses once per level of a value's descriptors and once per node of a value linked
+// through a bound `rec` ref, so no fixed stack is sized for every copy: the room is tested at every level.
     .align  4
     .global silica_rt_stack_can_grow
     .type   silica_rt_stack_can_grow, @function
 silica_rt_stack_can_grow:
     entry   a1, 32
     THIS_CORE_BLOCK a3, a4
-    l32i    a3, a3, CORE_CURRENT
+    l32i    a6, a3, CORE_CURRENT
     mov     a5, a2                      // the checked frame's SP
-    movi    a2, 0
-    beqz    a3, 9f
-    l8ui    a4, a3, ACB_KIND
-    bnez    a4, 9f
-    rur     a4, threadptr               // and that SP lies in the actor's current machine chunk (not
-    l32i    a4, a4, VRG_MCHUNK          // on the scheduler stack, where silica_rt_actor_end_here runs
-    l32i    a6, a4, CH_BAND             // an exit path in the actor's context)
-    bltu    a5, a6, 9f
+    beqz    a6, 5f
+    l8ui    a4, a6, ACB_KIND
+    bnez    a4, 4f
+    rur     a4, threadptr               // an actor: grow when that SP lies in its current machine chunk
+    l32i    a4, a4, VRG_MCHUNK          // (not on the scheduler stack, where silica_rt_actor_end_here
+    l32i    a6, a4, CH_BAND             // runs an exit path in the actor's context)
+    bltu    a5, a6, 5f
     l32i    a6, a4, CH_TOP
-    bgeu    a5, a6, 9f
+    bgeu    a5, a6, 5f
     movi    a2, 1
+    retw
+4:  bnei    a4, KIND_MAIN, 5f
+    movi    a4, silica_rt_main_mchunk   // main: [band top, top) of its machine stack
+    l32i    a6, a4, CH_BAND
+    addi    a6, a6, 64
+    l32i    a7, a4, CH_TOP
+    j       6f
+5:  l32i    a4, a3, CORE_ID             // this core's scheduler stack
+    movi    a7, SCHED_STACK_SIZE
+    mull    a4, a4, a7
+    movi    a6, silica_rt_sched_stacks
+    add     a6, a6, a4
+    add     a7, a6, a7
+6:  movi    a2, 2
+    bltu    a5, a6, 9f
+    bgeu    a5, a7, 9f
+    sub     a4, a5, a6
+    movi    a8, STACK_FIXED_ROOM
+    bltu    a4, a8, 9f
+    movi    a2, 0
 9:  retw
     .size   silica_rt_stack_can_grow, . - silica_rt_stack_can_grow
+
+// silica_rt_stack_fixed_exhausted(): a checked runtime frame stands on a stack that cannot grow with
+// less than STACK_FIXED_ROOM under it (silica_rt_stack_can_grow answered 2). In main it is main's stack
+// overflow, the report an emitted prologue under main's limit ends with (silica_rt_stack_grow): a store
+// into main's band. On a scheduler stack no context can be ended in its place (the scheduler has none,
+// and an actor in its exit path is ending already): the runtime abort. Never returns.
+    .align  4
+    .global silica_rt_stack_fixed_exhausted
+    .type   silica_rt_stack_fixed_exhausted, @function
+silica_rt_stack_fixed_exhausted:
+    entry   a1, 32
+    THIS_CORE_BLOCK a3, a4
+    l32i    a3, a3, CORE_CURRENT
+    beqz    a3, 1f
+    l8ui    a4, a3, ACB_KIND
+    bnei    a4, KIND_MAIN, 1f
+    movi    a4, silica_rt_main_mchunk
+    l32i    a4, a4, CH_BAND
+    movi    a3, 0
+    s32i    a3, a4, 0
+2:  j       2b
+1:  call8   silica_rt_abort_runtime_stack
+3:  j       3b
+    .size   silica_rt_stack_fixed_exhausted, . - silica_rt_stack_fixed_exhausted
 
 // silica_rt_stack_grow(frame bytes, real a0) -> (a2 the frame's new a1, a3 its new a0). Called by
 // an emitted prologue (control.silica function_prologue) whose frame, still empty, is parked 32
@@ -2036,8 +2063,13 @@ silica_rt_stack_grow:
     // decision 39: :out_of_memory under the default reservation); its exit path runs on this core's
     // scheduler stack (silica_rt_grow_fail), so the reserve under the limit holds only the growth itself
     call8   silica_rt_grow_fail
-8:  // the fault: a store into the current chunk's guard band (main's chunk header names main's band)
-    l32i    a4, a5, CH_BAND
+8:  // the fault: a store into the current chunk's guard band (main's chunk header names main's band).
+    // An actor that reaches it from a checked copier frame first gives back what that copy holds
+    // (rt_state.S silica_rt_copier_abandon; nothing when no copy is under way).
+    l8ui    a4, a6, ACB_KIND
+    bnez    a4, 81f
+    call8   silica_rt_copier_abandon
+81: l32i    a4, a5, CH_BAND
     movi    a3, 0
     s32i    a3, a4, 0
 9:  j       9b
@@ -2046,11 +2078,13 @@ silica_rt_stack_grow:
 // silica_rt_grow_fail(): the running actor's stack cannot grow for want of heap. It ends as an allocation
 // failure ends an actor, (:explicit, :out_of_memory) (an actor another core ended meanwhile keeps that
 // reason); its exit path runs on the scheduler's stack (silica_rt_actor_end_here), not under the
-// frame that needed the chunk. Never returns.
+// frame that needed the chunk. When that frame is a checked copier frame, what the copy holds outside the
+// actor's own chains (rt_state.S silica_rt_copier_abandon) is released first. Never returns.
     .align  4
     .type   silica_rt_grow_fail, @function
 silica_rt_grow_fail:
     entry   a1, 32
+    call8   silica_rt_copier_abandon    // a copy that needed the chunk: its buffer block and table go back
     THIS_CORE_BLOCK a4, a5
     l32i    a2, a4, CORE_CURRENT
     SCHED_LOCK a8, a9
@@ -2079,9 +2113,10 @@ silica_rt_grow_fail:
 // keeps (_silica_rt_depth_reserve, tools/main_stack_bound.py). The frames left on the actor's chunks
 // are never returned to; the chunks stay allocated until the recycle, so the spill of those frames
 // at the switch below still lands in owned memory. Runtime frames on the scheduler stack check no
-// limit: a checked copier frame (rt_state.S CHECKED_FRAME) sees that SP is outside the actor's chunk
-// (silica_rt_stack_can_grow) and runs in place, as the scheduler's own exit paths do (the scheduler
-// stack holds an exit path with its copies in place: SCHED_STACK_SIZE). Used by the traps
+// limit, and the exit path makes no copy (nothing it calls reaches rt_sm_val / rt_sc_val); a checked
+// copier frame that did run here would see that SP is outside the actor's chunk and run in place only
+// while STACK_FIXED_ROOM bytes remain above the scheduler stack's bottom (silica_rt_stack_can_grow).
+// Used by the traps
 // (silica_rt_actor_trap, silica_rt_actor_trap_explicit: every runtime failure of a running actor)
 // and by a stack growth that finds no heap (silica_rt_grow_fail). Never returns.
     .set    silica_rt_actor_end_here__stack_bound, 32   // its own frame: the rest runs on the scheduler stack
@@ -2453,7 +2488,13 @@ silica_rt_actor_boundary:
 //   5 keep_high_water     everything
 // Every algorithm then clears the kept chunks this dispatch reached (silica_rt_chain_clear), so the
 // stack memory a message used is cleared at its boundary whether the chunk goes back or stays; a
-// chunk that goes back is cleared by silica_rt_free_stack.
+// chunk that goes back is cleared by the heap (silica_rt_free).
+// An actor holds only what its algorithm keeps. A released chunk goes straight to the heap, cleared on
+// release and cleared again by the heap when the memory is next claimed; no chunk is pooled. An idle
+// actor that holds no chunk takes first chunks from the heap at its next dispatch
+// (silica_rt_actor_stacks_prepare), and when the heap cannot give them it is ended with
+// (:explicit, :out_of_memory) (silica_rt_sched_loop). Its state (the state word and the state chain)
+// is not stack memory: no release touches it.
     .align  4
 silica_rt_actor_release_policy:
     entry   a1, 48
@@ -2537,9 +2578,11 @@ silica_rt_actor_release_policy:
 
 // silica_rt_actor_idle_scan(core block): at most once a quarter second while this core idles,
 // every :release_when_idle actor pinned to it that is parked at a boundary and has had no message
-// for a second gives its chunks back (spec §15.1.2.2). Under the scheduler lock, so an actor another
+// for a second gives its chunks back to the heap, all of them (spec §15.1.2.2). Under the scheduler lock, so an actor another
 // core is ending (status RUNNING there) or waking (READY) is left alone; its own core is the only
-// one that dispatches it.
+// one that dispatches it, and it dispatches it only after popping it under this lock (status
+// RUNNING from then on), so no dispatch of the actor overlaps the trim. The heap lock taken inside
+// (silica_rt_free) is a leaf lock.
     .align  4
 silica_rt_actor_idle_scan:
     entry   a1, 48
@@ -2867,7 +2910,8 @@ silica_rt_sched_loop:
     call8   silica_rt_actor_stacks_prepare
     beqz    a10, 31f
     // no memory for its first chunks: the actor ends with (:explicit, :out_of_memory) before it runs
-    // (set here: it is not the running context); its exit path follows as for one a runtime node's
+    // (set here: it is not the running context). An actor that has never run comes here, and an idle
+    // one whose algorithm released its first chunks. Its exit path follows as for one a runtime node's
     // routine ended (label 6, entered with the lock held)
     movi    a5, silica_registry_atom_out_of_memory
     l32i    a5, a5, 0
@@ -3469,6 +3513,12 @@ silica_rt_actor_exit_body:
     l32i    a3, a4, MSG_PLACING
     bnez    a3, 23b
 0:  movi    a7, 0                       // a7 = "no supervisor" from deliver_exit
+    // a supervisor's rows go back here, before the exit notice and the failure report are allocated
+    // (the rule above: what the end does not need goes back before it allocates): its children have
+    // ended (silica_rt_sup_shutdown_children) and nothing below reads its table. Left to the last
+    // walker when one holds the rows, as at the call further down (which then finds nothing).
+    mov     a10, a2
+    call8   silica_rt_child_table_free
     l32i    a3, a2, ACB_SB
     beqz    a3, 12f
     l32i    a3, a3, SB_SYNC_REPORTED

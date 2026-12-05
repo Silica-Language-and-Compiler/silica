@@ -215,7 +215,8 @@
 #define ROW_SPOS         96
 #define ROW_SNEXT        100
 #define ROW_CID          104
-#define ROW_SIZE         112
+#define ROW_BUF          112    /* the row's spec buffer: the heap block of its copy of the initial state, 0 none */
+#define ROW_SIZE         120
 
 #define SPEC_SHAPE       0
 #define SPEC_ID          8

@@ -47,6 +47,9 @@ silica_rt_list_length:
 1:  retw
     .size   silica_rt_list_length, . - silica_rt_list_length
 
+    // one 24-byte handle in the caller's frame at most (silica_rt_frame_alloc rounds it to 32):
+    // tools/main_stack_bound.py counts it on the caller's auxiliary stack
+    .set    silica_rt_list_tail__aux_bound, 32
     .align  4
     .global silica_rt_list_tail
     .type   silica_rt_list_tail, @function

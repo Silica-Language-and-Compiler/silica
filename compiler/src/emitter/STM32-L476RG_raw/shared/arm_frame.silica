@@ -68,6 +68,7 @@ export vr_to_floor_asm/1;
 export dyn_release_asm/0;
 export frame_clear_asm/0;
 export machine_frame_clear_asm/0;
+export machine_frame_clear_if_slots_asm/0;
 
 fn ins(op: string, args: string) -> string {
     arm_vr@xt_ins(op, args)
@@ -181,15 +182,23 @@ fn frame_clear_asm() -> string {
     concat(ins("XL32", "r11, SFP"), concat(tp_st("r11", arg_off_s()), ins("bl", "silica_rt_frame_clear")))
 }
 
-// The machine part: the sp frame FRAME_ENTER made, [sp, sp + SFRAME - 4) (its VR homes, spills and the
-// frame record; the saved lr at SFRAME - 4 is left for FRAME_LEAVE), cleared a word at a time after the
-// floor restore has read the record. The frame is contiguous (a frame that grew the machine stack lies
-// whole in its new chunk). r10, r11, r12 only; the result in r0:r1 survives. Local labels 4 and 5 (vr_put
-// uses 1 and 2, dyn_release_asm 3).
+// The machine part: the sp frame FRAME_ENTER made, [sp, sp + SFRAME - 4) (its VR homes, its slots with
+// the regions of record and tuple literals, the frame record and the unused words of the top reserve;
+// the saved lr at SFRAME - 4 is left for FRAME_LEAVE), cleared after the floor restore has read the
+// record: 16 bytes a turn up to SFRAME - 16 (SFRAME is a multiple of 16 and at least 32), then the
+// three words under the saved lr. The frame is contiguous (a frame that grew the machine stack lies
+// whole in its new chunk). The loop is one runtime routine (rt_frame.S silica_rt_machine_frame_clear,
+// r12 = SFRAME - 16, sp unchanged), not a copy in every epilogue: the program's code shares the SRAM
+// with the heap, and the call is 8 bytes where the loop was about 38. r10, r11, r12 and lr only (lr is
+// reloaded from the frame by FRAME_LEAVE, which follows at every site); the result in r0:r1 survives.
 fn machine_frame_clear_asm() -> string {
-    setup: string <- concat(concat(ins("mov", "r11, sp"), ins("MOVI32", "r12, SFRAME-4")), concat(ins("add", "r12, r12, r11"), ins("movw", "r10, #0")));
-    loop: string <- concat(concat("4:\n", concat(ins("cmp", "r11, r12"), ins("bhs.w", "5f"))), concat(concat(ins("str", "r10, [r11], #4"), ins("b.w", "4b")), "5:\n"));
-    concat(setup, loop)
+    concat(ins("MOVI32", "r12, SFRAME-16"), ins("bl", "silica_rt_machine_frame_clear"))
+}
+
+// The machine part of a function whose slot area may be empty: the clear above when SFP is not zero,
+// nothing otherwise (SFP is known to the assembler once the body is laid out).
+fn machine_frame_clear_if_slots_asm() -> string {
+    concat(".if SFP > 0\n", concat(machine_frame_clear_asm(), ".endif\n"))
 }
 
 // Evacuate the result in X0 through the root-word descriptor `<label>_0` (its entry at +16: KIND at +16,

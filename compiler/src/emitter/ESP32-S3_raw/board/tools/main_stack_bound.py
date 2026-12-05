@@ -19,15 +19,25 @@
 
 Walks the image's call graph from `_start` and reports what `main`'s two stacks need:
 
-  machine  the windowed frames: `entry a1, N` summed along CALL8/CALL0 edges and tail jumps,
+  machine  the windowed frames: `entry a1, N` summed along CALL8/CALL0 edges and tail jumps
+           (a frame over about 32 KB is entered with `entry a1, 32` and moved down by one
+           `movsp a1, a9`, the long form of control.silica function_prologue_long: its frame is the
+           constant subtracted to form a9, found as a `movi`, `addmi` or `l32r` literal, plus 32;
+           a `movsp a1, a9` whose constant cannot be found makes the block unbounded),
            the maximum over branches (the walk follows the linked code, so the hand-written
            runtime, libgcc and every compiled unit are covered, whatever `--gc-sections` kept);
   aux      the emitter's auxiliary stack (the word at THREADPTR+112): every reservation a
            function makes (`l32i aN, aT, 112 / addi aN, aN, -K / s32i aN, aT, 112`, in the
            instruction forms xt_mem.silica's vsp_adjust and xt_vr.silica's vr_put emit) is added
            up per function, and the sums are accumulated along the same edges. The hand-written
-           runtime never reserves on that stack: a store to the word inside a runtime function is
-           a context switch and is ignored.
+           runtime never moves that pointer for itself: a store to the word inside a runtime
+           function is a context switch and is ignored. What it does do is allocate in its
+           CALLER's frame (silica_rt_frame_alloc -> silica_rt_dyn_alloc: a list cell or handle, a
+           string, a runtime-built record, the which_children list), and such a block is on the
+           caller's auxiliary stack. So a call from emitted code to a runtime function that reaches
+           silica_rt_dyn_alloc counts: the function's `<name>__aux_bound` (an absolute symbol in
+           its source: the most one call allocates) when it declares one, otherwise the auxiliary
+           stack is unbounded (the size or the count is known only at run time).
 
 Only instructions reachable by control flow from a function's start are read (libgcc keeps
 jump tables and literal pools inside its functions; a linear decode of those is noise), and a
@@ -123,6 +133,7 @@ class Image:
         self.words = {}
         self.bounds = {}         # function name -> declared bound (an absolute symbol <name>__stack_bound)
         self.extras = {}         # function name -> bytes added to its frame (<name>__stack_extra)
+        self.aux_bounds = {}     # runtime function name -> the most it allocates in its caller's frame (<name>__aux_bound)
         self.checked = {}        # function name -> bytes its limit check uses below its frame (<name>__stack_checked)
         self.fixed = {}          # function name -> whole depth where the stack cannot grow (<name>__stack_bound_fixed)
         self.decoded_from = set()
@@ -174,6 +185,8 @@ class Image:
                 self.bounds[parts[-1][:-len("__stack_bound")]] = int(parts[0], 16)
             if len(parts) >= 4 and parts[-1].endswith("__stack_extra") and "*ABS*" in parts:
                 self.extras[parts[-1][:-len("__stack_extra")]] = int(parts[0], 16)
+            if len(parts) >= 4 and parts[-1].endswith("__aux_bound") and "*ABS*" in parts:
+                self.aux_bounds[parts[-1][:-len("__aux_bound")]] = int(parts[0], 16)
             if len(parts) >= 4 and parts[-1].endswith("__stack_checked") and "*ABS*" in parts:
                 self.checked[parts[-1][:-len("__stack_checked")]] = int(parts[0], 16)
             if len(parts) >= 4 and parts[-1].endswith("__stack_bound_fixed") and "*ABS*" in parts:
@@ -295,14 +308,112 @@ def walk(img, b, starts):
     if first is not None and first.op == "entry":
         m = re.match(r"a1,\s*(0x[0-9a-f]+|\d+)", first.args)
         b.frame = int(m.group(1), 0) if m else 0
+        if b.frame == 32:
+            long_frame, why = long_entry_frame(img, b)
+            if why is not None:
+                b.unknown = b.unknown or why
+            elif long_frame is not None:
+                b.frame = long_frame
     else:
         b.frame = 0
     return found
 
 
-def aux_usage(b, is_runtime):
+def long_entry_frame(img, b):
+    """The full frame of a long-form prologue (control.silica function_prologue_long), or (None, None) when the
+    block has the short form. The long form is `entry a1, 32`, `movi a9, SFRAME-32` (an l32r of a literal once the
+    value is over 2,047), `sub a9, a1, a9`, a limit check, and one `movsp a1, a9` that moves a1 to its full
+    size; the frame is the constant plus 32. Returns (None, message) for a `movsp a1, a9` whose constant it
+    cannot find (the block is then unbounded). The other movsp of a prologue (`movsp a1, a8`, `movsp a1, a10`: the
+    32-byte park before a stack growth and the move to the grown chunk) are part of the short form too and are
+    not sized here."""
+    const = {}                  # register -> known constant
+    sub_const = None            # the constant subtracted to form a9 from a1
+    for ins in b.reached:
+        op, args = ins.op, ins.args
+        parts = [x.strip() for x in args.split(",")]
+        if op == "movi" or op == "movi.n":
+            if len(parts) == 2:
+                try:
+                    const[parts[0]] = int(parts[1], 0)
+                except ValueError:
+                    const.pop(parts[0], None)
+        elif op == "l32r":
+            m = re.match(r"(a\d+),\s*([0-9a-f]+)", args)
+            if m:
+                w = img.words.get(int(m.group(2), 16))
+                if w is None:
+                    const.pop(m.group(1), None)
+                else:
+                    const[m.group(1)] = w
+        elif op == "addmi" and len(parts) == 3:
+            try:
+                if parts[1] in const:
+                    const[parts[0]] = const[parts[1]] + int(parts[2], 0)
+                else:
+                    const.pop(parts[0], None)
+            except ValueError:
+                const.pop(parts[0], None)
+        elif op == "addi" and len(parts) == 3 and parts[1] != "a1":
+            try:
+                if parts[1] in const:
+                    const[parts[0]] = const[parts[1]] + int(parts[2], 0)
+                else:
+                    const.pop(parts[0], None)
+            except ValueError:
+                const.pop(parts[0], None)
+        elif op == "mov" and len(parts) == 2:
+            if parts[1] in const:
+                const[parts[0]] = const[parts[1]]
+            else:
+                const.pop(parts[0], None)
+        elif op == "sub" and len(parts) == 3 and parts[1] == "a1":
+            if parts[2] in const:
+                sub_const = const[parts[2]]
+            else:
+                sub_const = None
+            const.pop(parts[0], None)
+        elif op == "movsp" and len(parts) == 2 and parts[0] == "a1" and parts[1] == "a9":
+            if sub_const is None:
+                return None, "movsp a1, a9 at 0x%x (%s): the frame constant of the long prologue form cannot be sized" % (ins.addr, b.name)
+            return sub_const + 32, None
+        elif op in CALLS or op in XCALLS:
+            const.clear()       # a call clobbers the scratch registers
+        elif op not in NO_REG_WRITE and parts and re.fullmatch(r"a\d+", parts[0]):
+            const.pop(parts[0], None)
+    return None, None
+
+
+def frame_allocators(blocks, is_runtime, declared):
+    """The runtime functions that allocate in their caller's frame: silica_rt_dyn_alloc is reached from them by
+    direct edges (silica_rt_frame_alloc and what calls it: the list, string, record and reply builders). The block
+    lands on the auxiliary stack of the context that called them, so a call from emitted code is a reservation the
+    walk has to count. Returns {block start: (name, bytes)}; bytes is the function's declared `<name>__aux_bound`
+    (the most it allocates in one call), or None when it declares none (a size or a count known only at run time)."""
+    reach = {s for s, b in blocks.items() if b.name.split("+")[0] == "silica_rt_dyn_alloc"}
+    changed = True
+    while changed:
+        changed = False
+        for s, b in blocks.items():
+            if s in reach:
+                continue
+            if any(t in reach for t, _ in b.edges):
+                reach.add(s)
+                changed = True
+    out = {}
+    for s in reach:
+        name = blocks[s].name
+        base = name.split("+")[0]
+        if base == "silica_rt_dyn_alloc" or not is_runtime(name):
+            continue        # the allocation itself (sized at its call site) and emitted code (walked as such)
+        out[s] = (name, declared.get(base))
+    return out
+
+
+def aux_usage(b, is_runtime, rt_alloc=None):
     """Sum of the reservations the block makes on the auxiliary stack (the emitter's SP)."""
     b.aux, b.aux_unknown = 0, None
+    rt_alloc = rt_alloc or {}
     if is_runtime(b.name):
         return
     sym = {}                # register -> ("vsp", delta) | ("const", value) | ("frame", k) | ("a1", k)
@@ -326,6 +437,15 @@ def aux_usage(b, is_runtime):
                 elif "<silica_rt_ev_frame>" in args:
                     # copies a result whose size is only known at run time under the floor
                     b.aux_unknown = b.aux_unknown or "evacuation of a result of run-time size at 0x%x (%s)" % (ins.addr, b.name)
+                else:
+                    # a runtime function that allocates in this frame (frame_allocators): its declared
+                    # bound, or a block of run-time size
+                    hit = rt_alloc.get(branch_target(ins))
+                    if hit is not None:
+                        if hit[1] is None:
+                            b.aux_unknown = b.aux_unknown or "frame allocation of run-time size inside %s, called at 0x%x (%s)" % (hit[0], ins.addr, b.name)
+                        else:
+                            b.aux += hit[1]
                 # silica_rt_adopt changes nothing
             sym.clear(); tp.clear(); pending_arg = None
             continue
@@ -570,8 +690,9 @@ def main():
     def is_emitted(name):
         return not is_runtime(name)
 
+    rt_alloc = frame_allocators(blocks, is_runtime, img.aux_bounds)
     for b in blocks.values():
-        aux_usage(b, is_runtime)
+        aux_usage(b, is_runtime, rt_alloc)
 
     # the runtime reserve: the deepest bounded runtime chain any emitted function (or checked runtime
     # frame) calls directly; a call into a checked frame costs its frame plus its check

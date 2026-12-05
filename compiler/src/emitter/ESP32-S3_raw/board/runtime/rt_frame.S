@@ -88,7 +88,10 @@
 
 #define ACB_KIND         19
 #define ACB_CTX_VSP      68
+#define ACB_ACHAIN       52
 #define ACB_ACUR         56
+#define ACB_PEAK         116
+#define ACB_HW_A         124
 #define ACB_CTX_FLOOR    204
 
 #define DBREAKC_STORE_64 0x80000000
@@ -149,6 +152,11 @@ rt_move_up:
 // a restore to pops it (CH_RET)) -> a2 = the chunk (CH_MIRROR 0, CH_RET set), 0 when the heap is
 // exhausted, -1 when the actor's lowered reservation is reached. The chain above `after` is reused or
 // returned by silica_rt_chunk_next. Nothing is published in the register block: the caller does that.
+// The chunk counts as silica_rt_aux_grow's does (rt_actors.S): in what this dispatch of `acb` reached
+// (ACB_PEAK bits 8-15, the chunk's index) and in the actor's auxiliary high water (ACB_HW_A, the
+// chain's bytes, summed here: no call is added under silica_rt_chunk_next's chain). `acb` is the
+// running actor, or the parked caller a reply is placed for (rt_state.S silica_rt_reply_place): its
+// own dispatch writes neither word while it waits. Never main: every caller turns main away first.
     .align  4
     .global silica_rt_aux_chunk_append
     .type   silica_rt_aux_chunk_append, @function
@@ -161,14 +169,37 @@ silica_rt_aux_chunk_append:
     movi    a14, ACHUNK_HEADROOM
     movi    a15, 0
     call8   silica_rt_chunk_next
-    mov     a2, a10
-    beqz    a2, 9f
+    beqz    a10, 9f
     movi    a8, -1
-    beq     a2, a8, 9f
-    s32i    a5, a2, CH_RET
+    beq     a10, a8, 9f
+    s32i    a5, a10, CH_RET
     movi    a8, 0
-    s32i    a8, a2, CH_MIRROR
-9:  retw
+    s32i    a8, a10, CH_MIRROR
+    // this dispatch's peak (ACB_PEAK bits 8-15) and the actor's high water
+    l32i    a4, a10, CH_INDEX
+    movi    a8, 255
+    bltu    a4, a8, 1f
+    mov     a4, a8
+1:  l32i    a7, a2, ACB_PEAK
+    extui   a8, a7, 8, 8
+    bgeu    a8, a4, 2f
+    movi    a8, 0xffff00ff
+    and     a7, a7, a8
+    slli    a4, a4, 8
+    or      a7, a7, a4
+    s32i    a7, a2, ACB_PEAK
+2:  l32i    a6, a2, ACB_ACHAIN
+    movi    a7, 0
+3:  beqz    a6, 4f
+    l32i    a8, a6, CH_SIZE
+    add     a7, a7, a8
+    l32i    a6, a6, CH_NEXT
+    j       3b
+4:  l32i    a8, a2, ACB_HW_A
+    bgeu    a8, a7, 9f
+    s32i    a7, a2, ACB_HW_A
+9:  mov     a2, a10
+    retw
     .size   silica_rt_aux_chunk_append, . - silica_rt_aux_chunk_append
 
 // rt_publish_chunk(a2 = chunk): the running context moves to this auxiliary chunk (VRG_ACHUNK, the
@@ -396,9 +427,10 @@ silica_rt_adopt:
     // term_message_copy mc_entry caps the depth at 12, each level 96 bytes of frames plus the leaf's
     // placement calls, under 300). In an actor the two recursive functions are checked frames that
     // grow the actor's stack by a chunk when they reach the limit (rt_state.S CHECKED_FRAME), so the
-    // runtime reserve every machine chunk keeps no longer has to hold the copy. In main and the
-    // scheduler, whose stacks cannot grow, the copy runs in place, so the whole depth is declared for
-    // them (tools/main_stack_bound.py <name>__stack_bound_fixed): 13 * 96 + 300 + this routine's own
+    // runtime reserve every machine chunk keeps no longer has to hold the copy. In main, whose stack
+    // cannot grow, the copy runs in place while the room remains (rt_state.S CHECKED_FRAME,
+    // STACK_FIXED_ROOM: a value linked through a bound `rec` ref is as deep as it is long), so the
+    // depth the types bound is declared (tools/main_stack_bound.py <name>__stack_bound_fixed): 13 * 96 + 300 + this routine's own
     // 112 + the two passes' 48, rounded up. The frame is 112 so that every local lies below the window
     // spill area ([frame - 32, frame): this routine's a4-a7, then its caller's a0-a3); with 80, [64]
     // overwrote the caller's spilled a0 (main's RETW faulted).
@@ -496,6 +528,11 @@ silica_rt_ev_frame:
     call8   silica_rt_frame_copy
     s32i    a10, a1, 0
     s32i    a11, a1, 4
+    // the context moves to dest first: the chunks about to go back include the one whose guard band
+    // this core's watchpoint is on, and the heap clears a released block whole, band and all
+    // (silica_rt_free), so the watch has to be on dest's band before that store
+    l32i    a10, a1, 40
+    call8   rt_publish_chunk
     // unlink the callee's chunks: C0 -> dest, the chunks between go back
     l32i    a3, a1, 28
     l32i    a5, a1, 40
@@ -511,8 +548,6 @@ silica_rt_ev_frame:
     l32i    a8, a3, CH_INDEX
     addi    a8, a8, 1
     s32i    a8, a5, CH_INDEX
-    mov     a10, a5
-    call8   rt_publish_chunk
     // the transient part [p, p + len) under the copied nodes; SP and the floor follow
     l32i    a5, a1, 40
     l32i    a4, a5, CH_TOP

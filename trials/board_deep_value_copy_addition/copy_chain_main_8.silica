@@ -1,0 +1,129 @@
+// Deep `rec` value copied by MAIN, N = 8, in place. main builds the chain (8 cells holding 8, 7, ..., 1; by a flat
+// tail call, not by recursion) and casts it to a walker actor: the copy runs on main's own stack, which on a board
+// is fixed (Nucleo 6 KiB; ESP32-S3 sized per image by main_stack_bound.py), at 8 recursion levels of the copier
+// (about 88 B a level on the Nucleo, about 112 B on the ESP32-S3: under 1 KB), inside the room the checked frames
+// keep (STACK_FIXED_ROOM). It must complete; a printer actor prints the walker's answer and ends the program.
+// Output (console only), then the status line:
+//   36     the received chain's sum (8 * 9 / 2)
+//   8      its count
+//   done
+//   0
+// Memory (Nucleo): 8 cells (256 B), their copy (256 B), two actors' first chunk pairs (5.2 KB) and the reporter's
+// (2.6 KB): under 9 KB, well inside the heap and the chunk arena.
+fn cell(v: int64, next: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    sequence proc[mem(normal)]
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec((v, next))
+    produces
+        pure c
+    end
+}
+
+// Built flat: a self tail call, so main's stack does not grow while the chain does.
+fn build(n: int64, acc: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    case n == 0 of {
+        true -> acc;
+        false -> build(n - 1, cell(n, acc))
+    }
+}
+
+fn sum_chain(root: ref?(L, normal, (int64, ref?(L, normal, rec))), s: int64) -> int64 {
+    case root of {
+        :none -> s;
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) -> {
+            sequence proc[mem(normal)]
+                node: (int64, ref?(L, normal, rec)) <- read_ref(c);
+                (v: int64, nxt: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- node
+            produces
+                pure sum_chain(nxt, s + v)
+            end
+        }
+    }
+}
+
+fn count_chain(root: ref?(L, normal, (int64, ref?(L, normal, rec))), k: int64) -> int64 {
+    case root of {
+        :none -> k;
+        cl: ref(L, normal, (int64, ref?(L, normal, rec))) -> {
+            sequence proc[mem(normal)]
+                node: (int64, ref?(L, normal, rec)) <- read_ref(cl);
+                (_: int64, nxt: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- node
+            produces
+                pure count_chain(nxt, k + 1)
+            end
+        }
+    }
+}
+
+
+fn walk(msg: { back: actor_ref, chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast(msg.back, (:result, sum_chain(msg.chain, 0), count_chain(msg.chain, 0)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn printer(msg: (:result, int64, int64), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:result, s: int64, k: int64) -> report(s, k, state)
+    }
+}
+
+fn report(s: int64, k: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        print_int64(s);
+        println("");
+        print_int64(k);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn send_chain(w: actor_ref, d: actor_ref, n: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(w, { back: d, chain: build(n, :none) } impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(0, walk, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(0, printer, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- send_chain(w, d, 8);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: registered before anything is started (E2236). No actor of this trial is meant to fail, so a
+// report means the trial cannot reach its end (a board that runs out of memory ends the actor and nobody else
+// waits on it): the reporter prints the report and ends the program with status 1, so the failure shows as
+// output and an exit instead of a wait for ever.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        println(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

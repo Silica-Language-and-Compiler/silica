@@ -32,6 +32,7 @@ use xt_mem;
 
 export spill_reg_chain_from_outer/1;
 export next_frame_spill_slot/1;
+export float_binding_lets_in_term/1;
 export next_frame_region/2;
 export frame_region_for/2;
 export frame_region_bytes/1;
@@ -257,6 +258,25 @@ fn fp_v_index_bound(outer_reg: string, idx: int64) -> boolean {
     var@is_reg_bound(outer_reg, concat("D", s)) or var@is_reg_bound(outer_reg, concat("S", s)) or var@is_reg_bound(outer_reg, concat("H", s))
 }
 
+// THE HOMES OF FLOAT VALUES -- the one place this invariant is stated.
+// A float binding (float64/float32/float16) and a shadowed float parameter (emitter_core
+// fs_callee_reg_for_param: D8 + the parameter's float ordinal, at most eight) each live in a home that
+// survives every call and that no temporary writes. There are two kinds of home:
+//   1. D8-D15 (S and H views alike), handed out in ascending order by this chain, which skips every
+//      number the binding env already holds under any of the three views;
+//   2. an X29 frame slot (next_frame_spill_slot) once all eight are bound -- fp_binding_home_from_outer.
+//      emitter_core frame_spill_slot_count reserves those slots (fs_float_overflow_slots).
+// D8-D15 are frame slots of the function's own on this target (callee-saved for free); the chain
+// stops there as it does on the AArch64 hosts, so the binding env reads the same on every target.
+// Reserved float temporaries, which this chain must NEVER hand out: D16/S16/H16 (aggregate float
+// elements: term_emit_kind_compound_part1 agg_elem_temp_reg; float prims asked into a word register:
+// prims float_prim_scratch_reg; staged float arguments: term_emit_kind_call_tail and
+// term_user_call_helpers; float list heads: term_emit_kind_compound_part2; tuple pattern literals:
+// term_case_patterns) and D17/S17/H17 (tuple pattern literals, is_inf/is_finite). D0-D7 are the
+// argument, result and operand-staging registers. Extending this chain past 15 breaks both rules.
+// Before 2026-12-04 the chain's "" answer left the ninth live float binding in the result register
+// (D0), where the next call or float operation replaced it: with a0..a8 bound from calls, a8 read back
+// as whatever D0 last held.
 fn fp_spill_reg_chain_from_outer(type_name: string, outer_reg: string) -> string {
     case fp_v_index_bound(outer_reg, 8) of {
         false -> fp_reg_for_type_index(type_name, 8);
@@ -281,6 +301,38 @@ fn fp_spill_reg_chain_from_outer(type_name: string, outer_reg: string) -> string
                     }
                 }
             }
+        }
+    }
+}
+
+// The home of a float binding: the next free D8-D15 register, else a frame slot (see the invariant
+// above fp_spill_reg_chain_from_outer). Never "": a float binding is never left in D0-D7.
+fn fp_binding_home_from_outer(type_name: string, outer_reg: string) -> string {
+    reg: string <- fp_spill_reg_chain_from_outer(type_name, outer_reg);
+    case length_bytes(reg) > 0 of {
+        true -> reg;
+        false -> next_frame_spill_slot(outer_reg)
+    }
+}
+
+// How many bindings in a term can ask fp_binding_home_from_outer for a home: every let that is not
+// discarded and whose value is a float scalar. It reads the type the way compute_let_rhs_spill_reg
+// does (let_rhs_value_type) and the let's own declared type as well, so it can only overcount, which
+// costs frame bytes; undercounting would put a slot on the saved registers below the slot area.
+// emitter_core fs_float_overflow_slots turns the count into reserved frame slots.
+fn float_binding_lets_in_term(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    case term.root < 0 of {
+        true -> 0;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term);
+            here: int64 <- case n.kind == 2 and n.name != "_" and n.name != "%_" of {
+                false -> 0;
+                true -> case is_float_scalar_type(n.type_name) or is_float_scalar_type(term_sir_helpers@let_rhs_value_type(term)) of {
+                    true -> 1;
+                    false -> 0
+                }
+            };
+            here + float_binding_lets_in_term(term_sir_helpers@sir_term_at(term, n.inner)) + float_binding_lets_in_term(term_sir_helpers@sir_term_at(term, n.right_expr))
         }
     }
 }
@@ -335,8 +387,8 @@ fn type_name_is_memory_handle_like(type_name: string) -> boolean {
 
 // A let whose tail returns the aggregate it just bound used to write that tuple straight into the
 // caller's sret buffer via |_tuple_sret=X8. That is unsound. X8 is the AAPCS64 indirect-result
-// register, so it is caller-saved and any intervening call destroys it -- _silica_rt_region_alloc
-// loads into X8. When the tuple's operands themselves come from a call, as in `(n + 1, f)` where n
+// register, so it is caller-saved and any intervening call destroys it -- the implicit heap's
+// allocation call of that time loaded into X8. When the tuple's operands themselves come from a call, as in `(n + 1, f)` where n
 // and f were destructured from a recursive call, the store through X8 hit a dead pointer and
 // faulted; the runtime's signal handler then longjmp'd and retried it forever, which presented as
 // a hang rather than a crash.
@@ -854,15 +906,59 @@ fn subtree_has_no_make(term: { nodes: List[{ kind: int64, type_name: string, val
     }
 }
 
+// Chain position of a node, for the region walks below. A record literal is a chain of record_make
+// nodes linked through right_expr and a tuple literal a chain of tuple_make nodes; only the first node
+// of a chain is a make with a region of its own (term_emit_kind_compound_part1 asks frame_region_for
+// for it, and emit_flat_record_stores / emit_flat_tuple_stores walk the rest of the chain, storing
+// every field into that one region). `cp` says how a node was reached: 0 not through a chain's
+// right_expr, -1 as the right_expr of a record_make, k >= 1 as the right_expr of a tuple chain node
+// with k elements left from this node on. A link reserves nothing: a record of F fields reserved F
+// shells before this, so one 125-field record literal made a 126 KB frame.
+// The rule mirrors the two emitters: a record_make at the right_expr of a record_make continues the
+// chain; a tuple_make continues it while more than one element is left (the last element of a tuple
+// that is itself a tuple_make is a nested make, with its own region).
+fn agg_chain_link(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, cp: int64) -> boolean {
+    case n.kind == 6 of {
+        false -> false;
+        true -> case n.name of {
+            "record_make" -> cp < 0;
+            "tuple_make" -> cp >= 2;
+            _: string -> false
+        }
+    }
+}
+
+// The chain position of node `idx`'s right_expr (n is node idx, reached at position cp).
+fn agg_right_chain_pos(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64, n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, cp: int64) -> int64 {
+    case n.kind == 6 of {
+        false -> 0;
+        true -> case n.name of {
+            "record_make" -> 0 - 1;
+            "tuple_make" -> case cp >= 2 of {
+                true -> cp - 1;
+                false -> prims_tuple@count_flat_elements(term_sir_helpers@sir_term_at(term, idx)) - 1
+            };
+            _: string -> 0
+        }
+    }
+}
+
 // nested makes sit above their parent's shell.
 fn agg_subtree_bytes(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64) -> int64 {
+    agg_subtree_bytes_at(term, idx, 0)
+}
+
+fn agg_subtree_bytes_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64, cp: int64) -> int64 {
     case idx < 0 of {
         true -> 0;
         false -> {
             n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, idx));
-            own: int64 <- term_aggregate_helpers@agg_shell_bytes(term_sir_helpers@sir_term_at(term, idx));
-            a: int64 <- agg_subtree_bytes(term, n.inner);
-            b: int64 <- agg_subtree_bytes(term, n.right_expr);
+            own: int64 <- case agg_chain_link(n, cp) of {
+                true -> 0;
+                false -> term_aggregate_helpers@agg_shell_bytes(term_sir_helpers@sir_term_at(term, idx))
+            };
+            a: int64 <- agg_subtree_bytes_at(term, n.inner, 0);
+            b: int64 <- agg_subtree_bytes_at(term, n.right_expr, agg_right_chain_pos(term, idx, n, cp));
             // Chunk 15 phase 2: a make's value stays where it was built for the rest of the activation
             // (the frame is adopted or evacuated by the caller; nothing copies it out any more), so
             // regions are never reused within an activation. Only case branches share (exactly one
@@ -884,15 +980,23 @@ fn agg_subtree_bytes(term: { nodes: List[{ kind: int64, type_name: string, value
 // visits each node once and the agg_subtree_bytes calls are on disjoint subtrees
 // along a single path.
 fn agg_offset_for(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64, target: int64, base: int64) -> int64 {
+    agg_offset_for_at(term, idx, target, base, 0)
+}
+
+fn agg_offset_for_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64, target: int64, base: int64, cp: int64) -> int64 {
     case idx < 0 of {
         true -> 0 - 1;
         false -> case idx == target of {
             true -> base;
             false -> {
                 n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, idx));
-                own: int64 <- term_aggregate_helpers@agg_shell_bytes(term_sir_helpers@sir_term_at(term, idx)) + let_sret_home_bytes(term, idx);
+                shell: int64 <- case agg_chain_link(n, cp) of {
+                    true -> 0;
+                    false -> term_aggregate_helpers@agg_shell_bytes(term_sir_helpers@sir_term_at(term, idx))
+                };
+                own: int64 <- shell + let_sret_home_bytes(term, idx);
                 cb: int64 <- base + own;
-                l: int64 <- agg_offset_for(term, n.inner, target, cb);
+                l: int64 <- agg_offset_for_at(term, n.inner, target, cb, 0);
                 case l >= 0 of {
                     true -> l;
                     false -> {
@@ -902,7 +1006,7 @@ fn agg_offset_for(term: { nodes: List[{ kind: int64, type_name: string, value: s
                             true -> cb;
                             false -> cb + agg_subtree_bytes(term, n.inner)
                         };
-                        agg_offset_for(term, n.right_expr, target, rb)
+                        agg_offset_for_at(term, n.right_expr, target, rb, agg_right_chain_pos(term, idx, n, cp))
                     }
                 }
             }
@@ -918,28 +1022,34 @@ fn agg_offset_for(term: { nodes: List[{ kind: int64, type_name: string, value: s
 // 3.7 GB to emit on the Mac and timed out on the Pi. emitter_core puts the table in the body's
 // outer_reg as `_aoff` when the function has many makes; the formulas mirror agg_subtree_bytes and
 // agg_offset_for exactly (share / let / plain).
-fn agg_offsets_walk(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64, base: int64, acc: string, count: int64) -> (int64, string, int64) {
+fn agg_offsets_walk(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64, base: int64, acc: string, count: int64, cp: int64) -> (int64, string, int64) {
     case idx < 0 of {
         true -> (0, acc, count);
         false -> {
             n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, idx));
             home_b: int64 <- let_sret_home_bytes(term, idx);
-            own: int64 <- term_aggregate_helpers@agg_shell_bytes(term_sir_helpers@sir_term_at(term, idx)) + home_b;
+            is_link: boolean <- agg_chain_link(n, cp);
+            shell: int64 <- case is_link of {
+                true -> 0;
+                false -> term_aggregate_helpers@agg_shell_bytes(term_sir_helpers@sir_term_at(term, idx))
+            };
+            own: int64 <- shell + home_b;
             cb: int64 <- base + own;
-            in_chain: boolean <- n.kind == 6 and (n.name == "tuple_make" or n.name == "record_make");
+            // A make with a region of its own: the first node of a chain (agg_chain_link).
+            in_chain: boolean <- is_link == false and n.kind == 6 and (n.name == "tuple_make" or n.name == "record_make");
             acc1: string <- case in_chain or home_b > 0 of {
                 true -> concat(acc, concat(concat("a", atom_table@int64_to_decimal_string(idx)), concat("b", atom_table@int64_to_decimal_string(base))));
                 false -> acc
             };
             count1: int64 <- case in_chain or home_b > 0 of { true -> count + 1; false -> count };
-            (a: int64, acc2: string, count2: int64) <- agg_offsets_walk(term, n.inner, cb, acc1, count1);
+            (a: int64, acc2: string, count2: int64) <- agg_offsets_walk(term, n.inner, cb, acc1, count1, 0);
             // The sharing rule of agg_subtree_bytes (case arms and a boxed list head only).
             share: boolean <- n.kind == 7 or list_cons_head_shares(term, n, a);
             rb: int64 <- case share of {
                 true -> cb;
                 false -> cb + a
             };
-            (b: int64, acc3: string, count3: int64) <- agg_offsets_walk(term, n.right_expr, rb, acc2, count2);
+            (b: int64, acc3: string, count3: int64) <- agg_offsets_walk(term, n.right_expr, rb, acc2, count2, agg_right_chain_pos(term, idx, n, cp));
             sub: int64 <- case share of {
                 true -> own + (case a > b of { true -> a; false -> b });
                 false -> own + a + b
@@ -951,7 +1061,7 @@ fn agg_offsets_walk(term: { nodes: List[{ kind: int64, type_name: string, value:
 
 // (agg_subtree_bytes(body, body.root), the `_aoff` table, the number of makes).
 fn agg_offset_table(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> (int64, string, int64) {
-    (sub: int64, tab: string, count: int64) <- agg_offsets_walk(term, term.root, 0, "", 0);
+    (sub: int64, tab: string, count: int64) <- agg_offsets_walk(term, term.root, 0, "", 0, 0);
     // Led by the arena size: a lookup from a term of another arena (a rebuilt sub-term) misses.
     (sub, concat(concat("n", atom_table@int64_to_decimal_string(aoff_arena_len(term.nodes))), concat(tab, "a")), count)
 }
@@ -1084,7 +1194,7 @@ fn compute_let_rhs_spill_reg(term: { nodes: List[{ kind: int64, type_name: strin
         false ->
         case is_float_scalar_type(term_sir_helpers@let_rhs_value_type(term)) of {
             true -> case is_caller_saved_fp(rhs_reg) of {
-                true -> fp_spill_reg_chain_from_outer(term_sir_helpers@let_rhs_value_type(term), outer_reg);
+                true -> fp_binding_home_from_outer(term_sir_helpers@let_rhs_value_type(term), outer_reg);
                 false -> ""
             };
             false -> case is_caller_saved_gpr(rhs_reg) of {
@@ -1119,7 +1229,15 @@ fn mov_spill_from_rhs(rhs_reg: string, spill_reg: string) -> string {
                 true -> rhs_reg;
                 false -> prims_actors@gpr_x_view(rhs_reg)
             };
-            var@emit_str_mem_ref(src_mem, spill_reg)
+            // A float32/float16 binding parked in a frame slot (fp_binding_home_from_outer) owns the whole
+            // word, as a case pattern's float element does (term_case_patterns stores the element's word):
+            // the word is cleared first, so a reader that takes the slot as one word (a message or state
+            // word, an aggregate element) gets the value zero-extended and not the slot's previous bytes.
+            clear_word: string <- case rhs_p == "S" or rhs_p == "H" of {
+                true -> var@emit_str_mem_ref("XZR", spill_reg);
+                false -> ""
+            };
+            concat(clear_word, var@emit_str_mem_ref(src_mem, spill_reg))
         };
         false -> case rhs_p == "D" or rhs_p == "S" or rhs_p == "H" or spill_p == "D" or spill_p == "S" or spill_p == "H" of {
             true -> xt_isa@xt_mov(spill_reg, rhs_reg);

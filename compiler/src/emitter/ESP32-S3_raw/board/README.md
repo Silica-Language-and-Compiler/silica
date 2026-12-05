@@ -71,7 +71,11 @@ internal SRAM. Larger programs need a flash-XIP layout (future work).
 Rules the emitter must follow (they come from the Xtensa windowed ABI and this memory map):
 
 - Every function starts with `entry a1, N` and must be 4-byte aligned (`.align 4` before each label;
-  the assembler rejects an unaligned `entry`).
+  the assembler rejects an unaligned `entry`). `entry` reaches 32,760 bytes of frame; a frame over
+  that uses the long prologue form: `entry a1, 32`, the limit check on the full frame size, then one
+  `MOVSP`. `tools/main_stack_bound.py` counts the full frame of that form.
+- The start code of each core writes `CPENABLE` = 9: the floating-point unit and the 128-bit vector
+  extension (PIE) are both enabled.
 - Nothing is ever stored below SP: the 16 bytes under SP receive the caller's `a0`–`a3` on a window
   overflow. The top 16 bytes of a frame are the base save area and, in a function that makes CALL8
   calls, the next 16 receive its own `a4`–`a7`. Locals live below `sp + N - 32`.
@@ -196,7 +200,10 @@ of heap chunks that grow on demand and are released by the actor's `stack_policy
   are printed and kept in `<name>.stack`. A `main` from which recursion or a call through a function
   value is reachable cannot be bounded and keeps the documented defaults in `silica_esp32s3.ld`:
   128 KB of machine stack (about 2000 nested 48-byte frames) and 64 KB auxiliary, the budget the port
-  had before. A converted app (`main` starts a supervisor, casts the work to it and waits) needs under
+  had before. So does a `main` that receives a result of run-time size (an evacuation), and a `main` whose own frame
+  passes about 1 KB (the walk cannot follow the auxiliary stack pointer's restore from a frame record that far
+  up: about 20 cells bound in `main` itself); bind such values in a called function instead
+  (`board_deep_value_copy_addition/copy_chain_main_overflow_esp32s3` does). A converted app (`main` starts a supervisor, casts the work to it and waits) needs under
   1 KB + 256 B; the whole 192 KB then goes to the heap. `main` is not an actor (spec §15.1.2.2): its
   stacks never grow, and a limit it crosses is a fatal fault.
 - **Actors and supervisors grow by chunks, with no limit but the heap.** An actor holds no stack until
@@ -217,7 +224,18 @@ of heap chunks that grow on demand and are released by the actor's `stack_policy
   literal (frame-homed field by field: a ten-child `init` is a 5.7 KB frame) takes a chunk of its own
   size and gives it back under its policy. A lowered reservation (`stack_policy(n, ...)`) caps what an
   actor's chunks may hold together; reaching it, with the stack or the state area, ends the actor with `(:explicit, :reservation_exceeded)`.
-  The heap exhausted by growth is a runtime abort (status 71), the host's out-of-memory outcome.
+  When the heap cannot give a chunk, the actor is ended with `(:explicit, :out_of_memory)`; `main`'s
+  allocation failure is a runtime abort (status 71).
+  A released chunk goes straight back to the heap: cleared on release, cleared again by the heap when it is
+  next claimed. There is no stack free list. An actor holds only what its release algorithm keeps. An idle
+  actor with no chunks takes first chunks from the heap at its next dispatch; if the heap cannot give them,
+  it is ended with `(:explicit, :out_of_memory)`. An idle actor's state is always kept (the control
+  block's state word, or its state chain), and a stateless actor allocates no state memory.
+  Every chunk added to an actor's chain counts in its high-water mark and in what the dispatch reached.
+  That includes auxiliary chunks added by frame allocation, adopted call results, returned values and
+  call replies, so `get_actor_memory_usage` and the exit diagnostic report them. Under the default
+  algorithm, `:keep_last_message` and `:track_recent_peak` such chunks are kept until a later message
+  uses less.
 - **An overflow is always loud.** Each chunk and each of `main`'s stacks ends in a 64-byte guard band
   watched by an Xtensa data breakpoint, re-armed at every context switch and chunk change. The
   breakpoint sees stores only, which is why emitted code checks its limits as well; where the stack
@@ -229,6 +247,9 @@ of heap chunks that grow on demand and are released by the actor's `stack_policy
   `[silica] stacks: machine <used>/<size> aux <used>/<size> actors <n> actor-max machine <b> aux <b>
   sup-max machine <b> aux <b>`: how deep `main`'s stacks went (they are zeroed at start, so the mark
   is the lowest non-zero word) and the most chunk bytes any actor or supervisor held on each stack.
+  The marks include auxiliary chunks added by frame allocation, adopted call results, returned values
+  and call replies. Known difference from the specification: `committed` in `get_actor_memory_usage`
+  does not include state-chain bytes on the board.
   `run_on_board.py` passes it to its stderr; the trial driver keeps it in the run's `.run.err`.
 
 ## Running the Silica applications on the board

@@ -49,6 +49,8 @@
 //   silica_rt_frame_clear  VRG_ARG = e, the running frame's SP at entry ([X29, #0] of its record): every
 //                          byte of the auxiliary stack between SP and e is cleared, across chunks
 //                          (memory is cleared when it is released; see the routine).
+//   silica_rt_machine_frame_clear  r12 = SFRAME - 16: the caller's sp frame below its saved lr is cleared
+//                          (the machine part of the same rule; see the routine).
 // Internal (AAPCS): silica_rt_frame_alloc(r0 = bytes) -> r0 zeroed block in the running frame's dynamic
 // part; silica_rt_in_aux_chain(r0 = ptr) -> r0 0/1; silica_rt_aux_chunk_append(r0 = acb, r1 = after,
 // r2 = bytes, r3 = the SP a restore to pops it) -> r0 chunk, 0 (heap exhausted) or -1 (reservation);
@@ -106,9 +108,14 @@
     .size   rt_move_up, . - rt_move_up
 
 // silica_rt_aux_chunk_append(r0 = acb, r1 = after, r2 = bytes needed, r3 = ret SP) -> r0 chunk / 0 / -1.
+// The chunk counts as silica_rt_aux_grow's does (rt_actors.S): in what this dispatch of `acb` reached
+// (ACB_PEAK bits 8-15, the chunk's index) and in the actor's auxiliary high water (ACB_HW_A, the chain's
+// bytes, summed here). `acb` is the running actor, or the parked caller a reply is placed for
+// (rt_state.S silica_rt_reply_place). Never main: every caller turns main away first.
     FUNC silica_rt_aux_chunk_append
-    push    {r4, lr}
+    push    {r4, r5, lr}
     mov     r4, r3
+    mov     r5, r0
     add     r2, r2, #16
     movw    r3, #1                          // kind 1: an auxiliary chunk (rt_actors.S silica_rt_chunk_next)
     bl      silica_rt_chunk_next
@@ -119,7 +126,30 @@
     str     r4, [r0, #CH_RET]
     movw    r1, #0
     str     r1, [r0, #CH_MIRROR]
-9:  pop     {r4, pc}
+    ldr     r1, [r0, #CH_INDEX]
+    cmp     r1, #255
+    it      hi
+    movhi   r1, #255
+    ldr     r2, [r5, #ACB_PEAK]
+    ubfx    r3, r2, #8, #8
+    cmp     r3, r1
+    bhs.w   1f
+    bic     r2, r2, #0xFF00
+    orr     r2, r2, r1, lsl #8
+    str     r2, [r5, #ACB_PEAK]
+1:  ldr     r1, [r5, #ACB_ACHAIN]           // the actor's high water (get_actor_memory_usage)
+    movw    r2, #0
+2:  cmp     r1, #0
+    beq.w   3f
+    ldr     r3, [r1, #CH_SIZE]
+    add     r2, r2, r3
+    ldr     r1, [r1, #CH_NEXT]
+    b.w     2b
+3:  ldr     r1, [r5, #ACB_HW_A]
+    cmp     r1, r2
+    it      lo
+    strlo   r2, [r5, #ACB_HW_A]
+9:  pop     {r4, r5, pc}
     .size   silica_rt_aux_chunk_append, . - silica_rt_aux_chunk_append
 
 // silica_rt_aux_publish_chunk(r0 = chunk): the running context moves to this auxiliary chunk
@@ -525,6 +555,29 @@
     b.w     1b
 9:  ENTRY_RET
     .size   silica_rt_frame_clear, . - silica_rt_frame_clear
+
+// silica_rt_machine_frame_clear: the machine part of the same rule, called from the epilogue of every
+// emitted function whose frame is cleared (shared/arm_frame.silica machine_frame_clear_asm), after the
+// floor restore has read the frame record and just before FRAME_LEAVE. r12 = SFRAME - 16; sp is the
+// caller's, unchanged here (nothing is pushed), so the frame FRAME_ENTER made is [sp, sp + SFRAME). It
+// clears [sp, sp + SFRAME - 4): 16 bytes a turn up to sp + SFRAME - 16 (SFRAME is a multiple of 16 and
+// at least 32), then the three words under the saved lr, which stays for FRAME_LEAVE. One routine
+// instead of the loop in every epilogue: the program's code shares the SRAM with the heap. Uses r10,
+// r11, r12 only; the result in r0:r1 and every other register survive; lr is the return address (the
+// caller's own lr is in its frame, and FRAME_LEAVE reloads it).
+    FUNC silica_rt_machine_frame_clear
+    mov     r11, sp
+    add     r12, r12, r11
+    movw    r10, #0
+1:  strd    r10, r10, [r11], #8
+    strd    r10, r10, [r11], #8
+    cmp     r11, r12
+    bne.w   1b
+    str     r10, [r11], #4
+    str     r10, [r11], #4
+    str     r10, [r11], #4
+    bx      lr
+    .size   silica_rt_machine_frame_clear, . - silica_rt_machine_frame_clear
 
 // silica_rt_in_aux_chain(r0 = ptr) -> r0 = 1 when ptr lies in a chunk of the running context's
 // auxiliary chain, 0 otherwise. Leaf.

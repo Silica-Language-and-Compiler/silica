@@ -58,6 +58,7 @@
 
 #define VRG_VSP          112
 #define VRG_MLIMIT       116
+#define VRG_MCHUNK       128
 #define VRG_ACHUNK       132
 #define VRG_FLOOR        140
 #define VRG_CCB          144
@@ -683,23 +684,41 @@ rt_place:
     .size   rt_place, . - rt_place
 
 // rt_copy_fail(): a measure or a copy cannot go on: no memory for a node of the state chain or for the
-// table, or a word the descriptors cannot follow. What the copier itself holds goes back -- the heap
-// block a bump copy was filling (CCB_BLOCK: a mailbox buffer nothing names yet) and the table -- and the
-// running actor ends as an allocation failure ends it, (:explicit, :out_of_memory)
-// (silica_rt_region_alloc_failed; in main the abort of the site). What the actor holds goes back in its
-// exit path: the state chain being built, and the chain a dispatch end was replacing (ACB_SOLD,
-// silica_rt_state_chain_free_all). Never returns.
+// table, or a word the descriptors cannot follow. What the copier itself holds goes back
+// (silica_rt_copier_abandon) and the running actor ends as an allocation failure ends it,
+// (:explicit, :out_of_memory) (silica_rt_region_alloc_failed; in main the abort of the site). What the
+// actor holds goes back in its exit path: the state chain being built, and the chain a dispatch end
+// was replacing (ACB_SOLD, silica_rt_state_chain_free_all). Never returns.
     .align  4
     .type   rt_copy_fail, @function
 rt_copy_fail:
     entry   a1, 32
-    call8   rt_ccb
-    l32i    a10, a10, CCB_BLOCK
-    call8   silica_rt_free              // (0 is ignored)
-    call8   rt_tab_drop
+    call8   silica_rt_copier_abandon
 1:  call8   silica_rt_region_alloc_failed
     j       1b
     .size   rt_copy_fail, . - rt_copy_fail
+
+// silica_rt_copier_abandon(): what a measure or a copy under way on this core holds outside the actor's
+// own chains goes back: the heap block a bump copy was filling (CCB_BLOCK: a mailbox buffer nothing
+// names yet; silica_rt_message_buffer clears the word when the copy is done) and the table. Nothing
+// when no copy is under way (both words are 0 then). Called where a copy ends without returning:
+// rt_copy_fail, and rt_actors.S when a checked frame's stack growth ends the actor
+// (silica_rt_grow_fail, a lowered reservation in silica_rt_stack_grow).
+    .align  4
+    .global silica_rt_copier_abandon
+    .type   silica_rt_copier_abandon, @function
+silica_rt_copier_abandon:
+    entry   a1, 32
+    rur     a8, threadptr
+    l32i    a3, a8, VRG_CCB
+    beqz    a3, 9f                      // no copy has run on this core
+    l32i    a10, a3, CCB_BLOCK
+    movi    a8, 0
+    s32i    a8, a3, CCB_BLOCK
+    call8   silica_rt_free              // (0 is ignored)
+    call8   rt_tab_drop
+9:  retw
+    .size   silica_rt_copier_abandon, . - silica_rt_copier_abandon
 
 // rt_slot_enter() / rt_slot_leave(a2 = the saved spine flag): a state copy empties the table before a
 // slot (a ref, list, string, buffer reached through the aggregate spine) and keeps it within the slot.
@@ -729,28 +748,55 @@ rt_slot_leave:
 
 // ---- checked frames ---------------------------------------------------------------------------------
 // The copier recurses once per level of the value's descriptors (at most 13 levels, term_message_copy
-// mc_entry caps the depth at 12). Its two recursive functions, rt_sm_val and rt_sc_val, check the
-// machine limit in their prologues the way an emitted prologue does (control.silica function_prologue)
-// and grow the actor's stack by a chunk when they are under it, so the copy's depth is paid only by
-// the copies that are deep, and only in the actor making them, instead of being kept as part of
-// _silica_rt_depth_reserve in every machine chunk of every actor. tools/main_stack_bound.py reads
-// <name>__stack_checked (the bytes the check itself uses below the frame: silica_rt_stack_can_grow's
-// frame) and treats a checked frame as an emitted one when it measures the reserve. The frame parks
-// 32 bytes under the limit as an emitted one does, or stays where it is when it is lower already (its
-// caller is runtime code that may be under the limit itself); the tool charges a call into a checked
-// frame with the frame plus silica_rt_stack_grow's chain, which then runs below it. In a context
-// whose stack cannot grow (main; the scheduler, whose VRG_MLIMIT still names the last actor's chunk)
-// the frame stays where it is: those stacks are sized for the whole copy from the entries'
-// <name>__stack_bound_fixed. Only after the scalar early-out, so a word costs nothing; the frame is
-// still empty here (the arguments are in a2-a7, which neither MOVSP nor the CALL8s touch).
+// mc_entry caps the depth at 12) and once per NODE of a value linked through a bound `rec` ref (a ref
+// names its own tuple's descriptor, so a chain of n nodes is n levels): the depth is the value's, with
+// no bound in the types. Its two recursive functions, rt_sm_val and rt_sc_val, therefore check where
+// they stand in their prologues, after the scalar early-out (a word costs nothing; the frame is still
+// empty there: the arguments are in a2-a7, which neither MOVSP nor the CALL8s touch).
+//   At or above the limit of the chunk SP is in (VRG_MLIMIT <= a1 < the top of VRG_MCHUNK; both are
+//     read because an actor's exit path runs on the scheduler's stack with the actor's limit still
+//     published, and the scheduler's own limit is all ones): the frame runs where it is, its own calls
+//     inside the reserve the limit keeps, as an emitted frame's.
+//   Under it, in an actor on its own chunk (silica_rt_stack_can_grow 1): the frame parks 32 bytes under
+//     the limit as an emitted prologue does, or stays where it is when it is lower already (its caller
+//     is runtime code that may be under the limit itself), and moves to the next chunk
+//     (silica_rt_stack_grow). So a copy's depth is paid only by the copies that are deep, and only in
+//     the actor making them, instead of being part of _silica_rt_depth_reserve in every machine chunk.
+//     No heap for the chunk ends the actor with (:explicit, :out_of_memory), a lowered reservation
+//     with (:explicit, :reservation_exceeded); what the copy holds goes back first
+//     (silica_rt_copier_abandon).
+//   On a stack that cannot grow -- main's machine stack, a core's scheduler stack -- (0): the frame
+//     runs where it is while STACK_FIXED_ROOM bytes (rt_actors.S, with its arithmetic) remain between
+//     it and the stack's lowest usable byte: room for this level's own calls and for the next level
+//     to be refused. With less (2) it does not run: silica_rt_stack_fixed_exhausted, main's stack
+//     overflow report in main. Nothing is written below either stack.
+// Which copies stand on a fixed stack: every copy main's code makes (a message it sends, a spawn's
+// initial state, a function result's evacuation, a child a supervisor call restarts on main's behalf).
+// None runs on a scheduler stack: the scheduler loop, the runtime nodes' routines, the timers and the
+// exit path (silica_rt_actor_end_here) reach neither rt_sm_val nor rt_sc_val; the test covers that
+// stack all the same.
+// tools/main_stack_bound.py reads <name>__stack_checked (the bytes the check itself uses below the
+// frame: silica_rt_stack_can_grow's frame) and treats a checked frame as an emitted one when it
+// measures the reserve; it charges a call into a checked frame with the frame plus
+// silica_rt_stack_grow's chain, which then runs below it. The entries' <name>__stack_bound_fixed
+// (2560) sizes main's stack for the 13 descriptor levels in place: an entry's frames (at most 160:
+// silica_rt_ev_frame 112 + silica_rt_frame_copy 48), 13 levels of at most 112 (rt_sc_fields 32 +
+// rt_sc_val 80) and STACK_FIXED_ROOM are 1936, so a value whose depth the types bound always finds
+// the room in a main sized by the tool.
 .macro CHECKED_FRAME size
     rur     a8, threadptr
-    l32i    a8, a8, VRG_MLIMIT
-    bgeu    a1, a8, 99f
-    mov     a10, a1
+    l32i    a9, a8, VRG_MLIMIT
+    bltu    a1, a9, 97f
+    l32i    a9, a8, VRG_MCHUNK
+    beqz    a9, 97f
+    l32i    a9, a9, CH_TOP
+    bltu    a1, a9, 99f
+97: mov     a10, a1
     call8   silica_rt_stack_can_grow
-    beqz    a10, 99f
-    rur     a8, threadptr
+    beqz    a10, 99f                    // a fixed stack with the room: where it is
+    beqi    a10, 1, 96f
+    call8   silica_rt_stack_fixed_exhausted     // does not return
+96: rur     a8, threadptr
     l32i    a8, a8, VRG_MLIMIT
     addi    a8, a8, -32
     bgeu    a8, a1, 98f                 // already lower: stays (parking up would overlap the caller,
@@ -1473,6 +1519,9 @@ silica_rt_message_buffer:
     call8   rt_copy_root
     mov     a2, a10
     mov     a3, a11
+    call8   rt_ccb                      // the copy is done: the block is the caller's
+    movi    a8, 0
+    s32i    a8, a10, CCB_BLOCK
     l32i    a4, a1, 12
     movi    a5, 0
     l32i    a6, a1, 16

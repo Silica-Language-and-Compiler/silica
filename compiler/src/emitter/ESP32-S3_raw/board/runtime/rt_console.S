@@ -567,6 +567,7 @@ silica_rt_abort_with:
     ABORT_ENTRY silica_rt_abort_not_a_string, silica_rt_reason_not_a_string
     ABORT_ENTRY silica_rt_abort_heap_exhausted, silica_rt_reason_heap_exhausted
     ABORT_ENTRY silica_rt_abort_ingress_full, silica_rt_reason_ingress_full
+    ABORT_ENTRY silica_rt_abort_runtime_stack, silica_rt_reason_runtime_stack
 
 // Bounds failures (region_memory_safety_design.md §8, Q9 (a)): inside an actor an out-of-bounds buffer
 // index, an invalid buffer size and a list index out of range end the ACTOR with (:explicit, atom),
@@ -882,6 +883,8 @@ silica_rt_reason_ingress_full:
     .asciz  "supervision ingress queue is full"
 silica_rt_reason_heap_exhausted:
     .asciz  "heap exhausted"
+silica_rt_reason_runtime_stack:
+    .asciz  "scheduler stack exhausted"
 silica_rt_fault_cause:
     .asciz  " fault: exccause="
 silica_rt_fault_epc:

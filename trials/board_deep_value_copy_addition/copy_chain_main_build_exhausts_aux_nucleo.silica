@@ -1,0 +1,129 @@
+// main's fixed auxiliary stack fills while main BUILDS a deep `rec` chain: Nucleo variant, N = 500 cells.
+// main builds the chain flat (a self tail call, so main's machine stack does not grow while the chain does) and
+// casts it to a walker actor. Every value main holds lives on main's AUXILIARY stack, which is one fixed 2,048-byte
+// chunk on this board: a cell is two frame blocks (16 + 32 = 48 B), so about 40 cells fill it. The 41st block does
+// not fit, and a frame block that does not fit main's auxiliary stack ends the program with the runtime's
+// out-of-memory abort (silica_rt_dyn_alloc, main path), status 71, by design: the heap is not involved (about 44 KB
+// of it are free). The program never reaches the cast, so nothing is copied.
+// The copier cannot be made to overrun main's machine stack on this board from a value main holds: it needs about
+// 64 levels (88 B a level: rt_sc_val 56 + 32 for the check's push) to pass the 6,144-byte machine stack, and main's
+// 2,048 bytes of auxiliary stack hold at most about 40 cells. Main's stack size is not enlarged (decided). The
+// stack-overflow report from a copy made by main (status 70, cause 1006) is therefore shown on the ESP32-S3 only:
+// copy_chain_main_overflow_esp32s3.
+// Expected on the Nucleo: no program output; `[silica] abort: out of memory at <PTR>` (the address is folded by the
+// suite's compare_scout_normalized.sh), then the status line 71. The golden is
+// copy_chain_main_build_exhausts_aux_nucleo.STM32-L476RG_raw.scout, written from the abort line the board prints for
+// the same abort in other trials (memory_region_addition/*.STM32-L476RG_raw.sout); it has not been compared with a
+// run of this trial.
+// A host would run this to the end (8 MB of OS stack): the hosted expectation is
+//   125250  sum (500 * 501 / 2), 500 count, done, 0.
+
+fn cell(v: int64, next: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    sequence proc[mem(normal)]
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec((v, next))
+    produces
+        pure c
+    end
+}
+
+// Built flat: a self tail call, so main's stack does not grow while the chain does.
+fn build(n: int64, acc: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    case n == 0 of {
+        true -> acc;
+        false -> build(n - 1, cell(n, acc))
+    }
+}
+
+fn sum_chain(root: ref?(L, normal, (int64, ref?(L, normal, rec))), s: int64) -> int64 {
+    case root of {
+        :none -> s;
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) -> {
+            sequence proc[mem(normal)]
+                node: (int64, ref?(L, normal, rec)) <- read_ref(c);
+                (v: int64, nxt: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- node
+            produces
+                pure sum_chain(nxt, s + v)
+            end
+        }
+    }
+}
+
+fn count_chain(root: ref?(L, normal, (int64, ref?(L, normal, rec))), k: int64) -> int64 {
+    case root of {
+        :none -> k;
+        cl: ref(L, normal, (int64, ref?(L, normal, rec))) -> {
+            sequence proc[mem(normal)]
+                node: (int64, ref?(L, normal, rec)) <- read_ref(cl);
+                (_: int64, nxt: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- node
+            produces
+                pure count_chain(nxt, k + 1)
+            end
+        }
+    }
+}
+
+
+fn walk(msg: { back: actor_ref, chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast(msg.back, (:result, sum_chain(msg.chain, 0), count_chain(msg.chain, 0)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn printer(msg: (:result, int64, int64), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:result, s: int64, k: int64) -> report(s, k, state)
+    }
+}
+
+fn report(s: int64, k: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        print_int64(s);
+        println("");
+        print_int64(k);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn send_chain(w: actor_ref, d: actor_ref, n: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(w, { back: d, chain: build(n, :none) } impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(0, walk, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(0, printer, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- send_chain(w, d, 500);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: registered before anything is started (E2236); it keeps every report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

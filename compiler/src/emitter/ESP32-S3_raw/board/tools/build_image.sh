@@ -45,7 +45,9 @@
 # margin (a quarter, at least 128 bytes, then the 64-byte guard band, rounded up to 64) and
 # _silica_rt_depth_reserve set to the deepest runtime chain emitted code can call (the limit every
 # emitted prologue checks against). A main the walk cannot bound keeps the script's defaults
-# (128 KB + 64 KB) and the .stack file says why. The second link moves only the heap/stack boundary,
+# (128 KB + 64 KB) and the .stack file says why; when only its auxiliary stack has no bound (a list,
+# a string or another value of run-time size built in main's frame) the machine stack keeps its
+# bound and the auxiliary stack alone takes its default (64 KB). The second link moves only the heap/stack boundary,
 # so the bound taken from the first image holds for the second.
 #
 # Toolchain: Espressif's xtensa-esp-elf GCC (assembler, linker, libgcc) and esptool from the
@@ -183,6 +185,16 @@ case "$status $aux" in
              -Wl,--defsym,_silica_rt_depth_req=$rt_depth
         printf 'main_stack %d\nmain_aux %d\nbound_machine %d\nbound_aux %d\nrt_depth %d\nstatus bounded\n' \
             "$stack" "$auxsz" "$machine" "$aux" "$rt_depth" > "$out.stack"
+        ;;
+    "bounded unbounded"*)
+        # only the auxiliary stack has no bound (a frame allocation or an evacuation of run-time
+        # size): the machine stack keeps its bound, the auxiliary stack takes the script's default
+        stack=$(size_with_margin "$machine")
+        auxsz=$(( 0x10000 ))
+        link -Wl,--defsym,_silica_main_stack_req=$stack -Wl,--defsym,_silica_main_aux_req=$auxsz \
+             -Wl,--defsym,_silica_rt_depth_req=$rt_depth
+        printf 'main_stack %d\nmain_aux %d\nbound_machine %d\nbound_aux %s\nrt_depth %d\nstatus %s\n' \
+            "$stack" "$auxsz" "$machine" "$aux" "$rt_depth" "aux $aux" > "$out.stack"
         ;;
     *)
         # unbounded (recursion from main, a call through a function value, or an untracked SP

@@ -549,7 +549,15 @@ rt_end_common:
     beq.w   2f
     str     r6, [r0, #MSG_CALLER]
     str     r6, [r4, #ACB_WAIT_NODE]
-2:  // a supervisor whose exit was reported synchronously already (rt_supervisors.S rt_sup_fail) reports
+2:  // a supervisor's rows go back here, before the exit notice and the failure report are allocated
+    // (the rule above: what the end does not need goes back before it allocates): its children have
+    // ended (silica_rt_sup_shutdown_children) and nothing below reads its table. A supervisor that
+    // ended with ten rows on a full heap otherwise found no block for its own report, which was then
+    // written to the console instead of reaching the FailureReporter. Left to the last walker when
+    // one holds the rows, as at the call further down (which then finds nothing).
+    mov     r0, r4
+    bl      silica_rt_child_table_free
+    // a supervisor whose exit was reported synchronously already (rt_supervisors.S rt_sup_fail) reports
     // nothing here
     ldr     r0, [r4, #ACB_SB]
     cmp     r0, #0

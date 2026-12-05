@@ -36,7 +36,7 @@
 // Both LX7 cores allocate (rt_actors.S runs actors on both): the free list and the bump pointer are
 // guarded by one spin lock (S32C1I, the shape of rt_actors.S's FREE_LOCK). It is a leaf lock: nothing
 // is called while it is held, so holding the scheduler or free-list lock around an allocation is fine.
-// Free lists on top of this heap (actor stacks, ACBs, message nodes) keep their own lock in rt_actors.S.
+// Free lists on top of this heap (ACBs, message nodes) keep their own lock in rt_actors.S.
 //
 //   silica_rt_heap_init()          reset the bump pointer and the free list (called once by rt_start)
 //   silica_rt_alloc(size) -> ptr   8-byte aligned, zeroed; size is a 32-bit byte count; aborts when
@@ -56,8 +56,8 @@ silica_rt_heap_free_head:
     .global silica_rt_heap_lock               // read by foreign code that preempts an actor (hci_shim.c)
 silica_rt_heap_lock:
     .space  4
-    .global silica_rt_region_lock             // taken by silica_rt_region_grow (below) and by
-silica_rt_region_lock:                        // rt_ordering.S's canonical arena insert
+    .global silica_rt_region_lock             // taken by rt_ordering.S's canonical arena insert
+silica_rt_region_lock:
     .space  4
 
 // The heap lock, the shape of rt_actors.S's FREE_LOCK. Its spin label is unique per expansion
@@ -102,7 +102,8 @@ silica_rt_heap_init:
     .size   silica_rt_heap_init, . - silica_rt_heap_init
 
 // silica_rt_heap_take(size) -> zeroed payload, or 0 when no block can be found. Calls nothing while
-// it holds the heap lock; when the heap has no block it empties the node free list into it and looks again.
+// it holds the heap lock; when the heap has no block it empties the node free list into it
+// (rt_actors.S silica_rt_pools_to_heap) and looks again.
 // a2 = request, then the block size; a3 = the link being followed; a4 = block base; a5-a7 scratch.
     .align  4
     .type   silica_rt_heap_take, @function
@@ -205,9 +206,9 @@ silica_rt_heap_take:
     s32i    a7, a4, 4
     j       10b
 11: HEAP_UNLOCK a8, a9
-    // no block: the message nodes on the node free list (rt_actors.S silica_rt_pools_to_heap) go back
-    // into the heap, and the search is made again when any did (a2 is still the block size; the list
-    // is empty the next time round)
+    // no block: the message nodes on the node free list
+    // (rt_actors.S silica_rt_pools_to_heap) go back into the heap, and the search is made again when
+    // any did (a2 is still the block size; nothing is left to give the next time round)
     call8   silica_rt_pools_to_heap
     bnez    a10, 1b
 12: movi    a2, 0

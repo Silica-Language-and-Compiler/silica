@@ -23,7 +23,7 @@
 // in a normal memory space is a FRAME allocation, a block of the running function's dynamic part on
 // the auxiliary stack (shared/xt_frame dyn_alloc_asm -> rt_frame.S silica_rt_dyn_alloc), and the
 // region handle is a lifetime witness that is never dereferenced (alloc_region answers X29). The
-// implicit heap, _silica_rt_region_alloc and the heap-promote helpers are gone from emitted code.
+// implicit heap, its allocation entry and the heap-promote helpers are gone from emitted code.
 //
 // An atomic or device region keeps a block with the bump layout: [0:8]=bump, [8:16]=end of the block,
 // [16:24]=extension chain (always 0 now), [24:32]=this block's own data end; data at offset 32. The
@@ -152,11 +152,9 @@ fn emit_alloc_region(dest: string) -> string {
 //
 // The bump is moved with S32C1I (design region_memory_safety_design.md §9.4, H1): a canonical
 // arena is shared by both cores, and two actors allocating in the same arena from the two cores
-// used to read one bump, each write bump+size, and hand out the same cell. The compare-and-swap
-// also makes a growth safe: silica_rt_region_grow (rt_heap.S) parks a sentinel (0x80000000, above
-// every data address) in the bump before it publishes the new block, so a reservation that read
-// the old bump either sees a request that cannot fit or finds the word changed under its S32C1I
-// and starts over; the grow stores the end before the bump with memw between.
+// used to read one bump, each write bump+size, and hand out the same cell. A reservation that
+// finds the word changed under its S32C1I starts over. Nothing else writes the bump: a block is
+// never extended (path 3 below serves a request it cannot hold).
 //
 // Hand-written Xtensa: X1 is a12 (its low word, the only one an address has), a2/a3/a8/a9 are the
 // scratch registers every xt_mem access uses. Numeric local labels, so the sites need no unique names:
@@ -167,7 +165,7 @@ fn emit_alloc_region(dest: string) -> string {
 // from the frame's dynamic part and X3 is its start, so the site continues as after a reservation.
 // The bump is left alone, so no concurrent reservation is affected. Such a block lives with the
 // executing frame and reaches the caller only by return (evacuation), as an allocation into a normal
-// region does (design §3.8). The heap path through silica_rt_region_grow is gone.
+// region does (design §3.8). A block is never extended: the runtime has no region growth entry.
 fn emit_region_bump_check(size_math: string) -> string {
     load_size: string <- "2:\n    rur a9, threadptr\n    l32i a8, a9, 32\n";
     attempt: string <- "    l32i a2, a12, 0\n    l32i a3, a12, 8\n    add a9, a2, a8\n    bltu a9, a2, 3f\n    bltu a3, a9, 3f\n    wsr a2, scompare1\n    s32c1i a9, a12, 0\n    bne a9, a2, 2b\n";
@@ -521,8 +519,8 @@ fn buf_access_elem_type(term: { nodes: List[{ kind: int64, type_name: string, va
     }
 }
 
-// buf_store's width as emit_buf_store names it: the buffer operand's narrow element type, else int64 (a
-// wider element is one 8-byte word); `fallback` when the operand's type is not a buffer spelling.
+// buf_store's width as emit_buf_store names it: the buffer operand's element type when it is narrower
+// than a word (a narrow integer, float16, float32), else int64 (a wider element is one 8-byte word); `fallback` when the operand's type is not a buffer spelling.
 fn buf_store_width_type(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fallback: string) -> string {
     e: string <- prims_tuple@buf_elem_type(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name);
     case length_bytes(e) == 0 of {
@@ -532,6 +530,12 @@ fn buf_store_width_type(term: { nodes: List[{ kind: int64, type_name: string, va
             false -> "int64"
         }
     }
+}
+
+// True when the destination register of an element load is of the class named by its first letter
+// ("S" float32, "H" float16).
+fn buf_dest_has_class(dest: string, class_letter: string) -> boolean {
+    length_bytes(dest) > 0 and substring(dest, 0, 1) == class_letter
 }
 
 // buf_load(buf, index): load from buf[index] after optional bounds check in caller wrapper.
@@ -544,6 +548,14 @@ fn emit_buf_load(term: { nodes: List[{ kind: int64, type_name: string, value: st
         "uint16" -> xt_mem@xt_ldrh(wd, "[X1, X2, LSL #1]");
         "int32" -> xt_mem@xt_ldr(wd, "[X1, X2, LSL #2]");
         "uint32" -> xt_mem@xt_ldr(wd, "[X1, X2, LSL #2]");
+        // A float32 element is 4 bytes and a float16 element 2 (prims_tuple@buf_elem_bytes_of): the load is
+        // as wide as the element and its index scale is the element size, into the S or H register
+        // the result type gave (an X destination takes the zero-extended bits in its W form).
+        "float32" -> xt_mem@xt_ldr(wd, "[X1, X2, LSL #2]");
+        "float16" -> case buf_dest_has_class(dest, "H") of {
+            true -> xt_mem@xt_ldr(dest, "[X1, X2, LSL #1]");
+            false -> xt_mem@xt_ldrh(wd, "[X1, X2, LSL #1]")
+        };
         _: string -> xt_mem@xt_ldr(dest, "[X1, X2, LSL #3]")
     }
 }
@@ -581,6 +593,8 @@ fn emit_buf_store(term: { nodes: List[{ kind: int64, type_name: string, value: s
         "uint16" -> xt_mem@xt_ldrh("W3", "[X2, #8]");
         "int32" -> xt_mem@xt_ldr("W3", "[X2, #8]");
         "uint32" -> xt_mem@xt_ldr("W3", "[X2, #8]");
+        "float32" -> xt_mem@xt_ldr("W3", "[X2, #8]");
+        "float16" -> xt_mem@xt_ldrh("W3", "[X2, #8]");
         _: string -> xt_mem@xt_ldr("X3", "[X2, #8]")
     };
     ldr_idx: string <- xt_mem@xt_ldr("X2", "[X2]");
@@ -592,6 +606,8 @@ fn emit_buf_store(term: { nodes: List[{ kind: int64, type_name: string, value: s
         "uint16" -> xt_mem@xt_strh("W3", "[X1, X2, LSL #1]");
         "int32" -> xt_mem@xt_str("W3", "[X1, X2, LSL #2]");
         "uint32" -> xt_mem@xt_str("W3", "[X1, X2, LSL #2]");
+        "float32" -> xt_mem@xt_str("W3", "[X1, X2, LSL #2]");
+        "float16" -> xt_mem@xt_strh("W3", "[X1, X2, LSL #1]");
         _: string -> xt_mem@xt_str("X3", "[X1, X2, LSL #3]")
     };
     concat(concat(concat(ldr_val, ldr_idx), bounds), str_asm)

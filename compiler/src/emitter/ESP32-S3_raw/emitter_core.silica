@@ -1940,9 +1940,13 @@ fn body_may_hold_frame_nodes(nodes: List[{ kind: int64, type_name: string, value
 // an allocating primitive's result, alloc_buf's buffer among them, or a user call's result the frame
 // adopted) clears [SP, its entry SP) of the auxiliary stack before it returns, across chunks (xt_frame
 // frame_clear_asm, rt_frame.S silica_rt_frame_clear): its caller drops [SP, its pre-call SP) at once
-// (xt_frame postcall_sp_restore_asm). The a1 frame ENTRY made is not cleared: the windowed ABI's save
-// areas around it are written by the window overflow and underflow handlers, which may still have to
-// read a spilled window back, and the frame holds only VR homes, spills and the frame record.
+// (xt_frame postcall_sp_restore_asm). That is the auxiliary part only. The a1 frame ENTRY made is
+// cleared by the epilogue of every function but main, whatever it returns (control
+// function_epilogue_tail_with_effects, the XFRCLR macro of xt_vr): its homes, its slots -- the regions of
+// record and tuple literals among them -- and its frame record, and not the windowed ABI's save areas
+// around them. No result names that memory: a scalar is in X0, a float in the register block, an sret
+// tuple has been copied to the caller's buffer, and every make of a function whose result is a node is
+// built in the dynamic part (`_dynagg`, emit_sir_function).
 fn frame_clear_on_return_asm(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> string {
     clears: boolean <- fs_is_program_main_name(fn_val.name) == false and reg_conventions@is_frame_free_scalar_type(fn_val.return_type) and body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1);
     case clears of {
@@ -2176,6 +2180,99 @@ fn fs_is_program_main_name(name: string) -> boolean {
     name == "main" or name == "main.main" or name == "main.m"
 }
 
+// A whole-body call (kind 5) with float parameters: do its arguments need the parameters out of their
+// argument homes? On this target D0-D7 are homes in the register block and every float operation
+// still takes its operands in the VRs D1/D2 and nests through D0 -- the homes of the first float
+// parameters -- so ANY computed argument can overwrite a parameter a later argument reads:
+// `fn t(p: float64, q: float64) -> float64 { three(p + 1.0, q + 2.0, p + q) }` computed p + 1.0 with
+// `FMOV D1, D0`, which is q. A tuple-typed argument cannot be staged (simple_gpr_arg_tree_can_stage), so
+// its call builds the arguments in place and a permutation `g(b, a, t)` reads an overwritten home.
+// Only a call whose arguments are all constants and names (staged as a parallel move through the
+// auxiliary stack) keeps the parameters in D0-D7. The shadow homes D8.. are slots of this function's
+// own frame (SVR_D08..), so shadowing costs the entry copies and nothing else: there is no save,
+// and a whole-body call is a real call followed by the epilogue on this target in every case.
+fn fs_k5_arg_needs_shadow(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> sir_term_root_node(t).kind > 1 or reg_conventions@is_tuple_type(sir_term_root_node(t).type_name)
+    }
+}
+
+fn fs_k5_rest_needs_shadow(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case rest.root < 0 of {
+        true -> false;
+        false -> case sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case fs_k5_arg_needs_shadow(sir_term_at(rest, sir_term_root_node(rest).inner)) of {
+                true -> true;
+                false -> fs_k5_rest_needs_shadow(sir_term_at(rest, sir_term_root_node(rest).right_expr))
+            };
+            false -> fs_k5_arg_needs_shadow(rest)
+        }
+    }
+}
+
+fn fs_k5_float_args_need_shadow(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case fs_k5_arg_needs_shadow(sir_term_at(body, sir_term_root_node(body).inner)) of {
+        true -> true;
+        false -> fs_k5_rest_needs_shadow(sir_term_at(body, sir_term_root_node(body).right_expr))
+    }
+}
+
+// A whole-body call (kind 5) whose arguments cannot be staged. The staged path (term_emit_kind_call_tail
+// emit_simple_gpr_parallel_args) evaluates every argument into a frame-slot temporary, pushes it on the
+// auxiliary stack, and loads the argument VRs only when all are pushed: a parallel move, right for any
+// permutation of the function's own parameters. A call with a tuple-typed node anywhere in an argument
+// is refused by term_user_call_helpers@simple_gpr_arg_tree_can_stage and builds its arguments in
+// place, one argument VR after another (X0-X2 in registers, X3-X7 in the register block). In place is
+// right only when no argument reads an argument VR, which holds exactly when the parameters are
+// shadowed (the frame slots X19.., D8..). Every other body is shadowed by its own call, case, binding
+// or helper prim; a kind-5 body of names, constants and inline arithmetic was not, so
+// `fn swi(a: int64, b: int64, t: (int64, int64)) -> int64 { sw3(b, a, t) }` emitted
+// `MOV X0, X1` / `MOV X1, X0` and passed b twice; `tt3((b, a), (a, b), k)` stored the first tuple's
+// pointer (X0) as an element of the second. The walk mirrors simple_gpr_arg_tree_can_stage: the
+// node's own type, then both children of anything that is not a constant or a name. (The other
+// refusal there, a name with no binding that is not a function, cannot occur in an unshadowed kind-5
+// body: with no binding, no case and no nested call every name is a parameter or a function.)
+// See trials/compile_defects_tuple_arg_whole_body_call_addition.
+fn fs_tree_holds_tuple_typed_node(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> case reg_conventions@is_tuple_type(sir_term_root_node(t).type_name) of {
+            true -> true;
+            false -> case sir_term_root_node(t).kind <= 1 of {
+                true -> false;
+                false -> case fs_tree_holds_tuple_typed_node(sir_term_at(t, sir_term_root_node(t).inner)) of {
+                    true -> true;
+                    false -> fs_tree_holds_tuple_typed_node(sir_term_at(t, sir_term_root_node(t).right_expr))
+                }
+            }
+        }
+    }
+}
+
+fn fs_rest_holds_tuple_typed_node(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case rest.root < 0 of {
+        true -> false;
+        false -> case sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case fs_tree_holds_tuple_typed_node(sir_term_at(rest, sir_term_root_node(rest).inner)) of {
+                true -> true;
+                false -> fs_rest_holds_tuple_typed_node(sir_term_at(rest, sir_term_root_node(rest).right_expr))
+            };
+            false -> fs_tree_holds_tuple_typed_node(rest)
+        }
+    }
+}
+
+fn fs_k5_args_built_in_place(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case sir_term_root_node(body).kind == 5 of {
+        false -> false;
+        true -> case fs_tree_holds_tuple_typed_node(sir_term_at(body, sir_term_root_node(body).inner)) of {
+            true -> true;
+            false -> fs_rest_holds_tuple_typed_node(sir_term_at(body, sir_term_root_node(body).right_expr))
+        }
+    }
+}
+
 // Gate: shadow whenever the body contains a user call or case, every param fits in one GPR, and the
 // function has no float spills / concurrency.  High spill pressure is not a
 // reason to leave parameters in caller-saved registers; those are exactly the functions where
@@ -2209,9 +2306,10 @@ fn use_full_param_shadow(fn_val: { name: string, return_type: string, effects: s
                         n: int64 <- fs_count_params(fn_val.param_names);
                         case n >= 1 and n <= 8 of {
                             false -> false;
-                            // A float param joins the shadow (D8-D15) except in a tail-call body: the D-pair saves are
-                            // not emitted there (needs_callee_d8_d9_frame), so those keep their ABI homes as before.
-                            true -> case fs_all_params_shadowable(fn_val.param_types) and (fs_float_param_count(fn_val.param_types, n) == 0 or sir_term_root_node(fn_val.body).kind != 5) of {
+                            // A float param joins the shadow (D8-D15). In a whole-body call it does so when an
+                            // argument is computed or tuple-typed (fs_k5_float_args_need_shadow); a call of names and
+                            // constants only is staged as a parallel move and reads the parameters where they are.
+                            true -> case fs_all_params_shadowable(fn_val.param_types) and (fs_float_param_count(fn_val.param_types, n) == 0 or sir_term_root_node(fn_val.body).kind != 5 or fs_k5_float_args_need_shadow(fn_val.body)) of {
                                 false -> false;
                                 // A memory prim is a call too: alloc_rec/alloc_buf branch to
                             // L_region_grow, which clobbers X0-X18. Gating only on user calls
@@ -2229,7 +2327,9 @@ fn use_full_param_shadow(fn_val: { name: string, return_type: string, effects: s
                             // only int64/uint64/handle and string first parameters out first, so an atom first
                             // parameter died under an atom let and a narrow second parameter under a narrow let.
                             // See trials/functions_addition/emitter_defect_param_in_let_staging_register.
-                            true -> fs_subtree_has_user_call(fn_val.body) or fs_term_has_case(fn_val.body) or body_has_bl_producing_prim(fn_val.body) or fs_term_has_let(fn_val.body) or (n >= 2 and fs_term_has_string_helper_prim(fn_val.body)) or fs_float_param_count(fn_val.param_types, n) > 0
+                            // A whole-body call that builds its arguments in place reads the parameters while it
+                            // overwrites their argument homes (fs_k5_args_built_in_place).
+                            true -> fs_subtree_has_user_call(fn_val.body) or fs_term_has_case(fn_val.body) or body_has_bl_producing_prim(fn_val.body) or fs_term_has_let(fn_val.body) or (n >= 2 and fs_term_has_string_helper_prim(fn_val.body)) or fs_float_param_count(fn_val.param_types, n) > 0 or fs_k5_args_built_in_place(fn_val.body)
                             }
                         }
                     }
@@ -2518,6 +2618,20 @@ fn case_bind_slots(term: { nodes: List[{ kind: int64, type_name: string, value: 
     }
 }
 
+// Frame slots for the float bindings that find D8-D15 taken (term_reg_spill@fp_binding_home_from_outer;
+// the invariant is stated above term_reg_spill@fp_spill_reg_chain_from_outer). Eight homes are
+// registers; the float parameters take theirs first when they are shadowed (fs_callee_reg_for_param),
+// so every float binding past eight less the float parameters needs a slot. Float parameters are
+// counted whether or not this function shadows them, and bindings in separate scopes are all counted:
+// both only overcount. Before this the ninth float binding had no home at all and stayed in D0.
+fn fs_float_overflow_slots(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> int64 {
+    wanted: int64 <- term_reg_spill@float_binding_lets_in_term(fn_val.body) + fs_float_param_count(fn_val.param_types, fs_count_params(fn_val.param_names));
+    case wanted > 8 of {
+        true -> wanted - 8;
+        false -> 0
+    }
+}
+
 fn frame_spill_slot_count(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> int64 {
     pressure: int64 <- count_callee_saved_spill_pressure(fn_val.body) + full_shadow_pressure_bump(fn_val);
     lets: int64 <- count_spill_eligible_lets_in_term(fn_val.body);
@@ -2541,7 +2655,7 @@ fn frame_spill_slot_count(fn_val: { name: string, return_type: string, effects: 
     };
     // +1 slot holds the caller's result buffer (X8) of an sret tuple function from entry to the epilogue.
     sret_slot: int64 <- case fn_returns_sret_tuple(fn_val) of { true -> 1; false -> 0 };
-    reg_backed + sc_depth(fn_val.body) + (agg_region_bytes(fn_val.body) + 15) / 16 + sret_slot + case_bind_slots(fn_val.body)
+    reg_backed + sc_depth(fn_val.body) + (agg_region_bytes(fn_val.body) + 15) / 16 + sret_slot + case_bind_slots(fn_val.body) + fs_float_overflow_slots(fn_val)
 }
 fn agg_region_bytes(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
     term_reg_spill@agg_subtree_bytes(term, term.root)
@@ -2572,28 +2686,28 @@ fn fs_shadowed_float_param_count(fn_val: { name: string, return_type: string, ef
 
 fn needs_callee_d8_d9_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 1;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 1
     }
 }
 
 fn needs_callee_d10_d11_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 3;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 3
     }
 }
 
 fn needs_callee_d12_d13_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 5;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 5
     }
 }
 
 fn needs_callee_d14_d15_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 7;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 7
     }
 }
@@ -2749,7 +2863,6 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // convention prefix word (the runtime reads it at every dispatch start) and the epilogue's flag.
         state_release_proven: boolean <- behavior_return_uses_actor_sret_tuple(fn_val.return_type) and length_bytes(sir_state_release@behaviour_release_reason(fn_val)) == 0;
         eff_comment: string <- emitter_effects@fn_effect_annotation(fn_val.effects);
-        prologue: string <- control@function_prologue_with_effects(entry_label, fn_val.effects);
         dest_reg: string <- case fn_val.return_type == "float32" of {
             true -> "S0";
             false -> case fn_val.return_type == "float64" of {
@@ -2831,6 +2944,8 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         copy_markers: string <- concat(concat(term_message_copy@md_fn_label_marker(entry_label), term_message_copy@fn_copy_markers(fn_val)), term_message_copy@md_fn_trait_marker(ctx.trait_layouts, fn_val));
         param_outer_emit_fnret: string <- concat(concat(concat(concat(param_outer_emit_ffi, concat("|_fnret=", fn_val.return_type)), sret_outer_markers(fn_val)), reply_buffer_outer_markers(fn_val)), copy_markers);
         frame_spill_nbytes: int64 <- frame_spill_bytes(fn_val);
+        // ENTRY encodes at most 32,760 bytes: a larger frame takes the long prologue (control).
+        prologue: string <- control@function_prologue_sized_with_effects(entry_label, fn_val.effects, control@frame_entry_is_long(frame_spill_nbytes));
         // The [X29, #-N] slot area is part of the fixed frame (xt_frame_header), and callee-saved VRs
         // live in per-frame homes, so nothing moves SP and nothing is pushed or popped here.
         frame_spill_alloc: string <- "";
@@ -2929,8 +3044,8 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // A function whose body IS a tuple literal used to get |_tuple_sret=X8, making the make store its
         // elements straight into the caller's indirect-result buffer. That was guarded only by an assumption
         // that no BL runs inside the make, and the assumption does not hold: `(f(x), g(y))` calls, and even
-        // `(false, {a:1,b:2}, "x")` calls, because a nested aggregate literal is heap-promoted. X8 is
-        // caller-saved and _silica_rt_region_alloc loads into it, so every store after the first went to a
+        // `(false, {a:1,b:2}, "x")` called, because a nested aggregate literal was heap-promoted then. X8 is
+        // caller-saved and that allocation call loaded into it, so every store after the first went to a
         // garbage address. It also left the nested literal's slab unpopped, which desynchronized the
         // epilogue's LDP restores and hung on a garbage return address.
         //
@@ -3077,6 +3192,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
 //   [SFP, SFP + 16)            the frame record (xt_frame): entry SP, the caller's floor, the pre-call SP
 //   [SFRAME - 32, SFRAME)      reserved: this function's a4-a7 and its caller's a0-a3 on window overflow
 // X0-X2 / X9-X10 live in registers and X3-X8 / D0-D7 in the global block, so they take no frame space.
+// [0, SFP + 16) is cleared when the function returns (control.silica, XFRCLR); the reserve is not.
 fn xt_sets_x(text: string, n: int64, off: int64) -> string {
     case n > 28 of {
         true -> "";
@@ -3154,10 +3270,11 @@ fn xt_frame_header(text: string, spill_nbytes: int64) -> string {
         true -> concat(".set SVR_LC, ", concat(atom_table@int64_to_decimal_string(bx + bd), "\n"));
         false -> ""
     };
-    // ENTRY encodes the frame in 12 bits of 8-byte units; anything bigger needs a MOVSP sequence
-    // this port does not emit yet, so say so at assembly time rather than mis-size the frame.
-    too_big: string <- case sframe > 32760 of {
-        true -> ".error \"frame larger than ENTRY can allocate (32760 bytes)\"\n";
+    // ENTRY encodes the frame in 12 bits of 8-byte units. A slot area that can lead to a larger frame
+    // takes the long prologue (control@frame_entry_is_long, which bounds what the homes add), so a
+    // frame over the encoding with the short prologue would be a layout error here, not a big function.
+    too_big: string <- case sframe > 32760 and control@frame_entry_is_long(spill_nbytes) == false of {
+        true -> ".error \"frame layout: short prologue with a frame over 32760 bytes\"\n";
         false -> ""
     };
     head: string <- concat(concat(".set SFRAME, ", concat(atom_table@int64_to_decimal_string(sframe), "\n")), concat(".set SFP, ", concat(atom_table@int64_to_decimal_string(sfp), "\n")));

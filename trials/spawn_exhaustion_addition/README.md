@@ -14,7 +14,7 @@ chunk) is the control block plus the first chunk, 2.3 KB. The Nucleo's general h
 bytes in all (actor stacks live in another arena). The spawner holds the string in its state (6.4 KB), the
 driver and the reporter 2.3 KB each: about 24.0 - 2.3 - 2.3 - 6.4 = 13 KB are left, so two children fit and the
 third fails at its control block or first chunk (estimates, not measured). Round 1 needs one child; round 2 at
-least round 1's count less 3 (measured on the ESP32-S3: 15 then 13); from round 3 at least round 2's count
+least six sevenths of round 1's count (7 * k2 >= 6 * k1; measured on the ESP32-S3: 15 then 13, 47 then 43); from round 3 at least round 2's count
 (exactly when it is 3 or less, else less 1). A leaked half-built child per round makes a later round spawn
 fewer children, or aborts the program (status 71) when the heap ended at a control block or first chunk.
 

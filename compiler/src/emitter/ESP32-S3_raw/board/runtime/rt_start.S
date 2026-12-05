@@ -55,8 +55,10 @@
 // release paths use; rt_heap.S silica_rt_heap_take; the emitted alloc_buf frame loop, prims_memory
 // emit_zero_frame_buf_elements) store with the LX7's PIE 128-bit unit: ee.zero.q q0, then
 // ee.vst.128.ip q0 at 16-byte aligned addresses. Each core enables the PIE (CPENABLE bit 3, coprocessor
-// 3) and zeroes q0 in step 1, and q0 is the only PIE register Silica touches: it only ever holds zero,
-// and every loop zeroes it again before its first store. Nothing is preempted (rt_actors.S), so no
+// 3) together with the FPU (bit 0, coprocessor 0: emitted float32 / float16 arithmetic and rt_float.S
+// use f0-f4 inside one expansion; the register write sets every bit, so both are named) and zeroes q0
+// in step 1, and q0 is the only PIE register Silica touches: it only ever holds zero, and every loop
+// zeroes it again before its first store. Nothing is preempted (rt_actors.S), so no
 // switch lands inside a loop, and no context switch saves or restores PIE state. Foreign code that
 // uses the PIE registers keeps them across an interrupt it takes, as any interrupt handler keeps the
 // registers it uses.
@@ -138,7 +140,7 @@ _start:
     movi    a2, 0x40020            // PS: WOE=1, UM=1, INTLEVEL=0, EXCM=0
     wsr     a2, ps
     rsync
-    movi    a2, 8                  // CPENABLE: coprocessor 3, the PIE (the PIE rule above)
+    movi    a2, 9                  // CPENABLE: coprocessor 0, the FPU (float32 code), and 3, the PIE (rule above)
     wsr     a2, cpenable
     rsync
     ee.zero.q q0
@@ -425,7 +427,7 @@ silica_rt_start_core1:
     movi    a2, 0x40020            // PS: WOE=1, UM=1, INTLEVEL=0, EXCM=0
     wsr     a2, ps
     rsync
-    movi    a2, 8                  // CPENABLE: coprocessor 3, the PIE (the PIE rule above)
+    movi    a2, 9                  // CPENABLE: coprocessor 0, the FPU (float32 code), and 3, the PIE (rule above)
     wsr     a2, cpenable
     rsync
     ee.zero.q q0

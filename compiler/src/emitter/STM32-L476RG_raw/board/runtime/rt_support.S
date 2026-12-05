@@ -28,7 +28,7 @@
 //   the board pin builtins (silica_rt_pin_mode / _pull / _write / _read and their _lit entries) with the
 //     run-time twin of board_pack.silica's pin table
 //   GPIO helpers for the user LED (PA5) and a busy delay, for board apps
-// The ordering identities are not ported yet (rt_stubs.S).
+// The ordering identities are in rt_ordering.S.
 
 #include "rt_defs.h"
 
