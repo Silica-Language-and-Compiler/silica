@@ -198,7 +198,7 @@ Built-in effects:
 | `external_danger` | outbound FFI; only inside `spawn_dangerous` behaviors |
 | `transport`       | wire transport: `encode`, `decode`, `recreate`, and the byte builtins `byte_at`, `byte_slice`, `bytes_of`, `join_bytes`; declared beside an allocation effect of any `mem(...)` kind, `proc[mem(normal), transport]` |
 
-Transport is part of the language, not a library, and the `transport` effect is how the compiler checks it. A planned way to name the hardware a carrier runs on, such as a UART or a network interface, is in [transport_links_design.md](../compiler/design_documents/transport_links_design.md); none of it is implemented yet.
+Transport is part of the language, not a library, and the `transport` effect is how the compiler checks it. A program names the hardware a carrier runs on, such as a UART, a USB serial port, Wi-Fi or Bluetooth, with a `carried_on` declaration, and the compiler checks the link against what the target provides (E2412 to E2417); the design and what each target provides are in [transport_links_design.md](https://github.com/yenrab/silica/blob/main/compiler/design_documents/transport_links_design.md).
 
 Print helpers require `device_io`. In Python, `print` is an ordinary call. Here the sequence that prints must admit the effect. The print builtins are `print_string`, `print_int64`, `print_boolean`, `print_char`, `println` and `println_stderr`; each returns the atom `:ok`, so a print that is not the last step is written `_: atom <- print_int64(n);` (a bare `println("x");` statement is also accepted). `wait_for_exit()` needs `device_io` as well, because it reads standard input.
 
@@ -914,9 +914,9 @@ The preferred request/response shape between actors is asynchronous: the request
 
 What `call` costs, per the spec:
 
-- **The caller is suspended for the whole round trip.** `call` blocks until the target returns `(:reply, …)`, and it has no timeout: the caller stays blocked until the target replies or ends (§16.1.1). `call_with_timeout` (§16.1.1.2) is the specified way to bound the wait, but it is not implemented yet: no caller can stop waiting for a reply today.
+- **The caller is suspended for the whole round trip.** `call` blocks until the target returns `(:reply, …)`, and it has no timeout: the caller stays blocked until the target replies or ends (§16.1.1). `call_with_timeout(actor, message, limit_ms)` (§16.1.1.2) bounds the wait: it returns `(:reply, R)` or `:timeout`, and a reply that arrives after the limit is discarded. It still suspends the caller until one of the two happens.
 - **Its mailbox is not served meanwhile.** A behaviour runs one message per turn, and the suspended call is inside that turn, so every message queued for the caller waits as well. A caller's latency and throughput are therefore bound by its slowest callee.
-- **Waiting can deadlock.** `call(self(), …)` can never be answered, and the specification makes it a compile error (§16.2.6.5); the compiler rejects it with E2240. The compiler cannot see a cycle through other actors either, and with no timeout, actors that `call` each other in a cycle wait until one of them ends.
+- **Waiting can deadlock.** `call(self(), …)` can never be answered, and the specification makes it a compile error (§16.2.6.5); the compiler rejects it with E2240. The compiler cannot see a cycle through other actors either: actors that `call` each other in a cycle wait until one of them ends, or, with `call_with_timeout`, until a limit runs out.
 - **The callee can die.** If the target is dead, or ends before replying, `call` raises `actor_not_found` in the caller (§16.1.1).
 
 What `cast` gives instead: it returns immediately after enqueueing (§16.1.2), and mailboxes are unbounded, so a cast never blocks on capacity (§18.4.1). The answer arrives as an ordinary message that the requester's behaviour handles in its own turn, between whatever else it is doing. Two consequences follow:
@@ -924,7 +924,7 @@ What `cast` gives instead: it returns immediately after enqueueing (§16.1.2), a
 - **The requester's one message type carries both its requests' triggers and the answers**, so the behaviour dispatches on the message. Replies must be matched to requests. Include a request id, or the requester's registered name, in the request, and have the responder echo it in the answer.
 - **Nothing slows a fast sender.** Unbounded mailboxes mean there is no built-in backpressure. The spec lists `call` as one way to slow a producer, beside explicit acknowledgements and bounded application queues (§16.2.8).
 
-`call` is still right when the next step genuinely cannot proceed without the answer, and for simple request/response at the edges of a system: a `main` or a test that needs one value, or a producer that must be throttled. BEAM programmers will recognise `gen_server:cast` and `gen_server:call`. One difference: `gen_server:call` has a default timeout of 5000 ms, while Silica's `call` waits indefinitely (`call_with_timeout` is specified but not implemented yet).
+`call` is still right when the next step genuinely cannot proceed without the answer, and for simple request/response at the edges of a system: a `main` or a test that needs one value, or a producer that must be throttled. BEAM programmers will recognise `gen_server:cast` and `gen_server:call`. One difference: `gen_server:call` has a default timeout of 5000 ms, while Silica's `call` waits indefinitely; `call_with_timeout` gives a call a limit.
 
 An example with two supervised actors. The client asks a translator for words. Each reply echoes the word it answers, which is how the client matches replies to requests. Both actors live in `main.silica`, and their supervisor's `init` lists them with the behaviour type `fn(msg: string, state: int64) -> (:no_reply, int64)`, in the same shape as the logger's.
 
