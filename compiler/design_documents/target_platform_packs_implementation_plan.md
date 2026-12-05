@@ -471,7 +471,7 @@ trial must pass before the next slot starts.
 | Step | Target | Depends on | Notes from the code |
 | --- | --- | --- | --- |
 | 6 | `aarch64-macos_m4` | step 4; the vector work V1, V2 and V6 (§6) | Its only behaviour beyond `macos_m1` is the SVE types through SME, which do not exist yet. Its `target.layers` lists `shared platforms/macos_m1`; its `platform_pack` falls through to `macos_os` for everything else (design §16.3). The startup check that ends with abort 71 on an M1 to M3 is a new text hook in the start sequence. |
-| 7 | `thumb2-pico2w`, chip module `rp2350` | steps 2-3 | The Thumb-2 layer targets ARMv7E-M only today (`isa/thumb2/isa_ops.silica` header, now `arm_isa.silica:18`), so it needs the `isa_level = armv8m_main` flag (design §8). The empty `emitter/RP2350_raw/` (README only) becomes this target's directory. Gated on Lee's Pico 2 W (Q14, decided); an optional later CI shard on QEMU `mps2-an505` runs the ISA-level trials only. |
+| 7 | `thumb2-pico2w`, chip module `rp2350` | steps 2-3 | The Thumb-2 layer targets ARMv7E-M only today (`isa/thumb2/isa_ops.silica` header, now `arm_isa.silica:18`), so it needs the `isa_level = armv8m_main` flag (design §8). The empty `emitter/RP2350_raw/` (README only) becomes this target's directory. Gated on Lee's Pico 2 W (Q14, decided): a Raspberry Pi Pico 2 W (RP2350 revision A2, QFN60 package), attached to the Mac and detected 2026-12-05; an optional later CI shard on QEMU `mps2-an505` runs the ISA-level trials only. |
 | 8 | `x86_64-pc_uefi` | step 5 | Needs `red_zone` off in the x86-64 layer, run-time window checks (the `rt_device.S` precedent), and D4. QEMU `q35` with OVMF. |
 
 ---

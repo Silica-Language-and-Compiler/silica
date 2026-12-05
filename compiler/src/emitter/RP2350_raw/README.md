@@ -2,6 +2,9 @@
 
 Status (2026-11-12): directory created; nothing is built yet.
 
+**Hardware on hand (2026-12-05):** a Raspberry Pi Pico 2 W (RP2350 revision A2, QFN60 package), attached to the Mac and detected 2026-12-05 (`picotool info -a`, in BOOTSEL mode). It is the board this target's
+conformance slots are gated on (target platform packs design §14 step 7); no emulator models the RP2350.
+
 - Board: Raspberry Pi Pico 2 W (a microcontroller board, not a hosted computer).
 - Chip: RP2350, dual Arm Cortex-M33 (ARMv8-M Mainline, Thumb-2) at up to 150 MHz, about 520 KB SRAM, 4 MB flash.
   This target uses the Arm cores. (The chip can also boot its Hazard3 RISC-V cores; they are not currently targeted.)

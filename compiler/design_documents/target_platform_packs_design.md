@@ -478,7 +478,7 @@ and a deliberate change is its own later commit.
 | 4 | `apple_silicon_mac` and `linux_aarch64` into `aarch64` + `macos_m1` / `linux` | The largest duplication (13,102 changed lines) goes | Fixed points on the Mac and on pix; interface frozen after this step |
 | 5 | `linux_x86_64` into `x86_64` + `linux` | Shares the `linux` pack's OS code with step 4 | Fixed point on nix |
 | 6 | New: `aarch64-macos_m4` | The first compiler created the new way: a chip-group pack (§4.1) carrying the SVE types through SME | Its conformance slots (Appendix A), including the abort 71 startup check on an M1 to M3 |
-| 7 | New: `thumb2-pico2w` | The copy test: built by an agent from step 2's pack and this document alone | Its conformance slots on Lee's Pico 2 W (there is no RP2350 emulator; an optional later CI shard on QEMU `mps2-an505` runs the ISA-level trials only) |
+| 7 | New: `thumb2-pico2w` | The copy test: built by an agent from step 2's pack and this document alone | Its conformance slots on Lee's Pico 2 W (RP2350 A2, on hand since 2026-12-05; there is no RP2350 emulator; an optional later CI shard on QEMU `mps2-an505` runs the ISA-level trials only) |
 | 8 | New: `x86_64-pc_uefi` | The discovered-board case (§9) | Its conformance slots in QEMU `q35` with OVMF |
 
 Step 7 is done before step 6, because step 6 needs the vector work first (decided 2026-12-05, Lee).
@@ -523,7 +523,7 @@ packs); the M4 pack and the Pico 2 W pack are the first new packs made from them
 | 3 | `aarch64-linux` | The same instruction set on a different OS | The same vector flags as #1: the ISA layer is shared and the pack holds only OS differences |
 | 4 | `xtensa-esp32s3_ebadge` with chip module `esp32s3` | A raw board pack whose chip adds a vector unit | The chip module declares PIE and its limits (no 64-bit lanes, no floating point, shifts on 32-bit lanes only, arithmetic right shift only, saturating add and subtract) and reserves `q0`, which the runtime's frame clear uses (`ee.zero.q q0` and 128-bit stores); the board part adds pins and peripherals |
 | 5 | `thumb2-nucleo_l476rg` with chip module `stm32l476` | A raw board pack whose chip has no vector unit | Every vector flag absent, so every vector type is E2220; also the emulator gate (`SILICA_BOARD_EMULATOR=qemu`) |
-| 6 | `thumb2-pico2w` with chip module `rp2350` | The copy test | Built by an agent from #5 and this document alone, with its own chip module (Cortex-M33, no 128-bit SIMD) |
+| 6 | `thumb2-pico2w` with chip module `rp2350` | The copy test | Built by an agent from #5 and this document alone, with its own chip module (Cortex-M33, no 128-bit SIMD). Board on hand: a Raspberry Pi Pico 2 W (RP2350 revision A2, QFN60 package), attached to the Mac and detected 2026-12-05 |
 
 `x86_64-linux` (the SSE2 baseline) and `x86_64-pc_uefi` (a board found at boot, §9) join the set with the x86-64
 work; they are not needed to establish the pattern.

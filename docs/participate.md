@@ -66,7 +66,7 @@ New targets are planned as two layers, an **ISA layer** (one per instruction set
 | 1 | Bare metal (OS-free, by chip) | AArch64 | Real cores without a full OS; see [memory effects on AArch64 / OS-free targets](https://github.com/yenrab/silica/blob/main/compiler/design_documents/memory-effects-aarch64-implementation-plan.md); ABI/runtime on a minimal environment. |
 | 2 | Bare metal (OS-free, by chip) | RISC-V (application-profile cores) | Broad embedded/accelerator footprint; calling convention, linker/platform story, trials or hardware-in-the-loop. |
 | 3 | Hosted (chip + OS) | Windows (x86_64; AArch64 when there is demand) | Lowers the barrier for contributors and teams on Windows workstations. |
-| 3 | Bare metal (OS-free, by chip) | Common MCU classes (e.g. 32-bit embedded) | The NUCLEO-L476RG (Cortex-M4F) is delivered and the RP2350 is started; more boards and ISAs follow the [target platform packs](https://github.com/yenrab/silica/blob/main/compiler/design_documents/target_platform_packs_design.md) design: an ISA layer plus a platform pack per board. |
+| 3 | Bare metal (OS-free, by chip) | Common MCU classes (e.g. 32-bit embedded) | The NUCLEO-L476RG (Cortex-M4F) is delivered and the RP2350 is started, with a Raspberry Pi Pico 2 W board on hand; more boards and ISAs follow the [target platform packs](https://github.com/yenrab/silica/blob/main/compiler/design_documents/target_platform_packs_design.md) design: an ISA layer plus a platform pack per board. |
 
 ## Compiler-building tools
 
