@@ -36,8 +36,11 @@ A platform is an **emit target**: the directory under [compiler/src/emitter/](ht
 | `linux_aarch64` | Linux on AArch64 (`linux-aarch64`) | OS-hosted: built natively on a Linux AArch64 machine |
 | `linux_x86_64` | Linux on x86-64 (`linux-x86_64`) | OS-hosted: built natively on a Linux x86-64 machine |
 | `ESP32-S3_raw` | nothing — the ESP32-S3 has no OS | Raw: its cross compiler is built on whichever machine you start from |
+| `STM32-L476RG_raw` | nothing — the NUCLEO-L476RG has no OS | Raw: its cross compiler is built on whichever machine you start from |
 
 An **OS-hosted** platform can run a compiler, so it builds its own and reaches its own fixed point on its own machine. A **raw** platform cannot run a compiler at all, so the compiler that emits its code is built elsewhere and published as `binaries/silica-compiler-<emit target>`.
+
+Today each emit target is a complete copy of an emitter. The planned layout splits every target into two layers, an **ISA layer** shared by every target on one instruction set and a **platform pack** for its OS or board, so that a new chip or board needs only a pack. The design, including how new targets are created by AI agents, is [target_platform_packs_design.md](https://github.com/yenrab/silica/blob/main/compiler/design_documents/target_platform_packs_design.md); it is not implemented yet.
 
 ## The scripts
 

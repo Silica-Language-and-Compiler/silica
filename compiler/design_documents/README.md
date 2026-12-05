@@ -65,7 +65,13 @@ Use the entries below for **quick navigation**. Each item links to a file in thi
 
 ## [porting_for_os_free_targets.md](./porting_for_os_free_targets.md)
 
-**Porting plan** for **OS-free / raw-metal** boards: what “complete” means, present vs missing (including MMIO map and volatile load/store), device registers vs CPU GPRs vs system registers, board-pack contract, and phased bring-up.
+**Porting plan** for **OS-free / raw-metal** boards: what “complete” means, present vs missing (including MMIO map and volatile load/store), device registers vs CPU GPRs vs system registers, board-pack contract, and phased bring-up. How targets are layered and created is now in [target_platform_packs_design.md](./target_platform_packs_design.md), which wins where the two differ.
+
+---
+
+## [target_platform_packs_design.md](./target_platform_packs_design.md)
+
+**Single source of truth for how compiler targets are layered and how new ones are created** (design, 2026-12-05, not implemented). Every target, hosted or raw, is two layers: an **ISA layer** (code generation and runtime, once per instruction set) and a **platform pack** (an OS pack for hosted targets, a board pack for raw ones, same interface). Chip differences are detected at startup on hosted targets and are tables, shared chip modules and feature flags on raw ones; one `pc_uefi` pack covers raw x86-64 PCs (a Ryzen with no OS). Built for AI creation: a reviewed target sheet, slots gated by conformance trials, facts generated from vendor files, coupling enforced by the build, emulator first. Starts with the measured case (mac vs linux AArch64 differ by 13,102 lines), ends with a migration plan, open decisions, the slot checklist and the target sheet template.
 
 ---
 
