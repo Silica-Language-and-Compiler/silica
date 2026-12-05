@@ -544,7 +544,7 @@ The caller, on waking (LBB4_8, RT:1506): reads `+144` and `+160`, sets `SP = par
 
 **Dangerous actors on their own threads** are callers and repliers like any other; only the parking differs (futex), handled above. A replier on a carrier thread writing into a dangerous actor's reservation and the reverse are both plain memory writes once the range is committed.
 
-**`call_with_timeout`** (chunk 11, not started): the caller sets `reply_set = 3` under the lock when its timer fires before 1 arrives, decrements holders and leaves; the late replier finds 3 and drops the reply without copying (step 1). Nothing is allocated in the caller's stack by a dropped reply. The same path serves a caller removed while waiting (`_silica_rt_actor_signal_call_death`'s caller-side twin).
+**`call_with_timeout`** (chunk 11; implemented 2026-12-02, `5acf34150a`, as described here on the hosted call record and on the board call node): the caller sets `reply_set = 3` under the lock when its timer fires before 1 arrives, decrements holders and leaves; the late replier finds 3 and drops the reply without copying (step 1). Nothing is allocated in the caller's stack by a dropped reply. The same path serves a caller removed while waiting (`_silica_rt_actor_signal_call_death`'s caller-side twin).
 
 ### 5.4 Spawn: initial state into the child's base (decision 15); Q14 child specs (decision 11)
 

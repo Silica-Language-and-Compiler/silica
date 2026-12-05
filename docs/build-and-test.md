@@ -151,9 +151,10 @@ cd trials/<the suite your trial lives in>
 make integrate SILICA_TARGET_PROMPT=0 TRIAL_TARGET=host
 ```
 
-Read `.integrate_report` (or `.integrate_report.<target>`). Failures come in three kinds and they mean different things: `.sout differs`
-is a real behaviour difference, `.sams differs` is a recorded assembly expectation that no longer
-matches, and `has no .ascomp` is a golden that was never recorded.
+Read `.integrate_report` (or `.integrate_report.<target>`). A `.sout differs` failure is a real behaviour difference. The generated
+assembly is compared with the `.ascomp` goldens only when you ask (`TRIAL_CHECK_ASCOMP=1` on the `make` line,
+`--check-ascomp` on the scripts; the environment never turns it on). Then `.sams differs` is a recorded assembly
+expectation that no longer matches, and `has no .ascomp` is a golden that was never recorded.
 
 ### 4. Give the change a trial
 
@@ -439,7 +440,7 @@ The complete list, with versions, install commands and the ESP32-S3 board tools,
 
 ## The trial tree
 
-CI trials live under [trials/](https://github.com/yenrab/silica/tree/main/trials/). Each suite directory (for example `atoms_addition`, `case_addition`, `error_enforcement_addition`, `ordered_data_structures`) holds Silica sources and golden files: `.ascomp` (expected assembly), `.scout` (expected stdout followed by the exit code), and `.golden_fail` (expected compiler diagnostics for programs that must not compile). The [trials Makefile](https://github.com/yenrab/silica/blob/main/trials/Makefile) compiles every trial with the chosen compiler, compares the assembly to `.ascomp`, assembles and links, runs the binary, and compares its output to `.scout` (or the diagnostics to `.golden_fail`). Suites run in parallel; a counter line at the bottom of the terminal shows passes and failures as they happen.
+CI trials live under [trials/](https://github.com/yenrab/silica/tree/main/trials/). Each suite directory (for example `atoms_addition`, `case_addition`, `error_enforcement_addition`, `ordered_data_structures`) holds Silica sources and golden files: `.ascomp` (expected assembly), `.scout` (expected stdout followed by the exit code), and `.golden_fail` (expected compiler diagnostics for programs that must not compile). The [trials Makefile](https://github.com/yenrab/silica/blob/main/trials/Makefile) compiles every trial with the chosen compiler, assembles and links, runs the binary, and compares its output to `.scout` (or the diagnostics to `.golden_fail`). The comparison of the generated assembly with `.ascomp` runs only when asked (`make integrate TRIAL_CHECK_ASCOMP=1`). A hosted target skips the trials listed in `trials/targets/<platform>.skip`. Suites run in parallel; a counter line at the bottom of the terminal shows passes and failures as they happen.
 
 ## Run the tree or one suite with any compiler
 
@@ -463,7 +464,13 @@ make integrate TRIAL_TARGET=both                  # this machine, then the board
 make -C case_addition integrate TRIAL_TARGET=ESP32-S3_raw   # one suite on the board
 ```
 
+A board target uses every attached board of that target: each board takes whole suites from a shared queue, so two ESP32-S3 boards work in parallel and a suite is never split; `BOARD_PORT` selects one board alone, and the report says which board ran each suite. Without a board, `SILICA_BOARD_EMULATOR=qemu` runs the same trials in an emulator (Espressif QEMU for `ESP32-S3_raw`, `qemu-system-arm` for `STM32-L476RG_raw`).
+
 Only one trial run PER TARGET can be in progress (`trials/.integrate.lock.<target>`); a second run of the same target stops and names the holder, and runs of different targets (this machine, the board, the remote Linux machines) overlap. The board run writes its report to `trials/.integrate_report.ESP32-S3_raw` and leaves the host's results untouched. How it works, what it skips and its settings: [trials/targets/README.md](https://github.com/yenrab/silica/blob/main/trials/targets/README.md). What it needs installed: [Required software]({{ '/required-software/' | relative_url }}).
+
+## The Trials workflow (CI)
+
+The GitHub Actions workflow [`trials.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/trials.yml) runs the trial tree on macOS, Linux x86-64 and Linux AArch64 runners, and the ESP32-S3 and NUCLEO-L476RG trials in their emulators on Linux AArch64 runners. Started on `main` it installs the latest released compilers; started on any other branch it uses the compilers committed in that branch's `binaries/`, so a branch run checks the branch's compiler changes. It checks run output, exit statuses and compile-failure goldens, and never compares assembly with the `.ascomp` goldens. Releases carry each board's cross compiler for all three hosts (`macos-applesilicon`, `linux-aarch64`, `linux-x86_64`), built by [`compiler.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/compiler.yml).
 
 ## Reading a report
 
@@ -471,7 +478,7 @@ Only one trial run PER TARGET can be in progress (`trials/.integrate.lock.<targe
 
 - **Trust the totals.** If the `fail:` count is higher than the number of listed lines, a suite failed as a whole (for example its batch compile aborted on one trial) and has no per-trial lines; open that suite's `.integrate_log` for the reason.
 - **`missing executable (assemble/link failed earlier)`** on hundreds of trials in one suite usually means a single `.sams` in that suite failed to assemble; the `assemble failed` line names it.
-- **Assembly drift** (`.sams differs from .ascomp`) with matching runtime output is expected after an emitter change; the report prints the first differing lines. Goldens are never regenerated automatically: copy a trial's `.sams` over its `.ascomp` only after confirming the runtime result, and use `make record-golden SUB_TRIALS=<leaf>` in `ordered_data_structures/` for those leaves.
+- **Assembly drift** (`.sams differs from .ascomp`, reported only with `TRIAL_CHECK_ASCOMP=1`) with matching runtime output is expected after an emitter change; the report prints the first differing lines. Goldens are never regenerated automatically: copy a trial's `.sams` over its `.ascomp` only after confirming the runtime result, and use `make record-golden SUB_TRIALS=<leaf>` in `ordered_data_structures/` for those leaves.
 - `trials/count_trial_files.sh` prints how many golden files (`.ascomp`, `.scout`, `.golden_fail`) the tree holds.
 
 Other useful targets in `trials/`:

@@ -297,6 +297,18 @@ Tutorial for **`sequence` blocks** (`sequence` / `produces` / `pure` / monadic s
 
 ---
 
+## [transport_ble_plan.md](./transport_ble_plan.md)
+
+**Bluetooth LE as a carrier** (`(:ble_gatt)` on the `(:bluetooth, 0)` link): stages 1 to 9 closed on the Mac and the ESP32-S3 (2026-11-15); stage 11 opened on Linux AArch64 on 2026-12-02 through a libc-only BlueZ wrapper (central and peripheral work on pix); stage 12 studies Silica owning the radio.
+
+---
+
+## [call_with_timeout_notes.md](./call_with_timeout_notes.md)
+
+**Implementation record of `call_with_timeout`** (spec §16.1.1.2): the front end, SIR prims and the hosted and board runtime designs. Implemented on all five targets on 2026-12-02 (`5acf34150a`); trials `call_with_timeout_addition` and `error_enforcement_addition/call_with_timeout_*`.
+
+---
+
 ## [transport_links_design.md](./transport_links_design.md)
 
 **Design for the hardware under a carrier (2026-11-08). Status 2026-11-18: the `carried_on` grammar, E2412 to E2415 and E2417, `spawn_dangerous_carrier` and the pack `provides_link` rows are implemented (`parser/carried_on_expand.silica`, `type_checker/type_checker_links.silica`, each hosted pack and the board packs; see the design's own status).** Original summary: the link (`(:uart, 1, 115200)`, `(:interface, "en0")`, `(:loopback)`) named in a new top-level declaration `carried_on name: (:kind) (:link, params...);` (with `spawn_dangerous_carrier(<name>)`), a `provides_link` table in each target's transport pack, planned diagnostics E2412 to E2417, a supervised bring-up actor and link failure model, and the phases hosted naming, UART on the ESP32-S3, UART on the Nucleo, then network links on boards. Extends transport_serialization_design.md §6 (see its §6.7); planned specification text is §16.4.9.

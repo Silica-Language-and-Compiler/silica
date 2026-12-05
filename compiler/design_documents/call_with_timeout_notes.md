@@ -1,5 +1,7 @@
 # call_with_timeout implementation notes (branch call-with-timeout)
 
+**Status 2026-12-05:** merged to main (PR #96). `call_with_timeout` works on all five targets (`5acf34150a`, 2026-12-02); trials `trials/call_with_timeout_addition` and `error_enforcement_addition/call_with_timeout_*`. The notes below are the working record kept while it was built.
+
 Working notes for resuming. Spec: silica-specification.md §16.1.1.2, §22.14. Opus doing compiler
 code (Fable out of credits); builds go through Haiku agents only.
 
