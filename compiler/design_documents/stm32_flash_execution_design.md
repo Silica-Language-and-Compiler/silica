@@ -110,7 +110,7 @@ Searched `runtime/*.S`, `emitter_core.silica` and `atoms/*`; findings:
 2. No self-modifying or runtime-patched code found: no store targets `.text` (the stores to
    `silica_rt_core_regs` etc. are to `.bss`); no `isb` after writes to code (the `isb`s in rt_start.S,
    rt_failure.S line 901 and rt_ffi.S lines 114/144 follow MPU/system register writes). **Unverified** for
-   `rt_support.S`/`rt_stubs.S` in full; confirm with a scan of every `str` whose base register is derived
+   `rt_support.S` in full; confirm with a scan of every `str` whose base register is derived
    from a `.text` symbol, and by running the RAM-vs-flash check of section 6.
 3. Literal pools: emitted code builds constants with `movw/movt` (the `MOV32` macro) and reads wide literals from
    `.rodata` (`atoms/*_literal_pool.silica`, `.section .rodata`). The only `.ltorg` directives are in

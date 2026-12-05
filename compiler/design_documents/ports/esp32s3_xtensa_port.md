@@ -109,6 +109,15 @@ Rules inherited from the windowed ABI (see `board/runtime/rt_vectors.S`): nothin
 `sp`; the machine `sp` never moves after `entry` (so AArch64-style pushes go to the auxiliary data
 stack); every function is `.align 4` (the assembler rejects an unaligned `entry`).
 
+**Large frames.** `entry` holds 12 bits of 8-byte units, so its immediate reaches 32,760 bytes. A frame
+over 32,760 bytes uses the long prologue form: `entry a1, 32` (a small frame), the limit check against the
+full frame size, then one `MOVSP` that moves `a1` down by the full frame. The epilogue is unchanged
+(`RETW` takes the caller's `a1` from its window). `board/tools/main_stack_bound.py` counts a long form's
+full frame, not the 32 bytes of its `entry`, in `main`'s machine stack bound.
+
+**Coprocessors.** The start code of each core writes `CPENABLE` = 9: coprocessor 0 (the floating-point
+unit) and coprocessor 3 (the 128-bit vector extension, PIE) are both enabled.
+
 ## 4. Calls
 
 **Silica calling convention on Xtensa** (used for Silica functions and every runtime entry point):
@@ -299,8 +308,9 @@ with `VRG_ALIMIT`; below it the reservation's size goes to `VRG_ARG` and `silica
 `SP` to the top of the next auxiliary chunk (512 B doubling to 4 KB, or the slab plus 256), keeping
 the previous `SP` in the header; every release compares with the chunk's top (`VRG_ATOP`) and
 `silica_rt_aux_release` pops back when it is reached (a restore of a saved `SP`, the self-tail-call
-stub's, is checked on both sides and pops as far as it needs). Growth never fails as such: a heap
-exhausted is a runtime abort, the host's out-of-memory outcome. A lowered reservation
+stub's, is checked on both sides and pops as far as it needs). Growth fails only when the heap cannot give the chunk: the actor is then ended with
+`(:explicit, :out_of_memory)` (an actor that holds no chunks at its next dispatch is ended the same way
+when the heap cannot give it first chunks). `main` aborts with status 71 instead. A lowered reservation
 (`stack_policy(n, ...)`) caps what the chunks of both stacks may hold together; reaching it ends the
 actor with `(:explicit, :reservation_exceeded)` by a store into the guard band, the same debug exception a
 real overflow raises. `main` is not an actor: its two stacks are fixed, sized per image by
@@ -315,8 +325,14 @@ and `:release_when_idle` everything until the core's scheduler, scanning its idl
 second, finds one with no message for a second (the 16 MHz system timer). `get_actor_memory_usage`
 reports the chunks held (committed, retained), the most each chain has held (high water), and as
 reserved the lowered reservation or, at the default, the whole heap. The end-of-program diagnostic
-line reports the most any actor and supervisor held (`board/README.md`, "Stack budget"). Freed chunks,
-ACBs and message nodes go on free lists. `silica_rt_run_behaviour` does not pad the behaviour's frame
+line reports the most any actor and supervisor held (`board/README.md`, "Stack budget"). A released stack chunk goes
+straight back to the heap (cleared on release, cleared again by the heap when it is next claimed); there
+is no stack free list. An actor holds only the chunks its release algorithm keeps, and an idle actor's
+state (the control block's state word or its state chain) is always kept. ACBs and message nodes go on
+free lists. Every chunk added to an actor's chain counts in its high-water mark and in what the dispatch
+reached, including auxiliary chunks added by frame allocation, adopted call results, returned values and
+call replies; under the default algorithm, `:keep_last_message` and `:track_recent_peak` such chunks are
+kept until a later message uses less. `silica_rt_run_behaviour` does not pad the behaviour's frame
 region: composite replies and states are heap copies (item B), so nothing points into that region once
 the behaviour has returned.
 

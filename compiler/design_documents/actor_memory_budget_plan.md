@@ -66,9 +66,12 @@ is a fixed program-wide cost, not per actor. The numbers are per target: §7.1 (
 
 **Recycling (board).** ACBs and message nodes go to their own free lists and are never returned to the
 general heap, so a program's *peak historical* actor count, not its current one, sets a heap floor for the
-rest of its life. Stack chunks of a live actor go to a free list for its next dispatch; the chunks of an ended
-actor go back to the heap (`silica_rt_stack_to_heap`), so the peak of chunks ever in use at once is not kept
-for good (§7.1).
+rest of its life. There is no stack free list: a stack chunk that an actor releases goes straight back to the
+heap (cleared on release, and cleared again by the heap when it is next claimed), and an actor holds only the
+chunks its release algorithm keeps. An idle actor that holds no chunks takes first chunks from the heap at its
+next dispatch; if the heap cannot give them it is ended with (`:explicit`, `:out_of_memory`). An idle actor's
+state is always kept (the control block's state word, or its state chain), and a stateless actor allocates no
+state memory (§7.1).
 Hosted ACBs, rows and message nodes are `calloc`'d and `free`'d individually (§14), so no such floor exists
 there.
 
@@ -1584,14 +1587,14 @@ is heap pressure. Verified 2026-09-29:
 
 | Item | Bytes | Source |
 | --- | ---: | --- |
-| ACB — any actor (item I, 2026-10-09: 128, 264 before; 144 since the identity words of 2026-10-12) | 144 | `rt_actors.S` `ACB_SIZE`, via `silica_rt_alloc_acb` |
+| ACB — any actor (item I, 2026-10-09: 128, 264 before; 144 since the identity words of 2026-10-12; 208 since the later words) | 208 | `rt_actors.S` `ACB_SIZE`, via `silica_rt_alloc_acb` |
 | Supervision block — a supervisor's only (ingress queue, trampoline, strategy, restart accounting, child table head/len/users/pending); also made for an actor that receives an exit notice through `add_child` | 64 | `rt_actors.S` `SB_SIZE`, via `silica_rt_sb_require` |
 | `:track_recent_peak` ring — that algorithm's actors only | 32 | `rt_actors.S` `RING_SIZE`, in `silica_rt_spawn_common` |
 | Stacks (item F, 2026-10-08): none at spawn, none while idle under `:release_on_return`. An actor dispatched with none takes a first machine chunk of 2,048 and an auxiliary chunk of 512; later chunks double up to 16,384 / 4,096, or hold the frame or slab plus 1,024 / 256 of headroom. A lowered `stack_policy` reserve caps both stacks together (first chunks at least 768 / 256) | 0 at rest; 2,560 per first dispatch | `rt_actors.S` `MCHUNK_FIRST`, `ACHUNK_FIRST`, `MCHUNK_CAP`, `ACHUNK_CAP`, `MCHUNK_HEADROOM`, `ACHUNK_HEADROOM`, `*_LOWERED_MIN`; `silica_rt_alloc_stack` |
 | Allocator overhead per stack chunk: 16 B header + up to 63 B of 64-byte alignment slack, plus a 64 B chunk header and a 64 B guard band inside it | ≤79 + 128 | `silica_rt_alloc_stack`; `rt_actors.S` "Growable stacks" |
 | Supervisor child-table row, one per child it has *ever* held; freed when the supervisor ends (item A) | 112 | `rt_supervisors.S` `ROW_SIZE` (96 before the spawner record of 2026-10-12), via `silica_rt_alloc`, chained off the supervision block |
 
-One actor at rest: the 144 B ACB plus the heap's 8 B block header, **152 B**, and no stack (derived from the
+One actor at rest: the 208 B ACB plus the heap's 8 B block header, **216 B** on the ESP32-S3 (8 B heap header) and **224 B** on the Nucleo (16 B heap header), and no stack (derived from the
 constants above; the 1,005-actor measurement of item I, 190,696 B in use, was taken with the 128 B ACB). A
 dispatched actor adds its chunks, 2,560 B plus overhead for the first pair, until its release algorithm
 gives them back. A supervisor costs 64 more once (its supervision block), plus a 112 B row per child. Before
@@ -1600,15 +1603,13 @@ the 264 B one). The registry actor every `main` injects at startup (~3.5 KB) is 
 not per actor.
 
 **Recycling.** ACBs and message nodes go to their own free lists (`silica_rt_acb_free`, `silica_rt_node_free`)
-and are never returned to the general heap — `silica_rt_free_acb` only pushes. Stack chunks of a live actor
-are pushed on `silica_rt_stack_free` by `silica_rt_free_stack` for the actor's next dispatch (no zeroing, no
-search), and `silica_rt_alloc_stack` reuses a free block only on an **exact** size match (`beq` on the
-header's size word); the chunks of an ended actor go back to the general heap with `silica_rt_stack_to_heap`
-(fix of 2026-10, found by `stack_budget_board_addition/supervisor_end_frees_child_table`: kept on the free
-list they held the peak of chunks ever in use at once, so heap use varied with the timing of the two cores).
-Two consequences remain: a program's *peak historical* actor count, not its current one, sets a heap floor
-for the rest of its life through the ACB list; and chunks of many different sizes strand memory in the stack
-free list, which is why the chunk sizes double from fixed starting points.
+and are never returned to the general heap — `silica_rt_free_acb` only pushes. Stack chunks are not recycled
+through a list of their own (since 2026-12): `silica_rt_alloc_stack` takes every chunk from the heap, and
+`silica_rt_chunks_free_from` gives a released chunk's heap block straight back with `silica_rt_free`, which
+clears it. The heap clears it again when a later claim takes it. An actor holds only the chunks its release
+algorithm keeps, so the peak of chunks ever in use at once is not kept. One consequence remains: a program's
+*peak historical* actor count, not its current one, sets a heap floor for the rest of its life through the
+ACB list.
 
 **Leak (item A), fixed 2026-10-09.** `silica_rt_child_table_free` (run when a supervisor ends) used to zero
 `ACB_CT_HEAD`/`ACB_CT_LEN` without walking the row chain and freeing each row, unlike
