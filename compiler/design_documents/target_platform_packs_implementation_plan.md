@@ -1,6 +1,7 @@
 # Target platform packs: implementation plan
 
 **Status:** Plan, 2026-12-05. Not started. Work starts after the `clear-on-release` branch merges into `main`.
+Lee answered Q1-Q4, Q11, Q12 and Q14 the same day (§8); the steps below follow those answers.
 
 **Implements:** [target_platform_packs_design.md](target_platform_packs_design.md) §14 (the conversion plan), step by
 step. The design decides *what*; this plan says *how*, in which order, who does each piece, and how each step is
@@ -57,7 +58,7 @@ step 5 (§6).
 | Haiku runs every build, trial run, gate script, emulator run, board run, fixed point and RSS measurement. | SKILL.md 1 |
 | Sonnet writes and changes scripts, Makefiles, the trial harness and docs, and judges every result. Opus does this when judgement beyond Sonnet is needed. | SKILL.md 3, 4 |
 | Only one agent builds or compiles on a machine at a time. Board runs are console-only and announced. | SKILL.md "Rules every agent keeps" |
-| No fixed point unless Lee asks for it. The design's gate includes fixed points, so each hosted step ends by asking Lee (Q12). | SKILL.md; design §14 |
+| Fixed points: Lee gave standing permission (2026-12-05, Q12) for the fixed point at each hosted step's gate in this conversion; outside those gates the rule stays "no fixed point unless Lee asks". | SKILL.md; design §14 |
 | Profiler off for fixed-point builds (`SILICA_RAM_PROFILE=0`). | memory: no RAM profiler in final builds |
 
 In the tables below, "Fable" means Fable or Opus. "Lee" marks a review or decision.
@@ -431,12 +432,12 @@ the runtime strings move into each pack unmerged (§8, Q1 alternative).
 | 4.0 | Baselines: fresh builds on the Mac and on pix; `gate_baseline.sh` on both; memory profiles. | `$GATE/apple_silicon_mac/`, `$GATE/linux_aarch64/` | Haiku | none |
 | 4.1 | `asm_dialect.silica` in each tree (still two copies): comment prefix, C-symbol decoration (replacing `ffi_foreign.silica:234` `mach_o_c_symbol`), section names, `.align` vs `.p2align`, the `.comm` form, the `.arch armv8.2-a+fp16` header, `.loh` (Mac only), and the assembler fact "rejects out-of-range `.single`". Re-write the non-runtime emitter code to call it, and add the inline `write` syscall text hook (`print_*_inline.silica`). Goal: the 73 non-runtime differing files become identical except drift. | both trees | Fable | `gate_compile_only.sh` identical on both |
 | 4.2 | Output-neutral drift: take the Mac's `string_literal_pool` (with its record type in about ten files) into Linux; `float32_literal_pool` chooses decimal or bit pattern from the assembler fact of 4.1. | both trees | Fable | compile-only identical on both |
-| **4A** | **Alignment (deliberate; needs Q1, Q2, Q3).** (a) Emitted runtime comments: removed from the emitted text on both targets, with the explanation kept as Silica comments, or made identical (Q3). (b) Control block layout: one layout on both, or one pack table entry (Q2). (c) Trailing-comment spacing. One commit per class. | runtime `*_asm*.silica` in both trees | Fable | run output identical (whole tree, both); `gate_compare.sh --ignore-comments` shows only the declared class; `.ascomp` refreshed under the golden rules (SKILL.md "Goldens"); fixed points on the Mac and pix when Lee asks |
+| **4A** | **Alignment (deliberate; needs Q1, Q2, Q3).** (a) Emitted runtime comments: removed from the emitted text on both targets, with the explanation kept as Silica comments (Q3, decided). (b) Control block layout: a pack table entry (Q2, decided): each OS pack gives its control block size and the offsets that differ, and the runtime text takes them from the table. The Mac keeps 624 and Linux 632, so this part emits the same bytes and needs no golden refresh. (c) Trailing-comment spacing. One commit per class. | runtime `*_asm*.silica` in both trees | Fable | run output identical (whole tree, both); `gate_compare.sh --ignore-comments` shows only the declared class; `.ascomp` refreshed under the golden rules (SKILL.md "Goldens"); fixed points on the Mac and pix (standing permission, Q12) |
 | 4.3 | Re-baseline: the 4A compilers become the "old" compilers for 4B. | `$GATE/...` | Haiku | none |
 | **4B** 4.4 | Runtime chunks, one commit per chunk function (37 in `prims_actors_runtime_asm`, then the others): each becomes one aarch64-layer function made of literal pieces, `asm_dialect` calls and OS text hooks from the pack: lock and unlock calls (`os_unfair_lock_*` vs futex shims), wait and wake (`__ulock_*` vs futex), topology (`sysctlbyname` vs the sysconf/HWCAP table), the TLS register name, syscall numbers, `mmap` flags, `sigaction` and `ucontext` layout, the `setjmp` names, the `select` timeval layout (the list in `emitter/linux_aarch64/README.md`). | `isa/aarch64/` (new), both packs | Fable | compile-only identical on both; memory profile of the chunk's unit |
 | 4.5 | Move: `isa/aarch64/` (body and runtime), `platforms/macos_m1/` (`platform_pack`, `asm_dialect`, `macos_os`), `platforms/linux/` (`platform_pack`, `asm_dialect`, `linux_os`, and `linux_aarch64_hooks`, Q6). The hosted compiler's own shim `runtime_asm/<target>/` stays where it is. Two `target.layers` files. | as listed | Fable | `gate_topo.sh`; compile-only identical on both |
 | 4.6 | Record the frozen interface: every table and hook, with register use, stack alignment and preconditions in each hook's interface comment (design §11.7). Registry rows; target sheets for both packs. | `platforms/*/platform_pack.silica` comments (Fable); `REGISTRY.md`, sheets (Sonnet) | Fable, Sonnet; Lee reviews | none |
-| 4.7 | Full gate on the Mac and pix against the 4.3 compilers; whole-tree runs; fixed points (when Lee asks); memory; publish; CI. | none | Haiku; Sonnet judges | design §14 gate for step 4 |
+| 4.7 | Full gate on the Mac and pix against the 4.3 compilers; whole-tree runs; fixed points (standing permission, Q12); memory; publish; CI. | none | Haiku; Sonnet judges | design §14 gate for step 4 |
 
 ### 5.5 Step 5: `linux_x86_64` into `x86_64` + `linux`
 
@@ -456,7 +457,7 @@ Intel syntax, `//` in GNU AArch64), so it is an ISA-layer choice made from the p
 | 5.1 | Make the x86-64 emitter ask the existing `linux` pack for the facts it shares; add `linux_x86_64_hooks` with the x86-64 text hooks. | Fable | compile-only identical on nix |
 | 5.2 | If step 1 finds emitted-text differences between the two Linux targets in shared facts, align them as in 4A (Q1). Expected to be small, because the two share no assembly. Unverified. | Fable | as 4A |
 | 5.3 | Move into `isa/x86_64/`; `target.layers`. `ladder/` stays (pruned, `topo_silica_config.sh:79`). | Fable | `gate_topo.sh`; compile-only identical |
-| 5.4 | Full gate on nix, and a repeat on pix (the shared `linux` pack changed); fixed point on nix when Lee asks; memory; publish; CI. | Haiku; Sonnet judges | design §14 gate for step 5 |
+| 5.4 | Full gate on nix, and a repeat on pix (the shared `linux` pack changed); fixed point on nix (standing permission, Q12); memory; publish; CI. | Haiku; Sonnet judges | design §14 gate for step 5 |
 
 After step 5 every supported compiler is a reference pack (design §14).
 
@@ -492,7 +493,7 @@ pack's flags decide whether its target accepts it (design §14, last paragraph).
 | V6 | aarch64 SME streaming SVE, with the M4 pack (step 6) and its abort 71 startup check. | Fable | V3 |
 | V7 | x86-64 SSE2 baseline. | Fable | V2 |
 
-Step 6 cannot be gated until V6 exists, so it either waits for V1-V3 and V6 or follows step 7 (Q11).
+Step 6 cannot be gated until V6 exists, so step 7 (Pico 2 W) comes before step 6 (Q11, decided).
 
 ---
 
@@ -523,24 +524,24 @@ Step 6 cannot be gated until V6 exists, so it either waits for V1-V3 and V6 or f
 
 ## 8. Open questions for Lee
 
-Recommendations only; none is decided here.
+Lee decided Q1-Q4, Q11 and Q12 on 2026-12-05 and answered Q14 in part; the Decision column records it. The rest are recommendations.
 
-| # | Question | Blocks | Recommendation |
-| --- | --- | --- | --- |
-| Q1 | May alignment commits come *before* a conversion? They change the emitted assembly but not behaviour, with their own gate (run output identical, a comment-insensitive assembly diff limited to the declared class, golden refresh, fixed points). The design's text allows a deliberate change only as a later commit. | step 4 (and maybe 5) | Yes. The alternative, runtimes moved into each pack unmerged, keeps the 13,102-line duplication that step 4 is meant to remove. |
-| Q2 | Control block layout: one layout on both OSes (the Mac reserves Linux's extra word, so its size goes from 624 to 632 bytes and later offsets move), or a pack table entry from which the ISA layer computes every later offset? | 4A | One layout. A table makes every offset an expression in the runtime text. |
-| Q3 | Emitted assembly comments in the runtime: delete them from the emitted text (keeping the explanations as Silica comments), or keep them, made identical? | 4A | Delete. It also makes `.sams` smaller and may lower compile memory; measure first. |
-| Q4 | During the conversion, do `board/` and the ESP32-S3 `board_pack.silica` stay at `emitter/<TARGET>/`, to move later in a path-only commit that refreshes the error goldens and updates the scripts? | steps 2-3 | Stay. |
-| Q5 | A shared directory used by two ISA layers (the raw body, about 100 files): is that consistent with "reuse of a file, not a layer"? What is its name? | step 3 | Yes, as a `shared` entry like a chip module. Name: `isa/vreg_common`. |
-| Q6 | Where do the per-ISA code hooks of an OS pack used by two ISAs live? | steps 4-5 | Inside the pack: `platforms/linux/` holds the shared facts and one hook module per ISA (`linux_aarch64_hooks`, `linux_x86_64_hooks`). This adds to design §6. |
-| Q7 | Text hooks during the conversion, `silica_plat_*` symbol hooks later as deliberate changes? | steps 2-5 | Yes. A symbol hook changes the assembly at every call site. |
-| Q8 | D2: is `emitter/<TARGET>` a directory holding `target.layers`, or literally a file? | step 2 | A directory with one file. A plain file breaks `emit_target.mk:14`, `board/` and the CI layout. |
-| Q9 | D1 (renames). | none | Unchanged: defer. |
-| Q10 | May Mac-hosted cross compilers for the Linux targets be built for a fast assembly pre-check? Today a hosted target is cross-built only for bootstrap (`docs/build-and-test.md:258-268`). Whether their output equals the native compilers' is unverified. | none (speed only) | Only as a pre-check; the gate stays on pix and nix. |
-| Q11 | Step order: step 6 (M4) needs vector work that does not exist. Do step 7 (Pico 2 W) first, or the vector work V1-V3 and V6 before step 6? | steps 6-7 | Step 7 first; it is the copy test and needs no new language feature. |
-| Q12 | Fixed points: the skill says "no fixed point unless Lee asks", while the design's gate includes fixed points. Is the fixed point at each hosted step's gate standing permission, or asked for each time? | steps 4-5 | Ask each time, at the step's final gate. |
-| Q13 | Drift that changes output on one target: keep per-ISA copies during the conversion and reconcile afterwards? | steps 3-5 | Yes. |
-| Q14 | Step 7's emulator: is there a QEMU machine for the RP2350? If not, its slots are gated on the board (design §11.5). | step 7 | Check during step 6; unverified now. |
+| # | Question | Blocks | Recommendation | Decision |
+| --- | --- | --- | --- | --- |
+| Q1 | May alignment commits come *before* a conversion? They change the emitted assembly but not behaviour, with their own gate (run output identical, a comment-insensitive assembly diff limited to the declared class, golden refresh, fixed points). The design's text allows a deliberate change only as a later commit. | step 4 (and maybe 5) | Yes. The alternative, runtimes moved into each pack unmerged, keeps the 13,102-line duplication that step 4 is meant to remove. | **Yes** (Lee 2026-12-05) |
+| Q2 | Control block layout: one layout on both OSes (the Mac reserves Linux's extra word, so its size goes from 624 to 632 bytes and later offsets move), or a pack table entry from which the ISA layer computes every later offset? | 4A | One layout. A table makes every offset an expression in the runtime text. | **Pack table** (Lee 2026-12-05): the Mac keeps 624, Linux 632; no assembly change |
+| Q3 | Emitted assembly comments in the runtime: delete them from the emitted text (keeping the explanations as Silica comments), or keep them, made identical? | 4A | Delete. It also makes `.sams` smaller and may lower compile memory; measure first. | **Yes, delete** (Lee 2026-12-05) |
+| Q4 | During the conversion, do `board/` and the ESP32-S3 `board_pack.silica` stay at `emitter/<TARGET>/`, to move later in a path-only commit that refreshes the error goldens and updates the scripts? | steps 2-3 | Stay. | **Stay** (Lee 2026-12-05) |
+| Q5 | A shared directory used by two ISA layers (the raw body, about 100 files): is that consistent with "reuse of a file, not a layer"? What is its name? | step 3 | Yes, as a `shared` entry like a chip module. Name: `isa/vreg_common`. | open |
+| Q6 | Where do the per-ISA code hooks of an OS pack used by two ISAs live? | steps 4-5 | Inside the pack: `platforms/linux/` holds the shared facts and one hook module per ISA (`linux_aarch64_hooks`, `linux_x86_64_hooks`). This adds to design §6. | open |
+| Q7 | Text hooks during the conversion, `silica_plat_*` symbol hooks later as deliberate changes? | steps 2-5 | Yes. A symbol hook changes the assembly at every call site. | open |
+| Q8 | D2: is `emitter/<TARGET>` a directory holding `target.layers`, or literally a file? | step 2 | A directory with one file. A plain file breaks `emit_target.mk:14`, `board/` and the CI layout. | open |
+| Q9 | D1 (renames). | none | Unchanged: defer. | open |
+| Q10 | May Mac-hosted cross compilers for the Linux targets be built for a fast assembly pre-check? Today a hosted target is cross-built only for bootstrap (`docs/build-and-test.md:258-268`). Whether their output equals the native compilers' is unverified. | none (speed only) | Only as a pre-check; the gate stays on pix and nix. | open |
+| Q11 | Step order: step 6 (M4) needs vector work that does not exist. Do step 7 (Pico 2 W) first, or the vector work V1-V3 and V6 before step 6? | steps 6-7 | Step 7 first; it is the copy test and needs no new language feature. | **Step 7 first** (Lee 2026-12-05) |
+| Q12 | Fixed points: the skill says "no fixed point unless Lee asks", while the design's gate includes fixed points. Is the fixed point at each hosted step's gate standing permission, or asked for each time? | steps 4-5 | Ask each time, at the step's final gate. | **Standing permission** (Lee 2026-12-05) for the fixed point at each hosted step's gate |
+| Q13 | Drift that changes output on one target: keep per-ISA copies during the conversion and reconcile afterwards? | steps 3-5 | Yes. | open |
+| Q14 | Step 7's emulator: is there a QEMU machine for the RP2350? If not, its slots are gated on the board (design §11.5). | step 7 | Check during step 6; unverified now. | Lee has a Pico 2 W board (2026-12-05); whether an emulator is also wanted is open |
 
 ---
 
