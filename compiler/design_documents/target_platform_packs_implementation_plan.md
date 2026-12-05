@@ -413,8 +413,24 @@ reads to choose instructions.
 | 3.5 | Chip module `platforms/chip_esp32s3/esp32s3_chip.silica`: chip facts; `has_feature(:pie) -> true`; `reserved_vector_registers` naming q0. After `clear-on-release`, the PIE frame clear in the xtensa layer (`prims_memory.silica:399` on that branch) is emitted only when `platform_pack@has_feature(:pie)` is true: the same output for this pack. `board_pack` keeps its content (it is a trial input), so in this step the chip module adds facts and `board_pack` does not delegate to it. Delegation is a later deliberate change with refreshed goldens. | as listed | Fable | compile-only identical on both |
 | 3.6 | Board runtime split by whole file, as 2.5, with `rt_board.S`, `rt_start.S` and `rt_vectors.S` classified per 1.3. `board/` stays. | `.S` (Fable), `build_image.sh` (Sonnet) | Fable, Sonnet | `gate_images.sh` identical |
 | 3.7 | Twin check for `rt_device.S` and the pin table. | `platforms/esp32s3_ebadge/tools/check_twins.sh` | Sonnet | check passes; a broken copy fails |
-| 3.8 | Target sheet from `board/PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md`; registry rows. | `platforms/esp32s3_ebadge/target_sheet.md`, `REGISTRY.md` | Sonnet; Lee reviews | none |
-| 3.9 | Full gate on **both** raw targets, because the shared body changed: `gate_compare.sh` in both emulators; both boards; memory; publish; CI. | none | Haiku; Sonnet judges | design §14 gate for step 3, plus a repeat of step 2's |
+| 3.8 | Target sheet from `board/PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md`; registry rows. The sheet marks every conformance slot as **QEMU** or **board-only** (see "What QEMU cannot test on the eBadge" below). | `platforms/esp32s3_ebadge/target_sheet.md`, `REGISTRY.md` | Sonnet; Lee reviews | none |
+| 3.9 | Full gate on **both** raw targets, because the shared body changed: `gate_compare.sh` in both emulators; both boards; memory; publish; CI. Then the board-only items below, as announced eBadge runs. | none | Haiku; Sonnet judges | design §14 gate for step 3, plus a repeat of step 2's |
+
+**What QEMU cannot test on the eBadge (Lee, 2026-12-05).** The whole trial tree runs in Espressif QEMU (the CI
+ESP32-S3 shards do so today, `SILICA_BOARD_EMULATOR=qemu`), and the board and QEMU share one skip list
+(`trials/targets/ESP32-S3_raw.skip`, whose entries are heap limits, none emulator-only). The byte-identical
+assembly comparison needs no execution, so it covers every program the compiler emits. What QEMU does not
+exercise is the eBadge hardware, so these are **board-only conformance slots**, confirmed on the board after the
+QEMU gate and never counted as covered by it:
+
+| Board-only item | Where it lives | Run |
+| --- | --- | --- |
+| Pin builtins and the pin table | `board/tests/pins`, the pin twin of 3.7 | announced, console only |
+| Device actors (`register_rwr` in the device worker) | `board/apps/device_lib` | announced, console only |
+| Display, buttons, LEDs, buzzer | the sample apps (moved to silica-examples, `esp32-s3/`) | only while Lee watches |
+| Wi-Fi, BLE and USB-serial-JTAG transports | `programmer_tools/transport_*` | announced; Lee's devices as the peers |
+| Timing (timers, `monotonic_time`) | timer trials | the board run of 3.9 (QEMU follows the host clock) |
+| Both LX7 cores and the PIE instructions the runtime uses | the whole board run of 3.9 | unverified in QEMU: confirm on the first QEMU run of 3.0 that both cores run and every `ee.*` the runtime emits is implemented; any gap becomes a board-only slot |
 
 ### 5.4 Step 4: `apple_silicon_mac` and `linux_aarch64` into `aarch64` + `macos_m1` / `linux`
 
