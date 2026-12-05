@@ -3465,6 +3465,36 @@ Pred          // SVE predicate mask for conditional operations
 
 The `Pred` type represents a predicate mask used for conditional vector operations in SVE.
 
+#### 4.7.5 Which targets accept the vector types (decided 2026-12-05, Lee)
+
+A vector type, or an operation on one, is accepted only by a target whose hardware executes it natively. Anywhere
+else it is a compile error, **E2220**, naming the module, the function and the type or operation, reported by the
+shared pre-emit pass (`sir_generator/sir_target_verify.silica`, through the emitter's `unsupported_prim_reason`)
+exactly as a hosted target rejects `peek` and `poke`. There is no scalar fallback: a program that compiles with
+a vector type runs it on vector hardware.
+
+| Target | `Vec128*` (§4.7.2) | `Vec*`, `VecBoolean`, `Pred` (§4.7.3, §4.7.4) |
+| --- | --- | --- |
+| AArch64 hosted, every chip (`apple_silicon_mac`, `linux_aarch64`): NEON is part of every AArch64 application core | Accepted, except multiplying two `Vec128Int64` (NEON has no 64-bit lane multiply): E2220 | E2220 |
+| Apple Silicon M4 and later (`aarch64-macos_m4`, its own compiler and platform pack, below) | As above | Accepted, through SME streaming mode |
+| x86-64 (`linux_x86_64`): SSE2 is part of every x86-64 core | Accepted, except multiplying two `Vec128Int64` (SSE2 has no 64-bit lane multiply): E2220 | E2220 |
+| ESP32-S3 (Xtensa LX7 with PIE) | E2220 until the PIE instruction list is checked type by type (PIE has 128-bit registers with 8-, 16- and 32-bit lanes); `Vec128Int64` stays E2220 | E2220 |
+| NUCLEO-L476RG (Cortex-M4F), RP2350 (Cortex-M33): no 128-bit SIMD | E2220 | E2220 |
+
+**Chip groups.** A compiler is built for a **chip group**, even within one chip family. A group begins at the first
+chip that adds a behaviour Silica uses and includes the chips after it, until a later chip adds behaviours of its
+own and begins the next group with its own compiler and platform pack; the earlier group's compiler is unchanged.
+Apple Silicon today has two groups: every Apple Silicon chip (the `apple_silicon_mac` compiler) and M4 and later
+(the M4 compiler, which adds the SVE types through SME). M1, M2 and M3 never use the M4 platform pack. A program
+built by a group's compiler checks the group's required features at startup, before any of its own code runs, and
+on an older chip stops with a runtime abort (status 71) naming the missing feature and the group, for example
+`this program needs SME (Apple M4 or later)`, instead of reaching an illegal-instruction fault. How targets,
+platform packs and chip groups are organised is
+[target_platform_packs_design.md](target_platform_packs_design.md) §4.1.
+
+**Status 2026-12-05:** none of the vector types is implemented in any compiler, and the M4 compiler does not
+exist yet. This subsection states the rule they are to be built to.
+
 ## 5. Built-in Functions and Primitives
 
 Silica provides a comprehensive set of built-in functions and language primitives for common operations. These are always available without requiring imports. A builtin is always called unqualified; a module that defines a function with a builtin's name must call its own function qualified (`module@name(...)`), and an unqualified call to it is a compile error (E2020, §19.3.3).
@@ -12819,6 +12849,8 @@ fn vector_operation(data: *int32, len: int) -> atom proc[mem(normal)] {
 ```
 
 **Compile-Time vs Runtime Availability:**
+
+> **Superseded for the vector types (2026-12-05):** whether a program may use the NEON and SVE types is decided at compile time by the target's chip group (§4.7.5), not by checks in the program. A program never guards SVE code with `has_sve()`; the target either accepts the types, and its startup check guarantees the hardware, or rejects them with E2220. NEON is part of every AArch64 application core, so the `Vec128` types never need a check. The queries below stay as queries.
 
 - **Compile-Time**: Compiler assumes all optional features may be available and generates code accordingly
 - **Runtime**: Programs must check feature availability before using optional features
