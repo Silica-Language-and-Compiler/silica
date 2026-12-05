@@ -36,7 +36,7 @@ now differ, by 13,102 changed lines, almost all of it runtime assembly. `RP2350_
   (macos, linux) that answers through syscalls. For a raw target it is a board pack (esp32s3_ebadge,
   nucleo_l476rg, pico2w, pc_uefi) that answers through hardware. Both kinds have the same interface.
 
-A target is one ISA layer plus one platform pack: `aarch64 + macos`, `x86_64 + linux`, `x86_64 + pc_uefi`.
+A target is one ISA layer plus one platform pack: `aarch64 + macos_m1`, `x86_64 + linux`, `x86_64 + pc_uefi`.
 
 **Why only two.** The other two candidate layers disappear for good reasons:
 
@@ -133,10 +133,43 @@ One per OS (hosted) or per board (raw). Same interface for both kinds (§6). It 
 
 ### 3.3 Target names
 
-A target is named by its two layers: `aarch64-macos`, `aarch64-macos_m4`, `aarch64-linux`, `x86_64-linux`, `x86_64-pc_uefi`,
+A target is named by its two layers: `aarch64-macos_m1`, `aarch64-macos_m4`, `aarch64-linux`, `x86_64-linux`, `x86_64-pc_uefi`,
 `xtensa-esp32s3_ebadge`, `thumb2-nucleo_l476rg`, `thumb2-pico2w`. One compiler binary per target name, as today
 (`SILICA_COMPILER` names its target). Whether the existing directory names (`apple_silicon_mac`,
 `ESP32-S3_raw`, ...) are renamed is open (§15, D1).
+
+### 3.4 Naming chip groups (decided 2026-12-05, Lee)
+
+- **The hyphen separates the layers; an underscore joins words inside a pack name.** A target is
+  `<isa>-<platform pack>`, so `aarch64-macos_m1`, never `aarch64-macos-m1`, which would read as three parts. Release
+  binary names already use hyphens between their own fields (`silica-NNNNNN-macos-applesilicon`), so a pack name
+  with no hyphen keeps them parseable too.
+- **A chip group is named after the first chip or level it starts at, and covers what comes after it.** Adding a
+  group never renames an existing one.
+- **Apple Silicon: by chip.** `aarch64-macos_m1` is the baseline group, M1 and later: its programs run on every
+  Apple Silicon chip, M4 and later included. `aarch64-macos_m4` is M4 and later, and adds the SVE types through
+  SME (§4.1). A later group would be named after its first chip, for example `aarch64-macos_m7`. The suffix
+  means "this chip and later", never "the chips before the next group".
+- **x86-64: by feature level, not by vendor.** The features a group would add cut across AMD and Intel: SSE2
+  (x86-64-v1) is on every x86-64 chip; AVX2 (x86-64-v3) on AMD from Zen 1 and Intel from Haswell; AVX-512
+  (x86-64-v4) on AMD from Zen 4 and on Intel server Xeons but not on current Intel client Core chips. A vendor
+  split would give two compilers with nearly the same output and still not separate AVX-512, which divides Intel's
+  own chips. So the hosted groups are `x86_64-linux` (the SSE2 baseline, today's compiler), and later, if vector
+  types that need them are added, `x86_64-linux_v3` (AVX2) and `x86_64-linux_v4` (AVX-512); each covers both
+  vendors, and the startup check (§4.1) ends a program with abort 71 on a chip below its group.
+- **A feature only one vendor has is still named after the feature.** If Silica exposes AMX (Intel server Xeons
+  since Sapphire Rapids), that group is `x86_64-linux_amx`: its chips happen to be Intel, but the name says what it
+  needs.
+- **Vendor matters at the system level on raw x86-64.** On `x86_64-pc_uefi` the vendors differ in virtualization
+  (VMX and SVM), model-specific registers, the IOMMU (VT-d and AMD-Vi), performance counters and errata. These go
+  in an `intel` and an `amd` chip module under the one `pc_uefi` board pack, chosen at boot from the CPU the
+  firmware tables and `cpuid` report (§9). It stays one compiler unless a vendor difference reaches what a program
+  can say.
+- **Linux AArch64: by architecture level when a second group exists**, for example `aarch64-linux_v8_2` (the
+  Raspberry Pi 5's Cortex-A76). Until then the single group is `aarch64-linux`.
+- **Raw board packs** already name one board (`nucleo_l476rg`, `esp32s3_ebadge`) and need no group suffix.
+- **Tuning is not a reason to split.** An instruction that is fast on one vendor and slow on another (`PDEP` and
+  `PEXT` on AMD before Zen 3) is handled by startup detection, like the DC ZVA block size.
 
 ---
 
@@ -154,7 +187,7 @@ A target is named by its two layers: `aarch64-macos`, `aarch64-macos_m4`, `aarch
   pack; the chips before it never use that pack, and their compiler does not change. The group covers its first
   chip and every later one until another chip adds behaviours of its own and begins the next group. Compilers
   are therefore always per chip group, even within one chip family.
-  - **Example.** Apple Silicon has two groups today: every Apple Silicon chip (`aarch64-macos`, today's
+  - **Example.** Apple Silicon has two groups today: every Apple Silicon chip (`aarch64-macos_m1`, today's
     `apple_silicon_mac`) and M4 and later (`aarch64-macos_m4`), whose pack provides the SVE types through SME
     streaming mode (specification §4.7.5). An M1, M2 or M3 never uses the M4 pack. A later chip that adds
     behaviours Silica uses begins a third group with its own compiler.
@@ -285,8 +318,10 @@ as an interface change when `pc_uefi` is built (§14 step 8):
    I/O stays inside the pack's runtime. Open (§15, D4).
 3. **Memory types** come from PAT/MTRR rather than a static memory map.
 
-Intel and AMD differ in this pack only in details the pack can branch on at boot (vendor MSRs); motherboards do
-not differ at all from the pack's point of view, because the firmware describes them.
+Intel and AMD differ in this pack only at the system level (virtualization, model-specific registers, the IOMMU,
+performance counters, errata). Those differences live in an `intel` and an `amd` chip module under the one
+`pc_uefi` pack, chosen at boot (§3.4); motherboards do not differ at all from the pack's point of view, because
+the firmware describes them.
 
 ---
 
@@ -439,7 +474,7 @@ and a deliberate change is its own later commit.
 | 1 | Inventory: classify every emitter file as ISA, platform or mixed (Appendix C) | Shows the split before code moves | Lee's review |
 | 2 | `STM32-L476RG_raw` into `thumb2` + `nucleo_l476rg` (chip module `stm32l476`) | Smallest emitter (39,022 lines), runs in QEMU in CI, no fixed point: the lowest-risk place to settle the mechanics (how the ISA layer calls the pack, how the build selects an ISA directory and a pack directory) | Full run in QEMU and on the Nucleo unchanged |
 | 3 | `ESP32-S3_raw` into `xtensa` + `esp32s3_ebadge` (chip module `esp32s3`) | Adds a chip module that declares a feature (PIE) and a reserved register (`q0`) | Full run in Espressif QEMU and on the board unchanged |
-| 4 | `apple_silicon_mac` and `linux_aarch64` into `aarch64` + `macos` / `linux` | The largest duplication (13,102 changed lines) goes | Fixed points on the Mac and on pix; interface frozen after this step |
+| 4 | `apple_silicon_mac` and `linux_aarch64` into `aarch64` + `macos_m1` / `linux` | The largest duplication (13,102 changed lines) goes | Fixed points on the Mac and on pix; interface frozen after this step |
 | 5 | `linux_x86_64` into `x86_64` + `linux` | Shares the `linux` pack's OS code with step 4 | Fixed point on nix |
 | 6 | New: `aarch64-macos_m4` | The first compiler created the new way: a chip-group pack (§4.1) carrying the SVE types through SME | Its conformance slots (Appendix A), including the abort 71 startup check on an M1 to M3 |
 | 7 | New: `thumb2-pico2w` | The copy test: built by an agent from step 2's pack and this document alone | Its conformance slots in QEMU, then on the board |
@@ -458,7 +493,7 @@ numbers here.
 
 | # | Question | Recommendation |
 | --- | --- | --- |
-| D1 | Rename targets to `<isa>-<platform>`? | Defer; keep current names until step 4 shows the cost |
+| D1 | Rename targets to `<isa>-<platform>`? | Defer; keep current names until step 4 shows the cost. The names the design uses follow §3.4 (decided 2026-12-05): `aarch64-macos_m1` is the future name of today's `apple_silicon_mac`, `x86_64-linux` of `linux_x86_64` |
 | D2 | Where do ISA layers and packs live: `compiler/src/isa/<isa>/` and `compiler/src/platforms/<pack>/`, or stay under `emitter/`? | The two new directories, with `emitter/<TARGET>` reduced to a short file naming its pair |
 | D3 | Hosted run-time dispatch for optional instructions: allowed from the start, or baseline only? | Baseline only until a measurement justifies a specific use |
 | D4 | Port I/O on x86: a `peek`/`poke` access kind, or kept inside the pack's runtime? | Inside the pack until a program needs it |
@@ -480,7 +515,7 @@ packs); the M4 pack and the Pico 2 W pack are the first new packs made from them
 
 | # | Reference pack | Template for | What it shows with the vector types (specification §4.7.5, §21.2.2) |
 | ---: | --- | --- | --- |
-| 1 | `aarch64-macos` | A hosted OS pack | The NEON baseline: `Vec128` accepted except `Vec128Int64` multiply and int64 `min`/`max`; the SVE types E2220 |
+| 1 | `aarch64-macos_m1` | A hosted OS pack | The NEON baseline: `Vec128` accepted except `Vec128Int64` multiply and int64 `min`/`max`; the SVE types E2220 |
 | 2 | `aarch64-macos_m4` | A chip-group pack that extends another pack (§4.1) | It `use`s the macOS pack's modules and adds two things only: the SME flag, which makes the SVE types accepted, and the startup check that ends with abort 71 on M1 to M3 |
 | 3 | `aarch64-linux` | The same instruction set on a different OS | The same vector flags as #1: the ISA layer is shared and the pack holds only OS differences |
 | 4 | `xtensa-esp32s3_ebadge` with chip module `esp32s3` | A raw board pack whose chip adds a vector unit | The chip module declares PIE and its limits (no 64-bit lanes, no floating point, shifts on 32-bit lanes only, arithmetic right shift only, saturating add and subtract) and reserves `q0`, which the runtime's frame clear uses (`ee.zero.q q0` and 128-bit stores); the board part adds pins and peripherals |
@@ -515,7 +550,7 @@ One feature exercises every element a pack can have:
        case f of {
            :neon -> true;
            :sme_streaming_sve -> true;
-           _ -> pack_macos@has_feature(f);
+           _ -> pack_macos_m1@has_feature(f);
        }
    }
    ```
