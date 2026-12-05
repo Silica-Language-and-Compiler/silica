@@ -26,6 +26,12 @@ MSG_PREFIX := $(TRIAL_DIR)/
 # own <stem>.<target>.golden_fail goldens.
 DEVICE_APP_TRIALS := device_uart_hello_trial device_discarded_peek_trial device_cast_registered_trial device_client_result_trial device_fault_lines_trial device_fault_lines_registered_trial device_gpio_button_trial device_window_param_survives_let_trial device_led_row_constant_heap_trial
 
+# Single-file trials compiled by the NORMAL compiler ($(SILICA_NORMAL_COMPILER), silica_compiler.mk) instead of
+# $(SILICA_COMPILER): they expect E2007 for runtime-internal names that only a TRIAL_BUILD compiler (the one every
+# full run uses) accepts as builtins. An explicit list of stems; board runs read the same list in
+# targets/board_suite.sh. A missing normal compiler FAILS these trials with a message (never a silent pass).
+NORMAL_COMPILER_TRIALS := runtime_internal_name_failure_agent_type_rejected runtime_internal_name_failure_reason_atom_rejected runtime_internal_name_failure_reason_tag_rejected runtime_internal_name_failure_release_rejected runtime_internal_name_supervision_wait_and_drain_one_rejected
+
 # Multi-file trials (subdir Makefile generates silica.config on integrate).
 SUB_TRIALS      := ffi_addition module_duplicate_name_trial module_nonexported_callee_trial module_cycle_trial unqualified_import_call_one_use_trial unqualified_import_call_two_modules_trial unqualified_import_call_no_use_trial qualified_call_module_name_case_mismatch_trial qualified_call_wrong_arg_count_trial qualified_call_too_many_args_trial qualified_call_literal_out_of_range_trial qualified_call_literal_negative_trial qualified_call_hex_literal_out_of_range_trial qualified_call_hex_literal_uint8_just_over_trial qualified_call_negative_hex_literal_int8_just_under_trial supervisor_agent_type_invalid_atom_trial supervisor_duplicate_child_id_trial supervisor_unknown_op_literal_trial supervisor_unknown_op_misspelled_trial standard_data_structures \
 	device_peek_missing_marker_trial device_poke_missing_marker_trial device_peek_marker_type_trial device_peek_marker_width_trial device_poke_read_only_trial device_peek_write_only_trial device_register_not_described_trial device_description_second_trial device_description_not_literal_trial device_description_duplicate_name_trial device_description_bad_width_trial device_description_misaligned_trial device_description_overlap_trial device_description_bad_access_trial device_description_empty_trial description_outside_device_module_trial device_module_uses_dangerous_trial main_uses_device_module_trial device_hosted_rejection_trial \
@@ -100,6 +106,16 @@ ee-units: $(CUR_FAILS) $(SUB_TARGETS)
 		printf 'FAIL\t%s\tno matching .golden_fail file\n' "$$base" >> .integrate_results; \
 		exit 0; \
 	fi; \
+	comp="$(SILICA_COMPILER)"; \
+	case " $(NORMAL_COMPILER_TRIALS) " in *" $$base "*) \
+		comp="$(SILICA_NORMAL_COMPILER)"; \
+		if [ ! -x "$$comp" ]; then \
+			echo "❌❌ $(MSG_PREFIX)$$base: needs the normal compiler, missing $$comp (build it: make -C compiler/src build SILICA_TARGET_PROMPT=0 INSTALL_SELFHOST=0, or pass SILICA_NORMAL_COMPILER=<path>)"; \
+			$(INTEGRATE_DOT_FAIL); \
+			printf 'FAIL\t%s\tnormal compiler %s missing\n' "$$base" "$$comp" >> .integrate_results; \
+			exit 0; \
+		fi;; \
+	esac; \
 	tmpdir=$$(mktemp -d); \
 	ln -s "$(THIS_DIR)$$base.silica" "$$tmpdir/$$base.silica"; \
 	echo "$$base.silica" > "$$tmpdir/silica.config"; \
@@ -110,7 +126,7 @@ ee-units: $(CUR_FAILS) $(SUB_TARGETS)
 	for tr in WireFormat Carrier Link; do if grep -q "use $$tr;" "$(THIS_DIR)$$base.silica"; then ln -s "$(abspath $(THIS_DIR)../../compiler/stdlib/$$tr.silica)" "$$tmpdir/$$tr.silica" && echo $$tr.silica >> "$$tmpdir/silica.config"; fi; done; \
 	if grep -q "use dangerous_sockets;" "$(THIS_DIR)$$base.silica"; then ln -s "$(abspath $(THIS_DIR)../ffi_addition/fixtures/build/$(or $(SILICA_HOST_EMIT_TARGET),$(SILICA_EMIT_TARGET),apple_silicon_mac)/dangerous_exposure_source/sockets)" "$$tmpdir/dangerous_exposure_source/sockets"; fi; \
 	for pair in wireframe:wireframe dangerous_sockets:dangerous_sockets dangerous_tcp_carrier:dangerous_tcp_carrier; do m=$${pair%%:*}; f=$${pair##*:}; if grep -q "use $$m;" "$(THIS_DIR)$$base.silica"; then ln -s "$(abspath $(THIS_DIR)../../compiler/stdlib/$$f.silica)" "$$tmpdir/$$m.silica" && echo $$m.silica >> "$$tmpdir/silica.config"; fi; done; \
-	(cd "$$tmpdir" && { $(call RUN_SILICA_COMPILER_QUIET_WITH,$(SILICA_COMPILER)); }) > "$$base.cur_fail" 2>&1 || true; \
+	(cd "$$tmpdir" && { $(call RUN_SILICA_COMPILER_QUIET_WITH,"$$comp"); }) > "$$base.cur_fail" 2>&1 || true; \
 	rm -rf "$$tmpdir"; \
 	if diff -q "$$base.cur_fail" "$$gf" > /dev/null 2>&1; then \
 		echo "✅✅ $(MSG_PREFIX)$$base"; \
