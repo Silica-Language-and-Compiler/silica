@@ -3478,8 +3478,25 @@ a vector type runs it on vector hardware.
 | AArch64 hosted, every chip (`apple_silicon_mac`, `linux_aarch64`): NEON is part of every AArch64 application core | Accepted, except multiplying two `Vec128Int64` (NEON has no 64-bit lane multiply): E2220 | E2220 |
 | Apple Silicon M4 and later (`aarch64-macos_m4`, its own compiler and platform pack, below) | As above | Accepted, through SME streaming mode |
 | x86-64 (`linux_x86_64`): SSE2 is part of every x86-64 core | Accepted, except multiplying two `Vec128Int64` (SSE2 has no 64-bit lane multiply): E2220 | E2220 |
-| ESP32-S3 (Xtensa LX7 with PIE) | E2220 until the PIE instruction list is checked type by type (PIE has 128-bit registers with 8-, 16- and 32-bit lanes); `Vec128Int64` stays E2220 | E2220 |
+| ESP32-S3 (Xtensa LX7 with PIE) | `Vec128Int8`, `Vec128Int16`: load, store, add and subtract (saturating, below), multiply, lane extract and insert. `Vec128Int32`: load, store, add and subtract (saturating), lane extract and insert; multiply is E2220 (PIE has no 32-bit lane multiply). `Vec128Int64` and `Vec128Float32`: E2220 (PIE has no 64-bit lanes and no floating-point vector instructions) | E2220 |
 | NUCLEO-L476RG (Cortex-M4F), RP2350 (Cortex-M33): no 128-bit SIMD | E2220 | E2220 |
+
+**Lane overflow is the chip's own (decided 2026-12-05, Lee).** A vector add or subtract whose lane result does not
+fit the lane gives what the target's native instruction gives; the language does not make chips agree. NEON
+(`ADD`, `SUB`) and SSE2 (`PADD*`, `PSUB*`) wrap, so on AArch64 and x86-64 `127 + 1` in an `int8` lane is `-128`.
+The ESP32-S3's PIE has only saturating add and subtract (`EE.VADDS.S8/S16/S32`, `EE.VSUBS.S8/S16/S32`: "the
+results obtained from the calculation are saturated", ESP32-S3 Technical Reference Manual v1.8 §1.8.73-1.8.78,
+§1.8.195-1.8.200), so there `127 + 1` is `127` and `-128 - 1` is `-128`. A program whose lanes can overflow
+therefore prints different results on the board and on a host; its trials carry a target-specific expected output
+(`<stem>.ESP32-S3_raw.scout`). Vector multiply keeps the low bits of each lane product on every target that
+accepts it (on PIE, `EE.VMUL.S8/S16` with `SAR` set to 0, §1.8.125-1.8.128), so it wraps everywhere.
+
+**PIE notes for the ESP32-S3 emitter.** `EE.VLD.128.IP` and `EE.VST.128.IP` clear the low four address bits, so
+they serve only 16-byte-aligned addresses; an address not known to be aligned is loaded with
+`EE.LD.128.USAR.IP` and `EE.SRC.Q`. Lanes of 8 and 16 bits are reached through the 32-bit lane moves
+(`EE.MOVI.32.A`, `EE.MOVI.32.Q`) and shifts. PIE also has compare (`EE.VCMP.EQ/GT/LT`), `EE.VMIN`, `EE.VMAX`,
+`EE.ANDQ`, `EE.ORQ`, `EE.XORQ`, `EE.NOTQ` and 32-bit lane shifts, for operations §21.2.2 does not define yet.
+The instruction list was checked against the toolchain's ESP32-S3 instruction table (217 `EE.*` instructions).
 
 **Chip groups.** A compiler is built for a **chip group**, even within one chip family. A group begins at the first
 chip that adds a behaviour Silica uses and includes the chips after it, until a later chip adds behaviours of its
