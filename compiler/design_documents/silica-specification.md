@@ -3491,11 +3491,40 @@ therefore prints different results on the board and on a host; its trials carry 
 (`<stem>.ESP32-S3_raw.scout`). Vector multiply keeps the low bits of each lane product on every target that
 accepts it (on PIE, `EE.VMUL.S8/S16` with `SAR` set to 0, §1.8.125-1.8.128), so it wraps everywhere.
 
+**Comparison, minimum and maximum, bitwise and shift operations (§21.2.2, added 2026-12-05).** Accepted where the
+target's instruction set has the instruction; E2220 elsewhere. "Type" means the vector type itself is rejected on
+that target.
+
+| Operation | AArch64 (NEON) | x86-64 (SSE2 baseline) | ESP32-S3 (PIE) |
+| --- | --- | --- | --- |
+| `eq`, `gt`, `lt` on int8, int16, int32 | `CMEQ`, `CMGT` | `PCMPEQB/W/D`, `PCMPGTB/W/D` (`lt` swaps the operands) | `EE.VCMP.EQ/GT/LT.S8/S16/S32` |
+| `eq`, `gt`, `lt` on int64 | `CMEQ`, `CMGT` (`.2D`) | E2220 (`PCMPEQQ` is SSE4.1, `PCMPGTQ` SSE4.2) | type |
+| `eq`, `gt`, `lt` on float32 | `FCMEQ`, `FCMGT` | `CMPPS` | type |
+| `min`, `max` on int8 | `SMIN`, `SMAX` | E2220 (`PMINSB` is SSE4.1; SSE2 has only unsigned `PMINUB`) | `EE.VMIN/VMAX.S8` |
+| `min`, `max` on int16 | `SMIN`, `SMAX` | `PMINSW`, `PMAXSW` | `EE.VMIN/VMAX.S16` |
+| `min`, `max` on int32 | `SMIN`, `SMAX` | E2220 (`PMINSD` is SSE4.1) | `EE.VMIN/VMAX.S32` |
+| `min`, `max` on int64 | E2220 (NEON has no 64-bit `SMIN`) | E2220 | type |
+| `min`, `max` on float32 | `FMIN`, `FMAX` | `MINPS`, `MAXPS` | type |
+| `and`, `or`, `xor`, `not` | `AND`, `ORR`, `EOR`, `MVN` | `PAND`, `POR`, `PXOR` (`not` is `PXOR` with all ones) | `EE.ANDQ`, `EE.ORQ`, `EE.XORQ`, `EE.NOTQ` (int64: type) |
+| `shift_left` on int8 | `USHL` | E2220 (SSE2 has no 8-bit lane shift) | E2220 |
+| `shift_left` on int16, int64 | `USHL` | `PSLLW`, `PSLLQ` | int16 E2220; int64 type |
+| `shift_left` on int32 | `USHL` | `PSLLD` | `EE.VSL.32` |
+| `shift_right_arith` on int8 | `SSHL` (negated amount) | E2220 | E2220 |
+| `shift_right_arith` on int16, int32 | `SSHL` | `PSRAW`, `PSRAD` | int16 E2220; int32 `EE.VSR.32` |
+| `shift_right_arith` on int64 | `SSHL` | E2220 (`PSRAQ` is AVX-512) | type |
+| `shift_right_logical` on int8 | `USHL` (negated amount) | E2220 | E2220 |
+| `shift_right_logical` on int16, int32, int64 | `USHL` | `PSRLW`, `PSRLD`, `PSRLQ` | E2220 (PIE's only right shift is arithmetic) |
+
+The edges follow the lane overflow rule above: the result is the chip's own. A shift amount that is negative or
+not less than the lane width gives what the target's instruction gives for it (on PIE the amount is `SAR[5:0]`),
+and `min` or `max` with a NaN lane gives what `FMIN`/`FMAX` or `MINPS`/`MAXPS` give, which differ.
+
 **PIE notes for the ESP32-S3 emitter.** `EE.VLD.128.IP` and `EE.VST.128.IP` clear the low four address bits, so
 they serve only 16-byte-aligned addresses; an address not known to be aligned is loaded with
 `EE.LD.128.USAR.IP` and `EE.SRC.Q`. Lanes of 8 and 16 bits are reached through the 32-bit lane moves
-(`EE.MOVI.32.A`, `EE.MOVI.32.Q`) and shifts. PIE also has compare (`EE.VCMP.EQ/GT/LT`), `EE.VMIN`, `EE.VMAX`,
-`EE.ANDQ`, `EE.ORQ`, `EE.XORQ`, `EE.NOTQ` and 32-bit lane shifts, for operations §21.2.2 does not define yet.
+(`EE.MOVI.32.A`, `EE.MOVI.32.Q`) and shifts. PIE's comparison, minimum and maximum,
+bitwise and 32-bit shift instructions serve the §21.2.2 operations in the table above; the shift amount is
+written to `SAR` first.
 The instruction list was checked against the toolchain's ESP32-S3 instruction table (217 `EE.*` instructions).
 
 **Chip groups.** A compiler is built for a **chip group**, even within one chip family. A group begins at the first
@@ -13733,8 +13762,36 @@ module arch.neon {
     pub fn extract_lane_128_int32(vec: Vec128Int32, lane: int) -> int32
     pub fn insert_lane_128_int32(vec: Vec128Int32, lane: int, value: int32) -> Vec128Int32
     // ... (similar for all element types)
+
+    // Comparison (added 2026-12-05). Each result lane is all ones where the comparison holds and 0 where it
+    // does not: a lane mask in a vector of the operands' integer type (a float32 comparison gives Vec128Int32)
+    pub fn eq_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+    pub fn gt_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+    pub fn lt_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+    pub fn eq_128_float32(a: Vec128Float32, b: Vec128Float32) -> Vec128Int32
+
+    // Minimum and maximum, lane by lane (added 2026-12-05)
+    pub fn min_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+    pub fn max_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+
+    // Bitwise, over all 128 bits (added 2026-12-05; integer vector types only)
+    pub fn and_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+    pub fn or_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+    pub fn xor_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
+    pub fn not_128_int32(a: Vec128Int32) -> Vec128Int32
+
+    // Shifts: every lane by the same amount (added 2026-12-05; integer vector types only)
+    pub fn shift_left_128_int32(a: Vec128Int32, amount: int64) -> Vec128Int32
+    pub fn shift_right_arith_128_int32(a: Vec128Int32, amount: int64) -> Vec128Int32
+    pub fn shift_right_logical_128_int32(a: Vec128Int32, amount: int64) -> Vec128Int32
+
+    // ... (similar for int8, int16 and int64; float32 has eq, gt, lt, min and max, and no bitwise or shift)
 }
 ```
+
+Which of these each target accepts, and what a lane gives at the edges (an add that overflows, a shift amount
+outside the lane, a NaN in `min` or `max`), is §4.7.5: a target that cannot run an operation natively rejects it
+with E2220, and edge results are the chip's own.
 
 **Note**: All NEON operations are pure runtime functions (no effects required). All NEON operations use concrete types. For each element type, there are corresponding operations (e.g., `load_128_int32` for `Vec128Int32`, `load_128_float32` for `Vec128Float32`).
 
