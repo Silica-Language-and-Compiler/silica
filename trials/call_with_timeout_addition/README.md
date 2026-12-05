@@ -15,6 +15,11 @@ target busy-waits on the monotonic clock.
 | `target_fails_while_waiting` | the target ends (`fail_self`) while the caller waits: `actor_not_found` at once, not after the limit. |
 | `many_timeouts_no_stale_delivery` | 200 zero-limit timeouts (counted by a recursion that splits the range in halves, about 8 frames deep) and 20 real 5 ms timeouts with late replies; counts of handled requests are exact and a final call answers its own value. |
 | `call_from_actor_and_from_main` | the same builtin from main and from inside a call-only actor behaviour (uint64 limit converted from a field). |
+| `composite_reply_within_timeout` | a record reply (id, string, 3-item list) and a 100-element list reply, from main and from an actor, then 50 rounds of both: every reply whole, no timeout. All five targets. |
+| `large_reply_next_chunk_under_timer` | a 40,000-element (about 320 KB) reply copied into the caller's stack, which grows by chunks while the call's timer is armed; 16 call depths 64 frames apart after a 300-frame warm-up, 8 callers on 2 targets. Hosts; `large_reply_next_chunk_under_timer_board` is the ESP32-S3 form (1,500 elements, 2 callers, depths 16 apart). |
+| `large_reply_exceeds_lowered_reservation` | the same reply into callers with `stack_policy(262144, ...)`: every caller ends with `(:explicit, :reservation_exceeded)`, reported through a monitor. Hosts. |
+| `timed_call_target_dead_before_enqueue` | 100 callers with a 1000 ms limit on a removed target all raise `actor_not_found`; 100 with limit 0 are all accounted for; 100 callers racing the removal of a slow target end with `actor_not_found` or `:timeout`, never a reply. Hosts; `_board` has 4 callers a phase for the boards. Multiset compare. |
+| `many_timeouts_then_late_replies_memory_flat` | 10 rounds of 200 timed-out calls (1 ms limit, 20 ms target) with late composite replies; after each round the target has served them all and the caller's and target's usage stays flat after round 2; peak RSS ceiling in `.max_rss_mb` (to be calibrated). Hosts; `_board` is 5 rounds of 40 for the boards. |
 
 The busy-wait batch is 500000 iterations, so a slow core (80 MHz) overshoots a deadline by tens of
 milliseconds, not by a second. Spawn order puts the slow target on the other core from main on a

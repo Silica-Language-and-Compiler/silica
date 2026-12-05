@@ -1,0 +1,254 @@
+// Spec §16.1.1.2: call_with_timeout answers a composite reply (a record holding a string and a list, and
+// a plain list) that is far bigger than a scalar. The reply is built in the target's frame and copied
+// into the caller's stack at the call site (the caller's stack pointer is lowered onto it, as for call()),
+// from main and from inside an actor behaviour, and the same call repeated 50 times in a loop keeps
+// answering the same value: no reply is lost, no stack pointer drifts, nothing times out (2000 ms against
+// a target that answers at once).
+//   rec_target answers { id: 7, name: "alpha", items: [10, 20, 30] }
+//   list_target answers a list of 100 int64 (1 .. 100, sum 5050)
+//   main prints the fields of both replies, then the actor (called with 1) prints the same, then the
+//   actor (called with 2) runs 50 rounds of both calls and answers how many rounds got both replies, intact.
+// Expected (by hand):
+//   main record id: 7
+//   main record name: alpha
+//   main record items: 3
+//   main record sum: 60
+//   main list length: 100
+//   main list sum: 5050
+//   actor record id: 7
+//   actor record name: alpha
+//   actor record items: 3
+//   actor record sum: 60
+//   actor list length: 100
+//   actor list sum: 5050
+//   replies: 50
+//   timeouts: 0
+//   done
+// exit status 0
+
+fn nil_int() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_int(x: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- prepend[int64, mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+// n, n - 1, ... counted down onto acc: build(100, nil) is the list 1 .. 100.
+fn build(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build(n - 1, cons_int(n, acc))
+    }
+}
+
+fn len_acc(xs: List[int64, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> len_acc(xs.tail, acc + 1)
+    }
+}
+
+fn sum_acc(xs: List[int64, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_acc(xs.tail, acc + xs.head)
+    }
+}
+
+fn rec_target(msg: atom, state: int64) -> (:reply, { id: int64, name: string, items: List[int64, mem(normal)] }, int64) {
+    sequence proc[mem(normal)]
+        items: List[int64, mem(normal)] <- [10, 20, 30];
+        out: { id: int64, name: string, items: List[int64, mem(normal)] } <- { id: 7, name: "alpha", items: items }
+    produces
+        pure (:reply, out, state + 1)
+    end
+}
+
+fn list_target(msg: atom, state: int64) -> (:reply, List[int64, mem(normal)], int64) {
+    (:reply, build(100, nil_int()), state + 1)
+}
+
+fn show_fields(who: string, v: { id: int64, name: string, items: List[int64, mem(normal)] }) -> boolean {
+    sequence proc[device_io]
+        print(concat(who, " record id: "));
+        print_int64(v.id);
+        println("");
+        print(concat(who, " record name: "));
+        println(v.name);
+        n: int64 <- len_acc(v.items, 0);
+        print(concat(who, " record items: "));
+        print_int64(n);
+        println("");
+        total: int64 <- sum_acc(v.items, 0);
+        print(concat(who, " record sum: "));
+        print_int64(total);
+        println("")
+    produces
+        pure true
+    end
+}
+
+fn show_rec(who: string, r: (:reply, { id: int64, name: string, items: List[int64, mem(normal)] }) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: { id: int64, name: string, items: List[int64, mem(normal)] }) -> show_fields(who, v);
+        :timeout -> show_timeout(who)
+    }
+}
+
+fn show_list_fields(who: string, v: List[int64, mem(normal)]) -> boolean {
+    sequence proc[device_io]
+        n: int64 <- len_acc(v, 0);
+        print(concat(who, " list length: "));
+        print_int64(n);
+        println("");
+        total: int64 <- sum_acc(v, 0);
+        print(concat(who, " list sum: "));
+        print_int64(total);
+        println("")
+    produces
+        pure true
+    end
+}
+
+fn show_list(who: string, r: (:reply, List[int64, mem(normal)]) | :timeout) -> boolean {
+    case r of {
+        (:reply, v: List[int64, mem(normal)]) -> show_list_fields(who, v);
+        :timeout -> show_timeout(who)
+    }
+}
+
+fn show_timeout(who: string) -> boolean {
+    sequence proc[device_io]
+        println(concat(who, " timed out"))
+    produces
+        pure false
+    end
+}
+
+fn show_all(who: string, rt: actor_ref, lt: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        r1: (:reply, { id: int64, name: string, items: List[int64, mem(normal)] }) | :timeout <- call_with_timeout(rt, :get impl ActorMessage {}, 2000);
+        _: boolean <- show_rec(who, r1);
+        r2: (:reply, List[int64, mem(normal)]) | :timeout <- call_with_timeout(lt, :get impl ActorMessage {}, 2000);
+        _: boolean <- show_list(who, r2)
+    produces
+        pure 0
+    end
+}
+
+// 1 when the record answer is the whole record (id 7, items 10 + 20 + 30), else 0.
+fn rec_whole(r: (:reply, { id: int64, name: string, items: List[int64, mem(normal)] }) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: { id: int64, name: string, items: List[int64, mem(normal)] }) -> case v.id + sum_acc(v.items, 0) == 67 of {
+            true -> 1;
+            false -> 0
+        };
+        :timeout -> 0
+    }
+}
+
+// 1 when the list answer is 1 .. 100 (sum 5050), else 0.
+fn list_whole(r: (:reply, List[int64, mem(normal)]) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: List[int64, mem(normal)]) -> case sum_acc(v, 0) == 5050 of {
+            true -> 1;
+            false -> 0
+        };
+        :timeout -> 0
+    }
+}
+
+// 1 when both calls of one round answered whole, else 0.
+fn one_round(rt: actor_ref, lt: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        r1: (:reply, { id: int64, name: string, items: List[int64, mem(normal)] }) | :timeout <- call_with_timeout(rt, :get impl ActorMessage {}, 2000);
+        a: int64 <- rec_whole(r1);
+        r2: (:reply, List[int64, mem(normal)]) | :timeout <- call_with_timeout(lt, :get impl ActorMessage {}, 2000);
+        b: int64 <- list_whole(r2)
+    produces
+        pure a * b
+    end
+}
+
+// The number of the rounds numbered 1 .. n that answered whole.
+fn rounds(rt: actor_ref, lt: actor_ref, n: int64, acc: int64) -> int64 {
+    case n == 0 of {
+        true -> acc;
+        false -> next_round(rt, lt, n, acc)
+    }
+}
+
+fn next_round(rt: actor_ref, lt: actor_ref, n: int64, acc: int64) -> int64 {
+    rounds(rt, lt, n - 1, acc + one_round(rt, lt))
+}
+
+// The asker is a call-only actor: 1 prints what main printed, 2 runs the 50 rounds.
+fn asker_work(msg: int64, rt: actor_ref, lt: actor_ref) -> int64 {
+    case msg == 1 of {
+        true -> show_all("actor", rt, lt);
+        false -> rounds(rt, lt, 50, 0)
+    }
+}
+
+fn asker(msg: int64, state: { rt: actor_ref, lt: actor_ref }) -> (:reply, int64, { rt: actor_ref, lt: actor_ref }) {
+    (:reply, asker_work(msg, state.rt, state.lt), state)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        rt: actor_ref <- spawn(0, rec_target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        lt: actor_ref <- spawn(0, list_target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        a: actor_ref <- spawn({ rt: rt, lt: lt }, asker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: int64 <- show_all("main", rt, lt);
+        _: int64 <- call(a, 1 impl ActorMessage {});
+        replies: int64 <- call(a, 2 impl ActorMessage {});
+        print("replies: ");
+        print_int64(replies);
+        println("");
+        lost: int64 <- 50 - replies;
+        print("timeouts: ");
+        print_int64(lost);
+        println("");
+        println("done")
+    produces
+        pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

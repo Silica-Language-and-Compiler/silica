@@ -1,0 +1,228 @@
+// BOARD FORM (ESP32-S3_raw, ESP32-S3_idf, STM32-L476RG_raw) of timed_call_target_dead_before_enqueue:
+// the same three phases with 4 workers each instead of 100 (the Nucleo heap is about 28 KB and a running
+// actor needs a 2 KiB chunk; 4 workers + the reporter + the target stay well inside it, 100 do not fit
+// on either board). Events 1..4, 5..8, 9..12; the output is the host's with 4 for 100.
+//
+// Spec §16.1.1.2: call_with_timeout to a target that is already dead raises actor_not_found in the caller
+// (as call() does) instead of waiting out the limit, also when many callers do it at once, and when the
+// target dies while the callers are on their way to the call.
+// The FailureReporter is also the counter: its state is the events counted so far; a failure report of
+// an actor_not_found, and a caller that survived its call (it casts "@@ok" to the reporter) are events;
+// a caller that got a reply, or any other ending, is "@@bad"/other and is counted in `other`. A normal
+// end (reason_tag 0, the removed targets) is not an event. The reporter prints nothing per event.
+//   phase 1: the target is removed (remove_actor: dead at once), then 4 workers each call it with a
+//            1000 ms limit: every one raises actor_not_found (events 1 .. 4).
+//   phase 2: 4 workers call the dead target with limit 0. Whether a zero limit on a dead target raises
+//            actor_not_found or answers :timeout is the runtime's own (target_ended_before_call's
+//            golden records only the 1000/2000 ms form), so both are events; the trial counts that all
+//            4 are accounted for and that none got a reply (events 5 .. 8).
+//   phase 3: a slow target (busy 100 ms per request) is spawned, 4 callers (limit 30 ms) are spawned
+//            and told to call it, and the target is removed straight after: each caller ends with
+//            actor_not_found, or survives with :timeout, never with a reply (events 9 .. 12).
+// Expected (by hand; the removed targets' root-exit notes are folded away by the multiset compare):
+//   not_found: 4
+//   zero-limit accounted: 4
+//   phase 2 accounted: 4
+//   other: 0
+//   done
+// exit status 0, in well under 5 s (nothing waits out a limit)
+// (This is the host form; the boards run timed_call_target_dead_before_enqueue_board.)
+
+fn workers() -> int64 {
+    4
+}
+
+fn dead_target(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg, state)
+}
+
+// Busy-wait helpers for a slow target (the language has no sleep): burn a batch (500000 iterations),
+// then read the monotonic clock.
+fn burn(i: int64, acc: int64) -> int64 {
+    case i == 0 of {
+        true -> acc;
+        false -> burn(i - 1, acc + (i % 7))
+    }
+}
+
+fn spin_more(now: int64, deadline: int64) -> int64 {
+    case now >= deadline of {
+        true -> 0;
+        false -> case burn(500000, 0) >= 0 of {
+            true -> spin_until(deadline);
+            false -> spin_until(deadline)
+        }
+    }
+}
+
+fn spin_until(deadline: int64) -> int64 {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        rest: int64 <- spin_more(now, deadline)
+    produces
+        pure rest end
+}
+
+// The slow target of phase 3: busy-waits 100 ms and answers.
+fn slow_target(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[concurrency]
+        t0: int64 <- monotonic_time();
+        _: int64 <- spin_until(t0 + 100 * 1000000)
+    produces
+        pure (:reply, msg, state)
+    end
+}
+
+fn tag(r: (:reply, int64) | :timeout, okto: int64) -> string {
+    case r of {
+        (:reply, v: int64) -> "@@bad";
+        :timeout -> case okto == 1 of {
+            true -> "@@ok";
+            false -> "@@bad"
+        }
+    }
+}
+
+fn answer(r: (:reply, int64) | :timeout, rep: actor_ref, okto: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(rep, tag(r, okto) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// One call to t with the limit (ms) in the state; a worker that comes back from the call reports it.
+fn worker(msg: atom, state: { t: actor_ref, rep: actor_ref, limit: int64, okto: int64 }) -> (:no_reply, { t: actor_ref, rep: actor_ref, limit: int64, okto: int64 }) {
+    sequence proc[concurrency]
+        limit: uint64 <- to_uint64(state.limit);
+        r: (:reply, int64) | :timeout <- call_with_timeout(state.t, 1 impl ActorMessage {}, limit);
+        _: boolean <- answer(r, state.rep, state.okto)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Spawn n workers for target t and send each :go.
+fn wave(n: int64, t: actor_ref, rep: actor_ref, limit: int64, okto: int64) -> boolean {
+    case n == 0 of {
+        true -> true;
+        false -> wave_one(n, t, rep, limit, okto)
+    }
+}
+
+fn wave_one(n: int64, t: actor_ref, rep: actor_ref, limit: int64, okto: int64) -> boolean {
+    sequence proc[concurrency]
+        w: actor_ref <- spawn({ t: t, rep: rep, limit: limit, okto: okto }, worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :go impl ActorMessage {})
+    produces
+        pure wave(n - 1, t, rep, limit, okto)
+    end
+}
+
+// Phase 1: remove the target, then the workers with a 1000 ms limit.
+fn begin(state: { t: actor_ref, count: int64, other: int64 }) -> (:no_reply, { t: actor_ref, count: int64, other: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        t: actor_ref <- spawn(0, dead_target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- remove_actor(t);
+        _: boolean <- wave(workers(), t, me, 1000, 0)
+    produces
+        pure (:no_reply, { t: t, count: 0, other: 0 })
+    end
+}
+
+fn one_done(o: int64, t: actor_ref, me: actor_ref) -> boolean {
+    sequence proc[device_io]
+        print("not_found: ");
+        print_int64(workers() - o);
+        println("")
+    produces
+        pure wave(workers(), t, me, 0, 1)
+    end
+}
+
+fn two_done(me: actor_ref) -> boolean {
+    sequence proc[concurrency, device_io]
+        println("zero-limit accounted: 4");
+        s: actor_ref <- spawn(0, slow_target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- wave(workers(), s, me, 30, 1);
+        _: atom <- remove_actor(s)
+    produces
+        pure true
+    end
+}
+
+fn three_done(o: int64) -> boolean {
+    sequence proc[concurrency, device_io]
+        println("phase 2 accounted: 4");
+        print("other: ");
+        print_int64(o);
+        println("");
+        println("done");
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn stage(c: int64, o: int64, t: actor_ref, me: actor_ref) -> boolean {
+    case c of {
+        4 -> one_done(o, t, me);
+        8 -> two_done(me);
+        12 -> three_done(o);
+        _: int64 -> true
+    }
+}
+
+// One event counted; extra is 1 for an unexpected one.
+fn tick(state: { t: actor_ref, count: int64, other: int64 }, extra: int64) -> (:no_reply, { t: actor_ref, count: int64, other: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        c: int64 <- state.count + 1;
+        o: int64 <- state.other + extra;
+        _: boolean <- stage(c, o, state.t, me)
+    produces
+        pure (:no_reply, { t: state.t, count: c, other: o })
+    end
+}
+
+fn report_event(report: string, state: { t: actor_ref, count: int64, other: int64 }) -> (:no_reply, { t: actor_ref, count: int64, other: int64 }) {
+    case contains(report, "reason_tag:      0") of {
+        true -> (:no_reply, state);
+        false -> case contains(report, "actor_not_found") of {
+            true -> tick(state, 0);
+            false -> tick(state, 1)
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// The FailureReporter (spec §15.4.13.4) and the counter in one: it takes the failure reports and the
+// "@@" strings the workers send.
+fn reporter(report: string, state: { t: actor_ref, count: int64, other: int64 }) -> (:no_reply, { t: actor_ref, count: int64, other: int64 }) {
+    case contains(report, "@@start") of {
+        true -> begin(state);
+        false -> case contains(report, "@@ok") of {
+            true -> tick(state, 0);
+            false -> case contains(report, "@@bad") of {
+                true -> tick(state, 1);
+                false -> report_event(report, state)
+            }
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        me: actor_ref <- self();
+        rep: actor_ref <- spawn({ t: me, count: 0, other: 0 }, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _: boolean <- cast(rep, "@@start" impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

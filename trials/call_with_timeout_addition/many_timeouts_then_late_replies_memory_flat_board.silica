@@ -1,0 +1,265 @@
+// BOARD FORM (ESP32-S3_raw, ESP32-S3_idf, STM32-L476RG_raw) of many_timeouts_then_late_replies_memory_flat:
+// 5 rounds of 40 requests (200 in all) and a 16-element list in the reply (a board actor starts on a
+// 2 KiB chunk; the Nucleo heap is about 28 KB). There is no peak-memory ceiling (a host check). The
+// ESP32-S3 runs two cores: the slow target must sit on the core the caller is not on (spawn order
+// below), because with one core (NCORES_RUN=1) a timer can fire only at a dispatch boundary and a
+// slow target's reply then wins over :timeout (call_with_timeout_notes.md); the trial is not meant for
+// a one-core build. The Nucleo has one core and cooperative scheduling by design: there the caller
+// learns :timeout when the slow target's dispatch ends, and a reply after the deadline is discarded,
+// so the result is the same. Output: 5 * 40 = 200, the final call answers 201.
+//
+// Spec §16.1.1.2: every timed-out call leaves a request the target still handles and a reply the runtime
+// discards; over thousands of them nothing may pile up, in the caller, in the target or in the process.
+// The slow target takes 20 ms per :work request (busy-wait on monotonic_time) and answers a record that
+// holds a 16-element list; its :count request answers how many :work requests it has handled. The caller
+// actor runs 5 rounds of 40 call_with_timeout(slow, :work, 1) (a 1 ms limit against 20 ms of work:
+// every one is :timeout, the reply is late and is discarded), then calls call(slow, :count): the mailbox
+// is first in first out, so the answer comes after all 40 requests of the round were served, and every
+// late reply has been dropped by then. After each round it reads get_actor_memory_usage of itself and
+// of the target (committed + retained bytes); from round 3 on, a reading above the round 2 reading is
+// growth. A last call_with_timeout(slow, :work, 5000) must answer its own value: the 201st request.
+// This is the board form: 200 requests of 20 ms take about 4 s; the hosts run the 2000-request form.
+// Expected (by hand):
+//   timeouts: 200
+//   replies: 0
+//   served: 200
+//   caller usage grew after round 2: no
+//   target usage grew after round 2: no
+//   final call: reply 201
+//   done
+// exit status 0
+// Spawn order: the reporter, the slow target, then the caller: on a two-core board (round robin from
+// core 0, main's) the caller and the reporter share a core and the slow target has the other one.
+
+fn rounds() -> int64 {
+    5
+}
+
+fn per_round() -> int64 {
+    40
+}
+
+fn items_len() -> int64 {
+    16
+}
+
+fn nil_int() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_int(x: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- prepend[int64, mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+fn build(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build(n - 1, cons_int(n, acc))
+    }
+}
+
+// Busy-wait helpers for a slow target (the language has no sleep): burn a batch (500000 iterations),
+// then read the monotonic clock.
+fn burn(i: int64, acc: int64) -> int64 {
+    case i == 0 of {
+        true -> acc;
+        false -> burn(i - 1, acc + (i % 7))
+    }
+}
+
+fn spin_more(now: int64, deadline: int64) -> int64 {
+    case now >= deadline of {
+        true -> 0;
+        false -> case burn(500000, 0) >= 0 of {
+            true -> spin_until(deadline);
+            false -> spin_until(deadline)
+        }
+    }
+}
+
+fn spin_until(deadline: int64) -> int64 {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        rest: int64 <- spin_more(now, deadline)
+    produces
+        pure rest
+    end
+}
+
+fn count_reply(state: int64) -> (:reply, { n: int64, items: List[int64, mem(normal)] }, int64) {
+    (:reply, { n: state, items: nil_int() }, state)
+}
+
+fn work_reply(state: int64) -> (:reply, { n: int64, items: List[int64, mem(normal)] }, int64) {
+    sequence proc[concurrency]
+        t0: int64 <- monotonic_time();
+        _: int64 <- spin_until(t0 + 20 * 1000000)
+    produces
+        pure (:reply, { n: state + 1, items: build(items_len(), nil_int()) }, state + 1)
+    end
+}
+
+// The state is the number of :work requests handled.
+fn slow(msg: atom, state: int64) -> (:reply, { n: int64, items: List[int64, mem(normal)] }, int64) {
+    case msg of {
+        :count -> count_reply(state);
+        _: atom -> work_reply(state)
+    }
+}
+
+fn count_timeout(r: (:reply, { n: int64, items: List[int64, mem(normal)] }) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: { n: int64, items: List[int64, mem(normal)] }) -> 0;
+        :timeout -> 1
+    }
+}
+
+fn reply_n(r: (:reply, { n: int64, items: List[int64, mem(normal)] }) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: { n: int64, items: List[int64, mem(normal)] }) -> v.n;
+        :timeout -> 0 - 1
+    }
+}
+
+// One timed :work call with a 1 ms limit: 1 when it timed out.
+fn one_timeout(target: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        limit: uint64 <- to_uint64(1);
+        r: (:reply, { n: int64, items: List[int64, mem(normal)] }) | :timeout <- call_with_timeout(target, :work impl ActorMessage {}, limit);
+        mine: int64 <- count_timeout(r)
+    produces
+        pure mine
+    end
+}
+
+// acc plus the :timeout answers among calls lo+1 .. hi. The range is split in halves (the left half
+// first, so the requests go out in order), which keeps the recursion about 8 frames deep for 200 calls.
+fn count_range(target: actor_ref, lo: int64, hi: int64, acc: int64) -> int64 {
+    case hi <= lo of {
+        true -> acc;
+        false -> case hi - lo == 1 of {
+            true -> acc + one_timeout(target);
+            false -> count_range(target, lo + (hi - lo) / 2, hi, count_range(target, lo, lo + (hi - lo) / 2, acc))
+        }
+    }
+}
+
+fn base_of(r: int64, old: int64, m: int64) -> int64 {
+    case r == 2 of {
+        true -> m;
+        false -> old
+    }
+}
+
+fn grew_of(r: int64, old: int64, base: int64, m: int64) -> int64 {
+    case r > 2 of {
+        true -> case m > base of {
+            true -> 1;
+            false -> old
+        };
+        false -> old
+    }
+}
+
+fn yes_no(grew: int64) -> string {
+    case grew == 0 of {
+        true -> "no";
+        false -> "yes"
+    }
+}
+
+fn finish(slow_ref: actor_ref, tmo: int64, served: int64, grew_c: int64, grew_t: int64) -> boolean {
+    sequence proc[concurrency, device_io]
+        print("timeouts: ");
+        print_int64(tmo);
+        println("");
+        replies: int64 <- rounds() * per_round() - tmo;
+        print("replies: ");
+        print_int64(replies);
+        println("");
+        print("served: ");
+        print_int64(served);
+        println("");
+        println(concat("caller usage grew after round 2: ", yes_no(grew_c)));
+        println(concat("target usage grew after round 2: ", yes_no(grew_t)));
+        last: (:reply, { n: int64, items: List[int64, mem(normal)] }) | :timeout <- call_with_timeout(slow_ref, :work impl ActorMessage {}, 5000);
+        n: int64 <- reply_n(last);
+        print("final call: reply ");
+        print_int64(n);
+        println("");
+        println("done");
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+// One round per :round message. The state keeps the target, the rounds done, the timeouts and the
+// served count, and the round 2 readings with the growth seen after them.
+fn caller(msg: atom, state: { slow: actor_ref, r: int64, tmo: int64, served: int64, base_c: int64, base_t: int64, grew_c: int64, grew_t: int64 }) -> (:no_reply, { slow: actor_ref, r: int64, tmo: int64, served: int64, base_c: int64, base_t: int64, grew_c: int64, grew_t: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        tm: int64 <- count_range(state.slow, 0, per_round(), 0);
+        got: { n: int64, items: List[int64, mem(normal)] } <- call(state.slow, :count impl ActorMessage {});
+        uc: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(me);
+        ut: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state.slow);
+        mc: int64 <- uc.committed + uc.retained;
+        mt: int64 <- ut.committed + ut.retained;
+        r: int64 <- state.r + 1;
+        next: { slow: actor_ref, r: int64, tmo: int64, served: int64, base_c: int64, base_t: int64, grew_c: int64, grew_t: int64 } <- { slow: state.slow, r: r, tmo: state.tmo + tm, served: got.n, base_c: base_of(r, state.base_c, mc), base_t: base_of(r, state.base_t, mt), grew_c: grew_of(r, state.grew_c, state.base_c, mc), grew_t: grew_of(r, state.grew_t, state.base_t, mt) };
+        _: boolean <- case r == rounds() of {
+            true -> finish(next.slow, next.tmo, next.served, next.grew_c, next.grew_t);
+            false -> cast(me, :round impl ActorMessage {})
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        s: actor_ref <- spawn(0, slow, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        c: actor_ref <- spawn({ slow: s, r: 0, tmo: 0, served: 0, base_c: 0, base_t: 0, grew_c: 0, grew_t: 0 }, caller, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(c, :round impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
