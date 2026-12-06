@@ -39,10 +39,12 @@
 //   silica_rt_ev_frame     X0 = value, X1 = KIND, X2 = AUX of its root descriptor entry, X3 (TP + 0) =
 //                          the pre-call SP p -> X0 = the value with every node of it that lies in the
 //                          callee's frames ([C0 limit, p) of p's chunk C0, or a chunk above C0) copied
-//                          below this frame's floor (design §3.3 (b), §3.5): in an actor into a fresh
-//                          auxiliary chunk appended after the deepest one (the callee's chunks between
-//                          C0 and it go back), in main (one fixed auxiliary chunk) into scratch below the
-//                          callee's SP and then moved up to [p - total, p). The transient part follows
+//                          below this frame's floor (design §3.3 (b), §3.5): in place -- into scratch
+//                          below the callee's SP and then moved up to [p - total, p) -- in main (one
+//                          fixed auxiliary chunk) and in an actor whose callee never left p's chunk
+//                          while that chunk has the room; otherwise (an actor) into a fresh auxiliary
+//                          chunk appended after the deepest one (the callee's chunks between C0 and it
+//                          go back). The transient part follows
 //                          under the copied nodes; SP and the floor settle under it. Nothing new: SP goes
 //                          back to p and the callee's chunks are released. The measure and the copy are
 //                          rt_state.S silica_rt_frame_measure / silica_rt_frame_copy (the copier).
@@ -153,9 +155,18 @@
     .size   silica_rt_aux_chunk_append, . - silica_rt_aux_chunk_append
 
 // silica_rt_aux_publish_chunk(r0 = chunk): the running context moves to this auxiliary chunk
-// (VRG_ACHUNK, the limit, the top a release pops at). SP and the floor are the caller's.
+// (VRG_ACHUNK, the limit, the top a release pops at). SP and the floor are the caller's. The running
+// context's ACB records the chunk too (ACB_ACUR), as silica_rt_aux_grow and silica_rt_aux_release do:
+// a context switch does not save VRG_ACHUNK, and the resume publishes ACB_ACUR (rt_actors.S
+// rt_publish_context). Without the store a context that suspended after a move made here (a frame
+// allocation, an adoption or an evacuation that took a chunk, then a cast's backpressure wait) resumed
+// in the chunk of its last growth or release, which may have gone back to the heap since. Clobbers
+// r1, r2.
     FUNC silica_rt_aux_publish_chunk
     str     r0, [r9, #VRG_ACHUNK]
+    MOV32   r1, silica_rt_cores
+    ldr     r1, [r1, #CORE_CURRENT]
+    str     r0, [r1, #ACB_ACUR]
     ldr     r1, [r0, #CH_LIMIT]
     str     r1, [r9, #VRG_ALIMIT]
     ldr     r1, [r0, #CH_TOP]
@@ -382,8 +393,26 @@
     ldrb    r0, [r8, #ACB_KIND]
     cmp     r0, #0
     bne.w   6f                              // main: no chunk to append, the copy is made in place
-    // the destination: a fresh chunk after the current (deepest) one, so no source chunk is reused;
-    // a restore to p or above pops it
+    // An actor whose callee never left p's chunk (the current chunk is C0, so the new nodes all lie in
+    // [s, p)): the copy is made in place too, as main's (6:), while the chunk has the room. A fresh
+    // chunk for every evacuation cost a whole chunk (up to ACHUNK_CAP) for a result of a few bytes, and a
+    // self tail call that passes such a result on (build(n - 1, cons(n, acc))) keeps every one of them
+    // until the function returns: one chunk an iteration.
+    // Only in main's own situation: the frame's floor lies in that chunk too (the transient part is
+    // [p, floor)); a frame that continues from an older chunk (a grown chunk and its mirror) takes
+    // the fresh chunk as before.
+    ldr     r0, [r9, #VRG_ACHUNK]
+    cmp     r0, r7
+    bne.w   60f
+    ldr     r0, [r7, #CH_LIMIT]
+    cmp     r6, r0
+    blo.w   60f
+    ldr     r0, [r7, #CH_TOP]
+    cmp     r0, r6
+    bhs.w   6f
+60: // the destination: a fresh chunk after the current (deepest) one, so no source chunk is reused;
+    // a restore to p or above pops it (also reached from 6: when p's chunk has no room for the copy;
+    // r4, r6-r8 and the locals [0], [4] are as they were, r5 is not read again)
     mov     r0, r8
     ldr     r1, [r9, #VRG_ACHUNK]
     ldr     r2, [sp, #0]
@@ -432,12 +461,17 @@
     ldr     r2, [sp, #0]
     sub     r6, r1, r2                      // dest low: the new floor
     b.w     7f
-6:  // main: its auxiliary stack is one fixed chunk (C0; rt_start.S), so the copy's final place is
+6:  // In place. Main: its auxiliary stack is one fixed chunk (C0; rt_start.S). An actor: the callee
+    // stayed in p's chunk (above). The copy's final place is
     // directly under p, [p - total, p), which overlaps the callee's frames [s, p) the nodes are read
     // from. The copy pass therefore writes into SCRATCH, [scratch, scratch + total) below both s and
     // the final place (free: every deeper frame has returned), with every pointer already relocated by
     // (final - scratch) (silica_rt_frame_copy_delta), and the block then moves up as bytes. The
-    // transient part follows under the final place as on the chunk path.
+    // transient part follows under the final place as on the chunk path. No room in the chunk for the
+    // scratch or for the transient part (62:): main has no chunk to append and aborts; an actor takes the
+    // fresh chunk (60:). An actor's chunk is then left with nothing of the callee under the new SP:
+    // [scratch low, SP) is cleared (memory is cleared when it is released; on the chunk path the frame
+    // clear and the heap do it).
     ldr     r1, [sp, #0]                    // total
     sub     r0, r4, r1                      // final low (p and total are multiples of 16)
     str     r0, [sp, #12]
@@ -448,11 +482,11 @@
     str     r2, [sp, #16]
     ldr     r3, [r7, #CH_LIMIT]
     cmp     r2, r3
-    blo.w   8f                              // no room for the scratch
+    blo.w   62f                             // no room for the scratch
     ldr     r1, [sp, #4]
     sub     r1, r0, r1
     cmp     r1, r3
-    blo.w   8f                              // no room for the transient part under the final place
+    blo.w   62f                             // no room for the transient part under the final place
     sub     r0, r0, r2                      // delta = final - scratch
     bl      silica_rt_frame_copy_delta
     ldr     r0, [sp, #16]
@@ -472,6 +506,16 @@
     ldr     r2, [sp, #0]
     bl      rt_move_up                      // scratch -> [final low, p)
     ldr     r6, [sp, #12]                   // final low: the new floor
+    ldrb    r0, [r8, #ACB_KIND]
+    cmp     r0, #0
+    bne.w   7f                              // main: as it was
+    ldr     r0, [sp, #16]                   // an actor: [scratch low, the new SP) is cleared; the
+    ldr     r1, [sp, #4]                    // transient part is not in it (its bytes are at [p, p + len)
+    sub     r1, r6, r1                      // and go to [SP, the new floor) below)
+    cmp     r0, r1
+    bhs.w   7f                              // (a transient part that reaches down past the scratch covers it)
+    sub     r1, r1, r0
+    bl      silica_rt_zero_block
 7:  ldr     r2, [sp, #4]                    // len
     mov     r0, r4
     sub     r1, r6, r2
@@ -482,6 +526,9 @@
     str     r6, [r9, #VRG_FLOOR]
 9:  add     sp, #24
     ENTRY_RET
+62: ldrb    r0, [r8, #ACB_KIND]             // p's chunk has no room for the copy in place
+    cmp     r0, #0
+    beq.w   60b                             // an actor: the fresh chunk
 8:  bl      silica_rt_region_alloc_failed
     b.w     8b
     .size   silica_rt_ev_frame, . - silica_rt_ev_frame

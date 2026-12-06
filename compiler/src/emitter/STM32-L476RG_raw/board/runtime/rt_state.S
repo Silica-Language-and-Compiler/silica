@@ -907,7 +907,27 @@ silica_rt_ccb_block:
     beq.w   29b
     cmp     r8, #0
     beq.w   29b
-    ldr     r0, [sp, #4]
+    // Frame rule (CCB_OMODE 2, rt_frame.S silica_rt_ev_frame) and elements that are not followed (an
+    // inline slot, or an element entry of KIND 0): a data chunk that is OLD -- not in the callee's
+    // frames -- stays where it is and the copy's link names it; every chunk after it is older still.
+    // Only the handle and the chunks the callee made are copied, so a list passed on through a self
+    // tail call (build(n - 1, cons(n, acc))) costs its new handle and chunk an iteration, not a copy
+    // of the whole list. The measure and the copy apply the same test (rt_is_old on the chunk).
+    ldr     r0, [sp, #0]                    // SLOT
+    cmp     r0, #8
+    bne.w   77f
+    ldr     r0, [r5, #16]                   // the element entry's KIND
+    cmp     r0, #0
+    bne.w   78f                             // followed elements: every chunk is copied
+77: MOV32   r12, silica_rt_ccb_block
+    ldr     r0, [r12, #CCB_OMODE]
+    cmp     r0, #2
+    bne.w   78f
+    mov     r0, r8
+    bl      rt_is_old
+    cmp     r0, #0
+    bne.w   29b                             // an old chunk: nothing more to copy
+78: ldr     r0, [sp, #4]
     add     r0, r0, #16
     bl      rt_sm_add
 72: ldr     r0, [sp, #4]
@@ -1182,7 +1202,27 @@ silica_rt_ccb_block:
     beq.w   79f
     cmp     r7, #0
     beq.w   79f
-    ldr     r0, [sp, #20]
+    // an old chunk under the frame rule is kept, as the measure counted (see rt_sm_val)
+    ldr     r0, [sp, #16]                   // SLOT
+    cmp     r0, #8
+    bne.w   77f
+    ldr     r0, [r5, #16]                   // the element entry's KIND
+    cmp     r0, #0
+    bne.w   78f
+77: MOV32   r12, silica_rt_ccb_block
+    ldr     r0, [r12, #CCB_OMODE]
+    cmp     r0, #2
+    bne.w   78f
+    mov     r0, r7
+    bl      rt_is_old
+    cmp     r0, #0
+    beq.w   78f
+    ldr     r2, [sp, #12]                   // the link of the handle or of the last copied chunk
+    str     r7, [r2, #0]                    // names the old chunk itself (no delta: it does not move)
+    movw    r3, #0
+    str     r3, [r2, #4]
+    b.w     79f
+78: ldr     r0, [sp, #20]
     add     r0, r0, #16
     bl      rt_place
     str     r0, [sp, #24]                   // dest chunk

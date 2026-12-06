@@ -45,9 +45,11 @@
 //                          transient part [p, FLOOR) moves below SP. Nothing left (SP == p): SP stays.
 //   silica_rt_ev_frame     X0 = value, X1 = KIND, X2 = AUX of its root descriptor entry, X3 (THREADPTR
 //                          +0) = the pre-call SP p -> X0 = the value with every node of it that lies in
-//                          the callee's frames copied (one pass, rt_state.S copier in frame mode) into a
-//                          fresh chunk appended to the chain, which becomes the bottom of this frame's
-//                          dynamic part; the callee's chunks go back. A value with nothing new restores
+//                          the callee's frames copied (one pass, rt_state.S copier in frame mode) to
+//                          directly under p when the callee never left p's chunk and the chunk has the
+//                          room (main always: its stack is one chunk), else into a fresh chunk appended
+//                          to the chain; either way the copy becomes the bottom of this frame's dynamic
+//                          part, and the callee's chunks go back. A value with nothing new restores
 //                          SP = p (the callee's frames are dead).
 //   silica_rt_frame_clear  VRG_ARG = e, the running frame's SP at entry: every byte of the auxiliary
 //                          stack between SP and e is cleared, across chunks (memory is cleared when it
@@ -499,8 +501,26 @@ silica_rt_ev_frame:
     l32i    a2, a1, 44
     l8ui    a8, a2, ACB_KIND
     bnez    a8, 6f                      // main: no chunk to append, the copy is made in place
-    // the destination: a fresh chunk after the current (deepest) one, so no source chunk is reused;
-    // a restore to p or above pops it
+    // An actor whose callee never left p's chunk (the current chunk is C0, so the new nodes all lie in
+    // [s, p)): the copy is made in place too, as main's (6:), while the chunk has the room. A fresh
+    // chunk for every evacuation cost a whole chunk (up to ACHUNK_CAP) for a result of a few bytes, and a
+    // self tail call that passes such a result on (build(n - 1, cons(n, acc))) keeps every one of them
+    // until the function returns: one chunk an iteration.
+    // Only in main's own situation: the frame's floor lies in that chunk too (the transient part is
+    // [p, floor)); a frame that continues from an older chunk (a grown chunk and its mirror) takes
+    // the fresh chunk as before.
+    rur     a8, threadptr
+    l32i    a9, a8, VRG_ACHUNK
+    l32i    a3, a1, 28
+    bne     a9, a3, 7f
+    l32i    a8, a1, 24                  // the floor
+    l32i    a9, a3, CH_LIMIT
+    bltu    a8, a9, 7f
+    l32i    a9, a3, CH_TOP
+    bgeu    a9, a8, 6f
+7:  // the destination: a fresh chunk after the current (deepest) one, so no source chunk is reused;
+    // a restore to p or above pops it (also reached from 6: when p's chunk has no room for the copy)
+    l32i    a2, a1, 44
     rur     a8, threadptr
     l32i    a11, a8, VRG_ACHUNK
     mov     a10, a2
@@ -569,13 +589,17 @@ silica_rt_ev_frame:
     l32i    a6, a1, 60
     l32i    a7, a1, 64
     retw
-6:  // main: its auxiliary stack is one fixed chunk (C0; rt_start.S), so the copy's final place is
+6:  // In place. Main: its auxiliary stack is one fixed chunk (C0; rt_start.S). An actor: the callee
+    // stayed in p's chunk (above). The copy's final place is
     // directly under p, [p - total, p), which overlaps the callee's frames [s, p) the nodes are read
     // from. The copy pass therefore writes into SCRATCH, [scratch, scratch + total) below both s and
     // the final place (free: every deeper frame has returned), with every pointer already relocated by
     // (final - scratch) (silica_rt_frame_copy_delta, rt_state.S), and the block then moves up as bytes.
     // The transient part follows under the final place as on the chunk path. Frame: [68] final low,
-    // [72] scratch low.
+    // [72] scratch low. No room in the chunk for the scratch or for the transient part (60:): main has
+    // no chunk to append and aborts; an actor takes the fresh chunk (7:). An actor's chunk is then left
+    // with nothing of the callee under the new SP: [scratch low, SP) is cleared (memory is cleared when
+    // it is released; on the chunk path the frame clear and the heap do it).
     l32i    a2, a1, 16                  // p
     l32i    a3, a1, 36                  // total
     sub     a4, a2, a3                  // a4 = final low (p and total are multiples of 16)
@@ -585,10 +609,10 @@ silica_rt_ev_frame:
 1:  sub     a6, a5, a3                  // a6 = scratch low
     l32i    a7, a1, 28                  // C0: main's chunk
     l32i    a8, a7, CH_LIMIT
-    bltu    a6, a8, 8f                  // no room for the scratch
+    bltu    a6, a8, 60f                 // no room for the scratch
     l32i    a9, a1, 32                  // len
     sub     a9, a4, a9
-    bltu    a9, a8, 8f                  // no room for the transient part under the final place
+    bltu    a9, a8, 60f                 // no room for the transient part under the final place
     s32i    a4, a1, 68
     s32i    a6, a1, 72
     sub     a10, a4, a6
@@ -618,13 +642,24 @@ silica_rt_ev_frame:
     sub     a9, a4, a7
     s32i    a9, a8, VRG_VSP
     s32i    a4, a8, VRG_FLOOR
-    l32i    a2, a1, 0
+    l32i    a2, a1, 44
+    l8ui    a8, a2, ACB_KIND
+    bnez    a8, 62f                     // main: as it was
+    l32i    a10, a1, 72                 // an actor: [scratch low, the new SP) is cleared
+    bgeu    a10, a9, 62f                // (a transient part that reaches down past the scratch covers it)
+    sub     a11, a9, a10
+    call8   silica_rt_zero_block
+62: l32i    a2, a1, 0
     l32i    a3, a1, 4
     l32i    a4, a1, 52                  // the caller's X1, X2 back
     l32i    a5, a1, 56
     l32i    a6, a1, 60
     l32i    a7, a1, 64
     retw
+60: // p's chunk has no room for the copy in place
+    l32i    a2, a1, 44
+    l8ui    a8, a2, ACB_KIND
+    beqz    a8, 7b                      // an actor: the fresh chunk
 8:  call8   silica_rt_region_alloc_failed
     j       8b
     .size   silica_rt_ev_frame, . - silica_rt_ev_frame

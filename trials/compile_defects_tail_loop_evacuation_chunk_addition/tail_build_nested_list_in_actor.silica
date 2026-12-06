@@ -1,0 +1,158 @@
+// Tail-recursive build of a list of lists inside an actor: build(n - 1, cons_outer(make_element(n), acc)).
+// OPEN DEFECT on the boards (ESP32-S3_raw, STM32-L476RG_raw): list chunks of followed values (inner lists)
+// are still copied whole at every iteration, so the 100-element build exhausts the heap (builder ends with
+// out_of_memory). Hosts pass. The builder answers the outer length (msg 1) or the sum of all inner elements.
+// Expected (by hand): the inner list of n is [n, n + 1, n + 2], which sums to 3n + 3.
+//   sum over n = 1..100 of (3n + 3) = 3 * 5050 + 3 * 100 = 15150 + 300 = 15450
+//   outer length: 100
+//   sum: 15450
+//   rounds: 20
+//   done
+// exit status 0
+
+fn nil_outer() -> List[List[int64, mem(normal)], mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[List[int64, mem(normal)], mem(normal)] <- empty[List[int64, mem(normal)], mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_outer(x: List[int64, mem(normal)], acc: List[List[int64, mem(normal)], mem(normal)]) -> List[List[int64, mem(normal)], mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[List[int64, mem(normal)], mem(normal)] <- prepend[List[int64, mem(normal)], mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+// The inner list of n: [n, n + 1, n + 2].
+fn make_element(n: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        e: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        a: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n + 2, e);
+        b: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n + 1, a);
+        c: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n, b)
+    produces
+        pure c
+    end
+}
+
+fn build(n: int64, acc: List[List[int64, mem(normal)], mem(normal)]) -> List[List[int64, mem(normal)], mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build(n - 1, cons_outer(make_element(n), acc))
+    }
+}
+
+fn len_acc(xs: List[List[int64, mem(normal)], mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> len_acc(xs.tail, acc + 1)
+    }
+}
+
+fn inner_sum(xs: List[int64, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> inner_sum(xs.tail, acc + xs.head)
+    }
+}
+
+fn sum_acc(xs: List[List[int64, mem(normal)], mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_acc(xs.tail, inner_sum(xs.head, acc))
+    }
+}
+
+fn answer(msg: int64) -> int64 {
+    case msg == 1 of {
+        true -> len_acc(build(100, nil_outer()), 0);
+        false -> sum_acc(build(100, nil_outer()), 0)
+    }
+}
+
+fn builder(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, answer(msg), state)
+}
+
+// 1 when the answer is the whole sum, else 0.
+fn whole(v: int64) -> int64 {
+    case v == 15450 of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+fn one_round(b: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        v: int64 <- call(b, 2 impl ActorMessage {})
+    produces
+        pure whole(v)
+    end
+}
+
+// The number of the rounds numbered 1 .. n that answered 15450.
+fn rounds(b: actor_ref, n: int64, acc: int64) -> int64 {
+    case n == 0 of {
+        true -> acc;
+        false -> next_round(b, n, acc)
+    }
+}
+
+fn next_round(b: actor_ref, n: int64, acc: int64) -> int64 {
+    rounds(b, n - 1, acc + one_round(b))
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        b: actor_ref <- spawn(0, builder, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        len: int64 <- call(b, 1 impl ActorMessage {});
+        print("outer length: ");
+        print_int64(len);
+        println("");
+        total: int64 <- call(b, 2 impl ActorMessage {});
+        print("sum: ");
+        print_int64(total);
+        println("");
+        n: int64 <- rounds(b, 20, 0);
+        print("rounds: ");
+        print_int64(n);
+        println("");
+        println("done");
+        quit: boolean <- cast_exit(0);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

@@ -1609,8 +1609,8 @@ rt_publish_context:
     strlo   r0, [r5, #ACB_HW_A]
     ENTRY_RET
 7:  bl      silica_rt_region_alloc_failed
-8:  mov     r0, lr                          // main: the fatal overflow, at the reservation
-    bl      silica_rt_fatal_overflow
+8:  ldr     r0, [sp, #40]                   // main: the fatal overflow, at the reservation (the lr
+    bl      silica_rt_fatal_overflow        // ENTRY_SAVE pushed: silica_rt_current's call replaced lr)
 9:  b.w     9b
     .size   silica_rt_aux_grow, . - silica_rt_aux_grow
 

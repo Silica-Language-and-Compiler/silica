@@ -160,6 +160,9 @@ for src in "$@"; do
     objs="$objs $obj"
 done
 
+# --gc-sections drops what the image does not reach: the emitter writes one section per function, and the
+# runtime's FUNC/LFUNC (runtime/rt_defs.h) open one per routine, so an image holds only the runtime
+# routines it refers to (the map's "Discarded input sections" lists the rest); the heap gets the bytes.
 # the --defsym options must precede -T: the script tests DEFINED() on them
 "$CC" -nostdlib -nostartfiles $ARCH -Wl,--gc-sections $defsyms -Wl,-T,"$LDSCRIPT" \
     -Wl,-Map,"$out.map" -o "$out.elf" $objs $libs -lgcc

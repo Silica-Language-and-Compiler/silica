@@ -947,7 +947,23 @@ rt_sm_val:
     l32i    a7, a2, 16                  // cursor
 71: beqz    a5, 79f
     beqz    a6, 79f
-    l32i    a10, a1, 8
+    // Frame rule (CCB_OMODE 2, rt_frame.S silica_rt_ev_frame) and elements that are not followed (an
+    // inline slot, or an element entry of KIND 0): a data chunk that is OLD -- not in the callee's
+    // frames -- stays where it is and the copy's link names it; every chunk after it is older still.
+    // Only the handle and the chunks the callee made are copied, so a list passed on through a self
+    // tail call (build(n - 1, cons(n, acc))) costs its new handle and chunk an iteration, not a copy
+    // of the whole list. The measure and the copy apply the same test (rt_is_old on the chunk).
+    l32i    a8, a1, 4                   // SLOT
+    bnei    a8, 8, 77f
+    l32i    a8, a4, 16                  // the element entry's KIND
+    bnez    a8, 78f                     // followed elements: every chunk is copied
+77: call8   rt_ccb
+    l32i    a8, a10, CCB_OMODE
+    bnei    a8, 2, 78f
+    mov     a10, a6
+    call8   rt_is_old
+    bnez    a10, 79f                    // an old chunk: nothing more to copy
+78: l32i    a10, a1, 8
     addi    a10, a10, 16
     call8   rt_sm_add
 72: l32i    a8, a1, 8
@@ -1291,7 +1307,23 @@ rt_sc_val:
 71: l32i    a8, a1, 20
     beqz    a8, 79f
     beqz    a6, 79f
-    l32i    a10, a1, 36
+    // an old chunk under the frame rule is kept, as the measure counted (see rt_sm_val)
+    l32i    a8, a1, 32                  // SLOT
+    bnei    a8, 8, 77f
+    l32i    a8, a5, 16                  // the element entry's KIND
+    bnez    a8, 78f
+77: call8   rt_ccb
+    l32i    a8, a10, CCB_OMODE
+    bnei    a8, 2, 78f
+    mov     a10, a6
+    call8   rt_is_old
+    beqz    a10, 78f
+    l32i    a8, a1, 24                  // the link of the handle or of the last copied chunk
+    s32i    a6, a8, 0                   // names the old chunk itself (no delta: it does not move)
+    movi    a9, 0
+    s32i    a9, a8, 4
+    j       79f
+78: l32i    a10, a1, 36
     addi    a10, a10, 16
     call8   rt_place
     s32i    a10, a1, 28                 // dest chunk
