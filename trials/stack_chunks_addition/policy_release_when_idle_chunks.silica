@@ -1,0 +1,104 @@
+// Stack policy :release_when_idle keeps everything while messages keep arriving and releases all of it
+// once no message has arrived for one second (the default idle period). After a deep message (200,000
+// frames) committed exceeds 1 MiB and retained equals committed. main then polls, through a poller actor
+// and a driver actor so that the polling recursion lives on actor stacks, bounded to about ten seconds,
+// until committed is zero. Then retained is zero and the high-water mark is unchanged, and a second deep
+// message still returns the right depth.
+// Derivation: five booleans, all true (busy, released within the bound, retained zero + high water
+// unchanged, second reply equals 200000), then done and the status line 2. The polling shape follows
+// stack_release_when_idle_after_second in actor_stacks_addition.
+
+use trial_support_atom;
+
+fn depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- depth(msg);
+    (:reply, r, state)
+}
+
+fn poll_batch(w: actor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            sequence proc[concurrency]
+                u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                r: int64 <- case u.committed == 0 of {
+                    true -> 1;
+                    false -> poll_batch(w, n - 1)
+                }
+            produces
+                pure r
+            end
+        }
+    }
+}
+
+fn poller(msg: int64, w: actor_ref) -> (:reply, int64, actor_ref) {
+    r: int64 <- poll_batch(w, msg);
+    (:reply, r, w)
+}
+
+fn rounds(p: actor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            sequence proc[concurrency]
+                r: int64 <- call(p, 1000 impl ActorMessage {});
+                res: int64 <- case r == 1 of {
+                    true -> 1;
+                    false -> rounds(p, n - 1)
+                }
+            produces
+                pure res
+            end
+        }
+    }
+}
+
+fn driver(msg: int64, p: actor_ref) -> (:reply, int64, actor_ref) {
+    r: int64 <- rounds(p, msg);
+    (:reply, r, p)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :release_when_idle), state_policy(:keep_state_area));
+                _: int64 <- call(w, 200000 impl ActorMessage {});
+                busy: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_boolean(busy.committed > 1048576);
+                println("");
+                print_boolean(busy.retained == busy.committed);
+                println("");
+                p: actor_ref <- spawn(w, poller, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                d: actor_ref <- spawn(p, driver, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                released: int64 <- call(d, 400000 impl ActorMessage {});
+                print_boolean(released == 1);
+                println("");
+                idle: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_boolean(idle.retained == 0 and idle.high_water == busy.high_water);
+                println("");
+                again: int64 <- call(w, 200000 impl ActorMessage {});
+                print_boolean(again == 200000);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

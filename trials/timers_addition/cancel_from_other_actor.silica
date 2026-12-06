@@ -1,20 +1,28 @@
 // Spec §22.14.2: any actor holding the timer_ref may cancel it. The owner arms a 400 ms timer to
-// itself and sends the reference, as a message, to a second actor, which cancels it; the owner then
-// arms a 200 ms check and reports whether the cancelled message came.
+// itself and sends the reference, as a message (with its own reference), to a second actor, which cancels
+// it and answers :done; the owner then arms a 200 ms check and reports whether the cancelled message came.
 // Expected (by hand):
 //   other actor cancels: :cancelled
 //   cancelled message delivered to owner: false
 // exit status 0
+// Ordering (handshake, so the two actors never print at the same time): the owner arms its 200 ms check only
+// after the helper has finished its line and says so with :done; the helper's whole line is printed before it
+// casts :done, and the owner's line comes from the check that follows.
 fn owner(msg: atom, state: { helper: actor_ref, got_never: boolean }) -> (:no_reply, { helper: actor_ref, got_never: boolean }) {
     case msg of {
         :start -> {
             sequence proc[concurrency]
-                t: timer_ref <- send_after(400, self(), :never impl ActorMessage {});
-                _: boolean <- cast(state.helper, t impl ActorMessage {});
-                _: timer_ref <- send_after(200, self(), :check impl ActorMessage {})
+                me: actor_ref <- self();
+                t: timer_ref <- send_after(400, me, :never impl ActorMessage {});
+                _: boolean <- cast(state.helper, { t: t, back: me } impl ActorMessage {})
             produces pure (:no_reply, state) end
         };
         :never -> (:no_reply, { helper: state.helper, got_never: true });
+        :done -> {
+            sequence proc[concurrency]
+                _: timer_ref <- send_after(200, self(), :check impl ActorMessage {})
+            produces pure (:no_reply, state) end
+        };
         _: atom -> {
             sequence proc[concurrency, device_io]
                 print("cancelled message delivered to owner: ");
@@ -26,12 +34,13 @@ fn owner(msg: atom, state: { helper: actor_ref, got_never: boolean }) -> (:no_re
     }
 }
 
-fn helper(t: timer_ref, state: int64) -> (:no_reply, int64) {
+fn helper(msg: { t: timer_ref, back: actor_ref }, state: int64) -> (:no_reply, int64) {
     sequence proc[concurrency, device_io]
-        c: atom <- cancel_timer(t);
+        c: atom <- cancel_timer(msg.t);
         print("other actor cancels: ");
         print_atom(c);
-        println("")
+        println("");
+        _: boolean <- cast(msg.back, :done impl ActorMessage {})
     produces pure (:no_reply, state + 1) end
 }
 

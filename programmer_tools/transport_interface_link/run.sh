@@ -30,7 +30,8 @@ if [ "$(uname -s)" = Darwin ]; then
   clang $objs dangerous_exposure_source/lib/libsilica_sockets.a -o dangerous_interface_link -Wl,-e,main -Wl,-macos_version_min,26.0 || exit 1
 else
   for s in *.sams; do cc -c -x assembler "$s" -o "${s%.sams}.o" || exit 1; objs="$objs ${s%.sams}.o"; done
-  cc -no-pie $objs dangerous_exposure_source/lib/libsilica_sockets.a -o dangerous_interface_link -lpthread || exit 1
+  # -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+  cc -no-pie -Wl,-z,relro -Wl,-z,now $objs dangerous_exposure_source/lib/libsilica_sockets.a -o dangerous_interface_link -lpthread || exit 1
 fi
 # stdin stays open (wait_for_exit reads it) until the program ends itself with cast_exit
 (sleep 15) | perl -e 'alarm 20; exec @ARGV' ./dangerous_interface_link > run.out 2> run.err

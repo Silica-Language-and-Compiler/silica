@@ -24,8 +24,8 @@
 // whose remainder can hold another header, and falls back to bumping the top of the heap. Freeing
 // puts the block back in address order and merges it with free neighbours; a block that ends at the
 // top lowers the bump pointer instead (and pulls down any free blocks left at the new top). The
-// payload is zeroed on every allocation, because reused memory is dirty and the emitted code reads
-// the high words of fresh slots as zero.
+// payload is zeroed on every allocation, because the emitted code reads the high words of fresh
+// slots as zero, and it is cleared again when the block is released (silica_rt_free).
 //
 // Since chunk 15 (chunk15_stack_memory_design.md §2.7, §9.3) emitted code never allocates here: a
 // frame's values live in its dynamic part (rt_frame.S) and an actor's state in its state chain
@@ -36,14 +36,14 @@
 // Both LX7 cores allocate (rt_actors.S runs actors on both): the free list and the bump pointer are
 // guarded by one spin lock (S32C1I, the shape of rt_actors.S's FREE_LOCK). It is a leaf lock: nothing
 // is called while it is held, so holding the scheduler or free-list lock around an allocation is fine.
-// Free lists on top of this heap (actor stacks, ACBs, message nodes) keep their own lock in rt_actors.S.
+// Free lists on top of this heap (ACBs, message nodes) keep their own lock in rt_actors.S.
 //
 //   silica_rt_heap_init()          reset the bump pointer and the free list (called once by rt_start)
 //   silica_rt_alloc(size) -> ptr   8-byte aligned, zeroed; size is a 32-bit byte count; aborts when
 //                                  the heap is exhausted
 //   silica_rt_alloc_or_null(size)  the same, returning 0 instead of aborting
-//   silica_rt_free(ptr)            return a block; 0, a pointer outside the heap and a block that is
-//                                  not allocated (a double free) are ignored
+//   silica_rt_free(ptr)            return a block, its payload cleared; 0, a pointer outside the heap
+//                                  and a block that is not allocated (a double free) are ignored
 
 #define HEAP_USED 0x5A11CA1D
 
@@ -56,8 +56,8 @@ silica_rt_heap_free_head:
     .global silica_rt_heap_lock               // read by foreign code that preempts an actor (hci_shim.c)
 silica_rt_heap_lock:
     .space  4
-    .global silica_rt_region_lock             // taken by silica_rt_region_grow (below) and by
-silica_rt_region_lock:                        // rt_ordering.S's canonical arena insert
+    .global silica_rt_region_lock             // taken by rt_ordering.S's canonical arena insert
+silica_rt_region_lock:
     .space  4
 
 // The heap lock, the shape of rt_actors.S's FREE_LOCK. Its spin label is unique per expansion
@@ -102,7 +102,8 @@ silica_rt_heap_init:
     .size   silica_rt_heap_init, . - silica_rt_heap_init
 
 // silica_rt_heap_take(size) -> zeroed payload, or 0 when no block can be found. Calls nothing while
-// it holds the heap lock; when the heap has no block it empties the node free list into it and looks again.
+// it holds the heap lock; when the heap has no block it empties the node free list into it
+// (rt_actors.S silica_rt_pools_to_heap) and looks again.
 // a2 = request, then the block size; a3 = the link being followed; a4 = block base; a5-a7 scratch.
     .align  4
     .type   silica_rt_heap_take, @function
@@ -155,6 +156,22 @@ silica_rt_heap_take:
     add     a6, a4, a2
     movi    a7, 0
     mov     a4, a5
+    sub     a3, a6, a4            // the payload bytes, a multiple of 8
+    bgeui   a3, 64, 13f           // from 64 bytes the PIE stores (below)
+    addi    a8, a4, 32            // 32 bytes a turn while that many remain, then a word at a time
+    bltu    a6, a8, 8f
+9:
+    s32i    a7, a4, 0
+    s32i    a7, a4, 4
+    s32i    a7, a4, 8
+    s32i    a7, a4, 12
+    s32i    a7, a4, 16
+    s32i    a7, a4, 20
+    s32i    a7, a4, 24
+    s32i    a7, a4, 28
+    mov     a4, a8
+    addi    a8, a8, 32
+    bgeu    a6, a8, 9b
 8:  bgeu    a4, a6, 10f
     s32i    a7, a4, 0
     addi    a4, a4, 4
@@ -162,10 +179,36 @@ silica_rt_heap_take:
 10: mov     a2, a5
     movi    a3, 0
     retw
+    // The PIE 128-bit stores (rt_start.S, the PIE rule): the payload starts 8-aligned, so one 8-byte
+    // step brings it to a 16-byte boundary when it is not on one; then 64 bytes a turn (four
+    // ee.vst.128.ip), then 32, 16 and 8 bytes by the bits of the count left (a3).
+13: ee.zero.q q0
+    bbci    a4, 3, 14f
+    s32i    a7, a4, 0
+    s32i    a7, a4, 4
+    addi    a4, a4, 8
+    addi    a3, a3, -8
+14: srli    a8, a3, 6             // the 64-byte turns; none (56 bytes left) skips them
+    beqz    a8, 16f
+15: ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+    addi    a8, a8, -1
+    bnez    a8, 15b
+16: bbci    a3, 5, 17f
+    ee.vst.128.ip q0, a4, 16
+    ee.vst.128.ip q0, a4, 16
+17: bbci    a3, 4, 18f
+    ee.vst.128.ip q0, a4, 16
+18: bbci    a3, 3, 10b
+    s32i    a7, a4, 0
+    s32i    a7, a4, 4
+    j       10b
 11: HEAP_UNLOCK a8, a9
-    // no block: the message nodes on the node free list (rt_actors.S silica_rt_pools_to_heap) go back
-    // into the heap, and the search is made again when any did (a2 is still the block size; the list
-    // is empty the next time round)
+    // no block: the message nodes on the node free list
+    // (rt_actors.S silica_rt_pools_to_heap) go back into the heap, and the search is made again when
+    // any did (a2 is still the block size; nothing is left to give the next time round)
     call8   silica_rt_pools_to_heap
     bnez    a10, 1b
 12: movi    a2, 0
@@ -419,6 +462,9 @@ silica_rt_free:
     movi    a6, HEAP_USED
     bne     a5, a6, 8f            // not allocated (a double free, or a stale pointer): ignored
     l32i    a5, a4, 0
+    mov     a10, a2               // the payload is cleared when the block is released
+    addi    a11, a5, -8
+    call8   silica_rt_zero_block
     HEAP_LOCK a8, a9
     movi    a3, silica_rt_heap_next
     l32i    a6, a3, 0

@@ -116,7 +116,7 @@ defsyms=""
 [ -n "${BOARD_MAIN_AUX:-}" ] && defsyms="$defsyms -Wl,--defsym,_silica_main_aux_req=$BOARD_MAIN_AUX"
 [ -n "${BOARD_FFI_STACK:-}" ] && defsyms="$defsyms -Wl,--defsym,_silica_ffi_stack_req=$BOARD_FFI_STACK"
 
-RUNTIME_SOURCES="rt_vectors.S rt_start.S rt_console.S rt_heap.S rt_frame.S rt_state.S rt_string.S rt_list.S rt_transport.S rt_support.S rt_ordering.S rt_float.S rt_actors.S rt_failure.S rt_supervisors.S rt_ffi.S rt_stubs.S"
+RUNTIME_SOURCES="rt_vectors.S rt_start.S rt_console.S rt_heap.S rt_frame.S rt_state.S rt_string.S rt_list.S rt_transport.S rt_support.S rt_ordering.S rt_float.S rt_actors.S rt_failure.S rt_supervisors.S rt_ffi.S"
 
 objs=""
 if [ -n "$rtcache" ]; then
@@ -160,6 +160,9 @@ for src in "$@"; do
     objs="$objs $obj"
 done
 
+# --gc-sections drops what the image does not reach: the emitter writes one section per function, and the
+# runtime's FUNC/LFUNC (runtime/rt_defs.h) open one per routine, so an image holds only the runtime
+# routines it refers to (the map's "Discarded input sections" lists the rest); the heap gets the bytes.
 # the --defsym options must precede -T: the script tests DEFINED() on them
 "$CC" -nostdlib -nostartfiles $ARCH -Wl,--gc-sections $defsyms -Wl,-T,"$LDSCRIPT" \
     -Wl,-Map,"$out.map" -o "$out.elf" $objs $libs -lgcc

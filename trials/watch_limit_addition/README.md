@@ -18,6 +18,7 @@ or by the watcher is followed by a call to the target from the same sender, so t
 | `raising_limit_admits_more` | raising the limit admits more |
 | `lowering_limit_removes_nothing` | lowering below the count removes nothing, refuses new ones |
 | `no_limit_by_default` | 80 monitors, none refused |
+| `no_limit_by_default_sixty_nucleo` | the Nucleo variant: 60 monitors (80 needs a second 4,128-byte state chunk the board heap cannot give); Nucleo only |
 | `refused_requester_retries_after_demonitor` | a place freed by demonitor admits a retry |
 | `negative_limit_removes_limit` | -1 removes the limit |
 | `limit_zero_refuses_all` | 0 refuses everything |

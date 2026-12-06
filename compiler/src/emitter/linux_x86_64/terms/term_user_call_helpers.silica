@@ -32,7 +32,7 @@ export simple_gpr_rest_can_stage/2;
 export simple_gpr_arg_tree_can_stage/2;
 export simple_gpr_rest_tree_can_stage/2;
 export simple_gpr_call_arg_count/1;
-export emit_simple_gpr_stage_loads/2;
+export emit_stage_loads/3;
 
 fn term_subterm_has_user_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
     case t.root < 0 of {
@@ -216,21 +216,18 @@ fn call_arg2_tree_for_gpr_reorder_scan(term: { nodes: List[{ kind: int64, type_n
 }
 
 fn simple_gpr_call_arg_can_stage(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string) -> boolean {
-    case term_user_call_abi@user_call_arg_consumes_fp(term_sir_helpers@sir_term_root_node(term).type_name) of {
-        true -> false;
-        false -> case term_sir_helpers@sir_term_root_node(term).kind == 0 of {
-            true -> true;
-            false -> case term_sir_helpers@sir_term_root_node(term).kind == 1 of {
-                false -> false;
-                true -> {
-                    binding: string <- var@find_sp_binding_bare_or_percent_param(outer_reg, term_sir_helpers@sir_term_root_node(term).name);
-                    // Register or spilled stack slot: both stage via X16. Refusing memory_ref
-                    // forced sequential emit; nested list_cons then clobbered a spilled X0 arg
-                    // (parser_ast@make_expr: append(combined, prepend(...)) → dummy body → #0).
-                    case length_bytes(binding) > 0 of {
-                        true -> true;
-                        false -> var@type_name_is_function(term_sir_helpers@sir_term_root_node(term).type_name)
-                    }
+    case term_sir_helpers@sir_term_root_node(term).kind == 0 of {
+        true -> true;
+        false -> case term_sir_helpers@sir_term_root_node(term).kind == 1 of {
+            false -> false;
+            true -> {
+                binding: string <- var@find_sp_binding_bare_or_percent_param(outer_reg, term_sir_helpers@sir_term_root_node(term).name);
+                // Register or spilled stack slot: both stage via X16 (D16/S16/H16 for a float).
+                // Refusing memory_ref forced sequential emit; nested list_cons then clobbered a
+                // spilled X0 arg (parser_ast@make_expr: append(combined, prepend(...)) -> dummy body -> #0).
+                case length_bytes(binding) > 0 of {
+                    true -> true;
+                    false -> var@type_name_is_function(term_sir_helpers@sir_term_root_node(term).type_name)
                 }
             }
         }
@@ -262,16 +259,13 @@ fn simple_gpr_rest_can_stage(rest: { nodes: List[{ kind: int64, type_name: strin
 fn simple_gpr_arg_tree_can_stage(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string) -> boolean {
     case t.root < 0 of {
         true -> true;
-        false -> case term_user_call_abi@user_call_arg_consumes_fp(term_sir_helpers@sir_term_root_node(t).type_name) of {
+        false -> case reg_conventions@is_tuple_type(term_sir_helpers@sir_term_root_node(t).type_name) of {
             true -> false;
-            false -> case reg_conventions@is_tuple_type(term_sir_helpers@sir_term_root_node(t).type_name) of {
-                true -> false;
-                false -> case term_sir_helpers@sir_term_root_node(t).kind <= 1 of {
-                    true -> simple_gpr_call_arg_can_stage(t, outer_reg);
-                    false -> case simple_gpr_arg_tree_can_stage(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner), outer_reg) of {
-                        false -> false;
-                        true -> simple_gpr_arg_tree_can_stage(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr), outer_reg)
-                    }
+            false -> case term_sir_helpers@sir_term_root_node(t).kind <= 1 of {
+                true -> simple_gpr_call_arg_can_stage(t, outer_reg);
+                false -> case simple_gpr_arg_tree_can_stage(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner), outer_reg) of {
+                    false -> false;
+                    true -> simple_gpr_arg_tree_can_stage(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr), outer_reg)
                 }
             }
         }
@@ -301,16 +295,39 @@ fn simple_gpr_call_arg_count(rest: { nodes: List[{ kind: int64, type_name: strin
     }
 }
 
-fn emit_simple_gpr_stage_loads(arg_index: int64, arg_count: int64) -> string {
-    case arg_index >= arg_count of {
+// The load of one staged argument from its slot: the X register of its general slot, or the D/S/H
+// view of its float slot. The two register classes are counted separately (AAPCS64), so the slot
+// numbers come from the argument types in order, not from the argument's position.
+fn stage_load_one(type_name: string, gpr_slot: int64, fp_slot: int64, offset: int64) -> string {
+    reg: string <- case term_user_call_abi@user_call_arg_consumes_fp(type_name) of {
+        true -> term_user_call_abi@user_call_arg_reg_for_type(type_name, gpr_slot, fp_slot);
+        false -> concat("X", term_user_call_abi@user_call_abi_reg_digit(gpr_slot))
+    };
+    x86_mem@x86_ldr(reg, concat("[SP, #", concat(atom_table@int64_to_decimal_string(offset), "]")))
+}
+
+// `remaining` staged arguments are left, the last one at [SP, #0].
+fn emit_stage_loads_rest(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, remaining: int64, gpr_slot: int64, fp_slot: int64) -> string {
+    case rest.root < 0 or remaining <= 0 of {
         true -> "";
-        false -> {
-            offset: string <- atom_table@int64_to_decimal_string((arg_count - arg_index - 1) * 16);
-            reg: string <- term_user_call_abi@user_call_abi_reg_digit(arg_index);
-            load: string <- x86_mem@x86_ldr(concat("X", reg), concat("[SP, #", concat(offset, "]")));
-            concat(load, emit_simple_gpr_stage_loads(arg_index + 1, arg_count))
+        false -> case term_sir_helpers@sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> {
+                ty: string <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).inner)).type_name;
+                concat(stage_load_one(ty, gpr_slot, fp_slot, (remaining - 1) * 16), emit_stage_loads_rest(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).right_expr), remaining - 1, term_user_call_abi@user_call_next_gpr_slot(ty, gpr_slot), term_user_call_abi@user_call_next_fp_slot(ty, fp_slot)))
+            };
+            false -> stage_load_one(term_sir_helpers@sir_term_root_node(rest).type_name, gpr_slot, fp_slot, (remaining - 1) * 16)
         }
     }
+}
+
+// The loads of a staged call: `count` slots under SP in argument order (the first argument deepest).
+// A call with no argument stages one dummy general slot.
+fn emit_stage_loads(first: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, count: int64) -> string {
+    first_ty: string <- case first.root < 0 of {
+        true -> "int64";
+        false -> term_sir_helpers@sir_term_root_node(first).type_name
+    };
+    concat(stage_load_one(first_ty, 0, 0, (count - 1) * 16), emit_stage_loads_rest(rest, count - 1, term_user_call_abi@user_call_next_gpr_slot(first_ty, 0), term_user_call_abi@user_call_next_fp_slot(first_ty, 0)))
 }
 
 // A call whose arguments are register-resident scalar/function values is a

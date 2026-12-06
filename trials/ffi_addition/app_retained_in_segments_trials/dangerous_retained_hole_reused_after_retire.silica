@@ -1,0 +1,118 @@
+use trial_wait_int64;
+
+module dangerous_retained_hole_reused_after_retire;
+
+// The hole a retired retained buffer leaves is reused by the next retained buffer of the same size.
+// A dangerous worker (:keep_state_area) holds the state (region, :none | buffer of 64 bytes).
+//   message 0: allocate retained buffer A (64 bytes), write 7 first and 9 last, hand it to C (slot 0),
+//              state = A;
+//   message 1: tell C to forget slot 0 (the program must not drop a buffer C still holds), state =
+//              :none, which retires A: its node becomes a hole of the state area at dispatch end;
+//   message 2: allocate retained buffer B (64 bytes, the same size), write 7 and 9, hand it to C
+//              (slot 1), state = B;
+//   message 3: ask C for the two addresses (silica_retain_slot_addr) and for slot 1's check
+//              (silica_retain_slot_check_ends); send 1 for equal addresses and 1 for a good check
+//              to the sink, which prints whether each message equals 1.
+// Expected: true (B took A's hole), done, true (B holds 7 ... 9), done, status 0.
+// Needs the FFI fixtures (the silica_retain_slot_* wrappers), so it runs from an ffi_addition app
+// directory.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_retain_slot_add"
+fn add_raw(data_ptr: uint8, data_len: uint64) -> int64;
+
+foreign c_wrapper "silica_retain_slot_forget"
+fn forget_raw(slot: int64) -> int64;
+
+foreign c_wrapper "silica_retain_slot_addr"
+fn addr_raw(slot: int64) -> int64;
+
+foreign c_wrapper "silica_retain_slot_check_ends"
+fn check_raw(slot: int64) -> int64;
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_boolean(msg == 1);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn ffi_worker(msg: int64, state: (region(L1, normal), :none | buf(L1, normal, uint8, 64))) -> (:no_reply, (region(L1, normal), :none | buf(L1, normal, uint8, 64))) {
+    sequence proc[external_danger, concurrency, mem(normal)]
+        (r, held): (region(L1, normal), :none | buf(L1, normal, uint8, 64)) <- state;
+        after_first: (region(L1, normal), :none | buf(L1, normal, uint8, 64)) <- case msg == 0 of {
+            true -> {
+                bf: buf(L1, normal, uint8, 64) <- alloc_buf_retained(64);
+                _: atom <- write_buf(bf, 0, 7);
+                _: atom <- write_buf(bf, 63, 9);
+                _: int64 <- add_raw(bf);
+                (r, bf)
+            };
+            false -> (r, held)
+        };
+        after_forget: (region(L1, normal), :none | buf(L1, normal, uint8, 64)) <- case msg == 1 of {
+            true -> {
+                _: int64 <- forget_raw(0);
+                (r, :none)
+            };
+            false -> after_first
+        };
+        next: (region(L1, normal), :none | buf(L1, normal, uint8, 64)) <- case msg == 2 of {
+            true -> {
+                bf2: buf(L1, normal, uint8, 64) <- alloc_buf_retained(64);
+                _: atom <- write_buf(bf2, 0, 7);
+                _: atom <- write_buf(bf2, 63, 9);
+                _: int64 <- add_raw(bf2);
+                (r, bf2)
+            };
+            false -> after_forget
+        };
+        _: boolean <- case msg == 3 of {
+            true -> {
+                a0: int64 <- addr_raw(0);
+                a1: int64 <- addr_raw(1);
+                ok: int64 <- check_raw(1);
+                same: int64 <- case a0 == a1 of {
+                    true -> 1;
+                    false -> 0
+                };
+                good: int64 <- case ok == 0 of {
+                    true -> 1;
+                    false -> 0
+                };
+                _: boolean <- cast_registered(:sink, same impl ActorMessage {});
+                cast_registered(:sink, good impl ActorMessage {})
+            };
+            false -> true
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency, mem(normal)]
+                L1: lifetime <- fresh_lifetime();
+                r: region(L1, normal) <- alloc_region(normal);
+                _: actor_ref <- spawn_registered(0, result_sink, :sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                w: dangerous_actor_ref <- spawn_dangerous((r, :none), ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(w, 0 impl ActorMessage {});
+                _: boolean <- cast(w, 1 impl ActorMessage {});
+                _: boolean <- cast(w, 2 impl ActorMessage {});
+                _: boolean <- cast(w, 3 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

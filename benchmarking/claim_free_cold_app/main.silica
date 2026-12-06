@@ -1,0 +1,351 @@
+// claim_free_cold: the time of one claim and free of a stack buffer (claim_free's 8 KiB `alloc_buf`,
+// zeroed on claim, cleared on release) when the memory is COLD, next to the same time when it is WARM,
+// on the hosted targets (apple_silicon_mac, linux_aarch64, linux_x86_64). A second, smaller claim
+// (2 KiB) is measured the same way; see "Claim sizes".
+//
+// What is timed. The clock is read INSIDE the worker, immediately before the claim and immediately
+// after the free (the return of claim_one), and the intervals are added up:
+//     t0 <- monotonic_time();  answer <- claim_one(...);  t1 <- monotonic_time();  interval = t1 - t0
+// Message delivery, the worker's dispatch, the sends and the message-boundary clear of the stack
+// chunks (which clears the whole usable part of every chunk the message reached, in every pass) are
+// all OUTSIDE the interval. Inside it: the call to claim_one, the claim (the compiler's zeroing of the
+// buffer), the buffer's reads and writes, the free (the clear of the frame when claim_one returns),
+// and one clock read's worth of overhead. There is no subtraction of a control pass that shares the
+// boundary clear; the only subtraction is the clock overhead, measured directly (below).
+//
+// How the memory is made cold. The program spawns worker_count() actors (8,192 by default) and passes
+// one token through them in a chain. A worker claims on its own stack chunk, forwards the token and is
+// idle until the next pass. The workers' stacks are :keep_high_water, so each keeps its chunk(s) for
+// the whole run and every pass hits the same memory. Between two claims of one worker the other 8,191
+// workers have each run a message: each touches its kept first chunk (16,384 bytes on apple_silicon_mac
+// and linux_aarch64, 8,192 on linux_x86_64) and clears all of it at the message boundary, so well over
+// 128 MiB of other memory is written between two visits of the same worker. That is far above the
+// Apple M4's 16 MiB L2 per cluster, the Pi 5's 2 MiB L3 and a desktop x86 L3 (tens of MiB), so the
+// worker's chunk has been evicted when its turn comes round again. The eviction is done by the other
+// workers' ordinary work, with no sweeping loop of our own. The one constant to change is
+// worker_count(); the touched memory is at least worker_count() * 16 KiB (24 KiB on linux_x86_64
+// with the 8 KiB claim, which uses a second chunk).
+//
+// WARM, measured the same way. In a WARM visit the worker first makes the same claim and free once,
+// not timed, and then makes it again inside the timed interval. The first claim has just touched
+// exactly the lines of the second (same chunk, same address, same size), so the second finds them in
+// L1. COLD visits make only the timed claim. Everything else (chain, messages, token, clock reads,
+// cache pressure from the other workers) is identical, and the passes are interleaved, so drift
+// (frequency, load) hits all kinds alike.
+//
+// Passes (the collector runs them one after the other; each pass is one token trip through all
+// workers, worker_count() timed intervals):
+//   pass 1                    priming, not counted: each worker takes its chunk(s) from the system.
+//   then rounds() times, in this order:
+//     mode 0  CLOCK           the interval holds the two clock reads and the surrounding case, with
+//                             no claim: the overhead of the method.
+//     mode 1  COLD 8 KiB
+//     mode 2  WARM 8 KiB
+//     mode 3  COLD 2 KiB
+//     mode 4  WARM 2 KiB
+// ns per claim+free = (sum of the mode's intervals - sum of the CLOCK intervals) / (rounds() * worker_count()).
+// The CLOCK figure is subtracted once from every kind. It is printed, with the raw intervals, so
+// the subtraction can be checked.
+//
+// Clock resolution. monotonic_time() resolves about 1 us on the Mac (its readings are multiples of
+// 1,000 ns), 1 ns or so on Linux. A single interval of a few hundred ns is therefore 0 or 1,000 ns on
+// the Mac; the SUM over 65,536 intervals is still unbiased as long as the phase of the clock is not
+// correlated with the loop, and its standard error is about 1000 * sqrt(p(1-p) / 65,536) ns per claim
+// (p = true time / 1,000 ns), 2 ns or less. This is a weakness: a periodic effect with the clock's
+// tick would bias it, and the CLOCK figure (mostly 0 or 1,000 ns per interval) is itself a sample.
+//
+// Claim sizes. The first chunk has 14,272 usable bytes on AArch64 hosts and 4,032 on linux_x86_64
+// (design: hosted_chained_stack_chunks.md section 3.1). The 8 KiB claim fits the first chunk on the
+// Mac and the Pi 5; on linux_x86_64 it does not, so the claim moves to a second chunk of 16,384
+// bytes (that chunk change is inside the timed interval, and the second chunk is cleared at the
+// boundary like the first). The 2 KiB claim plus the frames above it should fit the 4,032-byte first
+// chunk on every host, so it is the figure that is comparable across hosts; the 8 KiB figure is
+// the one claim_free reports and is comparable with it.
+//
+// Checksum: every claim reads its buffer's last element before anything is stored (the compiler's
+// zero) and answers 1 + that element. A pass adds the answers of its visits; with all claims zeroed
+// the sum is worker_count(). Any other sum counts as a bad pass; exit status 0 when no pass was
+// bad, 1 when one was. In a WARM visit the timed claim's check is the one that proves the first
+// claim's buffer was cleared when it was freed.
+
+fn claim_bytes() -> int64 {
+    8192
+}
+
+fn small_claim_bytes() -> int64 {
+    2048
+}
+
+// Workers in the chain. Change it here (the touched memory between two visits of one worker is at
+// least worker_count() * 16 KiB).
+fn worker_count() -> int64 {
+    8192
+}
+
+// R: rounds of the five pass kinds. 8 gives 65,536 timed intervals of each kind.
+fn rounds() -> int64 {
+    8
+}
+
+fn claim_words() -> int64 {
+    claim_bytes() / 8
+}
+
+fn small_claim_words() -> int64 {
+    small_claim_bytes() / 8
+}
+
+// One claim, as in claim_free: claims `words` int64 elements in the frame, reads the last element
+// before anything is stored (the compiler's zero), stores the cycle in the first and last element and
+// reads the first back. The answer is cycle + 0 when the claim was zeroed. The buffer is freed (and
+// cleared) when this function returns.
+fn claim_one(cycle: int64, words: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        pad: buf(L1, normal, int64, words) <- alloc_buf(r, words);
+        last: int64 <- words - 1;
+        stale: int64 <- read_buf(pad, last);
+        _: atom <- write_buf(pad, 0, cycle);
+        _: atom <- write_buf(pad, last, cycle);
+        first: int64 <- read_buf(pad, 0)
+    produces
+        pure first + stale
+    end
+}
+
+// Token modes: 0 CLOCK, 1 cold 8 KiB, 2 warm 8 KiB, 3 cold 2 KiB, 4 warm 2 KiB, 5 priming (an 8 KiB
+// claim, cold), 6 the start message to the collector.
+fn mode_of_pass(pass: int64) -> int64 {
+    case pass == 1 of {
+        true -> 5;
+        false -> pass - 2 - (pass - 2) / 5 * 5
+    }
+}
+
+fn pass_count() -> int64 {
+    5 * rounds() + 1
+}
+
+fn words_of_mode(mode: int64) -> int64 {
+    case mode == 3 or mode == 4 of {
+        true -> small_claim_words();
+        false -> claim_words()
+    }
+}
+
+fn is_warm(mode: int64) -> boolean {
+    mode == 2 or mode == 4
+}
+
+// The chain worker. Message: (sum of answers so far, sum of intervals so far in ns, mode, head of the
+// chain). State: the next actor of the chain (the last worker's next is the collector). A WARM visit
+// makes one untimed claim first. The timed interval is only the two clock reads around the claim; in
+// mode 0 the claim is replaced by the constant answer 1, so mode 0 times the same reads and the same
+// case with nothing in between.
+fn worker(msg: (int64, int64, int64, actor_ref), next: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        (acc: int64, ns: int64, mode: int64, head: actor_ref) <- msg;
+        words: int64 <- words_of_mode(mode);
+        _: int64 <- case is_warm(mode) of {
+            true -> claim_one(1, words);
+            false -> 0
+        };
+        t0: int64 <- monotonic_time();
+        answer: int64 <- case mode == 0 of {
+            true -> 1;
+            false -> claim_one(1, words)
+        };
+        t1: int64 <- monotonic_time();
+        _: boolean <- cast(next, (acc + answer, ns + (t1 - t0), mode, head) impl ActorMessage {})
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+// Starts pass `pass`: sends the token to the head of the chain. Returns 0.
+fn start_pass(head: actor_ref, pass: int64) -> int64 {
+    sequence proc[concurrency]
+        mode: int64 <- mode_of_pass(pass);
+        _: boolean <- cast(head, (0, 0, mode, head) impl ActorMessage {})
+    produces
+        pure 0
+    end
+}
+
+fn only_mode(mode: int64, wanted: int64, ns: int64) -> int64 {
+    case mode == wanted of {
+        true -> ns;
+        false -> 0
+    }
+}
+
+// One result line: label, the net ns per claim+free (interval sum minus the CLOCK sum, divided by the
+// visits), the same in ps, and the raw interval per visit.
+fn print_figure(label: string, total: int64, overhead: int64, visits: int64) -> atom {
+    sequence proc[device_io]
+        net: int64 <- total - overhead;
+        _: atom <- print_string(label);
+        _: atom <- print_int64(net / visits);
+        _: atom <- print_string(" (");
+        _: atom <- print_int64(net * 1000 / visits);
+        _: atom <- print_string(" ps), raw interval ns: ");
+        _: atom <- print_int64(total / visits);
+        done: atom <- println("")
+    produces
+        pure done
+    end
+}
+
+// Prints the results and ends the program (0 when no pass was bad, 1 otherwise).
+fn cold_report(clock: int64, cold8: int64, warm8: int64, cold2: int64, warm2: int64, bad: int64, wall: int64) -> int64 {
+    sequence proc[concurrency, device_io]
+        visits: int64 <- rounds() * worker_count();
+        code: int64 <- case bad == 0 of {
+            true -> 0;
+            false -> 1
+        };
+        _: atom <- print_string("claim sizes bytes: ");
+        _: atom <- print_int64(claim_bytes());
+        _: atom <- print_string(" and ");
+        _: atom <- print_int64(small_claim_bytes());
+        _: atom <- println("");
+        _: atom <- print_string("workers: ");
+        _: atom <- print_int64(worker_count());
+        _: atom <- print_string(", rounds: ");
+        _: atom <- print_int64(rounds());
+        _: atom <- print_string(", timed intervals per kind: ");
+        _: atom <- print_int64(visits);
+        _: atom <- println("");
+        _: atom <- print_string("wall ns of all passes: ");
+        _: atom <- print_int64(wall);
+        _: atom <- println("");
+        _: atom <- print_string("interval totals ns: clock ");
+        _: atom <- print_int64(clock);
+        _: atom <- print_string(", cold 8 KiB ");
+        _: atom <- print_int64(cold8);
+        _: atom <- print_string(", warm 8 KiB ");
+        _: atom <- print_int64(warm8);
+        _: atom <- print_string(", cold 2 KiB ");
+        _: atom <- print_int64(cold2);
+        _: atom <- print_string(", warm 2 KiB ");
+        _: atom <- print_int64(warm2);
+        _: atom <- println("");
+        _: atom <- print_string("CLOCK ns per empty interval (subtracted from every figure): ");
+        _: atom <- print_int64(clock / visits);
+        _: atom <- print_string(" (");
+        _: atom <- print_int64(clock * 1000 / visits);
+        _: atom <- println(" ps)");
+        _: atom <- print_figure("COLD ns per 8 KiB claim+free: ", cold8, clock, visits);
+        _: atom <- print_figure("WARM ns per 8 KiB claim+free: ", warm8, clock, visits);
+        _: atom <- print_string("COLD minus WARM ns, 8 KiB: ");
+        _: atom <- print_int64((cold8 - warm8) / visits);
+        _: atom <- println("");
+        _: atom <- print_figure("COLD ns per 2 KiB claim+free: ", cold2, clock, visits);
+        _: atom <- print_figure("WARM ns per 2 KiB claim+free: ", warm2, clock, visits);
+        _: atom <- print_string("COLD minus WARM ns, 2 KiB: ");
+        _: atom <- print_int64((cold2 - warm2) / visits);
+        _: atom <- println("");
+        _: atom <- print_string("bad passes: ");
+        _: atom <- print_int64(bad);
+        _: atom <- print_string(", pass checksum expected ");
+        _: atom <- print_int64(worker_count());
+        _: atom <- println("");
+        _: boolean <- cast_exit(code)
+    produces
+        pure code
+    end
+}
+
+// The collector. The first message (mode 6) starts pass 1; every later message is a pass that came
+// back through the whole chain with its answer sum and interval sum. State: the last pass finished,
+// the clock at the first message, the interval sums of the five counted modes, the bad passes. The
+// clock is read here only for the wall time of the whole run; no pass is timed from here.
+fn collector(msg: (int64, int64, int64, actor_ref), state: { done: int64, first: int64, n0: int64, n1: int64, n2: int64, n3: int64, n4: int64, bad: int64 }) -> (:no_reply, { done: int64, first: int64, n0: int64, n1: int64, n2: int64, n3: int64, n4: int64, bad: int64 }) {
+    sequence proc[concurrency]
+        (acc: int64, ns: int64, mode: int64, head: actor_ref) <- msg;
+        now: int64 <- monotonic_time();
+        first: int64 <- case state.done == 0 of {
+            true -> now;
+            false -> state.first
+        };
+        sum_ok: boolean <- mode == 6 or acc == worker_count();
+        add_bad: int64 <- case sum_ok of {
+            true -> 0;
+            false -> 1
+        };
+        n0: int64 <- state.n0 + only_mode(mode, 0, ns);
+        n1: int64 <- state.n1 + only_mode(mode, 1, ns);
+        n2: int64 <- state.n2 + only_mode(mode, 2, ns);
+        n3: int64 <- state.n3 + only_mode(mode, 3, ns);
+        n4: int64 <- state.n4 + only_mode(mode, 4, ns);
+        bad: int64 <- state.bad + add_bad;
+        pass: int64 <- state.done + 1;
+        _: int64 <- case state.done >= pass_count() of {
+            true -> cold_report(n0, n1, n2, n3, n4, bad, now - first);
+            false -> start_pass(head, pass)
+        }
+    produces
+        pure (:no_reply, { done: pass, first: first, n0: n0, n1: n1, n2: n2, n3: n3, n4: n4, bad: bad })
+    end
+}
+
+// Spawns `left` workers, the last spawned in front, each with the worker spawned before it as its
+// next; returns the head. The first worker's next is `next` (the collector).
+fn build_chain(left: int64, next: actor_ref) -> actor_ref {
+    sequence proc[concurrency]
+        head: actor_ref <- case left <= 0 of {
+            true -> next;
+            false -> {
+                w: actor_ref <- spawn(next, worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                build_chain(left - 1, w)
+            }
+        }
+    produces
+        pure head
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        collector_ref: actor_ref <- spawn({ done: 0, first: 0, n0: 0, n1: 0, n2: 0, n3: 0, n4: 0, bad: 0 }, collector, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        head: actor_ref <- build_chain(worker_count(), collector_ref);
+        _: boolean <- cast(collector_ref, (0, 0, 6, head) impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+// FailureReporter: registered before anything else is started. It writes each report to the
+// console; the root supervisor's own report ends the program with status 70.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

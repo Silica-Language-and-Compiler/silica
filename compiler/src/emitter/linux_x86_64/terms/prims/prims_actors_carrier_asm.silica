@@ -166,7 +166,7 @@
 //     walk stops at the first head not yet due, so a sweep costs O(released), never O(listed). No
 //     stack is released under the carrier's lock: per actor the sweep unlinks it and marks it 6
 //     (sweeping) under the carrier's lock, lets that lock go, takes the actor's own lock and, when
-//     its status is still 6, releases it (silica_rt_stack_release_to, on the carrier's stack; it
+//     its status is still 6, releases it (silica_rt_stack_idle_release, on the carrier's stack; it
 //     never waits) and marks it plainly idle (1); a status of 2 found there (mail, a stop or a
 //     migration's wake made it ready meanwhile) means no release: the actor is about to run and
 //     will stamp and relist at its next boundary. Only one of the two locks is held at a time.
@@ -465,7 +465,7 @@ Lcen_have_count:
 	mov	QWORD PTR [rbp - 8], r10
 	mov	rdi, r10
 	mov	esi, 256
-	call	calloc
+	call	silica_rt_nc_calloc
 	test	rax, rax
 	jz	Lcen_failed
 	mov	QWORD PTR [rbp - 16], rax
@@ -519,12 +519,12 @@ silica_rt_carrier_ensure_started:
 	xor	esi, esi
 	lea	rdx, [rip + silica_rt_carrier_main]
 	mov	rcx, rax
-	call	pthread_create
+	call	silica_rt_nc_pthread_create
 	test	eax, eax
 	jnz	Lces_failed
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rdi, QWORD PTR [rax + 64]
-	call	pthread_detach
+	call	silica_rt_nc_pthread_detach
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 80], 1
 Lces_unlock:
@@ -569,7 +569,7 @@ silica_rt_tls_record_set:
 	call	silica_rt_ensure_actor_tls_key
 	mov	rdi, QWORD PTR [rip + silica_actor_pthread_key]
 	mov	rsi, QWORD PTR [rbp - 8]
-	call	pthread_setspecific
+	call	silica_rt_nc_pthread_setspecific
 	leave
 	ret
 	.globl	silica_rt_tls_actor_set
@@ -588,13 +588,13 @@ silica_rt_tls_actor_set:
 	jnz	Ltas_store
 	mov	edi, 1
 	mov	esi, 16
-	call	calloc
+	call	silica_rt_nc_calloc
 	test	rax, rax
 	jz	Ltas_failed
 	mov	QWORD PTR [rbp - 16], rax
 	mov	rdi, QWORD PTR [rip + silica_actor_pthread_key]
 	mov	rsi, rax
-	call	pthread_setspecific
+	call	silica_rt_nc_pthread_setspecific
 	mov	rax, QWORD PTR [rbp - 16]
 Ltas_store:
 	mov	rcx, QWORD PTR [rbp - 8]
@@ -646,11 +646,11 @@ silica_rt_carrier_main:
 	shl	r8, cl
 	or	QWORD PTR [rsp + r11*8], r8
 Lcar_aff_apply:
-	call	pthread_self
+	call	silica_rt_nc_pthread_self
 	mov	rdi, rax
 	mov	esi, 128
 	mov	rdx, rsp
-	call	pthread_setaffinity_np
+	call	silica_rt_nc_pthread_setaffinity_np
 	mov	eax, eax
 	mov	rcx, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rcx + 224], rax
@@ -769,10 +769,20 @@ Lcar_first:
 	test	r10, r10
 	jz	Lcar_started
 	sub	rsp, 48
+# The saved runtime SP (#368) is stored only after silica_rt_stack_dispatch_sp has returned, as at every
+# dispatch switch: that routine maps the first chunk through the runtime's C library thunks, and a thunk
+# that finds #368 set takes the thread to be on the actor's stack and runs the call at #368
+# (silica_rt_nc_in), which here would be this very stack, over the frames of the routine calling it.
+	call	silica_rt_stack_dispatch_sp
+	test	r11, r11
+	jz	Lcar_first_here
 	mov	QWORD PTR [rax + 368], rsp
-	mov	r11, QWORD PTR [rax + 528]
 	mov	rsp, r11
+Lcar_first_here:
 	mov	rdi, rax
+# The thread's stack context for the stack this runs on (silica_rt_stack_ctx_load, rax = the actor: its own
+# on its reservation when stack chunks are in use, else none).
+	call	silica_rt_stack_ctx_load
 	call	r10
 	lea	rsp, [rbp - 128]
 	mov	rax, QWORD PTR [rbp - 8]
@@ -905,8 +915,10 @@ silica_rt_carrier_mark_idle:
 	mov	rax, QWORD PTR [rbp - 8]
 	cmp	QWORD PTR [rax + 312], 4
 	jne	Lcmi_plain
-	cmp	QWORD PTR [rax + 288], 0
-	je	Lcmi_plain
+	mov	rdi, rax
+	call	silica_rt_stack_held
+	test	r10, r10
+	jz	Lcmi_plain
 	mov	rcx, QWORD PTR [rax + 440]
 	mov	QWORD PTR [rbp - 16], rcx
 	mov	rdi, rcx
@@ -923,7 +935,8 @@ Lcmi_first:
 	mov	QWORD PTR [rcx + 104], rax
 Lcmi_linked:
 	mov	QWORD PTR [rcx + 232], rax
-	mov	r10, QWORD PTR [rax + 288]
+	mov	rdi, rax
+	call	silica_rt_stack_held
 	add	QWORD PTR [rcx + 240], r10
 	mov	QWORD PTR [rax + 448], 5
 	cmp	QWORD PTR [rcx + 16], 0
@@ -977,8 +990,9 @@ Lcul_found:
 	mov	QWORD PTR [rcx + 232], r9
 Lcul_tail_kept:
 	mov	QWORD PTR [rax + 456], 0
-	mov	r8, QWORD PTR [rax + 288]
-	sub	QWORD PTR [rcx + 240], r8
+	mov	rdi, rax
+	call	silica_rt_stack_held
+	sub	QWORD PTR [rcx + 240], r10
 Lcul_unlock:
 	mov	rdi, QWORD PTR [rbp - 16]
 	call	silica_rt_lock_unlock
@@ -992,7 +1006,7 @@ silica_rt_carrier_sweep:
 # while it is due (silica_rt_stack_idle_due against the clock read once here) or while the listed
 # bytes (+240) exceed the carrier's budget (silica_rt_idle_stack_budget). Per actor: under the
 # carrier's lock it is unlinked (tail +232 and total +240 kept), marked 6 (sweeping) and the lock
-# let go; then under the actor's own lock alone its stack is released (silica_rt_stack_release_to
+# let go; then under the actor's own lock alone its stack is released (silica_rt_stack_idle_release
 # 0/0, on this carrier's stack: it never waits) and it is marked plainly idle (1), unless its
 # status is no longer 6 (mail, a stop or a migration made it ready, 2: it keeps its stack and will
 # stamp and relist at its next boundary); then the carrier's lock is taken again for the next
@@ -1041,7 +1055,8 @@ Lcsw_take:
 	mov	QWORD PTR [rax + 232], 0
 Lcsw_tail_kept:
 	mov	QWORD PTR [rcx + 456], 0
-	mov	r10, QWORD PTR [rcx + 288]
+	mov	rdi, rcx
+	call	silica_rt_stack_held
 	sub	QWORD PTR [rax + 240], r10
 	mov	QWORD PTR [rcx + 448], 6
 	inc	QWORD PTR [rbp - 32]
@@ -1054,9 +1069,7 @@ Lcsw_tail_kept:
 	cmp	QWORD PTR [rcx + 448], 6
 	jne	Lcsw_skip
 	mov	rdi, rcx
-	xor	esi, esi
-	xor	edx, edx
-	call	silica_rt_stack_release_to
+	call	silica_rt_stack_idle_release
 	mov	rcx, QWORD PTR [rbp - 16]
 	mov	QWORD PTR [rcx + 448], 1
 Lcsw_skip:
@@ -1219,13 +1232,23 @@ Lsws_park_loop:
 	call	silica_rt_ctx_save
 	test	rdi, rdi
 	jnz	Lsws_park_loop
+# Parking: the thread leaves the actor's stack for its carrier's base before the lock that lets another
+# carrier resume the actor is released, and the saved runtime rsp is cleared; what the tail needs is in
+# a frame at that base (nothing of the actor's stack is read after the unlock).
 	mov	rax, QWORD PTR [rbp - 16]
+	mov	rcx, QWORD PTR [rbp - 24]
+	mov	rsp, QWORD PTR [rcx + 48]
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rcx
+	mov	QWORD PTR [rax + 368], 0
 	mov	QWORD PTR [rax + 448], 4
 	lea	rdi, [rax + 16]
 	call	silica_rt_lock_unlock
-# The loop of the carrier this thread is ([rbp-24], read while the actor still ran here): the
-# actor's #440 may change once it is parked (a migration applied at its boundary elsewhere).
-	mov	rdi, QWORD PTR [rbp - 24]
+# The loop of the carrier this thread is (read while the actor still ran here, now at [rbp-8] of the
+# frame at its base): the actor's #440 may change once it is parked (a migration applied at its
+# boundary elsewhere).
+	mov	rdi, QWORD PTR [rbp - 8]
 	jmp	silica_rt_carrier_loop_enter
 Lsws_started:
 	mov	rdi, QWORD PTR [rbp - 16]
@@ -1292,14 +1315,9 @@ silica_rt_carrier_self_on_own_stack:
 	test	rdi, rdi
 	jz	Lcso_ret
 	mov	r10, rsp
-	mov	r11, QWORD PTR [rdi + 272]
-	cmp	r10, r11
-	jb	Lcso_no
-	add	r11, QWORD PTR [rdi + 280]
-	cmp	r10, r11
-	jae	Lcso_no
-	jmp	Lcso_ret
-Lcso_no:
+	call	silica_rt_on_actor_stack
+	test	r10, r10
+	jnz	Lcso_ret
 	xor	edi, edi
 Lcso_ret:
 	pop	rbp
@@ -1353,8 +1371,19 @@ silica_rt_wait_park:
 	call	silica_rt_ctx_save
 	test	rdi, rdi
 	jnz	Lwpk_resumed
+# Parking: the thread leaves the actor's stack for its carrier's base before the lock that lets another
+# carrier resume the actor is released, and the saved runtime rsp is cleared; what the tail needs is in
+# a frame at that base (nothing of the actor's stack is read after the unlock).
+# Frame at the base: [rbp-8] the carrier, [rbp-16] the actor.
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 32]
+	mov	rsp, QWORD PTR [rdx + 48]
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdx
+	mov	QWORD PTR [rbp - 16], rax
+	mov	QWORD PTR [rax + 368], 0
 	mov	r10, QWORD PTR [rcx]
 	mov	QWORD PTR [rax + 456], r10
 	mov	QWORD PTR [rcx], rax
@@ -1362,11 +1391,11 @@ silica_rt_wait_park:
 	mov	QWORD PTR [rax + 448], 4
 	lea	rdi, [rip + silica_rt_row_wait_lock]
 	call	silica_rt_lock_unlock
-	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rbp - 16]
 	add	rdi, 16
 	call	silica_rt_lock_unlock
-# The loop of the carrier this thread is ([rbp-32], read before the park was published).
-	mov	rdi, QWORD PTR [rbp - 32]
+# The loop of the carrier this thread is (read before the park was published).
+	mov	rdi, QWORD PTR [rbp - 8]
 	jmp	silica_rt_carrier_loop_enter
 Lwpk_resumed:
 # The carrier made this actor the thread's current actor at the resume; the wait was entered with
@@ -1886,7 +1915,7 @@ Lsra_poll:
 	add	rdi, 16
 	call	silica_rt_lock_unlock
 	mov	edi, 50
-	call	usleep
+	call	silica_rt_nc_usleep
 	jmp	Lsra_loop
 Lsra_ret:
 	mov	rdi, QWORD PTR [rbp - 40]
@@ -2100,7 +2129,7 @@ silica_rt_ctx_save:
 # meanwhile) below the return address and records that SP in #464. Returns 0 at once with SP
 # left lowered (the frame is live until the actor leaves for the carrier loop); returns 1, with SP,
 # the registers and the slots restored, when the carrier resumes the actor (silica_rt_ctx_resume).
-# Layout from the recorded SP: +0..+63 the slots, +64..+111 the result tuple, +112 pad, +120..+167
+# Layout from the recorded SP: +0..+63 the slots, +64..+111 the result tuple, +112 the stack-context word, +120..+167
 # r15 r14 r13 r12 rbx rbp, +168 the return address.
 	push	rbp
 	push	rbx
@@ -2139,6 +2168,10 @@ silica_rt_ctx_save:
 	mov	QWORD PTR [rsp + 96], rax
 	mov	rax, QWORD PTR [r10 - 152]
 	mov	QWORD PTR [rsp + 104], rax
+# The thread's stack-context word travels with the parked actor (record +112): the carrier runs other
+# actors meanwhile, and the resume may be on another carrier's thread.
+	mov	rax, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	mov	QWORD PTR [rsp + 112], rax
 	mov	QWORD PTR [rdi + 464], rsp
 	xor	edi, edi
 	jmp	QWORD PTR [rsp + 168]
@@ -2178,6 +2211,20 @@ silica_rt_ctx_resume:
 	mov	QWORD PTR [rbp - 144], rax
 	mov	rax, QWORD PTR [rsp + 104]
 	mov	QWORD PTR [rbp - 136], rax
+# The resumed actor's stack context (record +112, silica_rt_ctx_save) becomes this thread's: the block's
+# top and span are the master copy (a reply placed meanwhile may have re-pointed them); no block, the
+# words of a thread that is not on chunks.
+	mov	rax, QWORD PTR [rsp + 112]
+	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, rax
+	mov	r10, -1
+	mov	r11, -1
+	test	rax, rax
+	jz	Lcrs_ctx_set
+	mov	r10, QWORD PTR [rax]
+	mov	r11, QWORD PTR [rax + 8]
+Lcrs_ctx_set:
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, r10
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, r11
 	add	rsp, 120
 	pop	r15
 	pop	r14

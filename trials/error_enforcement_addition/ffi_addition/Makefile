@@ -20,8 +20,15 @@ LDFLAGS_clang := -Wl,-e,main -Wl,-macos_version_min,$(MACOS_MIN_VERSION)
 
 # Link-fail stderr shape differs between Apple ld (via clang) and GNU ld; match the linker this
 # host uses. Apple links with clang only: rust-lld is not supported there.
+# GNU ld prints one line per relocation against the undefined symbol. A foreign call loads the
+# function's address from the GOT and enters silica_rt_ffi_call: one relocation on x86-64, two on
+# AArch64 (ADRP :got: + LDR :got_lo12:), so Linux AArch64 has its own golden.
 ifeq ($(shell uname -s),Linux)
-  LINK_FAIL_GOLDEN_SUFFIX := .gnu-ld
+  ifeq ($(shell uname -m),aarch64)
+    LINK_FAIL_GOLDEN_SUFFIX := .gnu-ld.aarch64
+  else
+    LINK_FAIL_GOLDEN_SUFFIX := .gnu-ld
+  endif
 else
   LINK_FAIL_GOLDEN_SUFFIX := .clang
 endif
@@ -298,7 +305,7 @@ help:
 	@echo "compile-fail-goldens recompiles FAIL_CASES and diffs .cur_fail vs .golden_fail."
 	@echo "diff-fail-goldens diffs existing .cur_fail vs .golden_fail without recompiling."
 	@echo "link-fail runs compile-then-link cases that must fail at Stage 3."
-	@echo "  Link stderr is matched per linker: .golden_link_fail.clang (Apple ld via clang) or .golden_link_fail.gnu-ld (Linux)."
+	@echo "  Link stderr is matched per linker: .golden_link_fail.clang (Apple ld via clang), .golden_link_fail.gnu-ld (Linux x86-64) or .golden_link_fail.gnu-ld.aarch64 (Linux AArch64)."
 	@echo "archive-missing runs compile failure when a referenced prebuilt archive is absent."
 	@echo ""
 	@echo "Note: trials/ffi_addition (parent) is the success-path harness (.scout goldens)."

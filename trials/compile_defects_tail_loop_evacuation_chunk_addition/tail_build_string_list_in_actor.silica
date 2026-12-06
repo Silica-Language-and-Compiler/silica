@@ -1,0 +1,149 @@
+// Tail-recursive build of a list of strings inside an actor: build(n - 1, cons_str(make_element(n), acc)).
+// OPEN DEFECT on the boards (ESP32-S3_raw, STM32-L476RG_raw): list chunks of followed values (strings) are
+// still copied whole at every iteration, so the 200-element build exhausts the heap (builder ends with
+// out_of_memory). Hosts pass. The builder answers the length (msg 1) or the total byte length (otherwise).
+// Expected (by hand): element n is "a" (1 byte) when n % 3 == 0, "bb" (2) when n % 3 == 1, "ccc" (3) otherwise.
+//   n in 1..200: 66 values with n % 3 == 0 (3 .. 198), 67 with == 1 (1 .. 199), 67 with == 2 (2 .. 200)
+//   total bytes = 66 * 1 + 67 * 2 + 67 * 3 = 66 + 134 + 201 = 401
+//   length: 200
+//   total bytes: 401
+//   rounds: 20
+//   done
+// exit status 0
+
+fn nil_str() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_str(x: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- prepend[string, mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+// A short string chosen from n by one flat case: 1, 2 or 3 bytes.
+fn make_element(n: int64) -> string {
+    case n % 3 of {
+        0 -> "a";
+        1 -> "bb";
+        _: int64 -> "ccc"
+    }
+}
+
+fn build(n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build(n - 1, cons_str(make_element(n), acc))
+    }
+}
+
+fn len_acc(xs: List[string, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> len_acc(xs.tail, acc + 1)
+    }
+}
+
+fn sum_acc(xs: List[string, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_acc(xs.tail, acc + length_bytes(xs.head))
+    }
+}
+
+fn answer(msg: int64) -> int64 {
+    case msg == 1 of {
+        true -> len_acc(build(200, nil_str()), 0);
+        false -> sum_acc(build(200, nil_str()), 0)
+    }
+}
+
+fn builder(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, answer(msg), state)
+}
+
+// 1 when the answer is the whole sum, else 0.
+fn whole(v: int64) -> int64 {
+    case v == 401 of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+fn one_round(b: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        v: int64 <- call(b, 2 impl ActorMessage {})
+    produces
+        pure whole(v)
+    end
+}
+
+// The number of the rounds numbered 1 .. n that answered 401.
+fn rounds(b: actor_ref, n: int64, acc: int64) -> int64 {
+    case n == 0 of {
+        true -> acc;
+        false -> next_round(b, n, acc)
+    }
+}
+
+fn next_round(b: actor_ref, n: int64, acc: int64) -> int64 {
+    rounds(b, n - 1, acc + one_round(b))
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        b: actor_ref <- spawn(0, builder, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        len: int64 <- call(b, 1 impl ActorMessage {});
+        print("length: ");
+        print_int64(len);
+        println("");
+        total: int64 <- call(b, 2 impl ActorMessage {});
+        print("total bytes: ");
+        print_int64(total);
+        println("");
+        n: int64 <- rounds(b, 20, 0);
+        print("rounds: ");
+        print_int64(n);
+        println("");
+        println("done");
+        quit: boolean <- cast_exit(0);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

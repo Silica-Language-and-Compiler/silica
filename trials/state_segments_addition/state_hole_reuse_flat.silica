@@ -1,0 +1,109 @@
+// Holes left in the state area are reused: the state is a List[int64, mem(normal)] of 1,000 elements, all
+// 1 at spawn. Message i (i = 1 .. 100,000) replaces element number (i % 10) by the value i: replace_nth
+// rebuilds the cells in front of that element and shares the rest, so every message leaves the old
+// front cells dead and builds a new state of the same shape (an update of the old state, so the proven
+// path). The driver makes 10,000 calls, reads get_actor_memory_usage(w).committed, makes the other
+// 90,000 calls, reads it again, and prints whether the second reading is <= the first (a flat footprint:
+// true; the spawn uses :keep_high_water so the stack part cannot shrink or vary). Then it calls message 0
+// for the state's sum.
+// Sum: element k (0..9) last receives the largest i <= 100000 with i % 10 == k: k = 0 gets 100000 and
+// k = 1 .. 9 get 99990 + k. Their sum is 100000 + 9 * 99990 + 45 = 999955. The other 990 elements stay 1,
+// so the total is 999955 + 990 = 1000945.
+// Not run: the pass needs committed to include the state area; if it reports stack chunks only the
+// boolean is trivially true.
+// The stdlib persistent map form was not used: no passing trial shows its updater with 1,000 keys.
+// Forms borrowed from: actor_stacks_addition/stack_keep_high_water_holds (get_actor_memory_usage record
+// type, print_boolean), stack_chunks_addition/tail_loop_accumulating_list (list loops).
+// Expected: true, 1000945, then done, then the status line (atom index 2).
+
+use trial_support_atom;
+
+fn cons_to(h: int64, rest: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, rest)
+    produces
+        pure ys
+    end
+}
+
+fn build_const(i: int64, v: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_const(i - 1, v, cons_to(v, acc))
+    }
+}
+
+fn replace_nth(xs: List[int64, mem(normal)], k: int64, v: int64) -> List[int64, mem(normal)] {
+    case xs.is_nil of {
+        true -> xs;
+        false -> case k == 0 of {
+            true -> cons_to(v, xs.tail);
+            false -> cons_to(xs.head, replace_nth(xs.tail, k - 1, v))
+        }
+    }
+}
+
+fn sum_of(xs: List[int64, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_of(xs.tail, acc + xs.head)
+    }
+}
+
+fn keeper(msg: int64, state: List[int64, mem(normal)]) -> (:reply, int64, List[int64, mem(normal)]) {
+    case msg > 0 of {
+        true -> (:reply, 0, replace_nth(state, msg % 10, msg));
+        false -> (:reply, sum_of(state, 0), state)
+    }
+}
+
+fn new_keeper() -> actor_ref {
+    sequence proc[concurrency, mem(normal)]
+        empty: List[int64, mem(normal)] <- [];
+        ones: List[int64, mem(normal)] <- build_const(1000, 1, empty);
+        w: actor_ref <- spawn(ones, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area))
+    produces
+        pure w
+    end
+}
+
+fn drive(w: actor_ref, i: int64, last: int64) -> int64 {
+    case i > last of {
+        true -> 0;
+        false -> drive_step(w, i, last)
+    }
+}
+
+fn drive_step(w: actor_ref, i: int64, last: int64) -> int64 {
+    sequence proc[concurrency]
+        _: int64 <- call(w, i impl ActorMessage {})
+    produces
+        pure drive(w, i + 1, last)
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- new_keeper();
+                _: int64 <- drive(w, 1, 10000);
+                first: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- drive(w, 10001, 100000);
+                second: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                s: int64 <- call(w, 0 impl ActorMessage {});
+                print_boolean(second.committed <= first.committed);
+                println("");
+                print_int64(s);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

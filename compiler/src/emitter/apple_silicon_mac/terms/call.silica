@@ -149,7 +149,7 @@ fn sret_node_listed(list: string, key: string, i: int64) -> boolean {
 fn sret_x8_fp_sub(n: string) -> string {
     case string_parse@string_to_int64(n) <= 4095 of {
         true -> concat("    SUB X8, X29, #", concat(n, "\n"));
-        false -> concat("    MOV X8, #", concat(n, "\n    SUB X8, X29, X8\n"))
+        false -> concat(var@mov_imm_wide("X8", string_parse@string_to_int64(n)), "    SUB X8, X29, X8\n")
     }
 }
 
@@ -251,6 +251,31 @@ fn call_post_sp_asm(term: { nodes: List[{ kind: int64, type_name: string, value:
     }
 }
 
+// A float result headed for a general register other than X0 (a spawn state word, an actor message
+// word in X9-X11, any other word slot): the result is in D0/S0/H0, so its bits are copied from
+// there. The plain move read X0, which a float-returning callee does not set: `spawn(f(p), ..)`
+// and `call(w, f(p))` passed whatever X0 held. All 64 bits of a float64, the zero-extended low word
+// of a float32 or float16, as the constant and variable paths leave them. "" when the rule does not
+// apply (the caller then emits the ordinary move).
+fn float_result_word_mov(dest: string, type_name: string) -> string {
+    case length_bytes(dest) < 2 or dest == "X0" or dest == "W0" or dest == "XZR" or dest == "WZR" of {
+        true -> "";
+        false -> case substring(dest, 0, 1) == "X" or substring(dest, 0, 1) == "W" of {
+            false -> "";
+            true -> case reg_conventions@is_float64_type(type_name) of {
+                true -> concat(concat("\n    FMOV X", substring(dest, 1, length_bytes(dest))), ", D0");
+                false -> case reg_conventions@is_float32_type(type_name) of {
+                    true -> concat(concat("\n    FMOV W", substring(dest, 1, length_bytes(dest))), ", S0");
+                    false -> case reg_conventions@is_float16_type(type_name) of {
+                        true -> concat(concat("\n    FMOV W", substring(dest, 1, length_bytes(dest))), ", H0");
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn emit_call_body_effects(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, effect_value: string, outer_reg: string, indirect_via_x9: boolean, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
     call_effects: string <- effect_value;
     pre_barrier: string <- emitter_effects@barrier_before_call(call_effects);
@@ -278,7 +303,10 @@ fn emit_call_body_effects(term: { nodes: List[{ kind: int64, type_name: string, 
         true -> concat("X", substring(dest, 1, length_bytes(dest)));
         false -> dest
     };
-    result_mov: string <- case effective_dest == "X0" or effective_dest == "W0" or effective_dest == "D0" or effective_dest == "S0" or effective_dest == "H0" of {
+    float_word_mov: string <- float_result_word_mov(effective_dest, sir_term_root_node(term).type_name);
+    result_mov: string <- case length_bytes(float_word_mov) > 0 of {
+        true -> float_word_mov;
+        false -> case effective_dest == "X0" or effective_dest == "W0" or effective_dest == "D0" or effective_dest == "S0" or effective_dest == "H0" of {
         true -> "";
         false -> case length_bytes(effective_dest) > 0 of {
             true -> {
@@ -301,6 +329,7 @@ fn emit_call_body_effects(term: { nodes: List[{ kind: int64, type_name: string, 
             };
             false -> ""
         }
+    }
     };
     with_comment: string <- case length_bytes(eff_comment) > 0 of {
         true -> concat(eff_comment, "\n");
@@ -364,7 +393,10 @@ fn emit_call_body_with_callee(term: { nodes: List[{ kind: int64, type_name: stri
         true -> concat("X", substring(dest, 1, length_bytes(dest)));
         false -> dest
     };
-    result_mov: string <- case effective_dest == "X0" or effective_dest == "W0" or effective_dest == "D0" or effective_dest == "S0" or effective_dest == "H0" of {
+    float_word_mov: string <- float_result_word_mov(effective_dest, sir_term_root_node(term).type_name);
+    result_mov: string <- case length_bytes(float_word_mov) > 0 of {
+        true -> float_word_mov;
+        false -> case effective_dest == "X0" or effective_dest == "W0" or effective_dest == "D0" or effective_dest == "S0" or effective_dest == "H0" of {
         true -> "";
         false -> case length_bytes(effective_dest) > 0 of {
             true -> {
@@ -384,6 +416,7 @@ fn emit_call_body_with_callee(term: { nodes: List[{ kind: int64, type_name: stri
             };
             false -> ""
         }
+    }
     };
     with_comment: string <- case length_bytes(eff_comment) > 0 of {
         true -> concat(eff_comment, "\n");

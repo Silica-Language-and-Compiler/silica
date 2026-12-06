@@ -47,11 +47,13 @@
 // "copier overrun"; every pointer is written as the cursor plus CCB_DELTA, which main's evacuation uses
 // to copy into scratch and move the block up as bytes), 1 the CHAIN (a free-list hole of the node's
 // size, else a bump from the state chain). Internal routines are AAPCS (r0-r3 and r12 clobbered, r4-r8
-// kept; r9 is TP and r10/r11 are never touched here), locals are stack slots, and the recursion through
-// the descriptors (at most 13 levels, term_message_copy caps the depth at 12) costs about 80 bytes of
-// machine stack per level (rt_sc_val 56 + rt_sc_fields 20), under 1.2 KB in all with the entry's own
-// frame: inside the _silica_rt_depth_reserve + MCHUNK_HEADROOM (512 + 1,024 bytes) that every machine
-// chunk keeps below its limit for runtime chains.
+// kept; r9 is TP and r10/r11 are kept), locals are stack slots. The recursion follows the VALUE, not
+// only the descriptors: term_message_copy caps the descriptor nesting at 12, but a `rec` ref's
+// descriptor names its own tuple (KIND 3), so a linked value recurses once per node, about 80 bytes of
+// machine stack a level in the copy (rt_sc_val 56 + rt_sc_fields 20) and 48 in the measure. The two
+// recursive routines are therefore CHECKED frames (below, "checked frames"): an actor's copy continues
+// in the next machine chunk when it reaches the limit, and a copy on a stack that cannot grow ends
+// before the stack's bottom.
 //
 // The copy control block (CCB, one on this single-core part, silica_rt_ccb_block; VRG_CCB is not
 // consulted): [0] dest mode (0 bump, 1 chain), [4] old mode (0 none, 1 chain node = old, 2 frame
@@ -252,13 +254,25 @@ silica_rt_ccb_block:
     pop     {r4-r6, pc}
     .size   silica_rt_state_alloc, . - silica_rt_state_alloc
 
-// silica_rt_state_free(r0 = acb, r1 = node, r2 = bytes): the node goes on the list for its size. Leaf.
+// silica_rt_state_free(r0 = acb, r1 = node, r2 = bytes): the node is cleared when it is released, then
+// goes on the list for its size (its link, and above 1,024 bytes its size, written after). Leaf; keeps
+// every register but r3 and r12.
     FUNC silica_rt_state_free
     ldr     r3, [r0, #ACB_SCHAIN]
     cmp     r3, #0
     beq.w   9f
     cmp     r1, #0
     beq.w   9f
+    push    {r4, r5}                        // clear [node, node + bytes), a word at a time
+    movw    r4, #0
+    mov     r3, r1
+    add     r12, r1, r2
+1:  cmp     r3, r12
+    bhs.w   11f
+    str     r4, [r3], #4
+    b.w     1b
+11: pop     {r4, r5}
+    ldr     r3, [r0, #ACB_SCHAIN]
     cmp     r2, #1024
     bhi.w   2f
     lsr     r12, r2, #3
@@ -674,12 +688,79 @@ silica_rt_ccb_block:
     bx      lr
     .size   rt_string_bytes, . - rt_string_bytes
 
+// ---- checked frames -------------------------------------------------------------------------------
+// rt_sm_val and rt_sc_val recurse once per level of the value (see the head of this file), so each
+// checks the machine stack before it builds its frame, the way an emitted prologue does (FRAME_ENTER,
+// shared/arm_vr.silica), after the scalar early-out so a word costs nothing. The fast path: sp lies in
+// [VRG_MLIMIT, the current machine chunk's top), the frame runs where it is. (Both bounds are read: on
+// the scheduler's stack VRG_MLIMIT still names the last actor's chunk, and a one-sided compare would
+// pass there for ever.) Otherwise silica_rt_stack_extend (rt_actors.S) decides, through rt_copier_room:
+//   an actor under its limit gets the next machine chunk; the frame runs from that chunk's top with
+//     silica_rt_chunk_return as its return address, which makes the chunk below current again and
+//     comes back to label 95 on the old chunk, where r10-r12 and the real return address are taken
+//     back (the chunk keeps the sp for that in CH_SAVED_SP);
+//   a frame on a fixed stack with room, or above the limit, runs where it is;
+//   no room does not come back: the copy ends as an allocation failure ends it (rt_copy_fail: what the
+//     copier holds goes back and the running actor ends (:explicit, :out_of_memory)); main under its
+//     own stack's last STACK_FIXED_ROOM bytes is main's fatal stack overflow.
+// So a value of any depth is copied, or the copy ends with a reason; no frame is built below a limit's
+// reserve. The check uses 32 bytes under the asking sp plus silica_rt_stack_extend's chain (the chain
+// of silica_rt_stack_grow), inside the reserve every limit keeps.
+#define COPIER_CHUNK_NEED 512    /* bytes above the limit the chunk entered must have (about six levels) */
+.macro CHECKED_FRAME
+    ldr     r12, [r9, #VRG_MLIMIT]
+    cmp     sp, r12
+    blo.w   94f
+    ldr     r12, [r9, #VRG_MCHUNK]
+    ldr     r12, [r12, #CH_TOP]
+    cmp     sp, r12
+    blo.w   97f
+94: push    {r0-r3, r10, r11, r12, lr}
+    mov     r0, sp
+    bl      rt_copier_room                  // r0 = 0: stays; else the chunk entered
+    cmp     r0, #0
+    beq.w   96f
+    add     r1, sp, #16
+    str     r1, [r0, #CH_SAVED_SP]          // label 95 finds {r10, r11, r12, lr} there
+    adr.w   r1, 95f
+    orr     r1, r1, #1
+    str     r1, [r0, #CH_RET]
+    ldr     lr, [r0, #CH_TOP]
+    pop     {r0-r3}
+    mov     sp, lr
+    MOV32   lr, silica_rt_chunk_return
+    orr     lr, lr, #1
+    b.w     97f
+95: pop     {r10, r11, r12, pc}             // back on the chunk below, the result in r0:r1
+96: pop     {r0-r3, r10, r11, r12, lr}
+97:
+.endm
+
+// rt_copier_room(r0 = the checked frame's sp) -> r0 = 0 (the frame stays where it is) or the machine
+// chunk entered; does not return when there is no room (see "checked frames").
+    LFUNC rt_copier_room
+    push    {r4, lr}
+    movw    r1, #COPIER_CHUNK_NEED
+    bl      silica_rt_stack_extend
+    cmp     r0, #1
+    bne.w   9f
+    bl      silica_rt_current
+    ldrb    r0, [r0, #ACB_KIND]
+    cmp     r0, #KIND_MAIN
+    bne.w   1f
+    ldr     r0, [sp, #4]                    // main: the fatal overflow, reported at the checked frame
+    bl      silica_rt_fatal_overflow
+1:  bl      rt_copy_fail
+9:  pop     {r4, pc}
+    .size   rt_copier_room, . - rt_copier_room
+
 // ---- the measure (pass 0) -------------------------------------------------------------------------
 // rt_sm_val(r0 = value lo, r1 = kind, r2 = aux): adds the bytes of the value's copy to CCB_TOTAL.
-// Frame: push {r4-r8, lr} + 8 (a list's SLOT at [sp, #0], CDATA at [sp, #4]).
+// Frame: push {r4-r8, lr} + 8 (a list's SLOT at [sp, #0], CDATA at [sp, #4]). A checked frame.
     LFUNC rt_sm_val
     cmp     r0, #65536
     blo.w   9f                              // an atom, nil, a small scalar: a word
+    CHECKED_FRAME
     push    {r4-r8, lr}
     sub     sp, #8
     mov     r4, r0                          // the value
@@ -826,7 +907,27 @@ silica_rt_ccb_block:
     beq.w   29b
     cmp     r8, #0
     beq.w   29b
-    ldr     r0, [sp, #4]
+    // Frame rule (CCB_OMODE 2, rt_frame.S silica_rt_ev_frame) and elements that are not followed (an
+    // inline slot, or an element entry of KIND 0): a data chunk that is OLD -- not in the callee's
+    // frames -- stays where it is and the copy's link names it; every chunk after it is older still.
+    // Only the handle and the chunks the callee made are copied, so a list passed on through a self
+    // tail call (build(n - 1, cons(n, acc))) costs its new handle and chunk an iteration, not a copy
+    // of the whole list. The measure and the copy apply the same test (rt_is_old on the chunk).
+    ldr     r0, [sp, #0]                    // SLOT
+    cmp     r0, #8
+    bne.w   77f
+    ldr     r0, [r5, #16]                   // the element entry's KIND
+    cmp     r0, #0
+    bne.w   78f                             // followed elements: every chunk is copied
+77: MOV32   r12, silica_rt_ccb_block
+    ldr     r0, [r12, #CCB_OMODE]
+    cmp     r0, #2
+    bne.w   78f
+    mov     r0, r8
+    bl      rt_is_old
+    cmp     r0, #0
+    bne.w   29b                             // an old chunk: nothing more to copy
+78: ldr     r0, [sp, #4]
     add     r0, r0, #16
     bl      rt_sm_add
 72: ldr     r0, [sp, #4]
@@ -894,6 +995,7 @@ silica_rt_ccb_block:
     LFUNC rt_sc_val
     cmp     r0, #65536
     blo.w   9f
+    CHECKED_FRAME                           // (see "checked frames" above the measure)
     push    {r4-r8, lr}
     sub     sp, #32
     mov     r4, r0
@@ -1100,7 +1202,27 @@ silica_rt_ccb_block:
     beq.w   79f
     cmp     r7, #0
     beq.w   79f
-    ldr     r0, [sp, #20]
+    // an old chunk under the frame rule is kept, as the measure counted (see rt_sm_val)
+    ldr     r0, [sp, #16]                   // SLOT
+    cmp     r0, #8
+    bne.w   77f
+    ldr     r0, [r5, #16]                   // the element entry's KIND
+    cmp     r0, #0
+    bne.w   78f
+77: MOV32   r12, silica_rt_ccb_block
+    ldr     r0, [r12, #CCB_OMODE]
+    cmp     r0, #2
+    bne.w   78f
+    mov     r0, r7
+    bl      rt_is_old
+    cmp     r0, #0
+    beq.w   78f
+    ldr     r2, [sp, #12]                   // the link of the handle or of the last copied chunk
+    str     r7, [r2, #0]                    // names the old chunk itself (no delta: it does not move)
+    movw    r3, #0
+    str     r3, [r2, #4]
+    b.w     79f
+78: ldr     r0, [sp, #20]
     add     r0, r0, #16
     bl      rt_place
     str     r0, [sp, #24]                   // dest chunk

@@ -1,0 +1,68 @@
+// Growable stack chunks: a self tail call over an aggregate parameter whose callee results are kept and
+// whose body makes an eight-parameter call (the most a function takes) every iteration. loop(i, n, st,
+// acc) binds r from mk(i, st) (a record { x: st.x + i, y: st.y + 2 } built from the aggregate
+// parameter), calls w8(i, r.x, r.y, 1, 2, 3, 4, 5) with w8(p1..p8) = p1 + 2*p2 + ... + 8*p8 (so a
+// swapped, dropped or clobbered argument changes the sum), adds the result to acc and tail calls itself
+// with i + 1 and the record r as the next st. The frame is replaced, not grown, so the loop must run in
+// flat memory however many iterations it makes.
+// The actor (:keep_high_water, which never gives stack back) answers 1,000 iterations and then 100,000
+// iterations. After each answer the driver reads get_actor_memory_usage; the high water after the
+// 100,000-iteration message must equal the high water after the 1,000-iteration one (a loop that grew a
+// frame or chunk per iteration would raise it by megabytes).
+// Sums (computed by simulating the loop): 1,000 iterations 337937500; 100,000 iterations
+// 333378343750000.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 337937500, 333378343750000, true, then done, then the status line.
+
+use trial_support_atom;
+
+fn mk(i: int64, st: { x: int64, y: int64 }) -> { x: int64, y: int64 } {
+    { x: st.x + i, y: st.y + 2 }
+}
+
+fn w8(p1: int64, p2: int64, p3: int64, p4: int64, p5: int64, p6: int64, p7: int64, p8: int64) -> int64 {
+    p1 + 2 * p2 + 3 * p3 + 4 * p4 + 5 * p5 + 6 * p6 + 7 * p7 + 8 * p8
+}
+
+fn loop(i: int64, n: int64, st: { x: int64, y: int64 }, acc: int64) -> int64 {
+    case i > n of {
+        true -> acc;
+        false -> {
+            r: { x: int64, y: int64 } <- mk(i, st);
+            t: int64 <- w8(i, r.x, r.y, 1, 2, 3, 4, 5);
+            loop(i + 1, n, r, acc + t)
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- loop(1, msg, { x: 0, y: 0 }, 0);
+    (:reply, r, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                r1: int64 <- call(w, 1000 impl ActorMessage {});
+                u1: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                r2: int64 <- call(w, 100000 impl ActorMessage {});
+                u2: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_int64(r1);
+                println("");
+                print_int64(r2);
+                println("");
+                print_boolean(u2.high_water == u1.high_water);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

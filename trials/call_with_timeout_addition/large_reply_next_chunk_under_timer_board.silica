@@ -1,0 +1,245 @@
+// BOARD FORM (ESP32-S3_raw and ESP32-S3_idf; the host form is large_reply_next_chunk_under_timer). Same
+// shape, scaled to the ~350 KB board heap: the reply is a list of 200 int64 (about 4.8 KB built in the
+// target and copied into the caller, still larger than the first auxiliary chunks), two callers against one target, the warm-up recursion 100
+// frames deep and the 16 call depths 16 frames apart (16 .. 256), so the sweep covers the board's
+// 4 KB stack chunks (a frame is a few tens of bytes). Sum 1 .. 200 = 20100. The output is the host's.
+// The Nucleo does not run it (targets/STM32-L476RG_raw.skip: ~28 KB heap).
+//
+// Spec §16.1.1.2 and §15.1.2.2: a timed call whose composite reply is larger than any plain stack chunk
+// (a list of 40,000 int64, about 320 KB; see the board form note above) is copied into the caller's stack at the call site, which grows
+// the stack by the next chunk (or chunks) while the call's timer is armed. The call site is moved along
+// the caller's current chunk: first the caller recurses 300 frames deep and returns (a deeper chunk is
+// then retained), then it makes the timed call at 16 recursion depths, 64 frames apart, so that one of
+// them sits near the end of its chunk whatever the chunk size is. Each reply's sum is checked
+// (1 + 2 + ... + 200 = 20100). A reply that is lost, cut, copied twice or timed out would show.
+// Two callers run at once against one target (main launches each without recursion).
+// Expected (by hand):
+//   sum ok: 16
+//   timeouts: 0
+//   done
+// (sum ok: 16 is printed when every one of the 2 callers had all 16 replies right.)
+// exit status 0
+
+fn elements() -> int64 {
+    200
+}
+
+fn expected_sum() -> int64 {
+    20100
+}
+
+fn callers() -> int64 {
+    2
+}
+
+fn first_depth() -> int64 {
+    16
+}
+
+fn depth_step() -> int64 {
+    16
+}
+
+fn warm_depth() -> int64 {
+    100
+}
+
+fn nil_int() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_int(x: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- prepend[int64, mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+fn up_to(n: int64) -> List[int64, mem(normal)] {
+    case n == 0 of {
+        true -> nil_int();
+        false -> cons_int(n, up_to(n - 1))
+    }
+}
+
+fn sum_acc(xs: List[int64, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_acc(xs.tail, acc + xs.head)
+    }
+}
+
+// The target answers the list 1 .. elements() to every request.
+fn big_target(msg: atom, state: int64) -> (:reply, List[int64, mem(normal)], int64) {
+    (:reply, up_to(elements()), state + 1)
+}
+
+// 1: the reply is whole; 1000: timed out; 0: a reply with a wrong sum.
+fn big_result(r: (:reply, List[int64, mem(normal)]) | :timeout) -> int64 {
+    case r of {
+        (:reply, v: List[int64, mem(normal)]) -> case sum_acc(v, 0) == expected_sum() of {
+            true -> 1;
+            false -> 0
+        };
+        :timeout -> 1000
+    }
+}
+
+fn call_big(t: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        r: (:reply, List[int64, mem(normal)]) | :timeout <- call_with_timeout(t, :big impl ActorMessage {}, 5000)
+    produces
+        pure big_result(r)
+    end
+}
+
+// d plain (non-tail) frames above the call: every frame adds 10000 to the answer, so the answer is
+// 10000 * d + the call's result (below 10000).
+fn at_depth(d: int64, t: actor_ref) -> int64 {
+    case d == 0 of {
+        true -> call_big(t);
+        false -> {
+            r: int64 <- at_depth(d - 1, t);
+            r + 10000
+        }
+    }
+}
+
+fn warm(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- warm(n - 1);
+            r + 1
+        }
+    }
+}
+
+// Sixteen calls at depths first_depth() + k * depth_step(), k = 0 .. 15; the answer is the number of
+// whole replies + 1000 * the number of timeouts.
+fn sweep(t: actor_ref, k: int64, acc: int64) -> int64 {
+    case k == 16 of {
+        true -> acc;
+        false -> sweep_one(t, k, acc)
+    }
+}
+
+fn sweep_next(t: actor_ref, k: int64, acc: int64, res: int64) -> int64 {
+    sweep(t, k + 1, acc + res % 10000)
+}
+
+fn sweep_one(t: actor_ref, k: int64, acc: int64) -> int64 {
+    sweep_next(t, k, acc, at_depth(first_depth() + k * depth_step(), t))
+}
+
+// The caller: on :go it warms its stack, sweeps, and casts the packed answer to the collector.
+fn caller(msg: atom, state: { t: actor_ref, c: actor_ref }) -> (:no_reply, { t: actor_ref, c: actor_ref }) {
+    sequence proc[concurrency]
+        _: int64 <- warm(warm_depth());
+        acc: int64 <- sweep(state.t, 0, 0);
+        _: boolean <- cast(state.c, acc impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn say_ok(good: int64) -> atom {
+    sequence proc[device_io]
+        _: atom <- case good == callers() of {
+            true -> println("sum ok: 16");
+            false -> println("sum ok: mismatch")
+        }
+    produces
+        pure :ok
+    end
+}
+
+fn finish(good: int64, tmo: int64) -> boolean {
+    sequence proc[concurrency, device_io]
+        _: atom <- say_ok(good);
+        print("timeouts: ");
+        print_int64(tmo);
+        println("");
+        println("done");
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+// The collector: state is the callers heard from, those with all 16 replies whole, and the timeouts.
+fn collector(msg: int64, state: { n: int64, good: int64, tmo: int64 }) -> (:no_reply, { n: int64, good: int64, tmo: int64 }) {
+    collect(state.n + 1, add_good(msg, state.good), state.tmo + msg / 1000)
+}
+
+fn add_good(msg: int64, good: int64) -> int64 {
+    case msg % 1000 == 16 of {
+        true -> good + 1;
+        false -> good
+    }
+}
+
+fn collect(n: int64, good: int64, tmo: int64) -> (:no_reply, { n: int64, good: int64, tmo: int64 }) {
+    case n == callers() of {
+        true -> case finish(good, tmo) of {
+            _: boolean -> (:no_reply, { n: n, good: good, tmo: tmo })
+        };
+        false -> (:no_reply, { n: n, good: good, tmo: tmo })
+    }
+}
+
+// Spawn one caller against t and send it :go (main calls this once per caller, without recursion).
+fn launch_one(t: actor_ref, c: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        w: actor_ref <- spawn({ t: t, c: c }, caller, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :go impl ActorMessage {})
+    produces
+        pure true
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        c: actor_ref <- spawn({ n: 0, good: 0, tmo: 0 }, collector, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        t1: actor_ref <- spawn(0, big_target, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- launch_one(t1, c);
+        _: boolean <- launch_one(t1, c);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

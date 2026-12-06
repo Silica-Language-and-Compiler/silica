@@ -29,8 +29,10 @@ On Linux, compile with the native compiler for the machine (`binaries/silica-com
 
 ```sh
 for f in Supervisor adder main __silica_runtime; do cc -c -x assembler $f.sams -o $f.o; done
-cc main.o adder.o Supervisor.o __silica_runtime.o -o first_program -no-pie -rdynamic -lpthread
+cc main.o adder.o Supervisor.o __silica_runtime.o -o first_program -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread
 ```
+
+`-Wl,-z,relro -Wl,-z,now`: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
 
 `-e main` is for dyld, which calls the entry point as a function; on Linux the kernel starts the process at
 the entry point with `argc` on top of the stack and no return address, so `main` would run 8 bytes off the

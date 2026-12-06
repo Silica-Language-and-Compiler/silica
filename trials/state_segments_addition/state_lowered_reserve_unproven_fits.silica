@@ -1,0 +1,115 @@
+// A lowered reserve with an UNPROVEN behaviour whose state stays under it: the keeper is spawned with
+// stack_policy(1048576, :keep_high_water), a reserve of 1 MiB for stack chunks and state segments
+// together. Its state is a List of records { a: i, b: i }. The DRIVER (the work, at the default
+// reservation) builds a list of 5,000 records (about 200 KB) once and sends it to the keeper 1,000 times
+// in a (:set, List) message; every message REPLACES the keeper's state by the received list (the old
+// state cannot be proven dead: W2300 and the fallback compaction, which holds the old state and the
+// copy at once, about 2 x 250 KB plus the stack at its peak). The big list is built by the driver, not
+// by the keeper, because the recursive builder needs about 464 bytes of stack a record and would end a
+// keeper under a 1 MiB reserve by its stack alone; this trial tests the STATE under the reserve.
+// The driver then asks for the state's sum (:sum) and length (:len). The keeper survives all 1,000
+// replacements under the reserve: the sum of a is 5000 * 5001 / 2 = 12502500 and the sum of b the same,
+// 25005000 in all; the length is 5000. (state_lowered_reserve_unproven_exceeds is the same with 15,000
+// records, about 600 KB, which end the keeper with :reservation_exceeded through the state cap.)
+// Forms borrowed from: state_unproven_stays_flat_keep_state_area (unproven replacement, call loop),
+// state_growth_passes_cap (lowered reserve).
+// Expected: 25005000, 5000, then done, then the status line (atom index 2).
+
+use trial_support_atom;
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: i };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn make_list() -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        fresh: List[{ a: int64, b: int64 }, mem(normal)] <- build(5000, empty)
+    produces
+        pure fresh
+    end
+}
+
+fn sum_of(xs: List[{ a: int64, b: int64 }, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_of(xs.tail, acc + xs.head.a + xs.head.b)
+    }
+}
+
+fn count_of(xs: List[{ a: int64, b: int64 }, mem(normal)]) -> int64 {
+    sequence proc[mem(normal)]
+        n: int64 <- length[{ a: int64, b: int64 }, mem(normal)](xs)
+    produces
+        pure n
+    end
+}
+
+fn keeper(msg: (:set, List[{ a: int64, b: int64 }, mem(normal)]) | :sum | :len, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:reply, int64, List[{ a: int64, b: int64 }, mem(normal)]) {
+    case msg of {
+        (:set, xs: List[{ a: int64, b: int64 }, mem(normal)]) -> (:reply, 0, xs);
+        :sum -> (:reply, sum_of(state, 0), state);
+        :len -> (:reply, count_of(state), state)
+    }
+}
+
+fn new_keeper() -> actor_ref {
+    sequence proc[concurrency, mem(normal)]
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        w: actor_ref <- spawn(empty, keeper, stack_policy(1048576, :keep_high_water), state_policy(:keep_state_area))
+    produces
+        pure w
+    end
+}
+
+fn drive(w: actor_ref, xs: List[{ a: int64, b: int64 }, mem(normal)], i: int64) -> int64 {
+    case i == 0 of {
+        true -> 0;
+        false -> drive_step(w, xs, i)
+    }
+}
+
+fn drive_step(w: actor_ref, xs: List[{ a: int64, b: int64 }, mem(normal)], i: int64) -> int64 {
+    sequence proc[concurrency]
+        _: int64 <- call(w, (:set, xs) impl ActorMessage {})
+    produces
+        pure drive(w, xs, i - 1)
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- new_keeper();
+                xs: List[{ a: int64, b: int64 }, mem(normal)] <- make_list();
+                _: int64 <- drive(w, xs, 1000);
+                s: int64 <- call(w, :sum impl ActorMessage {});
+                n: int64 <- call(w, :len impl ActorMessage {});
+                print_int64(s);
+                println("");
+                print_int64(n);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

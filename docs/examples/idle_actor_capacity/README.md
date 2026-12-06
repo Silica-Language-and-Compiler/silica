@@ -84,7 +84,7 @@ echo main.silica > silica.config
 ../../../binaries/silica-compiler
 cc -c -x assembler main.sams -o main.o
 cc -c -x assembler __silica_runtime.sams -o __silica_runtime.o
-cc main.o __silica_runtime.o -o idle_actor_capacity -no-pie -rdynamic -lpthread
+cc main.o __silica_runtime.o -o idle_actor_capacity -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread
 ```
 
 Do not pass `-Wl,-e,main` on Linux. The macOS line above works because dyld calls the entry point as a
@@ -97,7 +97,7 @@ stack faults before any output: on x86-64 `movaps` in `pthread_create`, reached 
 `[silica] fault at ... addr=0x0 actor=0x0`, exit 70. And `main`'s `ret` would have nowhere to go. With
 `crt1.o` (no `-e`), `_start` calls `main` the ordinary way. `-no-pie`: the emitted data tables hold absolute
 addresses. `-rdynamic`: the failure banner names behaviours through `dladdr`, which on glibc sees only
-`.dynsym`.
+`.dynsym`. `-Wl,-z,relro -Wl,-z,now`: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
 
 On Linux the program ends only when it reads the line `exit` (with its newline) on a standard input that stays
 open; end-of-file alone never ends it, so do not start it under `nohup` or with `</dev/null`. Run it from a

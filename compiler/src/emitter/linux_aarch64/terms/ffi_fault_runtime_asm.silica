@@ -105,7 +105,7 @@ Lrta_claim:
 	mov	x0, x20
 	adrp	x1, silica_rt_fault_dlinfo
 	add	x1, x1, :lo12:silica_rt_fault_dlinfo
-	bl	dladdr
+	bl	silica_rt_nc_dladdr
 	cbz	w0, Lrta_eol
 	adrp	x21, silica_rt_fault_dlinfo
 	add	x21, x21, :lo12:silica_rt_fault_dlinfo
@@ -129,7 +129,7 @@ Lrta_eol:
 	add	x0, x0, :lo12:Lpfs_eol
 	bl	silica_rt_fault_puts
 	mov	w0, #71
-	bl	_exit
+	bl	silica_rt_nc__exit
 Lrta_park:
 	yield
 	b	Lrta_park
@@ -217,7 +217,7 @@ silica_rt_abort_dest_take:
 
 fn emit_ffi_fault_runtime_asm() -> string {
     bss: string <- "	.bss
-	.p2align	3
+	.p2align	4
 silica_rt_ffi_altstack_mem:
 	.zero	65536
 silica_rt_sync_fault_handlers_installed:
@@ -268,6 +268,13 @@ Lloh_ifh1:
 	mov	w9, #1
 	str	w9, [x8]
 	sub	sp, sp, #192
+// The main thread's alternate stack is part of the image (.bss, 16-aligned) and lives for the process:
+// it is zeroed for the claim here, once, before the kernel is told of it (spec 12.4.4), and is never
+// released.
+	adrp	x0, silica_rt_ffi_altstack_mem
+	add	x0, x0, :lo12:silica_rt_ffi_altstack_mem
+	mov	x1, #65536
+	bl	silica_rt_clear_claim
 // Linux stack_t: ss_sp @0, ss_flags (int) @8, ss_size @16.
 Lloh_as0:
 	adrp	x9, silica_rt_ffi_altstack_mem
@@ -279,7 +286,7 @@ Lloh_as1:
 	str	x9, [sp, #16]
 	mov	x0, sp
 	mov	x1, xzr
-	bl	sigaltstack
+	bl	silica_rt_nc_sigaltstack
 Lloh_asf0:
 	adrp	x9, silica_rt_ffi_altstack_active
 Lloh_asf1:
@@ -308,19 +315,19 @@ Lloh_h1:
 	mov	w0, #11
 	add	x1, sp, #32
 	mov	x2, xzr
-	bl	sigaction
+	bl	silica_rt_nc_sigaction
 	mov	w0, #7
 	add	x1, sp, #32
 	mov	x2, xzr
-	bl	sigaction
+	bl	silica_rt_nc_sigaction
 	mov	w0, #4
 	add	x1, sp, #32
 	mov	x2, xzr
-	bl	sigaction
+	bl	silica_rt_nc_sigaction
 	mov	w0, #8
 	add	x1, sp, #32
 	mov	x2, xzr
-	bl	sigaction
+	bl	silica_rt_nc_sigaction
 	add	sp, sp, #192
 L_ifh_done:
 	ldp	x29, x30, [sp], #16
@@ -363,6 +370,7 @@ silica_rt_ffi_trial_arena_base:
 	ret
 L_tab_zero:
 	mov	x0, xzr
+	ldp	x19, x20, [sp], #16
 	ldp	x29, x30, [sp], #16
 	ret
 	.cfi_endproc
@@ -383,38 +391,9 @@ silica_rt_sync_fault_handler:
 	mov	x0, x24
 	bl	silica_rt_fault_in_handler
 	cbnz	w0, L_sfh_last_resort
-// Stack growth is established first (spec §15.1.2.2): a fault at an address inside the current
-// actor's reservation is growth, and only afterwards is a guarded foreign fault considered.
-// Linux siginfo_t: si_addr @16.
-	bl	silica_rt_tls_current_actor_get
-	mov	x20, x0
-	cbz	x20, Lsfh_not_stack
-	ldr	x21, [x20, #272]
-	cbz	x21, Lsfh_not_stack
-	ldr	x19, [x23, #16]
-	cmp	x19, x21
-	b.lo	Lsfh_not_stack
-	ldr	x9, [x20, #280]
-	add	x9, x21, x9
-	cmp	x19, x9
-	b.hs	Lsfh_not_stack
-	mov	x0, x20
-	mov	x1, x19
-	bl	silica_rt_stack_grow_to
-	cbz	x0, L_sfh_done
-	cmp	x0, #1
-	b.eq	L_sfh_exhausted
-	cmp	x0, #2
-	b.eq	L_sfh_unrecoverable
-// 3: the address is committed now. Another thread committed it after this fault (a replier growing
-// this actor's reservation for a reply: silica_rt_reply_place), so the access is retried. Only an
-// instruction fetch (si_addr = pc @440: the stack is never executable) faults at a committed address.
-	cmp	x0, #3
-	b.ne	Lsfh_not_stack
-	cbz	x24, Lsfh_not_stack
-	ldr	x9, [x24, #440]
-	cmp	x9, x19
-	b.ne	L_sfh_done
+// There is no fault-driven stack growth: an actor's stack is chunks it maps itself
+// (hosted_chained_stack_chunks.md §9), so a fault at any address is a fault. A guarded foreign fault
+// (a foreign call's guard page included) is recovered below; anything else is fatal.
 Lsfh_not_stack:
 // The report fields are process-wide, so they are recorded only once the fault is known not to be
 // stack growth: an actor taking growth faults on another thread must not overwrite them while a fatal
@@ -453,7 +432,7 @@ Lsfh_no_actor:
 	add	x0, x0, :lo12:silica_rt_sync_fault_handler
 	adrp	x1, silica_rt_fault_dlinfo
 	add	x1, x1, :lo12:silica_rt_fault_dlinfo
-	bl	dladdr
+	bl	silica_rt_nc_dladdr
 	adrp	x1, silica_rt_fault_dlinfo
 	add	x1, x1, :lo12:silica_rt_fault_dlinfo
 	ldr	x2, [x1, #8]
@@ -469,61 +448,12 @@ Lsfh_pc_done:
 	bl	silica_rt_ffi_guarded_fault_handler_try
 	cbnz	w0, L_sfh_done
 	b	L_sfh_crash
-L_sfh_exhausted:
-// The end of the reservation, for this actor only (decision 39, chunk15_stack_memory_design.md §10):
-// (:explicit, :reservation_exceeded) when the program lowered it (#376 = 1), (:explicit, :out_of_memory)
-// when the default reservation, the machine's memory plus swap, is used up. X8 = the reason atom.
-	ldr	x9, [x20, #376]
-	cbz	x9, L_sfh_exhausted_default
-	adrp	x8, silica_rt_reservation_exceeded_atom
-	add	x8, x8, :lo12:silica_rt_reservation_exceeded_atom
-	ldr	x8, [x8]
-	b	L_sfh_exhausted_reason
-L_sfh_exhausted_default:
-	adrp	x8, silica_rt_out_of_memory_atom
-	add	x8, x8, :lo12:silica_rt_out_of_memory_atom
-	ldr	x8, [x8]
-L_sfh_exhausted_reason:
-	ldr	x9, [x20, #440]
-	cbz	x9, L_sfh_exhausted_thread
-// A carrier actor (item N stage 1): the exit runs on the carrier's stack, reached by returning from
-// this handler into silica_rt_actor_fail_current(ACB, atom) with the signal frame unwound by the
-// kernel, so the carrier thread's alternate-stack state and signal mask are those of a thread
-// outside a handler when the next actor on it faults. Linux AArch64 ucontext_t (X24): uc_mcontext
-// (struct sigcontext) inline at +176: fault_address +0, regs[0..30] at +8 (x0 at 184, x1 at 192),
-// sp at +256 (432), pc at +264 (440, what the handler reads above), pstate at 448. The handler
-// returns normally; glibc's restorer (sa_restorer, set by sigaction) runs rt_sigreturn, which
-// restores the signal mask (uc_sigmask, untouched) and the registers from this frame; the next
-// fault on the thread is taken on its alternate stack again because SP is then outside it.
-	str	x20, [x24, #184]
-	str	x8, [x24, #192]
-	ldr	x11, [x9, #48]
-	str	x11, [x24, #432]
-	adrp	x11, silica_rt_actor_fail_current
-	add	x11, x11, :lo12:silica_rt_actor_fail_current
-	str	x11, [x24, #440]
-	b	L_sfh_done
-L_sfh_exhausted_thread:
-	mov	x0, x20
-	mov	x1, x8
-	bl	silica_rt_actor_fail_current
-	b	L_sfh_crash
-L_sfh_unrecoverable:
-// The host refused to commit memory for a growing actor stack. That is a runtime abort, not a
-// fault (spec §15.4.10.2, §15.4.5.5): status 71, reported at the instruction that touched the stack.
-	adrp	x0, Lrta_r_stack_commit
-	add	x0, x0, :lo12:Lrta_r_stack_commit
-	mov	x1, xzr
-	cbz	x24, Lsfh_unrec_pc
-	ldr	x1, [x24, #440]
-Lsfh_unrec_pc:
-	b	silica_rt_abort_with_pc
 L_sfh_crash:
 // Process-fatal: the report line, then C _exit, never exit(), which would run atexit handlers and
 // flush stdio from inside the signal handler (spec §15.4.5.5).
 	bl	silica_rt_print_fault_site
 	mov	w0, #70
-	bl	_exit
+	bl	silica_rt_nc__exit
 L_sfh_last_resort:
 	mov	x0, x23
 	mov	x1, x24
@@ -588,7 +518,7 @@ L_gft_store_arena:
 	adrp	x1, silica_rt_fault_dlinfo
 	add	x1, x1, :lo12:silica_rt_fault_dlinfo
 	stp	x19, x20, [sp, #-16]!
-	bl	dladdr
+	bl	silica_rt_nc_dladdr
 	ldp	x19, x20, [sp], #16
 	cbz	w0, Lgft_do_jmp
 	adrp	x1, silica_rt_fault_dlinfo
@@ -694,6 +624,7 @@ L_gff_started_set:
 	cbz	x21, L_gff_thread_actor
 	ldr	x9, [x21, #48]
 	mov	sp, x9
+	str	xzr, [x19, #368]
 	mov	x0, x19
 	mov	x1, xzr
 	bl	silica_rt_actor_stack_free
@@ -726,7 +657,7 @@ L_gff_process:
 // (spec §15.4.5.5), reported from the fields the handler recorded before it jumped back here.
 	bl	silica_rt_print_fault_site
 	mov	w0, #70
-	bl	_exit
+	bl	silica_rt_nc__exit
 	b	L_gff_process
 	.cfi_endproc
 	.section .rodata
@@ -770,7 +701,7 @@ Lfp_w:
 	mov	x2, x1
 	mov	x1, x19
 	mov	x0, #2
-	bl	write
+	bl	silica_rt_nc_write
 Lfp_out:
 	ldr	x19, [sp, #16]
 	ldp	x29, x30, [sp], #32
@@ -802,7 +733,7 @@ Lph_w:
 	mov	x0, #2
 	mov	x1, x20
 	mov	x2, #16
-	bl	write
+	bl	silica_rt_nc_write
 	ldp	x21, x22, [sp, #32]
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #48
@@ -817,16 +748,16 @@ silica_rt_print_fault_site:
 	adrp	x19, silica_rt_fault_pc
 	add	x19, x19, :lo12:silica_rt_fault_pc
 	ldr	x20, [x19]
-	cbz	x20, Lpfs_done
 	adrp	x0, Lpfs_pre
 	add	x0, x0, :lo12:Lpfs_pre
 	bl	silica_rt_fault_puts
 	mov	x0, x20
 	bl	silica_rt_fault_puthex
+	cbz	x20, Lpfs_nl
 	mov	x0, x20
 	adrp	x1, silica_rt_fault_dlinfo
 	add	x1, x1, :lo12:silica_rt_fault_dlinfo
-	bl	dladdr
+	bl	silica_rt_nc_dladdr
 	cbz	w0, Lpfs_nl
 	adrp	x21, silica_rt_fault_dlinfo
 	add	x21, x21, :lo12:silica_rt_fault_dlinfo
@@ -902,7 +833,7 @@ silica_rt_fault_in_handler:
 // Linux stack_t at sp+24: ss_sp @0, ss_flags (int) @8, ss_size @16.
 	mov	x0, xzr
 	add	x1, sp, #24
-	bl	sigaltstack
+	bl	silica_rt_nc_sigaltstack
 	cbnz	w0, Lfih_no
 	ldr	w9, [sp, #32]
 	tbnz	w9, #1, Lfih_no
@@ -951,7 +882,7 @@ Llr_write:
 	add	x0, x0, :lo12:Lpfs_eol
 	bl	silica_rt_fault_puts
 	mov	w0, #70
-	bl	_exit
+	bl	silica_rt_nc__exit
 Llr_hang:
 	b	Llr_hang
 	.p2align	2
@@ -1024,7 +955,7 @@ silica_rt_fault_site_snprint:
 	mov	x0, x22
 	adrp	x1, silica_rt_fault_dlinfo
 	add	x1, x1, :lo12:silica_rt_fault_dlinfo
-	bl	dladdr
+	bl	silica_rt_nc_dladdr
 	cbz	w0, Lfss_eol
 	adrp	x24, silica_rt_fault_dlinfo
 	add	x24, x24, :lo12:silica_rt_fault_dlinfo

@@ -63,8 +63,10 @@
 // heap block with a 64-byte header (chain links, size, the entering frame's return address and the
 // caller's sp, the limit, the top, the index) and a 64-byte band, the frames or slabs above, filled
 // downward from the top. Nothing is taken at spawn: the scheduler gives an actor its first chunks when
-// it dispatches it (2 KB machine, 512 B auxiliary), and at each dispatch boundary it gives back what its
-// stack_policy algorithm does not keep ("Stack release policies" below). Growth is where emitted code checks its limits:
+// it dispatches it (2 KB machine, 512 B auxiliary), and at each dispatch boundary it gives back, to the
+// heap, what its stack_policy algorithm does not keep ("Stack release policies" below): an actor holds
+// only what its algorithm keeps, and one that holds nothing takes first chunks from the heap at its
+// next dispatch. Growth is where emitted code checks its limits:
 // every prologue compares its would-be sp with VRG_MLIMIT (the current chunk's band top plus
 // _silica_rt_depth_reserve, the deepest runtime chain emitted code can call), every auxiliary
 // reservation the new SP with VRG_ALIMIT. There is no guard watchpoint on this port: the limit checks
@@ -406,7 +408,7 @@ silica_rt_wall_clock:
 // holder remains it is marked TR_OWN_DONE and left to silica_rt_tramp_release; while a walker holds its
 // rows (SB_CT_USERS) it is left to the last walker (SB_CT_PENDING bit 1). AAPCS.
     FUNC silica_rt_free_acb
-    push    {r4, lr}
+    push    {r4, r5, r6, lr}
     mov     r4, r0
     // The actor has ended: its pending timers are cancelled (spec §22.14.2) and their buffers given back
     // (a due timer would find no actor by the identity anyway).
@@ -419,14 +421,14 @@ silica_rt_wall_clock:
     beq.w   1f
     orr     r1, r1, #TR_OWN_DONE
     str     r1, [r0, #SB_TRAMP_RAN]
-    pop     {r4, pc}
+    pop     {r4, r5, r6, pc}
 1:  ldr     r1, [r0, #SB_CT_USERS]
     cmp     r1, #0
     beq.w   11f
     ldr     r1, [r0, #SB_CT_PENDING]
     orr     r1, r1, #2
     str     r1, [r0, #SB_CT_PENDING]
-    pop     {r4, pc}
+    pop     {r4, r5, r6, pc}
 11: movw    r1, #0
     str     r1, [r4, #ACB_SB]
     bl      silica_rt_free
@@ -436,7 +438,12 @@ silica_rt_wall_clock:
     movw    r1, #0
     str     r1, [r4, #ACB_RING]
     bl      silica_rt_free
-21: movw    r0, #ST_DEAD
+21: ldr     r5, [r4, #ACB_ALL_NEXT]         // the ACB is cleared when it is released; it keeps its place
+    mov     r0, r4                          // in the all-ACB chain
+    movw    r1, #ACB_SIZE
+    bl      silica_rt_zero_block
+    str     r5, [r4, #ACB_ALL_NEXT]
+    movw    r0, #ST_DEAD
     strb    r0, [r4, #ACB_STATUS]
     mvn     r0, #0                          // recycled: its identity no longer resolves (§15.1.4)
     str     r0, [r4, #ACB_ID]
@@ -445,7 +452,7 @@ silica_rt_wall_clock:
     ldr     r2, [r1]
     str     r2, [r4, #ACB_FREE_NEXT]
     str     r4, [r1]
-    pop     {r4, pc}
+    pop     {r4, r5, r6, pc}
     .size   silica_rt_free_acb, . - silica_rt_free_acb
 
 // silica_rt_tramp_release(r0 = acb, r1 = hold): a holder of a supervisor's ACB (TR_SPAWNER or TR_NOTICE)
@@ -495,12 +502,17 @@ silica_rt_wall_clock:
     pop     {r4, pc}
     .size   silica_rt_alloc_node_or_null, . - silica_rt_alloc_node_or_null
 
+// silica_rt_free_node(r0 = node): the node is cleared when it is released, then joins the free list.
+// Keeps r0 and r3.
     FUNC silica_rt_free_node
+    push    {r3, lr}
+    movw    r1, #MSG_SIZE
+    bl      silica_rt_zero_block            // keeps r0
     MOV32   r1, silica_rt_node_free
     ldr     r2, [r1]
     str     r2, [r0, #MSG_NEXT]
     str     r0, [r1]
-    bx      lr
+    pop     {r3, pc}
     .size   silica_rt_free_node, . - silica_rt_free_node
 
 // rt_node_release_payload(r0 = node): the message copy a cast, send or call carried (its mailbox
@@ -900,7 +912,8 @@ rt_publish_context:
     bl      silica_rt_actor_stacks_prepare
     cbz     r0, 4f
     // no memory for its first chunks: the actor ends with (:explicit, :out_of_memory) before it runs
-    // (set here: it is not the running context); its exit path follows as for a trap
+    // (set here: it is not the running context); its exit path follows as for a trap. An actor that
+    // has never run comes here, and an idle one whose algorithm released its first chunks.
     MOV32   r0, silica_registry_atom_out_of_memory
     ldr     r0, [r0]
     strh    r0, [r5, #ACB_REASON_ATOM]
@@ -1024,7 +1037,36 @@ rt_publish_context:
 //   4 release_when_idle   everything, stamped (ACB_LAST_MSG, SysTick ms); silica_rt_actor_idle_scan frees
 //                         it once a second has passed without a message
 //   5 keep_high_water     everything
+// Every algorithm then clears the kept chunks this dispatch reached (rt_chain_clear), so the stack memory
+// a message used is cleared at its boundary whether the chunk goes back (silica_rt_free clears it) or
+// stays.
+// An actor holds only what its algorithm keeps. A released chunk goes straight to the heap, cleared on
+// release and cleared again by the heap when the memory is next claimed; no chunk is pooled. An idle
+// actor that holds no chunk takes first chunks from the heap at its next dispatch
+// (silica_rt_actor_stacks_prepare), and when the heap cannot give them it is ended with
+// (:explicit, :out_of_memory) (silica_rt_sched_loop). Its state (the state word and the state chain)
+// is not stack memory: no release touches it.
 // The lowered reservation (the policy word's top bits) is not enforced (rt_actors.S silica_rt_chunk_next).
+
+// rt_chain_clear(r0 = chunk, r1 = n): the frames part [CH_USABLE_OFF, CH_SIZE) of chunk and the chunks
+// above it, n chunks at most, is cleared (the header stays live). AAPCS.
+    LFUNC rt_chain_clear
+    push    {r4, r5, r6, lr}
+    mov     r4, r0
+    mov     r5, r1
+1:  cmp     r4, #0
+    beq.w   9f
+    cmp     r5, #0
+    beq.w   9f
+    add     r0, r4, #CH_USABLE_OFF
+    ldr     r1, [r4, #CH_SIZE]
+    sub     r1, r1, #CH_USABLE_OFF
+    bl      silica_rt_zero_block
+    sub     r5, r5, #1
+    ldr     r4, [r4, #CH_NEXT]
+    b.w     1b
+9:  pop     {r4, r5, r6, pc}
+    .size   rt_chain_clear, . - rt_chain_clear
 
 // rt_chain_bytes(r0 = chunk) -> r0 = the bytes of that chunk and every chunk above it. Leaf: r0, r1, r12.
     LFUNC rt_chain_bytes
@@ -1040,7 +1082,7 @@ rt_publish_context:
     .size   rt_chain_bytes, . - rt_chain_bytes
 
 // rt_chain_trim(r0 = &head, r1 = keep): the chain keeps its first `keep` chunks and the rest go back
-// (keep 0: the whole chain, the head cleared). AAPCS.
+// to the heap (keep 0: the whole chain, the head cleared). AAPCS.
     LFUNC rt_chain_trim
     push    {r4, lr}
     mov     r2, r0                          // r2 = the link that ends the kept part
@@ -1145,7 +1187,15 @@ rt_publish_context:
     mov     r1, r5
     mov     r2, r6
     bl      rt_trim_both
-8:  ldr     r0, [r4, #ACB_PEAK]             // the next dispatch counts from its first chunks
+8:  ldr     r0, [r4, #ACB_MCHAIN]           // the kept chunks this dispatch reached are cleared
+    ldr     r1, [r4, #ACB_PEAK]
+    uxtb    r1, r1
+    bl      rt_chain_clear
+    ldr     r0, [r4, #ACB_ACHAIN]
+    ldr     r1, [r4, #ACB_PEAK]
+    ubfx    r1, r1, #8, #8
+    bl      rt_chain_clear
+    ldr     r0, [r4, #ACB_PEAK]             // the next dispatch counts from its first chunks
     bic     r0, r0, #0xFF
     bic     r0, r0, #0xFF00
     str     r0, [r4, #ACB_PEAK]
@@ -1154,7 +1204,7 @@ rt_publish_context:
 
 // silica_rt_actor_idle_scan(): at most once a quarter second (a pass of the scheduler loop, idle or
 // between dispatches), every :release_when_idle actor parked at a boundary (ST_IDLE, no context) that has
-// had no message for a second gives its chunks back. AAPCS.
+// had no message for a second gives its chunks back to the heap, all of them. AAPCS.
     FUNC silica_rt_actor_idle_scan
     push    {r4-r6, lr}
     bl      silica_rt_now_ms
@@ -1337,6 +1387,9 @@ rt_publish_context:
     ldr     r1, [r0, #CH_LIMIT]
     str     r1, [r9, #VRG_MLIMIT]
     ldr     r1, [r0, #CH_INDEX]
+    cmp     r1, #255                        // the peak is a byte: an index above 255 counts as 255
+    it      hi
+    movhi   r1, #255
     ldr     r2, [r5, #ACB_PEAK]
     uxtb    r3, r2
     cmp     r3, r1
@@ -1363,6 +1416,107 @@ rt_publish_context:
     bl      silica_rt_fatal_overflow
 9:  b.w     9b
     .size   silica_rt_stack_grow, . - silica_rt_stack_grow
+
+// silica_rt_stack_extend(r0 = sp, r1 = bytes) -> r0 (AAPCS): what a CHECKED runtime frame asks when it
+// finds its sp outside [VRG_MLIMIT, the current machine chunk's top) -- the recursive frames of the
+// descriptor copier (rt_state.S rt_sm_val / rt_sc_val, CHECKED_FRAME), whose depth follows the value
+// (a `rec` ref's descriptor names its own tuple, so a linked value recurses once per node). Answers
+//   the next machine chunk, already made current (VRG_MCHUNK, VRG_MLIMIT, ACB_MCUR, the peak index and
+//     the high water, as silica_rt_stack_grow does; CH_RET and CH_SAVED_SP are the asking frame's to
+//     write), holding at least `bytes` above its limit: an actor whose sp lies in its current chunk,
+//     under the limit;
+//   0: the frame runs where it is -- at or above the limit, or on a fixed stack (main's machine stack,
+//     the scheduler's) that still has STACK_FIXED_ROOM bytes above its bottom, or on a stack this
+//     routine does not know;
+//   1: no room -- the heap is exhausted (an actor), or a fixed stack is within STACK_FIXED_ROOM bytes
+//     of its bottom. The asker ends the copy (rt_state.S rt_copier_room).
+// STACK_FIXED_ROOM is what must lie between the asking sp (32 bytes under the frame's entry sp: the
+// check's own push) and the bottom of a stack that cannot grow for the frame to run where it is. The
+// larger of two chains, each with the two interrupts the runtime enables stacked one on the other (an
+// exception frame of 32 + 4 of alignment each, SysTick's handler 16, USART2's 4: 92 -> 96; thread code
+// and handlers share the one stack pointer, no FP state is stacked):
+//   this level runs: the rest of its frame (rt_sc_val 56 - 32 = 24), then its deepest own chain, 92
+//     (rt_tab_put 16, rt_tab_grow 20, rt_tab_new 8, silica_rt_alloc_or_null 8, rt_pools_to_heap 16,
+//     silica_rt_free 24; rt_place's chain to silica_rt_free is 92 as well): 24 + 92 + 96 = 212;
+//   the next level is refused: down to its asking sp (24 + rt_sc_fields 20 + its check's push 32 = 76),
+//     then rt_copier_room 8 and the end of the copy (rt_copy_fail into silica_rt_region_alloc_failed
+//     8, silica_rt_yield_to_sched 8, silica_rt_ctx_switch 32 = 48; main's fatal overflow moves to the
+//     fault stack): 76 + 56 + 96 = 228.
+// 228 -> 256. (Frame sizes read from the assembled objects.) No copy runs on the scheduler's stack
+// today -- the scheduler loop, the runtime nodes' routines and the exit path reach neither rt_sm_val
+// nor rt_sc_val -- so the value governs main: under its limit (bottom + _silica_rt_depth_reserve + 64)
+// a copy goes on in place down to bottom + 256, and at or above the limit a level and its chain (56 +
+// 92 + 96 = 244) lie inside the reserve.
+#define STACK_FIXED_ROOM 256
+    FUNC silica_rt_stack_extend
+    push    {r4-r6, lr}
+    mov     r4, r0                          // r4 = the asking frame's sp
+    mov     r6, r1                          // r6 = the bytes asked for
+    MOV32   r1, silica_rt_sched_stack_bottom
+    cmp     r4, r1
+    blo.w   1f
+    MOV32   r2, silica_rt_sched_stack_top
+    cmp     r4, r2
+    blo.w   6f                              // on the scheduler's stack (whatever context is current)
+1:  bl      silica_rt_current
+    mov     r5, r0                          // r5 = the running context
+    ldr     r2, [r9, #VRG_MCHUNK]
+    ldr     r3, [r2, #CH_TOP]
+    cmp     r4, r3
+    bhs.w   8f                              // not this context's machine stack
+    ldrb    r0, [r5, #ACB_KIND]
+    cmp     r0, #KIND_ACTOR
+    beq.w   2f
+    cmp     r0, #KIND_MAIN
+    bne.w   8f
+    ldr     r1, [r2, #CH_BAND]              // main: its machine stack's bottom (_silica_heap_end)
+    cmp     r4, r1
+    blo.w   8f
+    b.w     6f
+2:  cmp     r4, r2                          // an actor: sp in its current chunk's block?
+    blo.w   8f
+    ldr     r1, [r2, #CH_LIMIT]
+    cmp     r4, r1
+    bhs.w   8f                              // at or above the limit: room
+    mov     r0, r5
+    mov     r1, r2
+    mov     r2, r6
+    movw    r3, #0
+    bl      silica_rt_chunk_next
+    cmp     r0, #0
+    beq.w   7f
+    mov     r4, r0                          // r4 = the chunk entered
+    str     r4, [r9, #VRG_MCHUNK]
+    str     r4, [r5, #ACB_MCUR]
+    ldr     r1, [r4, #CH_LIMIT]
+    str     r1, [r9, #VRG_MLIMIT]
+    ldr     r1, [r4, #CH_INDEX]
+    cmp     r1, #255                        // the peak is a byte: an index above 255 counts as 255
+    it      hi
+    movhi   r1, #255
+    ldr     r2, [r5, #ACB_PEAK]
+    uxtb    r3, r2
+    cmp     r3, r1
+    bhs.w   3f
+    bic     r2, r2, #0xFF
+    orr     r2, r2, r1
+    str     r2, [r5, #ACB_PEAK]
+3:  ldr     r0, [r5, #ACB_MCHAIN]           // the actor's high water (get_actor_memory_usage)
+    bl      rt_chain_bytes
+    ldr     r1, [r5, #ACB_HW_M]
+    cmp     r1, r0
+    it      lo
+    strlo   r0, [r5, #ACB_HW_M]
+    mov     r0, r4
+    pop     {r4-r6, pc}
+6:  sub     r0, r4, r1                      // a fixed stack, r1 = its bottom
+    cmp     r0, #STACK_FIXED_ROOM
+    blo.w   7f
+8:  movw    r0, #0
+    pop     {r4-r6, pc}
+7:  movw    r0, #1
+    pop     {r4-r6, pc}
+    .size   silica_rt_stack_extend, . - silica_rt_stack_extend
 
 // silica_rt_chunk_return: where a frame that entered a machine chunk returns to, with sp at the
 // chunk's top and the result in r0:r1 (r2-r8 are the returned callee's and free). Makes the chunk
@@ -1437,6 +1591,9 @@ rt_publish_context:
 3:  sub     r0, r0, r7
     str     r0, [r9, #VRG_VSP]
     ldr     r1, [r6, #CH_INDEX]
+    cmp     r1, #255                        // the peak is a byte: an index above 255 counts as 255
+    it      hi
+    movhi   r1, #255
     ldr     r2, [r5, #ACB_PEAK]
     ubfx    r3, r2, #8, #8
     cmp     r3, r1
@@ -1452,8 +1609,8 @@ rt_publish_context:
     strlo   r0, [r5, #ACB_HW_A]
     ENTRY_RET
 7:  bl      silica_rt_region_alloc_failed
-8:  mov     r0, lr                          // main: the fatal overflow, at the reservation
-    bl      silica_rt_fatal_overflow
+8:  ldr     r0, [sp, #40]                   // main: the fatal overflow, at the reservation (the lr
+    bl      silica_rt_fatal_overflow        // ENTRY_SAVE pushed: silica_rt_current's call replaced lr)
 9:  b.w     9b
     .size   silica_rt_aux_grow, . - silica_rt_aux_grow
 

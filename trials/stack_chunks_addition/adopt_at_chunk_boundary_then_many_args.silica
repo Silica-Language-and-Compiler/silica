@@ -1,0 +1,89 @@
+// Growable stack chunks: frame adoption and an eight-parameter call (the most a function takes) at a
+// chunk boundary. Two mutually recursive functions, up and down, run n = 4000 levels, up at even i and
+// down at odd i, and the LAST expression of each is the call to the other (return position, so each
+// level's frame is adopted by its caller and the frame floor rises every level). At every level the
+// function first binds a record { a: i, b: 2i } from mk (an aggregate result) and then makes a call to
+// w8 with eight int64 arguments, w8(p1..p8) = p1 + 2*p2 + ... + 8*p8; up passes (i, a, b, 1, 2, 3, 4, 5)
+// and down passes (5, a, 4, b, 3, i, 2, 1), so a swapped, dropped or clobbered argument changes the
+// sum. The accumulator adds w8's result at each level; at i == n the record { s: acc, c: i } is the
+// result. up/down is entered at the bottom of descend(k), a plain non-tail recursion k frames deep, for
+// every k from 0 to 63 (the loop sums the 64 results), so the rising floor meets a chunk's end at a
+// different distance for each k and some level of some run makes the eight-argument call across a
+// boundary. The acc of run k starts at k.
+// Per run: sum over i < 4000 of w8 (even i: 9i + 100; odd i: computed by the recurrence), plus k.
+// Total over k = 0..63 (computed by simulating the recurrence): 6418562016.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 6418562016, then done, then the status line.
+
+use trial_support_atom;
+
+fn mk(i: int64) -> { a: int64, b: int64 } {
+    { a: i, b: 2 * i }
+}
+
+fn w8(p1: int64, p2: int64, p3: int64, p4: int64, p5: int64, p6: int64, p7: int64, p8: int64) -> int64 {
+    p1 + 2 * p2 + 3 * p3 + 4 * p4 + 5 * p5 + 6 * p6 + 7 * p7 + 8 * p8
+}
+
+fn up(i: int64, n: int64, acc: int64) -> { s: int64, c: int64 } {
+    r: { a: int64, b: int64 } <- mk(i);
+    t: int64 <- w8(i, r.a, r.b, 1, 2, 3, 4, 5);
+    case i == n of {
+        true -> { s: acc, c: i };
+        false -> down(i + 1, n, acc + t)
+    }
+}
+
+fn down(i: int64, n: int64, acc: int64) -> { s: int64, c: int64 } {
+    r: { a: int64, b: int64 } <- mk(i);
+    t: int64 <- w8(5, r.a, 4, r.b, 3, i, 2, 1);
+    case i == n of {
+        true -> { s: acc, c: i };
+        false -> up(i + 1, n, acc + t)
+    }
+}
+
+fn descend(k: int64, start: int64) -> { s: int64, c: int64 } {
+    case k == 0 of {
+        true -> up(0, 4000, start);
+        false -> {
+            r: { s: int64, c: int64 } <- descend(k - 1, start);
+            { s: r.s, c: r.c }
+        }
+    }
+}
+
+fn all(k: int64, total: int64) -> int64 {
+    case k == 64 of {
+        true -> total;
+        false -> {
+            r: { s: int64, c: int64 } <- descend(k, k);
+            all(k + 1, total + r.s)
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- all(0, 0);
+    (:reply, r, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                r: int64 <- call(w, 0 impl ActorMessage {});
+                print_int64(r);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

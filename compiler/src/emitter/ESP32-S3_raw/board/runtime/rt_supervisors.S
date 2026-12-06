@@ -25,7 +25,7 @@
 // actor without one sees an empty table; the paths that make a supervisor, materialize and
 // start_child, call silica_rt_sb_require).
 //
-// Child table: a singly linked list of 112-byte rows anchored at SB+48 (head) with the high-water
+// Child table: a singly linked list of 120-byte rows anchored at SB+48 (head) with the high-water
 // row count at SB+52; a row whose child is 0 is a tombstone (:temporary / :transient children
 // that were not restarted, terminated children). The rows go back to the heap when the supervisor
 // ends (silica_rt_child_table_free); a context that walks them outside the scheduler lock brackets
@@ -33,21 +33,33 @@
 // in progress leaves the free to the last walker. Row layout, 8-byte slots as the reference's:
 //   +0 child_ref  +8 id atom  +16 agent_type atom  +24 initial state  +32 behaviour  +40 restart atom
 //   +48 shutdown  +56 exit_done  +64 flavor atom  +72 supervisor start trampoline  +80 next row
-//   +88 initial state bytes (the shell size of a composite initial state; 0 for a scalar)
+//   +88 the initial state's root descriptor (the spec's hidden word; 0 for a scalar or a type with
+//       no descriptor): every spawn of the row hands it to silica_rt_state_install
 //   +92 stopping: a stop_child of this row is in progress, so the child's exit notice must not
 //       restart or tombstone the row (the stop's caller settles the row; see maybe_restart)
 //   +96/+100 the child's spawner record, +104 the child's identity (spec §15.1.4; a reference is an
 //       identity, so every child reference this file answers with is +104, never the ACB at +0)
+//   +112 the row's spec buffer: the heap block of the row's own copy of a described initial state
+//       (0: the initial state is a scalar, an atom, or has no descriptor, and +24 is as the spec
+//       gave it). When it is not 0, +24 is the root of that copy (silica_rt_row_spec_buffer).
 // A child spec record (as the emitter lays it out in a child-spec list cell or a start_child
 // argument): shape word@0, id@8, agent_type@16, initial_state@24, behavior@32, restart@40,
-// shutdown@48, flavor@56, hidden start trampoline@64 with the initial state's shell size in its
-// high word@68 (terms/term_child_spec.silica; 72 bytes; the child-spec list keeps one such cell per
-// 72-byte chunk, prims_list.silica chunk_elem_slot_bytes).
+// shutdown@48, flavor@56, state_policy@64, hidden start trampoline@72, the initial state's root
+// descriptor@80 (terms/term_child_spec.silica; 88 bytes, the SPEC_* offsets below; the child-spec
+// list keeps one such cell per chunk, the next chunk at SPEC_LIST_CHUNK).
 //
-// A composite initial state is copied into a fresh heap block for every spawn of the row
-// (silica_rt_supervisor_spawn_child_row_by_flavor), owned by that child (rt_actors.S
-// ACB_STATE_OWNED) and freed at its end, so a restarted child starts from the spec's init again
-// and never shares a state block with a dead predecessor.
+// A described initial state is copied out of the spec into a block the row owns when the row is
+// filled (materialize, start_child; silica_rt_row_spec_buffer, the hosted emitters'
+// child_table_row_spec_buffer_asm): the spec is a value of the frame that built it (init's, or the
+// start_child caller's), and the row outlives that frame. Every spawn of the row, the first and each
+// restart, copies from the row's block into the new child's state chain (rt_state.S
+// silica_rt_state_install, the descriptor at ROW_DESC), so a restarted child starts from the spec's
+// init again and shares nothing with a dead predecessor. The block goes back when a tombstone row
+// takes a new spec and when the table is freed. Two cores: a spawn of a row may be reading the row's
+// block on one core while a start_child on the other gives the same (tombstone) row a new spec. So a
+// spawn counts itself in SB_BUF_READERS around its read (silica_rt_row_buf_hold / _release), the
+// row's root and block are replaced together under the scheduler lock, and a block replaced while the
+// count is not 0 waits on SB_BUF_RETIRED until the count is 0 again (or the table is freed).
 //
 // Cooperative model: the reference kills a sibling by marking it and spinning on the row's exit_done
 // flag while the child's own thread unwinds; here a parked child is ended synchronously in the
@@ -87,6 +99,8 @@
 #define SB_CT_USERS      56
 #define SB_CT_PENDING    60
 #define SB_SINK          64     // the report sink's identity (8 B; spec §15.4.10.5), 0 none
+#define SB_BUF_READERS   72     // spawns of a row under way that read a row's spec buffer (silica_rt_row_buf_hold)
+#define SB_BUF_RETIRED   76     // spec buffers replaced while such a spawn was under way: 8-byte nodes (next, block)
 
 #define ST_DEAD          4
 
@@ -109,12 +123,13 @@
 #define ROW_FLAVOR       64
 #define ROW_TRAMP        72
 #define ROW_NEXT         80
-#define ROW_DESC         88     // the initial state's descriptor (chunk 15 phase 4d: the row's spec buffer)
+#define ROW_DESC         88     // the initial state's root descriptor (0: a scalar, or not described)
 #define ROW_STOPPING     92
 #define ROW_SPOS         96     // the child's spawner record (position + 1, next child number): kept
 #define ROW_SNEXT        100    //   across the child's restarts (spec §15.1.4, §15.4.12.1)
 #define ROW_CID          104    // the current child's identity (8 B): what call_supervisor answers
-#define ROW_SIZE         112
+#define ROW_BUF          112    // the row's spec buffer: the heap block of its copy of the initial state, 0 none
+#define ROW_SIZE         120
 #define ACB_ID           128    // rt_actors.S: the actor's identity
 
 #define SPEC_SHAPE       0
@@ -333,9 +348,21 @@ silica_rt_child_table_free:
     s32i    a3, a6, ACB_ROW             // an orphaned child no longer stamps this row at its end
 21: l32i    a4, a4, ROW_NEXT
     j       2b
-3:  SCHED_UNLOCK a8, a9
+3:  l32i    a7, a2, SB_BUF_RETIRED      // the spec buffers still waiting for a spawn go back too
+    s32i    a3, a2, SB_BUF_RETIRED
+    SCHED_UNLOCK a8, a9
+31: beqz    a7, 4f
+    l32i    a6, a7, 0
+    l32i    a10, a7, 4
+    call8   silica_rt_free
+    mov     a10, a7
+    call8   silica_rt_free
+    mov     a7, a6
+    j       31b
 4:  beqz    a5, 9f
     l32i    a4, a5, ROW_NEXT
+    l32i    a10, a5, ROW_BUF            // the row's spec buffer goes with the row (0 is ignored)
+    call8   silica_rt_free
     mov     a10, a5
     call8   silica_rt_free
     mov     a5, a4
@@ -425,6 +452,8 @@ silica_rt_supervisor_spawn_child_row_by_flavor:
     call8   silica_rt_row_release_child // the row's previous child, if any, lets go of the row
     movi    a4, 0                       // exit_done is cleared before the child can run: one that
     s32i    a4, a6, ROW_EXIT_DONE       // ends in its start stamps it, and that stamp must stay
+    mov     a10, a7                     // the row's spec buffer stays while this spawn copies from it
+    call8   silica_rt_row_buf_hold
     l32i    a5, a6, ROW_INIT
     s32i    a5, a1, 0
     movi    a4, 0
@@ -453,7 +482,9 @@ silica_rt_supervisor_spawn_child_row_by_flavor:
     s32i    a12, a6, ROW_CID            // the child's identity (§15.1.4; the callee's a4:a5)
     s32i    a13, a6, ROW_CID + 4
     mov     a5, a10                     // a5 = child, held for this spawner (TR_SPAWNER) when it
-    beqz    a5, 9f                      // is a supervisor
+    mov     a10, a7                     // is a supervisor; the copy of the initial state is done
+    call8   silica_rt_row_buf_release
+    beqz    a5, 9f
     // a child that ended inside its start trampoline (its init failed): the row takes the
     // reference, since its exit notice is matched to the row by it, but nothing is written into
     // the ended actor, its id is not registered, and the init copy it never adopted goes back
@@ -564,6 +595,115 @@ silica_rt_fill_row_from_spec:
     retw
     .size   silica_rt_fill_row_from_spec, . - silica_rt_fill_row_from_spec
 
+// silica_rt_row_spec_buffer(row, sup): called after the row's words are stored and before its child is
+// spawned. When the row's initial state is described (ROW_DESC not 0), it is copied out of the spec
+// by silica_rt_message_buffer into a heap block the row owns (ROW_BUF) and ROW_INIT becomes the
+// copy's root; a scalar or an atom stays as given with no block. No memory for the copy, or for the
+// node below, ends the running actor with (:explicit, :out_of_memory), or aborts in main, as
+// silica_rt_message_buffer does for a message.
+// The block of an earlier spec (a tombstone row taking a new one) goes back. The copy is made first;
+// then, under the scheduler lock, the row's root and block are replaced together, and the earlier
+// block is freed after the unlock when no spawn is reading a spec buffer of this supervisor
+// (SB_BUF_READERS 0), or put on SB_BUF_RETIRED for the last such spawn to free
+// (silica_rt_row_buf_release). The 8-byte list node is taken before the lock (nothing that can end
+// the actor runs under it), after the copy (when there is no memory for it the copy goes back
+// first), and goes back when it was not needed.
+// Frame: [0] the new block, [4] the root lo, [8] the root hi, [12] the node.
+    .align  4
+silica_rt_row_spec_buffer:
+    entry   a1, 48
+    movi    a8, 0
+    s32i    a8, a1, 0
+    l32i    a10, a2, ROW_INIT
+    l32i    a11, a2, ROW_INIT + 4
+    l32i    a12, a2, ROW_DESC
+    beqz    a12, 1f
+    movi    a13, 0
+    call8   silica_rt_message_buffer    // a10:a11 = the root, a14 = the block (0: nothing was copied)
+    s32i    a14, a1, 0
+1:  s32i    a10, a1, 4
+    s32i    a11, a1, 8
+    movi    a10, 8
+    call8   silica_rt_alloc_or_null     // the node (zeroed)
+    bnez    a10, 11f
+    l32i    a10, a1, 0                  // no memory for it: the copy goes back, then the allocation
+    call8   silica_rt_free              // failure of the running context (it does not return)
+12: call8   silica_rt_region_alloc_failed
+    j       12b
+11: s32i    a10, a1, 12
+    l32i    a4, a3, ACB_SB              // (the caller made the block: silica_rt_sb_require)
+    l32i    a5, a1, 0
+    l32i    a6, a1, 4
+    l32i    a7, a1, 8
+    SCHED_LOCK a8, a9
+    l32i    a10, a2, ROW_BUF            // a10 = the earlier block (0: none)
+    s32i    a6, a2, ROW_INIT
+    s32i    a7, a2, ROW_INIT + 4
+    s32i    a5, a2, ROW_BUF
+    l32i    a11, a1, 12                 // a11 = the node, to free unless it is used
+    beqz    a10, 2f
+    l32i    a5, a4, SB_BUF_READERS
+    beqz    a5, 2f                      // nobody is reading: the earlier block goes back now
+    l32i    a5, a4, SB_BUF_RETIRED      // a spawn may be reading it: the last reader frees it
+    s32i    a5, a11, 0
+    s32i    a10, a11, 4
+    s32i    a11, a4, SB_BUF_RETIRED
+    movi    a10, 0
+    movi    a11, 0
+2:  SCHED_UNLOCK a8, a9
+    mov     a6, a11
+    call8   silica_rt_free              // the earlier block (0 is ignored)
+    mov     a10, a6
+    call8   silica_rt_free              // the node, when it was not used
+    retw
+    .size   silica_rt_row_spec_buffer, . - silica_rt_row_spec_buffer
+
+// silica_rt_row_buf_hold(sup) / silica_rt_row_buf_release(sup): a spawn of one of the supervisor's rows
+// brackets its read of the row's initial state with these (silica_rt_supervisor_spawn_child_row_by_flavor:
+// the root is read after the hold, and the copy into the child's state chain is done when
+// silica_rt_actor_spawn_linked_acb returns). While SB_BUF_READERS is not 0 no spec buffer of the
+// supervisor is freed (silica_rt_row_spec_buffer retires it instead); the release that takes the count
+// to 0 frees what was retired. A spawn that never returns (the running actor ended in it) leaves the
+// count raised: what is retired then goes back with the table (silica_rt_child_table_free).
+    .align  4
+silica_rt_row_buf_hold:
+    entry   a1, 32
+    l32i    a4, a2, ACB_SB
+    beqz    a4, 7f
+    SCHED_LOCK a8, a9
+    l32i    a3, a4, SB_BUF_READERS
+    addi    a3, a3, 1
+    s32i    a3, a4, SB_BUF_READERS
+    SCHED_UNLOCK a8, a9
+7:  retw
+    .size   silica_rt_row_buf_hold, . - silica_rt_row_buf_hold
+
+    .align  4
+silica_rt_row_buf_release:
+    entry   a1, 32
+    l32i    a4, a2, ACB_SB
+    beqz    a4, 7f
+    movi    a5, 0                       // a5 = the retired list to free (0: none)
+    SCHED_LOCK a8, a9
+    l32i    a3, a4, SB_BUF_READERS
+    beqz    a3, 1f
+    addi    a3, a3, -1
+    s32i    a3, a4, SB_BUF_READERS
+    bnez    a3, 1f
+    l32i    a5, a4, SB_BUF_RETIRED
+    s32i    a3, a4, SB_BUF_RETIRED
+1:  SCHED_UNLOCK a8, a9
+2:  beqz    a5, 7f
+    l32i    a6, a5, 0
+    l32i    a10, a5, 4
+    call8   silica_rt_free
+    mov     a10, a5
+    call8   silica_rt_free
+    mov     a5, a6
+    j       2b
+7:  retw
+    .size   silica_rt_row_buf_release, . - silica_rt_row_buf_release
+
 // ---------------------------------------------------------------------------------------------
 // silica_rt_supervisor_materialize_init_children(X0 supervisor ACB, X1 init result tuple): called by
 // the per-supervisor start trampoline on the supervisor's first schedule. The tuple holds the
@@ -619,6 +759,9 @@ silica_rt_supervisor_materialize_init_children:
     mov     a10, a7
     l32i    a11, a1, 0
     call8   silica_rt_fill_row_from_spec
+    mov     a10, a7                     // the row keeps its own copy of a described initial state
+    mov     a11, a6
+    call8   silica_rt_row_spec_buffer
     // §20.3.1: a child whose id a live actor or supervisor already holds is not started, and init
     // fails with :language_error (the supervisor is the running actor while its trampoline runs).
     l32i    a10, a7, ROW_ID
@@ -645,19 +788,12 @@ silica_rt_supervisor_materialize_init_children:
     retw
     .size   silica_rt_supervisor_materialize_init_children, . - silica_rt_supervisor_materialize_init_children
 
-// silica_rt_init_result_release(sup, flags record, child-spec list handle): the init result has been
-// copied into the supervisor's ACB and rows, so the blocks that carried it go back to the heap: the
-// list's chunks (one spec cell each, the next chunk at SPEC_LIST_CHUNK), its handle and the flags
-// record. The spec's composite initial state is NOT among them: it is a separate block (every spec
-// field is one word, composites boxed) that the row keeps for restarts (ROW_INIT), and
-// silica_rt_state_release guards it the same way. A value `init` returned belongs to its caller
-// (spec §12.1.2), the start trampoline, whose scope ends with this call; what the runtime cannot see
-// is a list that shares memory with something that outlives the call -- a handle, or a chunk through
-// a copy-on-write prepend, that `init` also reached from the supervisor's own initial state or from a
-// child's composite initial state. So the release follows silica_rt_state_release's ownership rule:
-// nothing is freed when any of those owner blocks reaches the handle or one of the chunks (four
-// levels down, as there). Each spec list `init` builds was leaked before this, about a kilobyte for
-// ten specs on every supervisor start and restart (actor_memory_budget_plan.md item A, §13).
+// The init result after materialize: the flags record, the child-spec list (its handle and chunks) and
+// every spec's initial state are values of the start trampoline's frame, on the supervisor's auxiliary
+// stack (chunk 15), and go with that frame when the trampoline returns; no routine releases them.
+// Nothing of the result is named by the supervisor afterwards: the flags and each spec's words were
+// copied into the supervision block and the rows above, and a described initial state into the row's
+// own block (silica_rt_row_spec_buffer).
 
 // silica_rt_supervisor_start_child_in(sup, spec) -> child: reuse the first tombstone row or append.
     .align  4
@@ -685,6 +821,9 @@ silica_rt_supervisor_start_child_in:
 3:  mov     a10, a4
     mov     a11, a7
     call8   silica_rt_fill_row_from_spec
+    mov     a10, a4                     // the row keeps its own copy of a described initial state
+    mov     a11, a6
+    call8   silica_rt_row_spec_buffer
     // §20.3.1: an id a live actor or supervisor already holds is not started (child 0; the row is a
     // tombstone the next start reuses).
     l32i    a10, a4, ROW_ID
@@ -1588,6 +1727,9 @@ silica_rt_supervisor_get_child:
     .size   silica_rt_supervisor_get_child, . - silica_rt_supervisor_get_child
 
 // silica_rt_supervisor_get_child_info(X0 sup, X1 id) -> { id, agent_type, child, restart } (40 B: shape word, four slots)
+    // one 40-byte record in the caller's frame (silica_rt_frame_alloc rounds it to 48):
+    // tools/main_stack_bound.py counts it on the caller's auxiliary stack
+    .set    silica_rt_supervisor_get_child_info__aux_bound, 48
     .align  4
     .global silica_rt_supervisor_get_child_info
     .type   silica_rt_supervisor_get_child_info, @function

@@ -329,7 +329,22 @@ fn emit_alloc_buf(term: { nodes: List[{ kind: int64, type_name: string, value: s
         // A frame buffer: X7 bytes (length word included) rounded to 16, the elements zeroed.
         true -> {
             frame_alloc: string <- "    ADD X16, X7, #15\n    AND X16, X16, #0xfffffffffffffff0\n    BL L_dyn_alloc\n    MOV X4, X16\n    STR X2, [X4], #8\n";
-            zero: string <- "    SUB X8, X7, #8\n    MOV X9, X4\n1:\n    CBZ X8, 2f\n    STR XZR, [X9], #8\n    SUB X8, X8, #8\n    B 1b\n2:\n";
+            // The element bytes n = X8 = X7 - 8 (a multiple of 8): one STR when n & 8, one STP when
+            // n & 16, two when n & 32, then 64 bytes a turn (four STPs) up to the end; n = 0 stores
+            // nothing. X8 and X9 are this prim's scratch, and X16 (L_dyn_alloc's operand above).
+            // With n >= 256 and a 64-byte DC ZVA block (the runtime's zva_block_bytes, 0 when DC ZVA is
+            // prohibited or not yet read) the start (8-aligned) is first brought to a 64-byte boundary
+            // with one STR and up to three STPs, DC ZVA clears each whole block below the last block
+            // boundary at or under the end, and X8 = the bytes left (under 64) go through the shape
+            // above. No block reaches past the end.
+            stp4: string <- "    STP XZR, XZR, [X9]\n    STP XZR, XZR, [X9, #16]\n    STP XZR, XZR, [X9, #32]\n    STP XZR, XZR, [X9, #48]\n";
+            zva_check: string <- "    CMP X8, #256\n    B.LO 1f\n    ADRP X16, _silica_rt_zva_block_bytes@PAGE\n    LDR X16, [X16, _silica_rt_zva_block_bytes@PAGEOFF]\n    CMP X16, #64\n    B.NE 1f\n    ADD X8, X9, X8\n";
+            zva_head: string <- "    TBZ X9, #3, 2f\n    STR XZR, [X9], #8\n2:\n    TBZ X9, #4, 2f\n    STP XZR, XZR, [X9], #16\n2:\n    TBZ X9, #5, 2f\n    STP XZR, XZR, [X9], #16\n    STP XZR, XZR, [X9], #16\n2:\n";
+            zva_blocks: string <- "    AND X16, X8, #0xffffffffffffffc0\n3:\n    DC ZVA, X9\n    ADD X9, X9, #64\n    CMP X9, X16\n    B.LO 3b\n    SUB X8, X8, X9\n1:\n";
+            zva: string <- concat("    SUB X8, X7, #8\n    MOV X9, X4\n", concat(zva_check, concat(zva_head, zva_blocks)));
+            head: string <- concat(zva, "    TBZ X8, #3, 1f\n    STR XZR, [X9], #8\n1:\n    TBZ X8, #4, 2f\n    STP XZR, XZR, [X9], #16\n2:\n    TBZ X8, #5, 3f\n    STP XZR, XZR, [X9], #16\n    STP XZR, XZR, [X9], #16\n3:\n");
+            turns: string <- "    AND X8, X8, #0xffffffffffffffc0\n    CBZ X8, 5f\n    ADD X8, X9, X8\n4:\n";
+            zero: string <- concat(head, concat(turns, concat(stp4, "    ADD X9, X9, #64\n    CMP X9, X8\n    B.NE 4b\n5:\n")));
             concat(size_calc, concat(frame_alloc, concat(zero, mov_dest)))
         };
         false -> {
@@ -342,29 +357,23 @@ fn emit_alloc_buf(term: { nodes: List[{ kind: int64, type_name: string, value: s
 
 // alloc_buf_retained(n) (chunk 15 phase 7, the pin rule of Lee 2026-11-01; chunk15_stack_memory_design.md
 // §7): a uint8 buffer for a foreign parameter the sidecar declares `retains`. It is a node of the dangerous
-// actor's STATE AREA, so its address is stable for the actor's life: the actor is pinned (spawned with
+// actor's STATE CHAIN, so its address is stable for the actor's life: the actor is pinned (spawned with
 // state_policy(:keep_state_area), E4036, and no behaviour of it takes the fallback copy, E4037), and
-// nodes never move under :keep_state_area for proven behaviours (decision 21, §4.3). The behaviour runs
-// with SP at the state edge, so the edge cannot be extended during the dispatch; the node is therefore
-// taken as a block of the behaviour's own frame (L_dyn_alloc; external_danger sequences are only directly
-// inside the behaviour, E4041, so the block is in the behaviour's frame and lives to dispatch end) and
-// handed to _silica_rt_state_retain_node, which gives back an exact-size hole of the state area instead
-// when one is free, else records the block as pending; _silica_rt_state_dispatch_end lowers the edge to
-// the lowest pending block, so the block becomes a state node in place, never copied.
-// Block layout (16-aligned, round16(n + 24) bytes): the buffer node is the block's last round8(n + 8)
-// bytes, the count then the bytes, exactly an alloc_buf buffer's node (the value points past the count,
-// so the count is at [buf, #-8]); the front gap G (16 or 24 bytes) holds +0 the pending link and +8 G
-// and becomes a hole once the node is placed (_silica_rt_state_retain_node, dispatch end). Operands as alloc_buf's
-// region-less form: X1 = the lifetime witness (unused), X2 = n. L_dyn_alloc keeps X0-X8; the runtime call
-// clobbers X0-X18 as every memory prim is assumed to (body_has_bl_producing_prim). A 0 answer (no current
-// actor, or the state header cannot be committed) ends the actor through L_region_overflow.
+// nodes never move under :keep_state_area for proven behaviours (decision 21, §4.3). The state chain is
+// disjoint from every stack chunk, so the node is taken straight from it by _silica_rt_state_retain_node
+// (an exact-size hole when one is free, else a bump of the current segment, else a new segment): no block
+// of the behaviour's frame is involved and nothing is placed at dispatch end. The node is round8(n + 8)
+// bytes, the count then the zeroed bytes, exactly an alloc_buf buffer's node (the value points past the
+// count, so the count is at [buf, #-8]). Operands as alloc_buf's region-less form: X1 = the lifetime
+// witness (unused), X2 = n. The runtime call clobbers X0-X18 as every memory prim is assumed to
+// (body_has_bl_producing_prim). A node the chain cannot hold ends the actor inside the runtime
+// (:reservation_exceeded under a lowered reservation, else :out_of_memory); a 0 answer (no current actor)
+// ends it through L_region_overflow.
 fn emit_alloc_buf_retained(dest: string) -> string {
     neg_check: string <- "    LSR X16, X2, #47\n    CBNZ X16, L_buf_invalid\n";
-    size: string <- "    ADD X16, X2, #39\n    AND X16, X16, #0xfffffffffffffff0\n    MOV X7, X16\n";
-    frame_block: string <- "    BL L_dyn_alloc\n    MOV X0, X16\n    MOV X1, X7\n";
     retain: string <- "    BL _silica_rt_state_retain_node\n    CBZ X0, L_region_overflow\n";
     mov_dest: string <- concat(concat("    MOV ", dest), ", X0");
-    concat(concat(neg_check, size), concat(frame_block, concat(retain, mov_dest)))
+    concat(neg_check, concat(retain, mov_dest))
 }
 
 fn int64_to_str(n: int64) -> string {
@@ -425,8 +434,8 @@ fn buf_access_elem_type(term: { nodes: List[{ kind: int64, type_name: string, va
     }
 }
 
-// buf_store's width as emit_buf_store names it: the buffer operand's narrow element type, else int64 (a
-// wider element is one 8-byte word); `fallback` when the operand's type is not a buffer spelling.
+// buf_store's width as emit_buf_store names it: the buffer operand's element type when it is narrower
+// than a word (a narrow integer, float16, float32), else int64 (a wider element is one 8-byte word); `fallback` when the operand's type is not a buffer spelling.
 fn buf_store_width_type(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fallback: string) -> string {
     e: string <- prims_tuple@buf_elem_type(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name);
     case length_bytes(e) == 0 of {
@@ -436,6 +445,12 @@ fn buf_store_width_type(term: { nodes: List[{ kind: int64, type_name: string, va
             false -> "int64"
         }
     }
+}
+
+// True when the destination register of an element load is of the class named by its first letter
+// ("S" float32, "H" float16).
+fn buf_dest_has_class(dest: string, class_letter: string) -> boolean {
+    length_bytes(dest) > 0 and substring(dest, 0, 1) == class_letter
 }
 
 // buf_load(buf, index): load from buf[index] after optional bounds check in caller wrapper.
@@ -448,7 +463,22 @@ fn emit_buf_load(term: { nodes: List[{ kind: int64, type_name: string, value: st
         "uint16" -> concat(concat("    LDRH ", wd), ", [X1, X2, LSL #1]");
         "int32" -> concat(concat("    LDR ", wd), ", [X1, X2, LSL #2]");
         "uint32" -> concat(concat("    LDR ", wd), ", [X1, X2, LSL #2]");
-        _: string -> concat(concat("    LDR ", dest), ", [X1, X2, LSL #3]")
+        // A float32 element is 4 bytes and a float16 element 2 (prims_tuple@buf_elem_bytes_of): the load is
+        // as wide as the element and its index scale is the element size, into the S or H register
+        // the result type gave (an X destination takes the zero-extended bits in its W form).
+        "float32" -> concat(concat("    LDR ", wd), ", [X1, X2, LSL #2]");
+        "float16" -> case buf_dest_has_class(dest, "H") of {
+            true -> concat(concat("    LDR ", dest), ", [X1, X2, LSL #1]");
+            false -> concat(concat("    LDRH ", wd), ", [X1, X2, LSL #1]")
+        };
+        // An 8-byte element. A register-offset load can only scale its index by the width of the
+        // register loaded, so an S or H destination here (a buffer operand whose type is not a
+        // buffer spelling, sized by name at 8 bytes) forms the address first; X17 is this access's
+        // scratch (emit_buf_bounds_check).
+        _: string -> case buf_dest_has_class(dest, "S") or buf_dest_has_class(dest, "H") of {
+            true -> concat(concat("    ADD X17, X1, X2, LSL #3\n    LDR ", dest), ", [X17]");
+            false -> concat(concat("    LDR ", dest), ", [X1, X2, LSL #3]")
+        }
     }
 }
 
@@ -485,6 +515,8 @@ fn emit_buf_store(term: { nodes: List[{ kind: int64, type_name: string, value: s
         "uint16" -> "    LDRH W3, [X2, #8]\n";
         "int32" -> "    LDR W3, [X2, #8]\n";
         "uint32" -> "    LDR W3, [X2, #8]\n";
+        "float32" -> "    LDR W3, [X2, #8]\n";
+        "float16" -> "    LDRH W3, [X2, #8]\n";
         _: string -> "    LDR X3, [X2, #8]\n"
     };
     ldr_idx: string <- "    LDR X2, [X2]\n";
@@ -496,6 +528,8 @@ fn emit_buf_store(term: { nodes: List[{ kind: int64, type_name: string, value: s
         "uint16" -> "    STRH W3, [X1, X2, LSL #1]";
         "int32" -> "    STR W3, [X1, X2, LSL #2]";
         "uint32" -> "    STR W3, [X1, X2, LSL #2]";
+        "float32" -> "    STR W3, [X1, X2, LSL #2]";
+        "float16" -> "    STRH W3, [X1, X2, LSL #1]";
         _: string -> "    STR X3, [X1, X2, LSL #3]"
     };
     concat(concat(concat(ldr_val, ldr_idx), bounds), str_asm)
@@ -530,6 +564,14 @@ fn emit_alloc_rec(term: { nodes: List[{ kind: int64, type_name: string, value: s
     }
 }
 
+// reg <- n for a size that can pass 65,535 (one MOV carries a single 16-bit chunk): MOVZ / MOVK then.
+fn memory_mov_imm_wide(reg: string, n: int64) -> string {
+    case n <= 65535 of {
+        true -> concat(concat(concat("    MOV ", reg), ", #"), concat(atom_table@int64_to_decimal_string(n), "\n"));
+        false -> concat(concat(concat(concat("    MOVZ ", reg), ", #"), concat(atom_table@int64_to_decimal_string(n % 65536), "\n")), concat(concat(concat("    MOVK ", reg), ", #"), concat(atom_table@int64_to_decimal_string((n / 65536) % 65536), ", LSL #16\n")))
+    }
+}
+
 // alloc_rec in a frame: one block of 8 + payload bytes, rounded to 16; the cell word at +0 points at
 // the payload copy at +8 (the layout the copier and the evacuation read as kind 3).
 fn emit_alloc_rec_frame(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
@@ -539,7 +581,7 @@ fn emit_alloc_rec_frame(term: { nodes: List[{ kind: int64, type_name: string, va
     tuple_count: int64 <- memory_tuple_word_count(sir_term_at(term, sir_term_root_node(term).right_expr));
     tuple_bytes: int64 <- prims_tuple@flat_alloc_size(tuple_count);
     n16: int64 <- (tuple_bytes + 8 + 15) / 16 * 16;
-    alloc: string <- concat("    MOV X16, #", concat(atom_table@int64_to_decimal_string(n16), "\n    BL L_dyn_alloc\n    MOV X4, X16\n"));
+    alloc: string <- concat(memory_mov_imm_wide("X16", n16), "    BL L_dyn_alloc\n    MOV X4, X16\n");
     payload: string <- "    ADD X6, X4, #8\n    STR X6, [X4]\n";
     copy: string <- emit_alloc_rec_copy_words(0, tuple_bytes / 8);
     concat(concat(concat(alloc, payload), copy), concat(concat("    MOV ", dest), ", X4"))
@@ -552,8 +594,7 @@ fn emit_alloc_rec_region(term: { nodes: List[{ kind: int64, type_name: string, v
     tuple_count: int64 <- memory_tuple_word_count(sir_term_at(term, sir_term_root_node(term).right_expr));
     tuple_bytes: int64 <- prims_tuple@flat_alloc_size(tuple_count);
     allocation_bytes: int64 <- tuple_bytes + 8;
-    allocation_text: string <- atom_table@int64_to_decimal_string(allocation_bytes);
-    mov_size: string <- concat(concat("    MOV X7, #", allocation_text), "\n");
+    mov_size: string <- memory_mov_imm_wide("X7", allocation_bytes);
     bounds: string <- emit_region_bump_check(mov_size);
     retain_ref: string <- "    MOV X4, X3\n";
     payload: string <- "    ADD X6, X3, #8\n    STR X6, [X4]\n";
@@ -635,7 +676,7 @@ fn module_uses_alloc_region(sir_module: { module_name: string, used_modules: Lis
 // requirement. Safe because no pointer into a region may escape without the
 // region itself, so at scope exit nothing outside can reference it.
 fn emit_region_free_helper() -> string {
-    "    .globl _silica_rt_region_free\n_silica_rt_region_free:\n    CBZ X0, L_rf_null\n    STP X29, X30, [SP, #-16]!\n    STP X19, X20, [SP, #-16]!\n    MOV X19, X0\n    LDR X20, [X19, #16]\nL_rf_loop:\n    CBZ X20, L_rf_root\n    LDR X1, [X20, #16]\n    MOV X0, X20\n    MOV X20, X1\n    BL _free\n    B L_rf_loop\nL_rf_root:\n    STR XZR, [X19, #16]\n    MOV X0, X19\n    BL _free\n    LDP X19, X20, [SP], #16\n    LDP X29, X30, [SP], #16\nL_rf_null:\n    RET\n"
+    "    .globl _silica_rt_region_free\n_silica_rt_region_free:\n    CBZ X0, L_rf_null\n    STP X29, X30, [SP, #-16]!\n    STP X19, X20, [SP, #-16]!\n    MOV X19, X0\n    LDR X20, [X19, #16]\nL_rf_loop:\n    CBZ X20, L_rf_root\n    LDR X1, [X20, #16]\n    MOV X0, X20\n    MOV X20, X1\n    BL _silica_rt_nc_free\n    B L_rf_loop\nL_rf_root:\n    STR XZR, [X19, #16]\n    MOV X0, X19\n    BL _silica_rt_nc_free\n    LDP X19, X20, [SP], #16\n    LDP X29, X30, [SP], #16\nL_rf_null:\n    RET\n"
 }
 
 // L_region_contains(X1 = ref, X2 = region) -> X5 = 0 or 1: is the ref one this region handed out?
@@ -667,6 +708,20 @@ fn emit_region_contains_helper() -> string {
 // callee's frame and dynamic part [SP, pre-call SP) become the bottom of this frame's dynamic part.
 // The transient area [pre-call SP, floor) moves below them and the floor becomes the callee's SP.
 // X0-X8 and the FP registers are kept (the result); X9-X15 change, as after any call.
+//
+// On stack chunks (the context's first-chunk word, [X28, #32], is not 0; hosted_chained_stack_chunks.md §6)
+// both first ask whether what they are about to take below SP, and 64 bytes for their own saves, lies above
+// the limit of the context's chunk, with the entry check's arithmetic (a context naming another chunk fails
+// it). It does: the contiguous path runs. It does not: the runtime decides (silica_rt_stack_dyn_room,
+// silica_rt_stack_adopt_room: Z set, go on here; Z clear, done in the next chunk): the block goes to the
+// top of the next chunk and the transient area under it, or, for an adoption, the transient area goes to
+// the top of the next chunk. L_adopt takes "the callee left something" as SP != the pre-call SP there:
+// a callee's SP is never above its entry SP within one chunk, and in another chunk the order of the two
+// addresses means nothing.
+// What must fit is what they take, the unit's transient bound (Lstb_unit: the largest bound of the unit's
+// functions, emitter_core stack_unit_bound_asm) and the 64 bytes: the caller's later pushes below the new
+// floor were only reserved under the floor its entry check saw. The runtime gets the bound too: L_adopt
+// passes it in X15, L_dyn_alloc in the upper word of its 32-byte link ([SP, #16] at the call).
 // L_str_forget(X9 = the address of a string being created): the substring helper's caches are keyed by
 // a string's address, and a frame string can be created where an older, dead one lay, so a key equal
 // to X9 is cleared. Only X10 and X11 change. The keys are process-wide common words (each module that
@@ -683,10 +738,10 @@ fn emit_str_forget_helper() -> string {
 fn emit_frame_helpers() -> string {
     // X16 becomes the new SP first, so X17 is never touched (an indirect callee waits in it while a
     // call's result buffer is allocated, term_emit_kind_call x8_alloc).
-    da1: string <- "L_dyn_alloc:\n    CMP X16, #2048\n    B.HI 9f\n8:\n    SUB X16, SP, X16\n    STP X9, X10, [X16, #-16]\n    STP X11, X12, [X16, #-32]\n    MOV X9, SP\n    MOV X10, X16\n    LDR X11, [X29, #16]\n";
-    da2: string <- "1:\n    CMP X9, X11\n    B.HS 2f\n    LDR X12, [X9], #8\n    STR X12, [X10], #8\n    B 1b\n2:\n    STR X10, [X29, #16]\n    LDP X11, X12, [X16, #-32]\n    MOV SP, X16\n    MOV X16, X10\n    LDP X9, X10, [SP, #-16]\n    RET\n9:\n    STR X30, [SP, #-16]!\n    BL _silica_rt_stack_room\n    LDR X30, [SP], #16\n    B 8b\n";
-    ad1: string <- "L_adopt:\n    LDR X9, [X29, #24]\n    LDR X10, [X29, #16]\n    MOV X11, SP\n    CMP X11, X9\n    B.HS 3f\n    SUB X12, X10, X9\n    CMP X12, #2048\n    B.HI 7f\n6:\n    SUB X13, X11, X12\n    MOV SP, X13\n";
-    ad2: string <- "1:\n    CMP X9, X10\n    B.HS 2f\n    LDR X15, [X9], #8\n    STR X15, [X13], #8\n    B 1b\n2:\n    STR X11, [X29, #16]\n    RET\n3:\n    MOV SP, X9\n    RET\n7:\n    MOV X14, X30\n    MOV X16, X12\n    BL _silica_rt_stack_room\n    MOV X30, X14\n    B 6b\n";
+    da1: string <- "L_dyn_alloc:\n    STP X10, X9, [SP, #-16]\n    LDR X9, [X28, #32]\n    CBNZ X9, 5f\n    LDR X9, [SP, #-8]\n    CMP X16, #2048\n    B.HI 9f\n8:\n    SUB X16, SP, X16\n    STP X9, X10, [X16, #-16]\n    STP X11, X12, [X16, #-32]\n    MOV X9, SP\n    MOV X10, X16\n    LDR X11, [X29, #16]\n";
+    da2: string <- "1:\n    CMP X9, X11\n    B.HS 2f\n    LDR X12, [X9], #8\n    STR X12, [X10], #8\n    B 1b\n2:\n    STR X10, [X29, #16]\n    LDP X11, X12, [X16, #-32]\n    MOV SP, X16\n    MOV X16, X10\n    LDP X9, X10, [SP, #-16]\n    RET\n9:\n    STR X30, [SP, #-16]!\n    BL _silica_rt_stack_room\n    LDR X30, [SP], #16\n    B 8b\n5:\n    MOV X10, SP\n    LDR X9, [X28]\n    SUB X9, X9, X10\n    ADDS X9, X9, X16\n    B.CS 4f\n    LDR X10, Lstb_unit\n    ADDS X9, X9, X10\n    B.CS 4f\n    ADDS X9, X9, #64\n    B.CS 4f\n    LDR X10, [X28, #8]\n    CMP X9, X10\n    B.HI 4f\n    LDP X10, X9, [SP, #-16]\n    B 8b\n4:\n    LDP X10, X9, [SP, #-16]\n    SUB SP, SP, #32\n    STP X30, X9, [SP]\n    LDR X9, Lstb_unit\n    STR X9, [SP, #16]\n    LDR X9, [SP, #8]\n    BL _silica_rt_stack_dyn_room\n    LDR X30, [SP]\n    ADD SP, SP, #32\n    B.EQ 8b\n    RET\n";
+    ad1: string <- "L_adopt:\n    LDR X9, [X29, #24]\n    LDR X10, [X29, #16]\n    MOV X11, SP\n    LDR X16, [X28, #32]\n    CBNZ X16, 5f\n    CMP X11, X9\n    B.HS 3f\n    SUB X12, X10, X9\n    CMP X12, #2048\n    B.HI 7f\n6:\n    SUB X13, X11, X12\n    MOV SP, X13\n";
+    ad2: string <- "1:\n    CMP X9, X10\n    B.HS 2f\n    LDR X15, [X9], #8\n    STR X15, [X13], #8\n    B 1b\n2:\n    STR X11, [X29, #16]\n    RET\n3:\n    MOV SP, X9\n    RET\n7:\n    MOV X14, X30\n    MOV X16, X12\n    BL _silica_rt_stack_room\n    MOV X30, X14\n    B 6b\n5:\n    CMP X11, X9\n    B.EQ 3b\n    SUB X12, X10, X9\n    LDR X13, [X28]\n    SUB X13, X13, X11\n    ADDS X13, X13, X12\n    B.CS 4f\n    LDR X15, Lstb_unit\n    ADDS X13, X13, X15\n    B.CS 4f\n    ADDS X13, X13, #64\n    B.CS 4f\n    LDR X15, [X28, #8]\n    CMP X13, X15\n    B.LS 6b\n4:\n    MOV X14, X30\n    MOV X16, X12\n    LDR X15, Lstb_unit\n    BL _silica_rt_stack_adopt_room\n    MOV X30, X14\n    B.EQ 6b\n    RET\n    .p2align 3\nLstb_unit:\n    .quad Lstb_cur\n";
     concat(concat(concat(da1, da2), concat(ad1, ad2)), emit_str_forget_helper())
 }
 
@@ -713,29 +768,55 @@ fn emit_frame_helpers() -> string {
 // the message copier treats them the same way). Final addresses are assigned during the scan pass,
 // so the second pass only moves bytes: the transient area first, then each copy.
 //
+// On stack chunks (hosted_chained_stack_chunks.md §6; the context's first-chunk word is not 0) the routine
+// keeps the same result wherever it fits and takes room from the next chunk where it does not:
+//   - "the callee's" is a logical range, from the callee's SP up to the pre-call SP through the chain: when the
+//     two lie in different chunks (frame slot #192 = the pre-call SP's chunk, #200 = the callee SP's) a node is
+//     the callee's when it lies below the pre-call SP in the first, anywhere in a chunk between, or at or
+//     above the callee's SP in the last (Lw_in_chunks);
+//   - the scratch block starts under the routine's frame and stays one contiguous block: when the chunk it is
+//     in has no room above its limit for the next record (#240), the block is copied to the next free chunk,
+//     sized for twice what it holds (Lev_grow_scratch; the scan pointer and the two frame slots that hold
+//     scratch addresses across a walk, #96 and #144, move with it);
+//   - the copies still go just below the caller's floor, so a loop that evacuates one result an iteration
+//     lands on the same addresses every time; a copy that would pass the limit of the destination's chunk
+//     (#232) goes to the top of the next free chunk and the rest follow it there (Lev_dest_chunk), and the
+//     transient area goes under the last copy, or to the top of a further chunk when it does not fit there
+//     with the unit's transient bound (Lstb_unit) under it: the last copy's bottom is the caller's new floor;
+//   - #224 is the deepest chunk in use by either, so each new chunk is the one after it; a chunk left between
+//     (an outgrown scratch chunk) holds nothing live;
+//   - the scratch is shifted clear of the destination only when both are in the pre-call SP's chunk (#88),
+//     by the lowest address the destination reaches there (#184 when the copies left that chunk), in place
+//     when the chunk has the room and by a move to the next chunk otherwise.
+// The frame is 256 bytes; the slots above are 0 on a contiguous stack, where every test falls through to
+// the contiguous path.
+//
+// X28 is the stack-context pointer and is neither written nor saved here: the walk's link register is
+// X25 (L_evw) and the copy's is X27 (Lw_copy).
+//
 // Kinds are the copier's (term_message_copy): 2 REF1 (16-byte frame cell), 3 REFTUP, 4 AGG, 5 SUM,
 // 6 BUF, 7 LIST handle, 8 STRING, and 17, internal, a list chunk (AUX = the list descriptor).
 fn emit_evacuation_helper() -> string {
-    ev0: string <- "L_ev_frame:\n    STP X29, X30, [SP, #-192]!\n    MOV X29, SP\n    STP X19, X20, [SP, #16]\n    STP X21, X22, [SP, #32]\n    STP X23, X24, [SP, #48]\n    STP X25, X26, [SP, #64]\n    STP X27, X28, [SP, #80]\n    ADD X19, X29, #192\n    MOV X20, X3\n    MOV X26, X4\n    MOV X21, X4\n    MOV X22, XZR\n    MOV X24, SP\n    STP X0, X1, [X29, #144]\n    STR X2, [X29, #160]\n    BL L_evw\n    STR X0, [X29, #128]\n";
+    ev0: string <- "L_ev_frame:\n    STP X29, X30, [SP, #-256]!\n    MOV X29, SP\n    STP X19, X20, [SP, #16]\n    STP X21, X22, [SP, #32]\n    STP X23, X24, [SP, #48]\n    STP X25, X26, [SP, #64]\n    STR X27, [SP, #80]\n    ADD X19, X29, #256\n    MOV X20, X3\n    MOV X26, X4\n    MOV X21, X4\n    MOV X22, XZR\n    MOV X24, SP\n    STP X0, X1, [X29, #144]\n    STR X2, [X29, #160]\n    STR XZR, [X29, #88]\n    STR XZR, [X29, #184]\n    STP XZR, XZR, [X29, #192]\n    STP XZR, XZR, [X29, #208]\n    STP XZR, XZR, [X29, #224]\n    STP XZR, XZR, [X29, #240]\n    LDR X9, [X28, #32]\n    CBZ X9, Lev_setup_done\n    MOV X16, X19\n    BL _silica_rt_stack_chunk_of\n    MOV X9, X16\n    CBZ X9, Lev_setup_done\n    MOV X16, X20\n    BL _silica_rt_stack_chunk_of\n    MOV X10, X16\n    CBZ X10, Lev_setup_done\n    STR X10, [X29, #88]\n    STR X9, [X29, #200]\n    STR X9, [X29, #208]\n    STR X10, [X29, #216]\n    STR X9, [X29, #224]\n    LDR X11, [X10, #40]\n    STR X11, [X29, #232]\n    LDR X11, [X9, #40]\n    STR X11, [X29, #240]\n    CMP X9, X10\n    B.EQ Lev_setup_done\n    STR X10, [X29, #192]\nLev_setup_done:\n    BL L_evw\n    STR X0, [X29, #128]\n";
     ev1: string <- "";
     ev2: string <- "Lev_root_done:\n    MOV X23, X24\nLev_scan:\n    MOV X9, SP\n    CMP X23, X9\n    B.LS Lev_scan_done\n    LDP X10, X11, [X23, #-48]\n    LDP X12, X13, [X23, #-32]\n    LDP X14, X15, [X23, #-16]\n    SUB X16, X23, #48\n    SUB X16, X16, X15\n    CMP X15, #0\n    CSEL X16, X16, X11, NE\n    SUB X23, X23, #48\n    SUB X23, X23, X15\n    CMP X12, #4\n    B.EQ Lev_s_agg\n    CMP X12, #3\n    B.EQ Lev_s_reftup\n    CMP X12, #2\n    B.EQ Lev_s_ref1\n    CMP X12, #7\n    B.EQ Lev_s_handle\n    CMP X12, #17\n    B.EQ Lev_s_chunk\n    CMP X12, #6\n    B.EQ Lev_s_buf\n    B Lev_scan\nLev_s_agg:\n    MOV X0, X16\n    MOV X1, X13\n    BL Lev_words\n";
     ev3: string <- "    B Lev_scan\nLev_s_buf:\n    MOV X9, #65536\n    CMP X13, X9\n    B.LO Lev_scan\n    STR X16, [X29, #144]\n    STR X13, [X29, #152]\n    STR XZR, [X29, #160]\nLev_sb_loop:\n    LDR X16, [X29, #144]\n    LDR X9, [X29, #160]\n    LDR X10, [X16]\n    CMP X9, X10\n    B.HS Lev_scan\n    ADD X11, X16, #8\n    LDR X0, [X11, X9, LSL #3]\n    LDR X13, [X29, #152]\n    LDP X1, X2, [X13, #16]\n    BL L_evw\n    LDR X16, [X29, #144]\n    LDR X9, [X29, #160]\n    ADD X11, X16, #8\n    STR X0, [X11, X9, LSL #3]\n    ADD X9, X9, #1\n    STR X9, [X29, #160]\n    B Lev_sb_loop\nLev_s_reftup:\n    ADD X0, X16, #8\n    MOV X1, X13\n    BL Lev_words\n    B Lev_scan\nLev_s_ref1:\n    MOV X0, X16\n    MOV X1, X13\n    BL Lev_words\n    B Lev_scan\nLev_s_handle:\n    STR X16, [X29, #144]\n    LDR X0, [X16, #8]\n    MOV X1, #17\n    MOV X2, X13\n    BL L_evw\n    LDR X16, [X29, #144]\n    STR X0, [X16, #8]\n    B Lev_scan\nLev_s_chunk:\n    STR X16, [X29, #144]\n    STR X13, [X29, #152]\n    LDR X9, [X13, #8]\n    MOV X10, #16\n    CMP X9, X10\n    CSEL X10, X9, X10, HI\n    STR X10, [X29, #168]\n    ADD X11, X16, X10\n    LDR X12, [X11, #8]\n";
     ev4: string <- "    STR X12, [X29, #160]\n    LDP X1, X2, [X13, #16]\n    CMP X1, #0\n    B.EQ Lev_sc_next\n    CMP X1, #1\n    B.EQ Lev_sc_next\n    CMP X1, #9\n    B.EQ Lev_sc_next\nLev_sc_loop:\n    LDR X9, [X29, #160]\n    LDR X10, [X29, #168]\n    CMP X9, X10\n    B.HS Lev_sc_next\n    LDR X13, [X29, #152]\n    LDR X11, [X13, #8]\n    ADD X12, X9, X11\n    STR X12, [X29, #160]\n    STR X9, [X29, #176]\n    LDR X16, [X29, #144]\n    LDP X1, X2, [X13, #16]\n    CMP X11, #8\n    B.HI Lev_sc_inline\n    LDR X0, [X16, X9]\n    BL L_evw\n    LDR X16, [X29, #144]\n    LDR X9, [X29, #176]\n    STR X0, [X16, X9]\n    B Lev_sc_loop\nLev_sc_inline:\n    CMP X1, #4\n";
-    ev5: string <- "    B.NE Lev_sc_loop\n    ADD X0, X16, X9\n    MOV X1, X2\n    BL Lev_words\n    B Lev_sc_loop\nLev_sc_next:\n    LDR X16, [X29, #144]\n    LDR X10, [X29, #168]\n    LDR X0, [X16, X10]\n    MOV X1, #17\n    LDR X2, [X29, #152]\n    BL L_evw\n    LDR X16, [X29, #144]\n    LDR X10, [X29, #168]\n    STR X0, [X16, X10]\n    B Lev_scan\nLev_scan_done:\n    LDR X0, [X29, #128]\n    SUB X9, X26, X21\n    MOV X10, X20\n    MOV X11, X26\n    MOV X12, X24\n    MOV X13, SP\n    SUB X14, X10, X9\n    CMP X12, X14\n    B.LS Lev_f_noshift\n    SUB X15, X12, X14\n    ADD X15, X15, #15\n    AND X15, X15, #0xfffffffffffffff0\n";
-    ev6: string <- "    MOV X16, X15\n    CMP X16, #2048\n    B.LS Lev_f_room\n    BL _silica_rt_stack_room\nLev_f_room:\n    SUB X16, X13, X15\n    MOV SP, X16\n    MOV X17, X13\nLev_f_shift:\n    CMP X17, X12\n    B.HS Lev_f_shifted\n    LDR X8, [X17], #8\n    STR X8, [X16], #8\n    B Lev_f_shift\nLev_f_shifted:\n    SUB X12, X12, X15\n    SUB X13, X13, X15\nLev_f_noshift:\n    LDP X19, X20, [X29, #16]\n    LDP X21, X22, [X29, #32]\n    LDP X23, X24, [X29, #48]\n    LDP X25, X26, [X29, #64]\n    LDP X27, X28, [X29, #80]\n    LDP X29, X30, [X29]\n    MOV X15, X10\n    MOV X16, X14\nLev_f_tmove:\n    CMP X15, X11\n    B.HS Lev_f_tmoved\n    LDR X17, [X15], #8\n    STR X17, [X16], #8\n    B Lev_f_tmove\nLev_f_tmoved:\n    MOV X15, X12\nLev_f_body:\n";
-    ev7: string <- "    CMP X15, X13\n    B.LS Lev_f_done\n    LDP X1, X2, [X15, #-48]\n    LDP X3, X4, [X15, #-16]\n    SUB X15, X15, #48\n    SUB X15, X15, X4\n    ADD X3, X3, #7\n    AND X3, X3, #0xfffffffffffffff8\n    MOV X5, #0\nLev_f_copy:\n    CMP X5, X3\n    B.HS Lev_f_body\n    LDR X6, [X15, X5]\n    STR X6, [X2, X5]\n    ADD X5, X5, #8\n    B Lev_f_copy\nLev_f_done:\n    MOV SP, X14\n    SUB X1, X11, X9\n    RET\n";
+    ev5: string <- "    B.NE Lev_sc_loop\n    ADD X0, X16, X9\n    MOV X1, X2\n    BL Lev_words\n    B Lev_sc_loop\nLev_sc_next:\n    LDR X16, [X29, #144]\n    LDR X10, [X29, #168]\n    LDR X0, [X16, X10]\n    MOV X1, #17\n    LDR X2, [X29, #152]\n    BL L_evw\n    LDR X16, [X29, #144]\n    LDR X10, [X29, #168]\n    STR X0, [X16, X10]\n    B Lev_scan\nLev_scan_done:\n    LDR X0, [X29, #128]\n    MOV X10, X20\n    MOV X11, X26\n    MOV X12, X24\n    MOV X13, SP\n    MOV X7, X21\n    SUB X9, X11, X10\n    SUB X14, X7, X9\n    LDR X15, [X29, #232]\n    CBZ X15, Lev_f_plain\n    MOV X8, X7\n    LDR X16, [X29, #184]\n    CMP X16, #0\n    CSEL X8, X16, X8, NE\n    SUBS X16, X7, X15\n    B.LO Lev_f_tnew\n    CMP X16, X9\n    B.LO Lev_f_tnew\n    LDR X17, Lstb_unit\n    CMP X16, X17\n    B.LO Lev_f_tnew\n    LDR X16, [X29, #184]\n    CMP X16, #0\n    CSEL X8, X14, X8, EQ\n    B Lev_f_olap\nLev_f_tnew:\n    ADD X16, X9, #64\n    LDR X17, Lstb_unit\n    ADD X16, X16, X17\n    LDR X17, [X29, #224]\n    BL _silica_rt_stack_ev_chunk\n    STR X16, [X29, #216]\n    STR X16, [X29, #224]\n    LDR X7, [X16, #32]\n    SUB X14, X7, X9\nLev_f_olap:\n    LDR X15, [X29, #208]\n    LDR X16, [X29, #88]\n    CMP X15, X16\n    B.NE Lev_f_noshift\n    CMP X12, X8\n    B.LS Lev_f_noshift\n    SUB X15, X12, X8\n    ADD X15, X15, #15\n    AND X15, X15, #0xfffffffffffffff0\n    LDR X16, [X29, #240]\n    SUBS X17, X13, X16\n    B.LO Lev_f_reloc\n    CMP X17, X15\n    B.HS Lev_f_room\nLev_f_reloc:\n    BL Lev_grow_scratch\n    MOV X10, X20\n    MOV X11, X26\n    MOV X12, X24\n    MOV X13, SP\n    SUB X14, X7, X9\n    B Lev_f_noshift\nLev_f_plain:\n    CMP X12, X14\n    B.LS Lev_f_noshift\n    SUB X15, X12, X14\n    ADD X15, X15, #15\n    AND X15, X15, #0xfffffffffffffff0\n";
+    ev6: string <- "    MOV X16, X15\n    CMP X16, #2048\n    B.LS Lev_f_room\n    BL _silica_rt_stack_room\nLev_f_room:\n    SUB X16, X13, X15\n    MOV SP, X16\n    MOV X17, X13\nLev_f_shift:\n    CMP X17, X12\n    B.HS Lev_f_shifted\n    LDR X8, [X17], #8\n    STR X8, [X16], #8\n    B Lev_f_shift\nLev_f_shifted:\n    SUB X12, X12, X15\n    SUB X13, X13, X15\nLev_f_noshift:\n    LDP X19, X20, [X29, #16]\n    LDP X21, X22, [X29, #32]\n    LDP X23, X24, [X29, #48]\n    LDP X25, X26, [X29, #64]\n    LDR X27, [X29, #80]\n    LDP X29, X30, [X29]\n    MOV X15, X10\n    MOV X16, X14\nLev_f_tmove:\n    CMP X15, X11\n    B.HS Lev_f_tmoved\n    LDR X17, [X15], #8\n    STR X17, [X16], #8\n    B Lev_f_tmove\nLev_f_tmoved:\n    MOV X15, X12\nLev_f_body:\n";
+    ev7: string <- "    CMP X15, X13\n    B.LS Lev_f_done\n    LDP X1, X2, [X15, #-48]\n    LDP X3, X4, [X15, #-16]\n    SUB X15, X15, #48\n    SUB X15, X15, X4\n    ADD X3, X3, #7\n    AND X3, X3, #0xfffffffffffffff8\n    MOV X5, #0\nLev_f_copy:\n    CMP X5, X3\n    B.HS Lev_f_body\n    LDR X6, [X15, X5]\n    STR X6, [X2, X5]\n    ADD X5, X5, #8\n    B Lev_f_copy\nLev_f_done:\n    MOV SP, X14\n    MOV X1, X7\n    RET\n";
     ev8: string <- "";
     ev9: string <- "Lev_words:\n    STR X30, [X29, #136]\n    STR X0, [X29, #96]\n    STR X1, [X29, #104]\n    LDR X9, [X1]\n    STR X9, [X29, #120]\n    STR XZR, [X29, #112]\nLev_w_loop:\n    LDR X9, [X29, #112]\n    LDR X10, [X29, #120]\n    CMP X9, X10\n    B.HS Lev_w_done\n    LDR X11, [X29, #104]\n";
-    ev10: string <- "    ADD X11, X11, #16\n    ADD X11, X11, X9, LSL #4\n    LDP X1, X2, [X11]\n    ADD X12, X9, #1\n    STR X12, [X29, #112]\n    CMP X1, #0\n    B.EQ Lev_w_loop\n    CMP X1, #1\n    B.EQ Lev_w_loop\n    CMP X1, #9\n    B.EQ Lev_w_loop\n    LDR X12, [X29, #96]\n    LDR X0, [X12, X9, LSL #3]\n    BL L_evw\n    LDR X12, [X29, #96]\n    LDR X9, [X29, #112]\n    SUB X9, X9, #1\n    LDR X10, [X12, X9, LSL #3]\n    CMP X10, X0\n    B.EQ Lev_w_loop\n    STR X0, [X12, X9, LSL #3]\n    B Lev_w_loop\nLev_w_done:\n    LDR X30, [X29, #136]\n    RET\nL_evw:\n    MOV X28, X30\n    CMP X1, #0\n    B.EQ Lw_ret\n    CMP X1, #1\n";
-    ev11: string <- "    B.EQ Lw_ret\n    CMP X1, #9\n    B.EQ Lw_ret\n    MOV X9, #65536\n    CMP X0, X9\n    B.LO Lw_ret\n    CMP X0, X19\n    B.LO Lw_old\n    CMP X0, X20\n    B.HS Lw_old\n    CMP X1, #5\n    B.NE Lw_kind\n    LDR X9, [X0]\n    LDR X10, [X2]\n    MVN X10, X10\n    ADD X11, X2, #8\nLw_sum:\n    CBZ X10, Lw_ret\n    LDP X12, X13, [X11], #16\n    SUB X10, X10, #1\n    CMP X12, X9\n    B.NE Lw_sum\n    MOV X1, #4\n    MOV X2, X13\nLw_kind:\n    CMP X1, #4\n    B.EQ Lw_agg\n    CMP X1, #3\n    B.EQ Lw_reftup\n    CMP X1, #2\n";
-    ev12: string <- "    B.EQ Lw_ref1\n    CMP X1, #6\n    B.EQ Lw_buf\n    CMP X1, #7\n    B.EQ Lw_handle\n    CMP X1, #17\n    B.EQ Lw_chunk\n    CMP X1, #8\n    B.EQ Lw_string\nLw_ret:\n    RET X28\nLw_old:\n    MOV X9, SP\n    CMP X0, X9\n    B.LO Lw_old_ok\n    CMP X0, X19\n    B.LO Lw_ret\nLw_old_ok:\n    CMP X1, #4\n    B.EQ Lw_old_agg\n    CMP X1, #5\n    B.NE Lw_ret\n    LDR X9, [X0]\n    LDR X10, [X2]\n    MVN X10, X10\n    ADD X11, X2, #8\nLw_old_sum:\n    CBZ X10, Lw_ret\n    LDP X12, X13, [X11], #16\n    SUB X10, X10, #1\n";
-    ev13: string <- "    CMP X12, X9\n    B.NE Lw_old_sum\n    MOV X2, X13\nLw_old_agg:\n    MOV X10, X24\nLw_old_seen:\n    MOV X9, SP\n    CMP X10, X9\n    B.LS Lw_old_new\n    LDP X11, X12, [X10, #-16]\n    LDR X13, [X10, #-48]\n    SUB X10, X10, #48\n    SUB X10, X10, X12\n    CBNZ X12, Lw_old_seen\n    CBNZ X11, Lw_old_seen\n    CMP X13, X0\n    B.NE Lw_old_seen\n    RET X28\nLw_old_new:\n    SUB SP, SP, #48\n    MOV X11, SP\n    STP X0, X0, [X11]\n    MOV X9, #4\n    STP X9, X2, [X11, #16]\n    STP XZR, XZR, [X11, #32]\n    RET X28\nLw_fwd:\n    AND X0, X9, #0x7fffffffffffffff\n    RET X28\nLw_agg:\n";
-    ev14: string <- "    LDR X3, [X2]\n    LSL X3, X3, #3\n    BL Lw_copy\n    MOV X0, X5\n    RET X28\nLw_reftup:\n    LDR X9, [X0]\n    TBNZ X9, #63, Lw_fwd\n    LDR X3, [X2]\n    LSL X3, X3, #3\n    ADD X3, X3, #8\n    BL Lw_copy\n    ADD X9, X5, #8\n    STR X9, [X6]\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    MOV X0, X5\n    RET X28\nLw_ref1:\n    LDR X9, [X0, #8]\n    TBNZ X9, #63, Lw_fwd\n    MOV X3, #16\n    BL Lw_copy\n    STR XZR, [X6, #8]\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0, #8]\n    MOV X0, X5\n    RET X28\nLw_buf:\n    LDR X9, [X0, #-8]\n";
-    ev15: string <- "    TBZ X9, #63, Lw_buf_copy\n    AND X9, X9, #0x7fffffffffffffff\n    ADD X0, X9, #8\n    RET X28\nLw_buf_copy:\n    MOV X3, X2\n    LSR X10, X2, #16\n    CBZ X10, Lw_buf_eb\n    MOV X3, #8\nLw_buf_eb:\n    MUL X3, X9, X3\n    ADD X3, X3, #15\n    AND X3, X3, #0xfffffffffffffff8\n    SUB X0, X0, #8\n    BL Lw_copy\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    ADD X0, X5, #8\n    RET X28\nLw_handle:\n    LDR X9, [X0]\n    TBNZ X9, #63, Lw_fwd\n    MOV X3, #24\n    BL Lw_copy\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    MOV X0, X5\n    RET X28\nLw_chunk:\n    LDR X9, [X2, #8]\n    MOV X10, #16\n    CMP X9, X10\n    CSEL X10, X9, X10, HI\n    ADD X11, X0, X10\n    LDR X9, [X11, #8]\n";
-    ev16: string <- "    TBNZ X9, #63, Lw_fwd\n    ADD X3, X10, #16\n    BL Lw_copy\n    LDR X9, [X2, #8]\n    MOV X10, #16\n    CMP X9, X10\n    CSEL X10, X9, X10, HI\n    ADD X11, X0, X10\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X11, #8]\n    MOV X0, X5\n    RET X28\nLw_string:\n    LDR X9, [X0]\n    CMN X9, #1\n    B.EQ Lw_str_copy\n    TBZ X9, #63, Lw_ret\n    CMN X9, #2\n    B.EQ Lw_ret\n    B Lw_fwd\nLw_str_copy:\n    LDR X3, [X0, #16]\n    ADD X3, X3, #25\n    BL Lw_copy\n    LDR X9, [X0, #8]\n    ADD X10, X0, #24\n    CMP X9, X10\n    B.EQ Lw_str_fix\n    LDR X11, [X0, #16]\n    ADD X11, X11, #1\n";
-    ev17: string <- "    ADD X12, X6, #24\nLw_str_bytes:\n    CBZ X11, Lw_str_fix\n    LDRB W13, [X9], #1\n    STRB W13, [X12], #1\n    SUB X11, X11, #1\n    B Lw_str_bytes\nLw_str_fix:\n    MOV X9, X5\n    BL L_str_forget\n    ADD X9, X5, #24\n    STR X9, [X6, #8]\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    MOV X0, X5\n    RET X28\nLw_copy:\n    MOV X27, X30\n    ADD X7, X3, #7\n    AND X7, X7, #0xfffffffffffffff8\n    ADD X8, X3, #15\n    AND X8, X8, #0xfffffffffffffff0\n    SUB X21, X21, X8\n    MOV X5, X21\n    ADD X9, X8, #48\n    MOV X16, X9\n    CMP X16, #2048\n    B.LS Lw_copy_room\n    BL _silica_rt_stack_room\nLw_copy_room:\n    MOV X10, SP\n    SUB X10, X10, X9\n    MOV SP, X10\n    MOV X6, X10\n";
+    ev10: string <- "    ADD X11, X11, #16\n    ADD X11, X11, X9, LSL #4\n    LDP X1, X2, [X11]\n    ADD X12, X9, #1\n    STR X12, [X29, #112]\n    CMP X1, #0\n    B.EQ Lev_w_loop\n    CMP X1, #1\n    B.EQ Lev_w_loop\n    CMP X1, #9\n    B.EQ Lev_w_loop\n    LDR X12, [X29, #96]\n    LDR X0, [X12, X9, LSL #3]\n    BL L_evw\n    LDR X12, [X29, #96]\n    LDR X9, [X29, #112]\n    SUB X9, X9, #1\n    LDR X10, [X12, X9, LSL #3]\n    CMP X10, X0\n    B.EQ Lev_w_loop\n    STR X0, [X12, X9, LSL #3]\n    B Lev_w_loop\nLev_w_done:\n    LDR X30, [X29, #136]\n    RET\nL_evw:\n    MOV X25, X30\n    CMP X1, #0\n    B.EQ Lw_ret\n    CMP X1, #1\n";
+    ev11: string <- "    B.EQ Lw_ret\n    CMP X1, #9\n    B.EQ Lw_ret\n    MOV X9, #65536\n    CMP X0, X9\n    B.LO Lw_ret\n    LDR X9, [X29, #192]\n    CBNZ X9, Lw_in_chunks\n    CMP X0, X19\n    B.LO Lw_old\n    CMP X0, X20\n    B.HS Lw_old\nLw_in_callee:\n    CMP X1, #5\n    B.NE Lw_kind\n    LDR X9, [X0]\n    LDR X10, [X2]\n    MVN X10, X10\n    ADD X11, X2, #8\nLw_sum:\n    CBZ X10, Lw_ret\n    LDP X12, X13, [X11], #16\n    SUB X10, X10, #1\n    CMP X12, X9\n    B.NE Lw_sum\n    MOV X1, #4\n    MOV X2, X13\nLw_kind:\n    CMP X1, #4\n    B.EQ Lw_agg\n    CMP X1, #3\n    B.EQ Lw_reftup\n    CMP X1, #2\n";
+    ev12: string <- "    B.EQ Lw_ref1\n    CMP X1, #6\n    B.EQ Lw_buf\n    CMP X1, #7\n    B.EQ Lw_handle\n    CMP X1, #17\n    B.EQ Lw_chunk\n    CMP X1, #8\n    B.EQ Lw_string\nLw_ret:\n    RET X25\nLw_old:\n    LDR X9, [X29, #240]\n    CBNZ X9, Lw_old_ok\n    MOV X9, SP\n    CMP X0, X9\n    B.LO Lw_old_ok\n    CMP X0, X19\n    B.LO Lw_ret\nLw_old_ok:\n    CMP X1, #4\n    B.EQ Lw_old_agg\n    CMP X1, #5\n    B.NE Lw_ret\n    LDR X9, [X0]\n    LDR X10, [X2]\n    MVN X10, X10\n    ADD X11, X2, #8\nLw_old_sum:\n    CBZ X10, Lw_ret\n    LDP X12, X13, [X11], #16\n    SUB X10, X10, #1\n";
+    ev13: string <- "    CMP X12, X9\n    B.NE Lw_old_sum\n    MOV X2, X13\nLw_old_agg:\n    MOV X10, X24\nLw_old_seen:\n    MOV X9, SP\n    CMP X10, X9\n    B.LS Lw_old_new\n    LDP X11, X12, [X10, #-16]\n    LDR X13, [X10, #-48]\n    SUB X10, X10, #48\n    SUB X10, X10, X12\n    CBNZ X12, Lw_old_seen\n    CBNZ X11, Lw_old_seen\n    CMP X13, X0\n    B.NE Lw_old_seen\n    RET X25\nLw_old_new:\n    LDR X11, [X29, #240]\n    CBZ X11, Lw_old_push\n    MOV X10, SP\n    SUBS X10, X10, X11\n    B.LO Lw_old_grow\n    CMP X10, #48\n    B.HS Lw_old_push\nLw_old_grow:\n    MOV X9, #48\n    BL Lev_grow_scratch\nLw_old_push:\n    SUB SP, SP, #48\n    MOV X11, SP\n    STP X0, X0, [X11]\n    MOV X9, #4\n    STP X9, X2, [X11, #16]\n    STP XZR, XZR, [X11, #32]\n    RET X25\nLw_fwd:\n    AND X0, X9, #0x7fffffffffffffff\n    RET X25\nLw_agg:\n";
+    ev14: string <- "    LDR X3, [X2]\n    LSL X3, X3, #3\n    BL Lw_copy\n    MOV X0, X5\n    RET X25\nLw_reftup:\n    LDR X9, [X0]\n    TBNZ X9, #63, Lw_fwd\n    LDR X3, [X2]\n    LSL X3, X3, #3\n    ADD X3, X3, #8\n    BL Lw_copy\n    ADD X9, X5, #8\n    STR X9, [X6]\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    MOV X0, X5\n    RET X25\nLw_ref1:\n    LDR X9, [X0, #8]\n    TBNZ X9, #63, Lw_fwd\n    MOV X3, #16\n    BL Lw_copy\n    STR XZR, [X6, #8]\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0, #8]\n    MOV X0, X5\n    RET X25\nLw_buf:\n    LDR X9, [X0, #-8]\n";
+    ev15: string <- "    TBZ X9, #63, Lw_buf_copy\n    AND X9, X9, #0x7fffffffffffffff\n    ADD X0, X9, #8\n    RET X25\nLw_buf_copy:\n    MOV X3, X2\n    LSR X10, X2, #16\n    CBZ X10, Lw_buf_eb\n    MOV X3, #8\nLw_buf_eb:\n    MUL X3, X9, X3\n    ADD X3, X3, #15\n    AND X3, X3, #0xfffffffffffffff8\n    SUB X0, X0, #8\n    BL Lw_copy\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    ADD X0, X5, #8\n    RET X25\nLw_handle:\n    LDR X9, [X0]\n    TBNZ X9, #63, Lw_fwd\n    MOV X3, #24\n    BL Lw_copy\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    MOV X0, X5\n    RET X25\nLw_chunk:\n    LDR X9, [X2, #8]\n    MOV X10, #16\n    CMP X9, X10\n    CSEL X10, X9, X10, HI\n    ADD X11, X0, X10\n    LDR X9, [X11, #8]\n";
+    ev16: string <- "    TBNZ X9, #63, Lw_fwd\n    ADD X3, X10, #16\n    BL Lw_copy\n    LDR X9, [X2, #8]\n    MOV X10, #16\n    CMP X9, X10\n    CSEL X10, X9, X10, HI\n    ADD X11, X0, X10\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X11, #8]\n    MOV X0, X5\n    RET X25\nLw_string:\n    LDR X9, [X0]\n    CMN X9, #1\n    B.EQ Lw_str_copy\n    TBZ X9, #63, Lw_ret\n    CMN X9, #2\n    B.EQ Lw_ret\n    B Lw_fwd\nLw_str_copy:\n    LDR X3, [X0, #16]\n    ADD X3, X3, #25\n    BL Lw_copy\n    LDR X9, [X0, #8]\n    ADD X10, X0, #24\n    CMP X9, X10\n    B.EQ Lw_str_fix\n    LDR X11, [X0, #16]\n    ADD X11, X11, #1\n";
+    ev17: string <- "    ADD X12, X6, #24\nLw_str_bytes:\n    CBZ X11, Lw_str_fix\n    LDRB W13, [X9], #1\n    STRB W13, [X12], #1\n    SUB X11, X11, #1\n    B Lw_str_bytes\nLw_str_fix:\n    MOV X9, X5\n    BL L_str_forget\n    ADD X9, X5, #24\n    STR X9, [X6, #8]\n    ORR X9, X5, #0x8000000000000000\n    STR X9, [X0]\n    MOV X0, X5\n    RET X25\nLw_copy:\n    MOV X27, X30\n    ADD X7, X3, #7\n    AND X7, X7, #0xfffffffffffffff8\n    ADD X8, X3, #15\n    AND X8, X8, #0xfffffffffffffff0\n    LDR X10, [X29, #232]\n    SUBS X11, X21, X10\n    B.LO Lw_copy_dnew\n    CMP X11, X8\n    B.LO Lw_copy_dnew\n    SUB X21, X21, X8\nLw_copy_dst:\n    MOV X5, X21\n    ADD X9, X8, #48\n    LDR X11, [X29, #240]\n    CBZ X11, Lw_copy_plain\n    MOV X10, SP\n    SUBS X10, X10, X11\n    B.LO Lw_copy_grow\n    CMP X10, X9\n    B.HS Lw_copy_room\nLw_copy_grow:\n    BL Lev_grow_scratch\n    B Lw_copy_room\nLw_copy_dnew:\n    BL Lev_dest_chunk\n    B Lw_copy_dst\nLw_copy_plain:\n    MOV X16, X9\n    CMP X16, #2048\n    B.LS Lw_copy_room\n    BL _silica_rt_stack_room\nLw_copy_room:\n    MOV X10, SP\n    SUB X10, X10, X9\n    MOV SP, X10\n    MOV X6, X10\n";
     ev18: string <- "    ADD X11, X10, X8\n    STP X0, X5, [X11]\n    STP X1, X2, [X11, #16]\n    STP X3, X8, [X11, #32]\nLw_copy_bytes:\n    MOV X12, #0\nLw_copy_loop:\n    CMP X12, X7\n    B.HS Lw_copy_done\n    LDR X13, [X0, X12]\n    STR X13, [X6, X12]\n    ADD X12, X12, #8\n    B Lw_copy_loop\n";
-    ev19: string <- "Lw_copy_done:\n    RET X27\n";
+    ev19: string <- "Lw_copy_done:\n    RET X27\nLw_in_chunks:\n    LDR X10, [X9, #48]\n    CMP X0, X10\n    B.LO Lw_in_next\n    LDR X10, [X9, #32]\n    CMP X0, X10\n    B.HI Lw_in_next\n    LDR X10, [X29, #192]\n    CMP X9, X10\n    B.NE Lw_in_deeper\n    CMP X0, X20\n    B.LO Lw_in_callee\n    B Lw_old_ok\nLw_in_deeper:\n    LDR X10, [X29, #200]\n    CMP X9, X10\n    B.NE Lw_in_callee\n    CMP X0, X19\n    B.HS Lw_in_callee\n    B Lw_old_ok\nLw_in_next:\n    LDR X10, [X29, #200]\n    CMP X9, X10\n    B.EQ Lw_old_ok\n    LDR X9, [X9]\n    CBNZ X9, Lw_in_chunks\n    B Lw_old_ok\nLev_grow_scratch:\n    MOV X10, SP\n    SUB X12, X24, X10\n    ADD X16, X9, X12, LSL #1\n    ADD X16, X16, #64\n    LDR X17, [X29, #224]\n    STR X30, [X29, #248]\n    BL _silica_rt_stack_ev_chunk\n    LDR X30, [X29, #248]\n    STR X16, [X29, #208]\n    STR X16, [X29, #224]\n    LDR X11, [X16, #40]\n    STR X11, [X29, #240]\n    LDR X11, [X16, #32]\n    MOV X10, SP\n    SUB X12, X24, X10\n    SUB X13, X11, X12\n    MOV X14, X10\n    MOV X15, X13\nLev_gs_copy:\n    CMP X14, X24\n    B.HS Lev_gs_copied\n    LDR X17, [X14], #8\n    STR X17, [X15], #8\n    B Lev_gs_copy\nLev_gs_copied:\n    SUB X14, X11, X24\n    LDR X15, [X29, #96]\n    CMP X15, X10\n    B.LO Lev_gs_p1\n    CMP X15, X24\n    B.HS Lev_gs_p1\n    ADD X15, X15, X14\n    STR X15, [X29, #96]\nLev_gs_p1:\n    LDR X15, [X29, #144]\n    CMP X15, X10\n    B.LO Lev_gs_p2\n    CMP X15, X24\n    B.HS Lev_gs_p2\n    ADD X15, X15, X14\n    STR X15, [X29, #144]\nLev_gs_p2:\n    CMP X23, X10\n    B.LO Lev_gs_p3\n    CMP X23, X24\n    B.HI Lev_gs_p3\n    ADD X23, X23, X14\nLev_gs_p3:\n    MOV X24, X11\n    MOV SP, X13\n    RET\nLev_dest_chunk:\n    LDR X10, [X29, #184]\n    CBNZ X10, Lev_dc_take\n    STR X21, [X29, #184]\nLev_dc_take:\n    ADD X16, X8, #64\n    LDR X17, [X29, #224]\n    STR X30, [X29, #248]\n    BL _silica_rt_stack_ev_chunk\n    LDR X30, [X29, #248]\n    STR X16, [X29, #216]\n    STR X16, [X29, #224]\n    LDR X10, [X16, #40]\n    STR X10, [X29, #232]\n    LDR X10, [X16, #32]\n    SUB X21, X10, X8\n    RET\n";
     concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(ev0, ev1), ev2), ev3), ev4), ev5), ev6), ev7), ev8), ev9), ev10), ev11), ev12), ev13), ev14), ev15), ev16), ev17), ev18), ev19)
 }
 

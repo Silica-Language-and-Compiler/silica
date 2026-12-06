@@ -218,7 +218,8 @@
 #define ROW_SPOS         96
 #define ROW_SNEXT        100
 #define ROW_CID          104
-#define ROW_SIZE         112
+#define ROW_BUF          112    /* the row's spec buffer: the heap block of its copy of the initial state, 0 none */
+#define ROW_SIZE         120
 
 #define SPEC_SHAPE       0
 #define SPEC_ID          8
@@ -314,8 +315,24 @@
     ldr     \scratch, [\scratch]
     cmp     \atom, \scratch
 .endm
-/* A Thumb function. */
+/* A Thumb function, in a section of its own (.text.silica_rt.<name>): the link runs with --gc-sections
+   (tools/build_image.sh), so an image holds only the routines something in it refers to: the vector
+   table (KEEP in the linker scripts), _start, and from there every routine named by a branch, a MOV32 or
+   a .word of a section that is itself kept. The program shares SRAM1 with the heap, so every routine
+   left out is heap. What this asks of the sources:
+     - Nothing falls into a FUNC or LFUNC: the code before one ends with an unconditional transfer (or a
+       bl to a routine that never returns). The routine after it in the file may not be in the image.
+     - A second entry into the same routine, fallen into from the code above it, is a plain label under
+       .thumb_func (and .global when other files name it), never FUNC or LFUNC: it stays in the section of
+       the FUNC above it (rt_end_common, rt_w_send_body, silica_rt_wake, the registry init entries).
+     - A branch to another FUNC or LFUNC is bl, b.w or b<cond>.w (the linker resolves it); cbz/cbnz, adr
+       and a narrow branch reach only labels of their own routine.
+     - Tables and text a routine reads sit in the file's .rodata/.bss/.data sections or inside the routine;
+       a file's data section is kept whole when any kept routine names a label in it.
+   A text .section directive in a file is followed by FUNC or LFUNC before any code, so no code lands in
+   a section opened by hand. */
 .macro FUNC name
+    .section .text.silica_rt.\name, "ax", %progbits
     .align  2
     .global \name
     .thumb_func
@@ -323,6 +340,7 @@
 \name:
 .endm
 .macro LFUNC name
+    .section .text.silica_rt.\name, "ax", %progbits
     .align  2
     .thumb_func
     .type   \name, %function

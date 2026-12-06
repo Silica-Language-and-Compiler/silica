@@ -1,0 +1,82 @@
+// Growable stack chunks: non-tail recursion 100,000 levels deep that carries 5 int64 and 2 float64
+// arguments plus the level count (8 parameters, the AArch64 register limit). Two int64 arguments (a, e)
+// and both float64 arguments change at every level, and
+// the weighted sum t = a + 2b + 3c + 4d + 5e is computed before the call and added
+// after it, so a lost, swapped or stale argument changes the result. At the bottom the floats are
+// checked against their expected values (x = 50001.0, y = -24992.0); a mismatch subtracts 10^12.
+// Level k (0..100000) has a = 1+k, e = 5+3k, so t_k = 55 + 16k and the sum is
+// 55 * 100001 + 16 * (100000 * 100001 / 2) = 80006300055.
+// A second actor runs a float-only recursion, r = sum over k of (3 * (1 + 0.5k) - (8 - 0.25k)) =
+// 8749587495.0 (all values are multiples of 0.25, so the arithmetic is exact), and replies 1 on a match.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 80006300055, true, then done, then the status line.
+
+use trial_support_atom;
+
+fn mix(n: int64, a: int64, b: int64, c: int64, d: int64, e: int64, x: float64, y: float64) -> int64 {
+    t: int64 <- a + 2 * b + 3 * c + 4 * d + 5 * e;
+    case n == 0 of {
+        true -> {
+            ex: float64 <- 50001.0;
+            ey: float64 <- 0.0 - 24992.0;
+            ok: boolean <- (x == ex) and (y == ey);
+            case ok of {
+                true -> t;
+                false -> t - 1000000000000
+            }
+        };
+        false -> {
+            r: int64 <- mix(n - 1, a + 1, b, c, d, e + 3, x + 0.5, y - 0.25);
+            r + t
+        }
+    }
+}
+
+fn flsum(n: int64, x: float64, y: float64) -> float64 {
+    case n == 0 of {
+        true -> x * 3.0 - y;
+        false -> {
+            r: float64 <- flsum(n - 1, x + 0.5, y - 0.25);
+            r + (x * 3.0 - y)
+        }
+    }
+}
+
+fn beh_int(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- mix(msg, 1, 2, 3, 4, 5, 1.0, 8.0);
+    (:reply, r, state)
+}
+
+fn beh_float(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: float64 <- flsum(msg, 1.0, 8.0);
+    expected: float64 <- 8749587495.0;
+    ok: int64 <- case r == expected of {
+        true -> 1;
+        false -> 0
+    };
+    (:reply, ok, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                wi: actor_ref <- spawn(0, beh_int, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                wf: actor_ref <- spawn(0, beh_float, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                ri: int64 <- call(wi, 100000 impl ActorMessage {});
+                print_int64(ri);
+                println("");
+                rf: int64 <- call(wf, 100000 impl ActorMessage {});
+                print_boolean(rf == 1);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

@@ -1,0 +1,85 @@
+// Frame evacuation of a result larger than a chunk: the behaviour recurses 5,000 non-tail levels deep
+// (each level returns the child's result plus 1; the behaviour subtracts the depth), and at the bottom a
+// callee returns a string of about 300,000 bytes, which the bottom frame binds and then uses. The
+// string is made by doubling: big(0) = "abcdefghij" (10 bytes), big(k) = concat(big(k-1), big(k-1)), so
+// big(15) is 10 * 2^15 = 327680 bytes: 32768 copies of "abcdefghij". Message 5000 replies with the
+// checksum, the sum of every byte: one copy sums 97 + 98 + ... + 106 = 1015, so 32768 * 1015 =
+// 33259520. Message -5000 replies with the byte length, 327680.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 33259520, 327680, then done, then the status line.
+
+use trial_support_atom;
+
+fn big(k: int64) -> string {
+    case k == 0 of {
+        true -> "abcdefghij";
+        false -> {
+            h: string <- big(k - 1);
+            concat(h, h)
+        }
+    }
+}
+
+fn csum_step(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure csum(s, i + 1, n, acc + b)
+    end
+}
+
+fn csum(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> csum_step(s, i, n, acc)
+    }
+}
+
+fn leaf(mode: int64) -> int64 {
+    s: string <- big(15);
+    n: int64 <- length_bytes(s);
+    case mode == 0 of {
+        true -> csum(s, 0, n, 0);
+        false -> n
+    }
+}
+
+fn descend(n: int64, mode: int64) -> int64 {
+    case n == 0 of {
+        true -> leaf(mode);
+        false -> {
+            r: int64 <- descend(n - 1, mode);
+            r + 1
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    case msg >= 0 of {
+        true -> (:reply, descend(msg, 0) - msg, state);
+        false -> (:reply, descend(0 - msg, 1) - (0 - msg), state)
+    }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                r1: int64 <- call(w, 5000 impl ActorMessage {});
+                print_int64(r1);
+                println("");
+                r2: int64 <- call(w, 0 - 5000 impl ActorMessage {});
+                print_int64(r2);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

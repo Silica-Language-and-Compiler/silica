@@ -10,7 +10,10 @@ APP_EXECUTABLES := \
 	dangerous_no_case_arm_returns_stack \
 	dangerous_language_error_returns_stack \
 	dangerous_fail_self_returns_stack \
-	dangerous_guarded_fault_returns_stack
+	dangerous_guarded_fault_returns_stack \
+	dangerous_actor_ends_three_ways_memory_flat \
+	dangerous_guarded_arena_fresh_zero \
+	dangerous_guarded_arena_many_actors_memory_flat
 
 FFI_TRIAL_DIR := $(abspath $(THIS_DIR)/../ffi_addition)
 # The platform's view of dangerous_exposure_source, relative to this directory (FFI_PLATFORM comes

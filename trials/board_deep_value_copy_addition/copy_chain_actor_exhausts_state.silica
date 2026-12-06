@@ -1,0 +1,214 @@
+// A deep `rec` value copied until memory runs out, as STATE. An actor g keeps a chain as its state; each (:add, back)
+// message puts a new cell on the front (its value is the cell count, read back from the head) and casts itself
+// another (:add, back). Every dispatch ends by copying the whole state into the state area, one recursion level
+// per cell, on g's own stack chunks. No number is tuned to a board: the chain grows one cell a turn until that
+// copy can get neither a state block nor a stack chunk, the copier abandons it and g ends with
+// (:explicit, :out_of_memory) (ESP32-S3 with a lowered reservation: :reservation_exceeded; here the default).
+// The driver monitors g (monitor directly in a behaviour, E2091) and reads the reason from the DOWN. The
+// program must then continue: the driver casts a fresh 8-cell chain to an idle walker and prints the sum
+// and count. CAP is only a stop for a target that never runs out (a host with gigabytes): reaching it prints
+// false instead of true and goes on the same way; it is 100,000 cells, which no board reaches.
+// The work is quadratic (turn k copies k cells), about 1,500 turns on the Nucleo and 2,500 on the ESP32-S3.
+// Output (console only), then the status line:
+//   true   g's DOWN reason is (:explicit, :out_of_memory)
+//   36     the fresh chain's sum (8 * 9 / 2)
+//   8      its count
+//   done
+//   0
+// Memory (Nucleo): meant to use all of it, then g's end gives every byte back and the 8-cell chain afterwards
+// needs about 0.3 KB plus a walker's first chunk pair (2.6 KB).
+
+fn cell(v: int64, next: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    sequence proc[mem(normal)]
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec((v, next))
+    produces
+        pure c
+    end
+}
+
+fn make_chain(n: int64) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    case n == 0 of {
+        true -> :none;
+        false -> cell(n, make_chain(n - 1))
+    }
+}
+
+fn sum_chain(root: ref?(L, normal, (int64, ref?(L, normal, rec))), s: int64) -> int64 {
+    case root of {
+        :none -> s;
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) -> {
+            sequence proc[mem(normal)]
+                node: (int64, ref?(L, normal, rec)) <- read_ref(c);
+                (v: int64, nxt: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- node
+            produces
+                pure sum_chain(nxt, s + v)
+            end
+        }
+    }
+}
+
+fn count_chain(root: ref?(L, normal, (int64, ref?(L, normal, rec))), k: int64) -> int64 {
+    case root of {
+        :none -> k;
+        cl: ref(L, normal, (int64, ref?(L, normal, rec))) -> {
+            sequence proc[mem(normal)]
+                node: (int64, ref?(L, normal, rec)) <- read_ref(cl);
+                (_: int64, nxt: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- node
+            produces
+                pure count_chain(nxt, k + 1)
+            end
+        }
+    }
+}
+
+fn head_count(root: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> int64 {
+    case root of {
+        :none -> 0;
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) -> {
+            sequence proc[mem(normal)]
+                node: (int64, ref?(L, normal, rec)) <- read_ref(c);
+                (v: int64, _: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- node
+            produces
+                pure v
+            end
+        }
+    }
+}
+
+fn again(back: actor_ref, state: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> (:no_reply, ref?(L, normal, (int64, ref?(L, normal, rec)))) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(me, (:add, back) impl ActorMessage {})
+    produces
+        pure (:no_reply, cell(head_count(state) + 1, state))
+    end
+}
+
+fn stop(back: actor_ref, state: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> (:no_reply, ref?(L, normal, (int64, ref?(L, normal, rec)))) {
+    sequence proc[concurrency]
+        _: boolean <- cast(back, :cap_reached impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn grow(msg: (:add, actor_ref), state: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> (:no_reply, ref?(L, normal, (int64, ref?(L, normal, rec)))) {
+    case msg of {
+        (:add, back: actor_ref) -> {
+            case head_count(state) >= 100000 of {
+                true -> stop(back, state);
+                false -> again(back, state)
+            }
+        }
+    }
+}
+
+fn walk(msg: { back: actor_ref, chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast(msg.back, (:result, sum_chain(msg.chain, 0), count_chain(msg.chain, 0)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn show(s: int64, k: int64) -> atom {
+    sequence proc[device_io]
+        print_int64(s);
+        println("");
+        print_int64(k);
+        println("")
+    produces
+        pure :ok
+    end
+}
+
+fn on_start(state: { g: actor_ref, w: actor_ref }) -> (:no_reply, { g: actor_ref, w: actor_ref }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: monitor_ref <- monitor(state.g);
+        _: boolean <- cast(state.g, (:add, me) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn recover(state: { g: actor_ref, w: actor_ref }) -> (:no_reply, { g: actor_ref, w: actor_ref }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(state.w, { back: me, chain: make_chain(8) } impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn on_down(why: atom, state: { g: actor_ref, w: actor_ref }) -> (:no_reply, { g: actor_ref, w: actor_ref }) {
+    sequence proc[device_io]
+        print_boolean(why == :out_of_memory);
+        println("")
+    produces
+        pure recover(state)
+    end
+}
+
+fn on_cap(state: { g: actor_ref, w: actor_ref }) -> (:no_reply, { g: actor_ref, w: actor_ref }) {
+    sequence proc[device_io]
+        print_boolean(false);
+        println("")
+    produces
+        pure recover(state)
+    end
+}
+
+fn on_result(s: int64, k: int64, state: { g: actor_ref, w: actor_ref }) -> (:no_reply, { g: actor_ref, w: actor_ref }) {
+    _: atom <- show(s, k);
+    finish(state)
+}
+
+fn finish(state: { g: actor_ref, w: actor_ref }) -> (:no_reply, { g: actor_ref, w: actor_ref }) {
+    sequence proc[concurrency, device_io]
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn driver(msg: :start | :cap_reached | (:down, monitor_ref, actor_ref, (:explicit, atom)) | (:result, int64, int64), state: { g: actor_ref, w: actor_ref }) -> (:no_reply, { g: actor_ref, w: actor_ref }) {
+    case msg of {
+        :start -> on_start(state);
+        :cap_reached -> on_cap(state);
+        (:down, _: monitor_ref, _: actor_ref, (:explicit, why: atom)) -> on_down(why, state);
+        (:result, s: int64, k: int64) -> on_result(s, k, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(0, walk, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        g: actor_ref <- spawn(:none, grow, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        d: actor_ref <- spawn({ g: g, w: w }, driver, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: registered before anything is started (E2236); it keeps every report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

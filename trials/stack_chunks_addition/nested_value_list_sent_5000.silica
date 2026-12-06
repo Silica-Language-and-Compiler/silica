@@ -1,0 +1,139 @@
+// Message copier on a deep value: a List[int64] of 5000 elements is a chain of 5000 cons cells, so it is a
+// value nested 5000 levels deep as far as a message copy is concerned (every cell holds the rest). A
+// driver actor builds the list 1, 2, ..., 5000 (level n conses n onto the list its child returned, so the
+// build itself recurses 5000 frames deep), casts it together with its own reference to a walker actor,
+// and the walker folds the chain into its sum and its length and casts (:result, sum, count) back to
+// the driver. The copy of the list into the walker's mailbox must not overflow any stack, however deep
+// the chain: the copier is a walk over the value and has to fit in the sender's chunked stack.
+// The driver prints the sum, the count and done, and ends the program with cast_exit(0).
+// Sum = 5000 * 5001 / 2 = 12502500, count = 5000.
+// Expected: 12502500, 5000, done, then the status line 0.
+
+fn nil() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn push(x: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- prepend[int64, mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+fn make_list(n: int64) -> List[int64, mem(normal)] {
+    case n == 0 of {
+        true -> nil();
+        false -> {
+            rest: List[int64, mem(normal)] <- make_list(n - 1);
+            push(n, rest)
+        }
+    }
+}
+
+fn sum_list(items: List[int64, mem(normal)], s: int64) -> int64 {
+    case items.is_nil of {
+        true -> s;
+        false -> sum_list(items.tail, s + items.head)
+    }
+}
+
+fn count_list(items: List[int64, mem(normal)], c: int64) -> int64 {
+    case items.is_nil of {
+        true -> c;
+        false -> count_list(items.tail, c + 1)
+    }
+}
+
+fn walk(msg: (actor_ref, List[int64, mem(normal)]), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (back: actor_ref, items: List[int64, mem(normal)]) -> reply_result(back, sum_list(items, 0), count_list(items, 0), state)
+    }
+}
+
+fn reply_result(back: actor_ref, s: int64, c: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast(back, (:result, s, c) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn send_list(walker: actor_ref, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        l: List[int64, mem(normal)] <- make_list(5000);
+        _: boolean <- cast(walker, (me, l) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn finish(s: int64, c: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print_int64(s);
+        println("");
+        print_int64(c);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn driver(msg: :start | (:result, int64, int64), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> send_list(state, state);
+        (:result, s: int64, c: int64) -> finish(s, c, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(0, walk, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(w, driver, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report: no supervisor and frame #0 `<unknown behavior>`.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+// A registered reporter receives every report; a failure that reaches the root supervisor ends the
+// program with status 70 so a broken run never hangs.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

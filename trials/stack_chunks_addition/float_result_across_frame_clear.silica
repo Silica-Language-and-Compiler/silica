@@ -1,0 +1,99 @@
+// A float64 result survives the frame clear of the function that returns it. frame_float64 holds an alloc_buf in
+// its frame (written with 1234.5 and 0.0625 and read back), so its return runs the clear of the frame
+// (the clear of the frame's range on every target), and returns the sum 1234.5625, a value with a
+// fractional part that both float64 and a plain integer register copy would show (the result must
+// stay in the float result register through the clear, whose SSE2 stores use xmm15 on linux_x86_64, and
+// the stack pointer at the clear is 8 or 0 modulo 16 depending on the caller).
+// The callers keep word-sized values live across the call as saved left operands of an addition:
+//   caller_odd(p1, k):       p1 + score(k, frame_float64())            one word live (the stack pointer
+//                                                                    differs by 8 from the next one)
+//   caller_even(p1, p2, k):  p1 + (p2 + score(k, frame_float64()))     two words live
+// k is a second live float64 (8.25) held in the caller across the call and checked again after it. score
+// compares the received result with 1234.5625 EXACTLY and k with 8.25 and returns 0 when both are
+// right, 1 or 2 or 3 otherwise. Each caller returns its integer sum (1000 or 1100) plus 5 times a wrong k
+// after the call (k read after the call: 0 or 5).
+// Run on the main thread (main calls the callers itself) and inside an actor (the trial worker).
+// Expected: four lines of true (main odd, main even, actor odd, actor even), then done, then the status
+// line (atom index 2).
+
+use trial_support_atom;
+
+fn frame_float64() -> float64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, float64, 4) <- alloc_buf(r, 4);
+        _: atom <- write_buf(b, 0, 1234.5);
+        _: atom <- write_buf(b, 1, 0.0625);
+        x: float64 <- read_buf(b, 0);
+        y: float64 <- read_buf(b, 1)
+    produces
+        pure x + y
+    end
+}
+
+fn score(k: float64, x: float64) -> int64 {
+    case x == 1234.5625 of {
+        true -> case k == 8.25 of {
+            true -> 0;
+            false -> 2
+        };
+        false -> case k == 8.25 of {
+            true -> 1;
+            false -> 3
+        }
+    }
+}
+
+fn k_after(k: float64) -> int64 {
+    case k == 8.25 of {
+        true -> 0;
+        false -> 5
+    }
+}
+
+fn caller_odd(p1: int64, k: float64) -> int64 {
+    sequence
+        t: int64 <- p1 + score(k, frame_float64());
+        u: int64 <- k_after(k)
+    produces
+        pure t + u
+    end
+}
+
+fn caller_even(p1: int64, p2: int64, k: float64) -> int64 {
+    sequence
+        t: int64 <- p1 + (p2 + score(k, frame_float64()));
+        u: int64 <- k_after(k)
+    produces
+        pure t + u
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        mo: int64 <- caller_odd(1000, 8.25);
+        me: int64 <- caller_even(1000, 100, 8.25);
+        print_boolean(mo == 1000);
+        println("");
+        print_boolean(me == 1100);
+        println("");
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[device_io]
+                ao: int64 <- caller_odd(1000, 8.25);
+                ae: int64 <- caller_even(1000, 100, 8.25);
+                print_boolean(ao == 1000);
+                println("");
+                print_boolean(ae == 1100);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

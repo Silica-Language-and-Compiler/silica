@@ -188,7 +188,7 @@
 //     walk stops at the first head not yet due, so a sweep costs O(released), never O(listed). No
 //     stack is released under the carrier's lock: per actor the sweep unlinks it and marks it 6
 //     (sweeping) under the carrier's lock, lets that lock go, takes the actor's own lock and, when
-//     its status is still 6, releases it (silica_rt_stack_release_to, on the carrier's stack; it
+//     its status is still 6, releases it (silica_rt_stack_idle_release, on the carrier's stack; it
 //     never waits) and marks it plainly idle (1); a status of 2 found there (mail, a stop or a
 //     migration's wake made it ready meanwhile) means no release: the actor is about to run and
 //     will stamp and relist at its next boundary. Only one of the two locks is held at a time.
@@ -480,7 +480,7 @@ silica_rt_carriers_ensure:
 Lcen_have_count:
 	mov	x0, x20
 	mov	x1, #256
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, Lcen_failed
 	mov	x21, x0
 	mov	x9, x0
@@ -537,10 +537,10 @@ silica_rt_carrier_ensure_started:
 	adrp	x2, silica_rt_carrier_main
 	add	x2, x2, :lo12:silica_rt_carrier_main
 	mov	x3, x19
-	bl	pthread_create
+	bl	silica_rt_nc_pthread_create
 	cbnz	w0, Lces_failed
 	ldr	x0, [x19, #64]
-	bl	pthread_detach
+	bl	silica_rt_nc_pthread_detach
 	mov	x8, #1
 	add	x9, x19, #80
 	stlr	x8, [x9]
@@ -591,7 +591,7 @@ silica_rt_tls_record_set:
 	add	x8, x8, :lo12:silica_actor_pthread_key
 	ldr	x0, [x8]
 	mov	x1, x19
-	bl	pthread_setspecific
+	bl	silica_rt_nc_pthread_setspecific
 	ldr	x19, [sp, #16]
 	ldp	x29, x30, [sp], #32
 	ret
@@ -612,14 +612,14 @@ silica_rt_tls_actor_set:
 	cbnz	x0, Ltas_store
 	mov	x0, #1
 	mov	x1, #16
-	bl	calloc
+	bl	silica_rt_nc_calloc
 	cbz	x0, Ltas_failed
 	mov	x20, x0
 	adrp	x8, silica_actor_pthread_key
 	add	x8, x8, :lo12:silica_actor_pthread_key
 	ldr	x0, [x8]
 	mov	x1, x20
-	bl	pthread_setspecific
+	bl	silica_rt_nc_pthread_setspecific
 	mov	x0, x20
 Ltas_store:
 	str	x19, [x0]
@@ -653,7 +653,7 @@ silica_rt_carrier_main:
 // else the errno; EINVAL when the index is no cpu of this machine, as under a SILICA_CARRIER_COUNT
 // above the core count, or above 1023) and never aborts: the carrier is what is guaranteed, the
 // core is best effort (spec §15.1.2, OS-hosted).
-	bl	pthread_self
+	bl	silica_rt_nc_pthread_self
 	mov	x20, x0
 	sub	sp, sp, #128
 	mov	x0, sp
@@ -675,7 +675,7 @@ Lcar_aff_apply:
 	mov	x0, x20
 	mov	x1, #128
 	mov	x2, sp
-	bl	pthread_setaffinity_np
+	bl	silica_rt_nc_pthread_setaffinity_np
 	mov	w0, w0
 	str	x0, [x19, #224]
 	add	sp, sp, #128
@@ -790,11 +790,22 @@ Lcar_first:
 	ldr	x8, [x8, #48]
 	cbz	x8, Lcar_started
 	sub	sp, sp, #48
+// The saved runtime SP (#368) is stored only after silica_rt_stack_dispatch_sp has returned, as at every
+// dispatch switch: that routine maps the first chunk through the runtime's C library thunks, and a thunk
+// that finds #368 set takes the thread to be on the actor's stack and runs the call at #368
+// (silica_rt_nc_in), which here would be this very stack, over the frames of the routine calling it.
+	mov	x9, x20
+	bl	silica_rt_stack_dispatch_sp
+	cbz	x9, Lcar_first_here
 	mov	x10, sp
 	str	x10, [x20, #368]
-	ldr	x9, [x20, #528]
 	mov	sp, x9
+Lcar_first_here:
 	mov	x0, x20
+// X28 = the stack context of the stack this runs on (silica_rt_stack_ctx_load: the actor's own on
+// its reservation when stack chunks are in use, else the unbounded one).
+	mov	x9, x20
+	bl	silica_rt_stack_ctx_load
 	blr	x8
 	ldr	x9, [x19, #48]
 	mov	sp, x9
@@ -925,8 +936,9 @@ silica_rt_carrier_mark_idle:
 	ldr	x9, [x19, #312]
 	cmp	x9, #4
 	b.ne	Lcmi_plain
-	ldr	x9, [x19, #288]
-	cbz	x9, Lcmi_plain
+	mov	x0, x19
+	bl	silica_rt_stack_held
+	cbz	x10, Lcmi_plain
 	ldr	x20, [x19, #440]
 	mov	x0, x20
 	bl	silica_rt_lock_lock
@@ -940,7 +952,8 @@ Lcmi_first:
 Lcmi_linked:
 	str	x19, [x20, #232]
 	ldr	x9, [x20, #240]
-	ldr	x10, [x19, #288]
+	mov	x0, x19
+	bl	silica_rt_stack_held
 	add	x9, x9, x10
 	str	x9, [x20, #240]
 	mov	x9, #5
@@ -992,7 +1005,8 @@ Lcul_found:
 Lcul_tail_kept:
 	str	xzr, [x19, #456]
 	ldr	x9, [x20, #240]
-	ldr	x10, [x19, #288]
+	mov	x0, x19
+	bl	silica_rt_stack_held
 	sub	x9, x9, x10
 	str	x9, [x20, #240]
 Lcul_unlock:
@@ -1009,7 +1023,7 @@ silica_rt_carrier_sweep:
 // while it is due (silica_rt_stack_idle_due against the clock read once here) or while the listed
 // bytes (+240) exceed the carrier's budget (silica_rt_idle_stack_budget). Per actor: under the
 // carrier's lock it is unlinked (tail +232 and total +240 kept), marked 6 (sweeping) and the lock
-// let go; then under the actor's own lock alone its stack is released (silica_rt_stack_release_to
+// let go; then under the actor's own lock alone its stack is released (silica_rt_stack_idle_release
 // 0/0, on this carrier's stack: it never waits) and it is marked plainly idle (1), unless its
 // status is no longer 6 (mail, a stop or a migration made it ready, 2: it keeps its stack and will
 // stamp and relist at its next boundary); then the carrier's lock is taken again for the next
@@ -1050,7 +1064,8 @@ Lcsw_take:
 Lcsw_tail_kept:
 	str	xzr, [x20, #456]
 	ldr	x9, [x19, #240]
-	ldr	x10, [x20, #288]
+	mov	x0, x20
+	bl	silica_rt_stack_held
 	sub	x9, x9, x10
 	str	x9, [x19, #240]
 	mov	x9, #6
@@ -1064,9 +1079,7 @@ Lcsw_tail_kept:
 	cmp	x9, #6
 	b.ne	Lcsw_skip
 	mov	x0, x20
-	mov	x1, xzr
-	mov	x2, xzr
-	bl	silica_rt_stack_release_to
+	bl	silica_rt_stack_idle_release
 	mov	x9, #1
 	str	x9, [x20, #448]
 Lcsw_skip:
@@ -1227,6 +1240,13 @@ Lsws_park_loop:
 	mov	x0, x20
 	bl	silica_rt_ctx_save
 	cbnz	x0, Lsws_park_loop
+// Parking: the thread leaves the actor's stack for its carrier's base before the lock that lets another
+// carrier resume the actor is released, and the saved runtime SP is cleared (no native-stack call is
+// redirected, nothing of the actor is touched after the unlock).
+	ldr	x9, [x20, #440]
+	ldr	x9, [x9, #48]
+	mov	sp, x9
+	str	xzr, [x20, #368]
 	mov	x9, #4
 	str	x9, [x20, #448]
 	add	x0, x20, #16
@@ -1296,16 +1316,9 @@ silica_rt_carrier_self_on_own_stack:
 	cbz	x0, Lcso_ret
 	ldr	x0, [x0, #40]
 	cbz	x0, Lcso_ret
-	mov	x9, sp
-	ldr	x10, [x0, #272]
-	cmp	x9, x10
-	b.lo	Lcso_no
-	ldr	x11, [x0, #280]
-	add	x10, x10, x11
-	cmp	x9, x10
-	b.hs	Lcso_no
-	b	Lcso_ret
-Lcso_no:
+	mov	x16, sp
+	bl	silica_rt_on_actor_stack
+	cbnz	x16, Lcso_ret
 	mov	x0, xzr
 Lcso_ret:
 	ldp	x29, x30, [sp], #16
@@ -1358,6 +1371,13 @@ silica_rt_wait_park:
 	mov	x0, x19
 	bl	silica_rt_ctx_save
 	cbnz	x0, Lwpk_resumed
+// Parking: the thread leaves the actor's stack for its carrier's base before the lock that lets another
+// carrier resume the actor is released, and the saved runtime SP is cleared (no native-stack call is
+// redirected, nothing of the actor is touched after the unlock).
+	ldr	x9, [x19, #440]
+	ldr	x9, [x9, #48]
+	mov	sp, x9
+	str	xzr, [x19, #368]
 	ldr	x9, [x20]
 	str	x9, [x19, #456]
 	str	x19, [x20]
@@ -1837,7 +1857,7 @@ Lsra_poll:
 	add	x0, x19, #16
 	bl	silica_rt_lock_unlock
 	mov	w0, #50
-	bl	usleep
+	bl	silica_rt_nc_usleep
 	b	Lsra_loop
 Lsra_ret:
 	mov	x0, x23

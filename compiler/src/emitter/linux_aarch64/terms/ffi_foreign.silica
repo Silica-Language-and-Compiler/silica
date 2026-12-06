@@ -247,7 +247,7 @@ fn emit_extern_loop(bindings: List[{ local_name: string, c_symbol: string, meta_
 }
 
 fn emit_extern_directives(bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)]) -> string {
-    guarded: string <- ".extern silica_rt_ffi_guarded_enter\n.extern silica_rt_ffi_guarded_exit\n.extern silica_rt_ffi_guarded_setjmp\n.extern silica_rt_ffi_guarded_fault_finish\n";
+    guarded: string <- ".extern silica_rt_ffi_guarded_enter\n.extern silica_rt_ffi_guarded_exit\n.extern silica_rt_ffi_guarded_setjmp\n.extern silica_rt_ffi_guarded_fault_finish\n.extern silica_rt_ffi_call\n";
     concat(guarded, emit_extern_loop(bindings, ""))
 }
 
@@ -349,8 +349,13 @@ fn foreign_call_expects_string(term: { nodes: List[{ kind: int64, type_name: str
     }
 }
 
+// The foreign function is called through silica_rt_ffi_call (prims_actors_stack_asm), which makes the call on
+// a chunk of the actor's own chain kept for foreign frames when the actor is on stack chunks: X16 = the
+// function (through the GOT, so the symbol may live in this image or in a shared library), the arguments
+// stay where they are.
 fn emit_foreign_bl_line(c_symbol: string) -> string {
-    concat(concat("    BL ", mach_o_c_symbol(c_symbol)), "\n")
+    c_sym: string <- mach_o_c_symbol(c_symbol);
+    concat(concat(concat("    ADRP X16, :got:", c_sym), concat("\n    LDR X16, [X16, :got_lo12:", c_sym)), "]\n    BL silica_rt_ffi_call\n")
 }
 
 fn emit_guarded_preserver_save() -> string {
@@ -382,6 +387,32 @@ fn emit_guarded_foreign_call_lines(c_symbol: string) -> string {
     part4: string <- concat(exit_line, restore_result);
     part5: string <- concat(concat(part4, skip_fault), fault_line);
     concat(concat(part1, part2), concat(part3, part5))
+}
+
+// Same rule as call@float_result_word_mov, for a foreign call's result.
+// A float result headed for a general register other than X0 (a spawn state word, an actor message
+// word in X9-X11, any other word slot): the result is in D0/S0/H0, so its bits are copied from
+// there. The plain move read X0, which a float-returning callee does not set: `spawn(f(p), ..)`
+// and `call(w, f(p))` passed whatever X0 held. All 64 bits of a float64, the zero-extended low word
+// of a float32 or float16, as the constant and variable paths leave them. "" when the rule does not
+// apply (the caller then emits the ordinary move).
+fn float_result_word_mov(dest: string, type_name: string) -> string {
+    case length_bytes(dest) < 2 or dest == "X0" or dest == "W0" or dest == "XZR" or dest == "WZR" of {
+        true -> "";
+        false -> case substring(dest, 0, 1) == "X" or substring(dest, 0, 1) == "W" of {
+            false -> "";
+            true -> case reg_conventions@is_float64_type(type_name) of {
+                true -> concat(concat("\n    FMOV X", substring(dest, 1, length_bytes(dest))), ", D0");
+                false -> case reg_conventions@is_float32_type(type_name) of {
+                    true -> concat(concat("\n    FMOV W", substring(dest, 1, length_bytes(dest))), ", S0");
+                    false -> case reg_conventions@is_float16_type(type_name) of {
+                        true -> concat(concat("\n    FMOV W", substring(dest, 1, length_bytes(dest))), ", H0");
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn emit_result_mov(dest: string) -> string {
@@ -503,7 +534,11 @@ fn emit_foreign_user_call(
         };
         false -> ""
     };
-    result_mov: string <- emit_result_mov(dest);
+    float_word_mov: string <- float_result_word_mov(dest, sir_term_root_node(term).type_name);
+    result_mov: string <- case length_bytes(float_word_mov) > 0 of {
+        true -> float_word_mov;
+        false -> emit_result_mov(dest)
+    };
     with_comment: string <- case length_bytes(eff_comment) > 0 of {
         true -> concat(eff_comment, "\n");
         false -> ""

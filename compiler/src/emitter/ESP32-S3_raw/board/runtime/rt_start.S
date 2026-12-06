@@ -19,8 +19,9 @@
 // The image is flashed at offset 0x0 in place of the second-stage bootloader, so the ROM loads
 // its segments into internal SRAM and calls _start as an ordinary windowed function on the PRO cpu
 // (core 0). _start never returns to the ROM:
-//   1. mask interrupts, move VECBASE to rt_vectors, drop every older register window, and point
-//      THREADPTR at core 0's register block (silica_rt_core_regs, below);
+//   1. mask interrupts, move VECBASE to rt_vectors, drop every older register window, enable the PIE
+//      and zero q0 (the PIE rule, below), and point THREADPTR at core 0's register block
+//      (silica_rt_core_regs, below);
 //   2. switch to our own stack (the ROM's is a few KB and not ours to keep);
 //   3. disable the RTC and timer-group watchdogs the ROM leaves armed, and set the super
 //      watchdog to auto-feed (as the IDF bootloader does);
@@ -49,6 +50,18 @@
 // ets_set_appcpu_boot_addr. Core 1 lands in silica_rt_start_core1, which does steps 1 and 2 for that
 // core (its own THREADPTR, block 1; a small boot stack), leaves the watchdogs, .bss and the guards to
 // core 0, and enters its scheduler (silica_rt_core1_main).
+//
+// The PIE rule. The zero loops (rt_actors.S silica_rt_zero_block, which silica_rt_frame_clear and the
+// release paths use; rt_heap.S silica_rt_heap_take; the emitted alloc_buf frame loop, prims_memory
+// emit_zero_frame_buf_elements) store with the LX7's PIE 128-bit unit: ee.zero.q q0, then
+// ee.vst.128.ip q0 at 16-byte aligned addresses. Each core enables the PIE (CPENABLE bit 3, coprocessor
+// 3) together with the FPU (bit 0, coprocessor 0: emitted float32 / float16 arithmetic and rt_float.S
+// use f0-f4 inside one expansion; the register write sets every bit, so both are named) and zeroes q0
+// in step 1, and q0 is the only PIE register Silica touches: it only ever holds zero, and every loop
+// zeroes it again before its first store. Nothing is preempted (rt_actors.S), so no
+// switch lands inside a loop, and no context switch saves or restores PIE state. Foreign code that
+// uses the PIE registers keeps them across an interrupt it takes, as any interrupt handler keeps the
+// registers it uses.
 //
 // Console protocol (read by board/tools/run_on_board.py):
 //   \x02SILICA:START\x03            printed before main runs
@@ -127,6 +140,10 @@ _start:
     movi    a2, 0x40020            // PS: WOE=1, UM=1, INTLEVEL=0, EXCM=0
     wsr     a2, ps
     rsync
+    movi    a2, 9                  // CPENABLE: coprocessor 0, the FPU (float32 code), and 3, the PIE (rule above)
+    wsr     a2, cpenable
+    rsync
+    ee.zero.q q0
     movi    a2, silica_rt_core_regs // core 0's register block
     wur     a2, threadptr
 
@@ -410,6 +427,10 @@ silica_rt_start_core1:
     movi    a2, 0x40020            // PS: WOE=1, UM=1, INTLEVEL=0, EXCM=0
     wsr     a2, ps
     rsync
+    movi    a2, 9                  // CPENABLE: coprocessor 0, the FPU (float32 code), and 3, the PIE (rule above)
+    wsr     a2, cpenable
+    rsync
+    ee.zero.q q0
     movi    a2, 0
     wsr     a2, dbreakc0
     wsr     a2, dbreakc1

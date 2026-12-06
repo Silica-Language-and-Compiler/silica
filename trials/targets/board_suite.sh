@@ -161,6 +161,27 @@ if [ "${1:-}" = "--fail-one" ]; then
             ln -sfn "$meta" "$tmp/$rel"
         fi
     done
+    # error_enforcement_addition: these stems expect the NORMAL compiler's E2007 (same list as that suite's
+    # Makefile, NORMAL_COMPILER_TRIALS). BOARD_NORMAL_COMPILER overrides; default compiler/build/<emit>/silica-compiler,
+    # else binaries/silica-compiler-<emit>. Missing = the trial fails with a message.
+    if [ "$suite" = error_enforcement_addition ]; then
+        case "$stem" in
+        runtime_internal_name_failure_agent_type_rejected|runtime_internal_name_failure_reason_atom_rejected|runtime_internal_name_failure_reason_tag_rejected|runtime_internal_name_failure_release_rejected|runtime_internal_name_supervision_wait_and_drain_one_rejected)
+            normal="${BOARD_NORMAL_COMPILER:-}"
+            if [ -z "$normal" ]; then
+                normal="$TRIALS_ROOT/../compiler/build/${BOARD_EMIT_TARGET:-$target}/silica-compiler"
+                [ -x "$normal" ] || normal="$TRIALS_ROOT/../binaries/silica-compiler-${BOARD_EMIT_TARGET:-$target}"
+            fi
+            if [ ! -x "$normal" ]; then
+                rm -rf "$tmp"
+                mark_fail
+                printf '❌❌ %s%s: needs the normal compiler, missing %s (set BOARD_NORMAL_COMPILER)\n' "$prefix" "$stem" "$normal"
+                printf 'FAIL\t%s\n' "$stem" >> "$work/.fail_results"
+                exit 0
+            fi
+            BOARD_SILICA_COMPILER="$normal"; export BOARD_SILICA_COMPILER ;;
+        esac
+    fi
     ( cd "$tmp" && run_compiler ) > "$work/build/$stem.cur_fail" 2>&1
     rm -rf "$tmp"
     cp "$work/build/$stem.cur_fail" "$src/$stem.$target.cur_fail"

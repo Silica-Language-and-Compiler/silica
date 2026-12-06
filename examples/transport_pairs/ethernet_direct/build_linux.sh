@@ -32,5 +32,6 @@ if [ ! -f "$NAME.sams" ]; then
 fi
 objs=""
 for s in *.sams; do cc -c -x assembler "$s" -o "${s%.sams}.o" || exit 1; objs="$objs ${s%.sams}.o"; done
-cc $objs dangerous_exposure_source/lib/libsilica_sockets.a -o "$NAME" -no-pie -rdynamic -lpthread || exit 1
+# -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+cc $objs dangerous_exposure_source/lib/libsilica_sockets.a -o "$NAME" -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread || exit 1
 echo "build_linux: built $WORK/$NAME"
