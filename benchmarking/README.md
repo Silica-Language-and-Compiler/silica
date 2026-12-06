@@ -43,12 +43,17 @@ Claims one block of memory, frees it, and repeats: 10,000 cycles of the same 8 K
 
 The claim size is the one constant `claim_bytes()` at the top of `main.silica` (a multiple of 8); `cycle_count()` is the number of timed cycles. On the Nucleo, 8 KiB fits the chip's 96 KiB + 32 KiB of SRAM with room to spare: the buffer takes one stack chunk of about 9.1 KiB out of the 29,696-byte SRAM2 chunk arena. Sixteen untimed warm-up cycles run first, so the timed cycles do not include the runtime taking that chunk from the heap. Time comes from `monotonic_time()`, which on the Nucleo resolves 12.5 ns (SysTick at 80 MHz).
 
-Measurements on the Nucleo (data in `claim_free_app/data/`):
+Memory is zeroed on claim and again on release on every target (specification section 12.4.4), so each cycle's buffer is cleared twice. Warm claim and free of 8 KiB, 2026-12-06 (commit 2c30640a41; data in `claim_free_app/data/`):
 
-| Zero loop | Time per claim | Bytes per second |
-| --- | --- | --- |
-| before the faster zero loop | 480.6 us | 17,045,317 |
-| after it (commit 275d6b4173) | 61.2 us | 133,885,086 |
+| Target | Time per claim (ns) |
+| --- | --- |
+| apple_silicon_mac (M4) | 93-143 |
+| linux_aarch64 (Pi 5) | 284-341 |
+| linux_x86_64 (Ryzen 5 PRO 3400G) | two clusters: 766-804 and 1,734-1,815 (cause not established) |
+| ESP32-S3_raw | 97,056 |
+| STM32-L476RG_raw (Nucleo) | 116,718 |
+
+On the Nucleo the zero loop was 480.6 us per claim before the faster loop (commit 275d6b4173) and 61.2 us after it, with zeroing on claim only. `clearing_memory_white_paper.md` in `claim_free_app/` has the full history.
 
 ```sh
 cd claim_free_app
@@ -79,15 +84,26 @@ checksum: 50005000 expected 50005000
 
 ## claim_free_cold_app/ (Silica): memory claim speed with cold memory
 
-`claim_free_app` claims its 8 KiB buffer at the same stack address every time, so the buffer is always in L1: a best case. `claim_free_cold_app` times the same claim and free (8 KiB `alloc_buf`, zeroed on claim, cleared on release) when the buffer's memory is in no cache level, on `apple_silicon_mac` (M4) and `linux_aarch64` (Pi 5); `linux_x86_64` also builds. No boards: the Nucleo has no cache.
+`claim_free_app` claims its 8 KiB buffer at the same stack address every time, so the buffer is always in L1: a best case. `claim_free_cold_app` times the same claim and free (`alloc_buf`, zeroed on claim, cleared on release) when the buffer's memory is in no cache level, next to the same claim when it is warm, on `apple_silicon_mac` (M4), `linux_aarch64` (Pi 5) and `linux_x86_64`. Two sizes are measured, 8 KiB and 2 KiB. No boards: the Nucleo has no cache.
 
-The program spawns 8,192 workers (`worker_count()`, the footprint is that times 8 KiB = 64 MiB) and passes one token through them in a chain. Each worker claims 8 KiB on its own stack chunk (workers spawn with an explicit 64 KiB stack reservation, `worker_reservation()`: the default reservation is machine-sized per actor and 8,192 of them exhaust the address space), so between two claims of one worker the others have claimed 64 MiB, far above the last-level caches. Claim passes alternate with control passes: the same chain, messages and claim function, with a 1-element claim. Clock reads are around whole passes (monotonic_time resolves about 1 us on the Mac). It prints WARM (same address, 10,000 cycles, minus the same loop with a 1-element claim), COLD and the raw totals:
+The program spawns 8,192 workers (`worker_count()`) and passes one token through them in a chain. Each worker claims on its own kept stack chunk (`:keep_high_water`), so between two visits of one worker the other workers have each written their chunk at the message boundary, at least 128 MiB in all, far above the last-level caches. The clock is read inside the worker, immediately before the claim and after the free, and the intervals are added up; a clock-only pass measures the method's overhead, which is subtracted once from every figure. A warm visit makes the same claim once untimed, then again inside the timed interval. The five pass kinds (clock, cold and warm at 8 KiB, cold and warm at 2 KiB) are interleaved 8 times, 65,536 intervals of each kind. It prints:
 
 ```
-COLD ns per 8 KiB claim+free = (cold claim passes total ns - cold control passes total ns) / timed claims
+COLD ns per 8 KiB claim+free: <ns> ...
+WARM ns per 8 KiB claim+free: <ns> ...
+COLD minus WARM ns, 8 KiB: <ns>
+(and the same three lines for 2 KiB)
 ```
 
-Each claim reads its buffer's last element before storing and the passes check the sums (`bad passes: 0`; exit status 0 when all are right). Caveats: the workers are visited in allocation order, so a hardware prefetcher may help the cold zeroing; and the token may hop between cores, which the control shares.
+Each claim reads its buffer's last element before storing and the passes check the sums (`bad passes: 0`; exit status 0 when all are right). Caveats: the workers are visited in allocation order, so a hardware prefetcher may help the cold zeroing; the token may hop between cores; on `linux_x86_64` the first stack chunk is 4,032 bytes, so the 8 KiB claim moves to a second chunk inside the timed interval and the 2 KiB figure is the one to compare across hosts. Its own README has the details.
+
+Results on 2026-12-06 (commit 2c30640a41, three runs per host; data in `claim_free_cold_app/data/`):
+
+| Host | 8 KiB cold / warm / difference (ns) | 2 KiB cold / warm / difference (ns) |
+| --- | --- | --- |
+| Apple M4 | 172-176 / about 154 / about 19 | about 112 / 86 / about 25 |
+| Raspberry Pi 5 | about 1,110 / about 400 / about 700 | about 480 / 88-112 / about 385 |
+| Ryzen 5 PRO 3400G | about 3,190 / about 2,380 / about 800 | about 920 / about 510 / about 410 |
 
 ```sh
 cd claim_free_cold_app
