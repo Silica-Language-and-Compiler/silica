@@ -26,6 +26,8 @@
 #   trial_target.sh normalize <selection>             print `host` or the canonical target list; exit 1 on an unknown name
 #   trial_target.sh run <selection> <dir> <make>      run the trials of <dir> (trials/ or one suite) there
 #   trial_target.sh boards <target>                   list the boards a board target would use (--list of run_trials_all_platforms.sh)
+#   trial_target.sh mixed-check <target>...           the preflight of SILICA_BOARD_POOLS=mixed (boards AND emulator) for those board
+#                                                     targets, nothing started; exit 1 with what is missing (README.md, "Mixed pools")
 #
 # A selection is host, a board target (a <name>.conf here), a remote hosted machine (linux_aarch64,
 # linux_x86_64: a line of .silica_build_hosts), `all` (host + the remotes + the boards), `both`
@@ -88,7 +90,8 @@ die() {
 SKIP_RC=77
 pdie() {
     printf '❌❌ %s\n' "$*" >&2
-    if [ "${TRIAL_ALLOW_SKIP:-}" = 1 ]; then exit "$SKIP_RC"; fi
+    # Mixed pools (MIXED_STRICT=1) never skip: a missing emulator or board is a failure, not a quiet single-pool run.
+    if [ "${TRIAL_ALLOW_SKIP:-}" = 1 ] && [ "${MIXED_STRICT:-}" != 1 ]; then exit "$SKIP_RC"; fi
     exit 1
 }
 
@@ -377,6 +380,22 @@ choose_port() {
     done
 }
 
+# An emulator is given by environment variable, not necessarily on PATH: SILICA_QEMU_ARM is the qemu-system-arm of the
+# STM32 target (run_in_qemu.py reads it too), SILICA_QEMU the qemu-system-xtensa of the ESP32-S3. PATH is the fallback.
+tool_present() {
+    case "$1" in
+        qemu-system-arm)     if [ -n "${SILICA_QEMU_ARM:-}" ]; then [ -x "$SILICA_QEMU_ARM" ]; return; fi ;;
+        qemu-system-xtensa)  if [ -n "${SILICA_QEMU:-}" ]; then [ -x "$SILICA_QEMU" ]; return; fi ;;
+    esac
+    command -v "$1" > /dev/null 2>&1
+}
+tool_hint() {
+    case "$1" in
+        qemu-system-arm)    echo "Set SILICA_QEMU_ARM=<path of qemu-system-arm> (9.1 or later), or put it on PATH; to obtain it elsewhere see .github/scripts/install_stm32_emulator.sh." ;;
+        qemu-system-xtensa) echo "Set SILICA_QEMU=<path of Espressif's qemu-system-xtensa>; to obtain it see .github/scripts/install_esp32_emulator.sh." ;;
+    esac
+}
+
 # The suites of <dir>: every suite of the tree for trials/ (or the ones TRIAL_SUITES names), else
 # the one suite <dir> names.
 suites_of() {
@@ -469,7 +488,8 @@ run_board() {
     # (ESP32-S3_idf runs what the ESP32-S3_raw compiler emits, on another board runtime).
     local emit="${TARGET_COMPILER:-$target}"
     local compiler="${BOARD_SILICA_COMPILER:-$repo_root/binaries/silica-compiler-$emit}"
-    local mirror="$trials_root/.target/$target"
+    # A pool of a mixed run (or a board-only rerun) has its own work directory; see "Mixed pools" below.
+    local mirror="${POOL_MIRROR:-$trials_root/.target/$target}"
     local reqs="docs/required-software.md"
 
     # --- preflight: everything that can fail is checked before anything is compiled ---
@@ -480,12 +500,21 @@ run_board() {
     "$py" -c "import ${TARGET_PY_MODULES// /, }" 2>/dev/null || pdie "$py cannot import ${TARGET_PY_MODULES// / and } (see $reqs)."
     local tool
     for tool in $TARGET_TOOLS; do
-        command -v "$tool" > /dev/null 2>&1 || pdie "$tool not found on PATH (needed by trial target $target; see $reqs)."
+        tool_present "$tool" || pdie "$tool not found (needed by trial target $target; see $reqs). $(tool_hint "$tool")"
     done
     [ -f "$tools/run_on_board.py" ] && [ -f "$tools/build_image.sh" ] || pdie "board tools missing under $tools"
 
     local suites=() s
-    while IFS= read -r s; do [ -n "$s" ] && suites+=("$s"); done < <(suites_of "$dir")
+    if [ -n "${POOL_SUITES_FILE:-}" ]; then
+        # a pool's own suite list (mixed run, rerun); every name is a suite of the tree
+        while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            [ -f "$trials_root/$s/Makefile" ] || [ -f "$trials_root/$s/makefile" ] || die "no suite named $s"
+            suites+=("$s")
+        done < "$POOL_SUITES_FILE"
+    else
+        while IFS= read -r s; do [ -n "$s" ] && suites+=("$s"); done < <(suites_of "$dir")
+    fi
 
     local port probe multi=0 notes=() uports=() uprobes=() umacs=() k i
     # CI runs the ESP32-S3 image in QEMU. There is no serial port to probe; run_on_board.py
@@ -494,15 +523,18 @@ run_board() {
     if [ "${SILICA_BOARD_EMULATOR:-}" = qemu ] && [ "$target" != ESP32-S3_raw ] && [ -n "$TARGET_EMULATOR_TOOLS" ]; then
         port=qemu
         probe=$("$py" "$tools/run_on_board.py" --probe 2>&1) \
-            || pdie "emulator check failed: ${probe#run_on_board: }"
+            || pdie "emulator check failed: ${probe#run_on_board: }
+   (the STM32 emulator is qemu-system-arm 9.1 or later with the b-l475e-iot01a machine plus the Arm toolchain: on macOS
+   brew install qemu arm-none-eabi-gcc arm-none-eabi-binutils, see .github/scripts/install_stm32_emulator.sh)"
     elif [ "${SILICA_BOARD_EMULATOR:-}" = qemu ] && [ "$target" = ESP32-S3_raw ]; then
         [ -n "${SILICA_QEMU:-}" ] && [ -x "${SILICA_QEMU}" ] \
-            || pdie "SILICA_BOARD_EMULATOR=qemu but SILICA_QEMU is not an executable"
+            || pdie "SILICA_BOARD_EMULATOR=qemu but SILICA_QEMU is not an executable (${SILICA_QEMU:-unset}). The ESP32-S3 emulator is Espressif's qemu-system-xtensa; install it with .github/scripts/install_esp32_emulator.sh (macOS commands: trials/targets/README.md, \"Installing the emulators on macOS\") and set SILICA_QEMU to it."
         # Start QEMU once before any trial. A QEMU that cannot load (a missing Homebrew dylib makes
         # dyld abort it: status -6) otherwise fails every trial as "board unavailable" and
         # run_on_board.py drops its stderr; here the dyld message is shown and the run stops.
         probe=$("$SILICA_QEMU" --version 2>&1) \
-            || pdie "SILICA_QEMU does not start ($SILICA_QEMU): $(printf '%s' "$probe" | head -n 5)"
+            || pdie "SILICA_QEMU does not start ($SILICA_QEMU): $(printf '%s' "$probe" | head -n 5)
+   (a missing Homebrew library: .github/scripts/install_esp32_emulator.sh installs them on macOS)"
         port=qemu
         probe="qemu ESP32-S3 (Espressif QEMU, no board; $(printf '%s' "$probe" | head -n 1))"
     elif [ -n "${BOARD_PORT:-}" ] || { [ -z "${BOARD_PORTS:-}" ] && [ -z "$TARGET_PORTS" ]; }; then
@@ -534,9 +566,15 @@ run_board() {
         if [ "${#uports[@]}" -eq 0 ]; then
             pdie "no board found among ${cand[*]}: $(printf '%s; ' "${notes[@]}")Is the board plugged in and switched on? (Or set BOARD_PORT.)"
         fi
+        # Mixed pools need every listed board: a quiet run on fewer would be a different run than the owner asked for.
+        if [ "${POOL_STRICT:-0}" = 1 ] && [ "${#notes[@]}" -gt 0 ]; then
+            pdie "mixed pools need every listed board and: $(printf '%s; ' "${notes[@]}")Attach it or name the boards you have with BOARD_PORTS=\"<port> <port>\" (or BOARD_PORT=<port>)."
+        fi
         port=${uports[0]}; probe=${uprobes[0]}
         [ "${#uports[@]}" -le 1 ] || multi=1
     fi
+
+    [ "${POOL_PREFLIGHT_ONLY:-0}" != 1 ] || return 0
 
     rm -rf "$mirror"
     mkdir -p "$mirror"
@@ -575,7 +613,7 @@ $(head -5 "$mirror/.rt.log")"
         fi
         # INTEGRATE_PENDING keeps a suite out of whole-tree runs only; a suite named by TRIAL_SUITES
         # or run from its own directory is run (board-only suites such as device_actor_addition).
-        if [ -z "$reason" ] && [ "$dir" = "$trials_root" ] && [ -z "${TRIAL_SUITES:-}" ] \
+        if [ -z "$reason" ] && [ "$dir" = "$trials_root" ] && [ -z "${TRIAL_SUITES:-}" ] && [ "${POOL_EXPLICIT:-0}" != 1 ] \
             && [ -f "$trials_root/$s/INTEGRATE_PENDING" ]; then
             reason="INTEGRATE_PENDING (see $s/README.md)"
         fi
@@ -586,6 +624,10 @@ $(head -5 "$mirror/.rt.log")"
             run_suites+=("$s")
             mkdir -p "$mirror/$s"
             : > "$mirror/$s/.skip_trials"
+            # A pool that runs only some trials of a suite (board_suite.sh compiles all, runs these): one stem per line.
+            rm -f "$mirror/$s/.only_trials" "$mirror/$s/.except_trials"
+            [ -z "${POOL_ONLY_FILE:-}" ] || awk -v s="$s" '!/^[[:space:]]*#/ && NF { n = split($1, a, "/"); if (n == 2 && a[1] == s && a[2] != "") print a[2] }' "$POOL_ONLY_FILE" > "$mirror/$s/.only_trials"
+            [ -z "${POOL_EXCEPT_FILE:-}" ] || awk -v s="$s" '!/^[[:space:]]*#/ && NF { n = split($1, a, "/"); if (n == 2 && a[1] == s && a[2] != "") print a[2] }' "$POOL_EXCEPT_FILE" > "$mirror/$s/.except_trials"
             if [ -f "$skipfile" ]; then
                 awk -v s="$s" '!/^[[:space:]]*#/ && index($1, s "/") == 1 { stem = substr($1, length(s) + 2); $1 = ""; sub(/^[[:space:]]+/, ""); printf "%s\t%s\n", stem, $0 }' \
                     "$skipfile" > "$mirror/$s/.skip_trials"
@@ -621,11 +663,12 @@ $(head -5 "$mirror/.rt.log")"
         printf 'TRIAL_MIRROR := 1\nTRIAL_TARGET := %s\n' "$target"
         printf 'BOARD_SUITES := %s\n' "${run_suites[*]:-}"
         printf 'BOARD_SKIPPED_SUITES := %s\n' "${skipped_suites[*]:-}"
-        printf 'INTEGRATE_LABEL_OVERRIDE := %s\n' "$target"
+        printf 'INTEGRATE_LABEL_OVERRIDE := %s\n' "$target${POOL_NAME:+:$POOL_NAME}"
         printf 'include %s/board_root.mk\n' "$here"
     } > "$mirror/Makefile"
 
     printf 'Trial target %s: %s\n' "$target" "$TARGET_DESCRIPTION"
+    [ -z "${POOL_NAME:-}" ] || printf '  pool:     %s (a part of a mixed run, or a board-only rerun)\n' "$POOL_NAME"
     printf '  compiler: %s -> %s\n' "$compiler" "$(readlink "$compiler" 2>/dev/null || echo "$compiler")"
     if [ "$multi" = 1 ]; then
         printf '  boards:   %d, one whole suite at a time on each, the next unstarted suite to whichever frees up\n' "${#uports[@]}"
@@ -661,18 +704,299 @@ $(head -5 "$mirror/.rt.log")"
     # Several boards: which board ran each suite and each board's time, in the report and on the terminal.
     if [ "$multi" = 1 ] && [ -s "$mirror/.board_assign" ]; then
         bash "$here/board_pool.sh" report "$mirror" > "$mirror/.boards_report"
-        bash "$here/board_pool.sh" times "$mirror" "$trials_root/.target/$target.suite_times"
+        # (a pool of a mixed run, or a rerun of some trials, ran partial suites: their times are not the suites' times)
+        [ -n "${POOL_NAME:-}" ] || bash "$here/board_pool.sh" times "$mirror" "$trials_root/.target/$target.suite_times"
         cat "$mirror/.boards_report"
         if [ -f "$mirror/.integrate_report" ]; then
             awk -v f="$mirror/.boards_report" 'BEGIN { while ((getline l < f) > 0) b = b l "\n" } /^log: / { printf "%s", b } { print }' \
                 "$mirror/.integrate_report" > "$mirror/.integrate_report.new" && mv "$mirror/.integrate_report.new" "$mirror/.integrate_report"
         fi
     fi
-    if [ -f "$mirror/.integrate_report" ]; then
+    if [ -f "$mirror/.integrate_report" ] && [ -z "${POOL_NAME:-}" ]; then
         cp "$mirror/.integrate_report" "$trials_root/.integrate_report.$target"
         [ "$dir" != "$trials_root" ] && cp "$mirror/.integrate_report" "$dir/.integrate_report.$target"
+    elif [ -f "$mirror/.integrate_report" ] && [ "${POOL_PUBLISH:-0}" = 1 ]; then
+        # a board-only rerun has its own report; it never replaces the report of a full or mixed run
+        cp "$mirror/.integrate_report" "$trials_root/.integrate_report.$target.rerun"
+        [ "$dir" != "$trials_root" ] && cp "$mirror/.integrate_report" "$dir/.integrate_report.$target.rerun"
+        printf 'Rerun report: %s (the report of the last full or mixed run, %s, is left as it was)\n' "$trials_root/.integrate_report.$target.rerun" "$trials_root/.integrate_report.$target"
     fi
     return $st
+}
+
+# ---------------------------------------------------------------- mixed pools
+# SILICA_BOARD_POOLS=mixed: ONE run of a board target uses the physical board(s) AND the emulator (README.md, "Mixed pools").
+#   - <target>.hardware_only lists what the emulator cannot do (suites, or suite/trial); those run on the boards, everything else
+#     runs in the emulator, concurrently: the hardware pool (board_pool.sh spreads its suites over the boards) and the emulator
+#     pool (SILICA_MIXED_EMULATOR_SLOTS QEMUs at once, default half the logical CPUs). Each pool is a run_board() with its own work directory
+#     trials/.target/<target>/pool_<name>/, its own make and its own log; the emulator writes <trial>.<target>.qemu.sout.
+#   - every trial that failed in the emulator is rerun on the board (pool "verify", also pool_verify/): the report shows both
+#     results, counts only the board's.
+#   - the report is trials/.integrate_report.<target>, written by mixed_report.sh.
+# Variables run_board() reads for a pool (shell variables set in the pool's subshell, not exported): POOL_NAME, POOL_MIRROR,
+# POOL_SUITES_FILE, POOL_ONLY_FILE, POOL_EXCEPT_FILE, POOL_EXPLICIT (named suites run even when INTEGRATE_PENDING), POOL_STRICT,
+# POOL_PREFLIGHT_ONLY, POOL_PUBLISH.
+
+board_pools() {
+    case "${SILICA_BOARD_POOLS:-}" in
+        ""|hardware) echo hardware ;;
+        mixed)       echo mixed ;;
+        *) die "SILICA_BOARD_POOLS must be 'mixed' (or unset / 'hardware' for the usual single-environment run), not '${SILICA_BOARD_POOLS}'" ;;
+    esac
+}
+
+# The size of a file in bytes, 0 when it is missing.
+fsize() { stat -f %z "$1" 2>/dev/null || stat -c %s "$1" 2>/dev/null || echo 0; }
+
+# kill_tree <pid>: the process and all its descendants (a pool is a subshell, caffeinate, make, perl, python, qemu...).
+kill_tree() {
+    local c
+    for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+    kill -TERM "$1" 2>/dev/null
+}
+
+# hardware_only_entries <target>: prints the entries of <target>.hardware_only ("<suite>" or "<suite>/<trial>", one per line);
+# status 1 (message on stderr) when the file is missing or an entry names no suite or trial of the tree (a typo must not
+# quietly move work to the emulator).
+hardware_only_entries() {
+    local f="$here/$1.hardware_only" e suite stem
+    [ -f "$f" ] || return 1
+    awk '!/^[[:space:]]*#/ && NF { print $1 }' "$f" | while IFS= read -r e; do
+        suite=${e%%/*}; stem=""; case "$e" in */*) stem=${e#*/} ;; esac
+        if [ ! -f "$trials_root/$suite/Makefile" ] && [ ! -f "$trials_root/$suite/makefile" ]; then
+            printf '❌❌ %s: names the suite %s, which is not a suite of trials/\n' "$f" "$e" >&2; exit 1
+        fi
+        if [ -n "$stem" ] && [ ! -f "$trials_root/$suite/$stem.silica" ] && ! ls "$trials_root/$suite"/app_*/"$stem.silica" > /dev/null 2>&1; then
+            printf '❌❌ %s: %s names no trial %s.silica in %s\n' "$f" "$e" "$stem" "$suite" >&2; exit 1
+        fi
+        printf '%s\n' "$e"
+    done
+}
+
+# The preflight of one pool of a board target, nothing started or written: $1 = target, $2 = hardware|emulator.
+mixed_preflight_pool() {
+    local target=$1 pool=$2 dir=${3:-$trials_root} make=${4:-make}
+    (
+        POOL_PREFLIGHT_ONLY=1; POOL_STRICT=1; MIXED_STRICT=1; POOL_NAME=$pool
+        if [ "$pool" = emulator ]; then export SILICA_BOARD_EMULATOR=qemu; else unset SILICA_BOARD_EMULATOR; fi
+        run_board "$target" "$dir" "$make"
+    )
+}
+
+# Both pools' preflights for each target; status 1 (messages already printed) when anything is missing. Used before anything
+# starts: by cmd_run for a mixed selection and by `trial_target.sh mixed-check` (run_trials_all_platforms.sh --board-pools mixed).
+mixed_check_targets() {
+    local t rc=0 dir=$trials_root
+    for t in "$@"; do
+        is_board "$t" || continue
+        [ -f "$here/$t.hardware_only" ] || continue       # no emulator pool defined for it: it runs on its boards only, said in its run
+        hardware_only_entries "$t" > /dev/null || { rc=1; continue; }
+        mixed_preflight_pool "$t" hardware "$dir" || { printf '   (mixed pools, hardware pool of %s: the physical board(s) are missing)\n' "$t" >&2; rc=1; }
+        mixed_preflight_pool "$t" emulator "$dir" || { printf '   (mixed pools, emulator pool of %s: the emulator is missing)\n' "$t" >&2; rc=1; }
+    done
+    return $rc
+}
+
+cmd_mixed_check() {
+    local t
+    [ $# -gt 0 ] || die "usage: trial_target.sh mixed-check <board target>..."
+    for t in "$@"; do is_board "$t" || die "unknown board target '$t'"; done
+    for t in "$@"; do
+        [ -f "$here/$t.hardware_only" ] || printf 'note: %s has no emulator pool (ESP32-S3 images fault in Espressif QEMU): it runs on its boards only, not mixed.\n' "$t"
+    done
+    mixed_check_targets "$@" || exit 1
+    printf 'mixed pools: the boards and the emulators are present for: %s\n' "$*"
+}
+
+# Start one pool in the background (log: pool_<name>.log in the target's mixed directory); its pid is left in LAST_POOL_PID.
+#   run_pool_bg <name> <emulated 0|1> <slots> <suites file> <only file> <except file> <explicit 0|1>
+run_pool_bg() {
+    local name=$1 emu=$2 slots=$3 sfile=$4 ofile=$5 efile=$6 explicit=$7
+    (
+        POOL_NAME=$name; POOL_MIRROR="$UMB/pool_$name"; POOL_SUITES_FILE=$sfile; POOL_ONLY_FILE=$ofile; POOL_EXCEPT_FILE=$efile
+        POOL_EXPLICIT=$explicit; POOL_STRICT=1; MIXED_STRICT=1
+        if [ "$emu" = 1 ]; then
+            export SILICA_BOARD_EMULATOR=qemu BOARD_SOUT_SUFFIX=qemu BOARD_RUN_SLOTS=$slots BOARD_PARALLEL_PROGRAMS=1
+        else
+            # the physical boards: one program at a time, and the program output keeps its usual name
+            unset SILICA_BOARD_EMULATOR BOARD_SOUT_SUFFIX BOARD_RUN_SLOTS BOARD_PARALLEL_PROGRAMS
+        fi
+        run_board "$MIX_TARGET" "$MIX_DIR" "$MIX_MAKE"
+    ) > "$UMB/pool_$name.log" 2>&1 < /dev/null &
+    LAST_POOL_PID=$!
+}
+
+# The failed program trials of the emulator pool that a board can say something about (not golden problems):
+# "<suite>/<trial><TAB><kind>: <message>" lines.
+emulator_failures() {
+    local f
+    find "$UMB/pool_emulator" -maxdepth 2 -name .trial_results 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+        awk -F'\t' '$1 == "FAIL" && $4 != "golden" { printf "%s/%s\t%s: %s\n", $2, $3, $4, $5 }' "$f"
+    done
+}
+
+run_board_mixed() {
+    local target=$1 dir=$2 make=$3 conf="$here/$target.conf"
+    [ -f "$conf" ] || die "unknown trial target '$target'"
+    if [ ! -f "$here/$target.hardware_only" ]; then
+        # No emulator pool is defined for this target (ESP32-S3_idf): a single-target run stops, a run of several says so loudly.
+        [ "${TRIAL_ALLOW_SKIP:-}" = 1 ] || pdie "SILICA_BOARD_POOLS=mixed is not available for $target: it has no emulator pool (no $target.hardware_only; only STM32-L476RG_raw has one). ESP32-S3 images fault in Espressif QEMU at start, so ESP32-S3 trials run on the boards only: unset SILICA_BOARD_POOLS (hardware mode, both boards): make integrate TRIAL_TARGET=$target"
+        printf '⚠  SILICA_BOARD_POOLS=mixed: %s has no emulator pool (no %s.hardware_only; ESP32-S3 images fault in Espressif QEMU); this target runs on its boards only.\n' "$target" "$target"
+        ( unset SILICA_BOARD_EMULATOR; run_board "$target" "$dir" "$make" )
+        return $?
+    fi
+    export MIX_TARGET=$target MIX_DIR=$dir MIX_MAKE=$make
+    UMB="$trials_root/.target/$target"
+    local slots st
+    # Emulator programs at once: SILICA_MIXED_EMULATOR_SLOTS, else half the logical CPUs (an image build and a QEMU per slot).
+    slots=${SILICA_MIXED_EMULATOR_SLOTS:-}
+    if [ -z "$slots" ]; then
+        slots=$(( $(sysctl -n hw.logicalcpu 2>/dev/null || nproc 2>/dev/null || echo 2) / 2 ))
+        [ "$slots" -ge 1 ] || slots=1
+    fi
+    case "$slots" in ''|*[!0-9]*|0) pdie "SILICA_MIXED_EMULATOR_SLOTS must be a positive number, not '$slots'" ;; esac
+
+    # --- classification: what the emulator cannot do (the target's .hardware_only) ---
+    local entries
+    entries=$(hardware_only_entries "$target") || pdie "$here/$target.hardware_only is not usable (see above)"
+    local suites=() s
+    while IFS= read -r s; do [ -n "$s" ] && suites+=("$s"); done < <(suites_of "$dir")
+
+    # --- the preflight of BOTH pools, before anything is written or started ---
+    mixed_preflight_pool "$target" hardware "$dir" "$make" || pdie "mixed pools: the physical board(s) of $target are not usable (see above); nothing was started."
+    mixed_preflight_pool "$target" emulator "$dir" "$make" || pdie "mixed pools: the emulator of $target is not usable (see above); nothing was started."
+
+    mkdir -p "$UMB"
+    rm -rf "$UMB/pool_hardware" "$UMB/pool_emulator" "$UMB/pool_verify" "$UMB"/pool_*.log
+    rm -f "$UMB/.hw_suites" "$UMB/.emu_suites" "$UMB/.hw_only_trials" "$UMB/.verify_suites" "$UMB/emulator_failures.list" "$UMB/.integrate_report" "$UMB/.mixed_start"
+    date +%s > "$UMB/.mixed_start"
+    : > "$UMB/.hw_suites"; : > "$UMB/.emu_suites"; : > "$UMB/.hw_only_trials"
+    local whole partial
+    for s in ${suites[@]+"${suites[@]}"}; do
+        whole=$(printf '%s\n' "$entries" | grep -cxF -- "$s")
+        partial=$(printf '%s\n' "$entries" | grep -c -- "^$s/")
+        if [ "$whole" -gt 0 ]; then
+            printf '%s\n' "$s" >> "$UMB/.hw_suites"
+        elif [ "$partial" -gt 0 ]; then
+            printf '%s\n' "$s" >> "$UMB/.hw_suites"; printf '%s\n' "$s" >> "$UMB/.emu_suites"
+            printf '%s\n' "$entries" | grep -- "^$s/" >> "$UMB/.hw_only_trials"
+        else
+            printf '%s\n' "$s" >> "$UMB/.emu_suites"
+        fi
+    done
+    local n_hw n_emu
+    n_hw=$(grep -c . "$UMB/.hw_suites"); n_emu=$(grep -c . "$UMB/.emu_suites")
+
+    printf 'Mixed pools for %s (SILICA_BOARD_POOLS=mixed): the hardware-only suites and trials run on the physical board(s) while\n' "$target"
+    printf '  everything else runs in the emulator, at the same time; every emulator failure is then rerun on the board.\n'
+    printf '  hardware pool: %d suites (%d of them split: only their listed trials)  [targets/%s.hardware_only]\n' "$n_hw" "$(awk -F/ '{ print $1 }' "$UMB/.hw_only_trials" | sort -u | grep -c .)" "$target"
+    printf '  emulator pool: %d suites, %s programs at a time\n' "$n_emu" "$slots"
+    printf '  logs:          %s/pool_<hardware|emulator|verify>.log; report: trials/.integrate_report.%s\n' "$UMB" "$target"
+
+    # --- one lock per pool (visible in `trial_target.sh status`), on top of the target's own lock ---
+    local pl
+    for pl in hardware emulator; do
+        try_lock "${SILICA_INTEGRATE_LOCK_PID:-$$}" "mixed $pl pool" "$target.$pl" || pdie "the $pl pool of $target is locked by another run (see above)"
+    done
+
+    local pids=() hw_pid="" emu_pid=""
+    trap 'for p in ${pids[@]+"${pids[@]}"}; do kill_tree "$p"; done; exit 130' INT TERM
+    if [ "$n_hw" -gt 0 ]; then
+        run_pool_bg hardware 0 1 "$UMB/.hw_suites" "$UMB/.hw_only_trials" "" 0; hw_pid=$LAST_POOL_PID; pids+=("$hw_pid")
+    else
+        printf '  (no hardware-only suite is selected: the boards are used only to verify emulator failures)\n'
+    fi
+    if [ "$n_emu" -gt 0 ]; then
+        run_pool_bg emulator 1 "$slots" "$UMB/.emu_suites" "" "$UMB/.hw_only_trials" 0; emu_pid=$LAST_POOL_PID; pids+=("$emu_pid")
+    else
+        printf '  (no emulator-capable suite is selected: only the hardware pool runs)\n'
+    fi
+
+    # progress: the pools' marks, redrawn on a terminal, one line every five minutes otherwise
+    local tty=0 tick=0 alive p
+    [ -t 1 ] && tty=1
+    while :; do
+        alive=0
+        for p in ${pids[@]+"${pids[@]}"}; do kill -0 "$p" 2>/dev/null && alive=1; done
+        [ "$alive" = 1 ] || break
+        tick=$((tick + 1))
+        if [ "$tty" = 1 ] || [ $((tick % 150)) -eq 0 ]; then
+            [ "$tty" = 0 ] || printf '\r'
+            printf '[%s mixed] hardware ✅✅ %s ❌❌ %s | emulator ✅✅ %s ❌❌ %s ' "$target" \
+                "$(fsize "$UMB/pool_hardware/.integrate_pass_marks")" "$(fsize "$UMB/pool_hardware/.integrate_fail_marks")" \
+                "$(fsize "$UMB/pool_emulator/.integrate_pass_marks")" "$(fsize "$UMB/pool_emulator/.integrate_fail_marks")"
+            [ "$tty" = 1 ] || printf '\n'
+        fi
+        sleep 2
+    done
+    [ "$tty" = 0 ] || printf '\n'
+    local hw_rc=0 emu_rc=0 ver_rc=0 nfail=0
+    [ -z "$hw_pid" ] || { wait "$hw_pid"; hw_rc=$?; }
+    [ -z "$emu_pid" ] || { wait "$emu_pid"; emu_rc=$?; }
+    pids=()
+    printf '  hardware pool finished (status %s), emulator pool finished (status %s)\n' "$hw_rc" "$emu_rc"
+
+    # --- every emulator failure is rerun on the board: "failed in the emulator" is a claim until a board has seen it ---
+    emulator_failures > "$UMB/.emulator_failures.new"
+    nfail=$(grep -c . "$UMB/.emulator_failures.new")
+    if [ "$nfail" -gt 0 ]; then
+        {
+            printf '# Trials that failed in the emulator in the last mixed run of %s: suite/trial, then the emulator result.\n' "$target"
+            printf '# On the physical board only: make integrate TRIAL_TARGET=%s BOARD_RERUN_TRIALS=%s\n' "$target" "$UMB/emulator_failures.list"
+            cat "$UMB/.emulator_failures.new"
+        } > "$UMB/emulator_failures.list"
+    fi
+    rm -f "$UMB/.emulator_failures.new"
+    if [ "$nfail" -gt 0 ] && [ "${SILICA_MIXED_VERIFY:-1}" != 0 ]; then
+        printf '  %d trial(s) failed in the emulator: rerunning them on the board (%s)\n' "$nfail" "$UMB/emulator_failures.list"
+        awk -F'\t' '!/^#/ && NF { split($1, a, "/"); if (!seen[a[1]]++) print a[1] }' "$UMB/emulator_failures.list" > "$UMB/.verify_suites"
+        run_pool_bg verify 0 1 "$UMB/.verify_suites" "$UMB/emulator_failures.list" "" 1; pids+=("$LAST_POOL_PID")
+        wait "$LAST_POOL_PID"; ver_rc=$?; pids=()
+        printf '  verification on the board finished (status %s)\n' "$ver_rc"
+    elif [ "$nfail" -gt 0 ]; then
+        printf '  %d trial(s) failed in the emulator; SILICA_MIXED_VERIFY=0: they are not rerun on the board and count as failures\n' "$nfail"
+    fi
+    trap - INT TERM
+
+    # --- the merged report ---
+    bash "$here/mixed_report.sh" "$UMB" "$target" "${SILICA_MIXED_VERIFY:-1}" "$slots" > "$UMB/.integrate_report"
+    st=$?
+    cp "$UMB/.integrate_report" "$trials_root/.integrate_report.$target"
+    [ "$dir" = "$trials_root" ] || cp "$UMB/.integrate_report" "$dir/.integrate_report.$target"
+    cat "$UMB/.integrate_report"
+    return $st
+}
+
+# BOARD_RERUN_TRIALS=<file>: run only the listed trials, on the physical board(s) (no emulator), the way a full run runs them
+# (the whole suite is compiled, so atoms and code are the suite's): `suite/trial` per line, a bare `suite` for the whole suite,
+# `#` comments, anything after the first word ignored. The file a mixed run writes, trials/.target/<target>/emulator_failures.list,
+# is in this format. The result is trials/.integrate_report.<target>.rerun; the report of the last full or mixed run is not touched.
+run_board_rerun() {
+    local target=$1 dir=$2 make=$3 f
+    f=${BOARD_RERUN_TRIALS}
+    [ -f "$f" ] || f="$PWD/${BOARD_RERUN_TRIALS}"
+    [ -f "$f" ] || f="$repo_root/${BOARD_RERUN_TRIALS}"
+    [ -f "$f" ] || f="$trials_root/${BOARD_RERUN_TRIALS}"
+    [ -f "$f" ] || die "BOARD_RERUN_TRIALS: no file ${BOARD_RERUN_TRIALS}"
+    [ "${SILICA_BOARD_EMULATOR:-}" != qemu ] || die "BOARD_RERUN_TRIALS reruns trials on the physical board; unset SILICA_BOARD_EMULATOR"
+    local work="$trials_root/.target/$target" sfile="$trials_root/.target/$target/.rerun_suites"
+    mkdir -p "$work"
+    awk '!/^[[:space:]]*#/ && NF { split($1, a, "/"); if (!seen[a[1]]++) print a[1] }' "$f" > "$sfile"
+    [ -s "$sfile" ] || die "BOARD_RERUN_TRIALS: $f lists no trials"
+    printf 'Rerun on the physical board(s) of %s: %s suite(s), %s line(s) from %s\n' "$target" "$(grep -c . "$sfile")" "$(awk '!/^[[:space:]]*#/ && NF' "$f" | grep -c .)" "$f"
+    (
+        POOL_NAME=rerun; POOL_MIRROR="$work/pool_rerun"; POOL_SUITES_FILE=$sfile; POOL_ONLY_FILE=$f; POOL_EXPLICIT=1; POOL_PUBLISH=1
+        unset SILICA_BOARD_EMULATOR BOARD_SOUT_SUFFIX
+        run_board "$target" "$dir" "$make"
+    )
+}
+
+# What a board target's run calls: the usual run, a mixed run, or a board-only rerun of listed trials.
+run_board_entry() {
+    local target=$1 dir=$2 make=$3
+    if [ -n "${BOARD_RERUN_TRIALS:-}" ]; then run_board_rerun "$target" "$dir" "$make"
+    elif [ "$(board_pools)" = mixed ]; then run_board_mixed "$target" "$dir" "$make"
+    else run_board "$target" "$dir" "$make"; fi
 }
 
 # The suites of <dir> are chosen by suites_of above. The rest of this file runs a selection.
@@ -762,7 +1086,7 @@ run_one_target() {  # $1 = canonical target, $2 = dir, $3 = make
             "$3" --no-print-directory -C "$2" integrate TRIAL_TARGET=host
             ;;
         *)
-            if is_board "$1"; then run_board "$1" "$2" "$3"
+            if is_board "$1"; then run_board_entry "$1" "$2" "$3"
             elif is_remote "$1"; then run_remote "$1" "$2"
             else die "unknown trial target '$1'"; fi
             ;;
@@ -770,6 +1094,8 @@ run_one_target() {  # $1 = canonical target, $2 = dir, $3 = make
 }
 
 report_of() {  # $1 = canonical target, $2 = dir
+    # a board-only rerun (BOARD_RERUN_TRIALS) has its own report and never replaces a full or mixed run's
+    if [ -n "${BOARD_RERUN_TRIALS:-}" ] && is_board "$1"; then echo "$2/.integrate_report.$(key_of "$1").rerun"; return; fi
     echo "$2/.integrate_report.$(key_of "$1")"
 }
 
@@ -808,6 +1134,11 @@ cmd_run() {
     export SILICA_INTEGRATE_LOCK_PID=$$
     trap 'for p in ${pids[@]+"${pids[@]}"}; do pkill -TERM -P "$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; done; bash "$here/trial_target.sh" unlock $$; exit 130' INT TERM
     trap 'bash "$here/trial_target.sh" unlock $$' EXIT
+
+    # Mixed pools: every selected board target needs its boards AND its emulator; check all of them before any run starts.
+    if [ "$(board_pools)" = mixed ] && [ -z "${BOARD_RERUN_TRIALS:-}" ]; then
+        mixed_check_targets "${run_targets[@]}" || { printf '❌❌ SILICA_BOARD_POOLS=mixed: something is missing (see above); nothing was started.\n' >&2; return 1; }
+    fi
 
     if [ "${#run_targets[@]}" -eq 1 ] && [ "$n" -eq 1 ]; then
         # One target: in the foreground, on the terminal, exactly as before.
@@ -849,7 +1180,9 @@ cmd_run() {
         fi
         read -r pass fail <<< "$(report_counts "$rep")"
         if [ "$rc" -eq 0 ]; then status=PASS; else status=FAIL; overall=1; fi
-        printf '%-20s %-8s %-9s %-9s %s\n' "$t" "$status" "$pass" "$fail" "$rep"
+        detail=$rep
+        if [ ! -f "$rep" ]; then detail=$(sed -n 's/^❌❌ //p' "${logs[$i]}" | head -n 1); fi
+        printf '%-20s %-8s %-9s %-9s %s\n' "$t" "$status" "$pass" "$fail" "$detail"
     done
     for i in "${!skipped[@]}"; do
         printf '%-20s %-8s %-9s %-9s %s\n' "${skipped[$i]}" SKIPPED - - "${skip_why[$i]}"
@@ -868,5 +1201,6 @@ case "${1:-}" in
     normalize) shift; cmd_normalize "$@" ;;
     run)       shift; cmd_run "$@" ;;
     boards)    shift; cmd_boards "$@" ;;
-    *) echo "usage: trial_target.sh check|lock|unlock|status|hostbusy|choose|normalize|run|boards ..." >&2; exit 2 ;;
+    mixed-check) shift; cmd_mixed_check "$@" ;;
+    *) echo "usage: trial_target.sh check|lock|unlock|status|hostbusy|choose|normalize|run|boards|mixed-check ..." >&2; exit 2 ;;
 esac

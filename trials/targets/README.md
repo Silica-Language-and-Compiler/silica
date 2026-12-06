@@ -314,6 +314,98 @@ SILICA_BOARD_EMULATOR=qemu bash trials/targets/run_one_trial.sh STM32-L476RG_raw
 or a new directory under `$TMPDIR`) and works for both board targets. It refuses to start while a
 `make integrate` run of the same target holds that target's lock.
 
+## Mixed pools: boards and emulators in one run
+
+`SILICA_BOARD_POOLS=mixed` makes one run of a board target use BOTH environments at once: its physical board and its
+emulator (`qemu-system-arm` for `STM32-L476RG_raw`). **Only `STM32-L476RG_raw` has an emulator pool.** Every ESP32-S3 image faults
+in Espressif QEMU at start (owner's decision), so ESP32-S3 trials are never run there: `SILICA_BOARD_POOLS=mixed` with
+`TRIAL_TARGET=ESP32-S3_raw` alone is refused with that message (run it in the ordinary hardware mode, both boards: unset the variable);
+inside `all`, a list, or `run_trials_all_platforms.sh --board --board-pools mixed` the ESP32-S3 runs in its ordinary hardware mode
+on both boards while the Nucleo runs mixed. The owner's rule: the emulators and the
+boards are both to be used; what an emulator cannot model runs on hardware; and when a trial fails in an emulator the board is asked.
+There is still ONE set of trials: the same sources, the same goldens and the same `<target>.skip` in both pools. No file here
+adds, removes or changes a trial for the emulator.
+
+```
+make integrate TRIAL_TARGET=STM32-L476RG_raw SILICA_BOARD_POOLS=mixed             # the whole tree, the Nucleo + QEMU
+make integrate TRIAL_TARGET=STM32-L476RG_raw SILICA_BOARD_POOLS=mixed TRIAL_SUITES="base timers_addition int8_addition"
+bash programmer_tools/run_trials_all_platforms.sh --board --board-pools mixed [--compiler STM32-L476RG_raw=<path>]   # ESP32-S3 hardware, Nucleo mixed
+```
+
+Unset (or `hardware`) everything works as before: hardware only, or `SILICA_BOARD_EMULATOR=qemu` for the emulator only. In mixed
+mode `SILICA_BOARD_EMULATOR` and `BOARD_RUN_SLOTS` are ignored (each pool sets its own); `BOARD_PORT(S)`, `BOARD_SILICA_COMPILER` and
+`BOARD_NORMAL_COMPILER` apply to both pools; `TRIAL_SUITES` restricts the run first, then the suites are routed.
+
+**Routing: `<target>.hardware_only`.** [STM32-L476RG_raw.hardware_only](STM32-L476RG_raw.hardware_only) lists, in the `.skip` format (`<suite>` or `<suite>/<trial-stem>`, a tab,
+a reason), what must run on the board because the emulator does not model it: peripherals (GPIO, USART2, RCC), timers and clocks, memory ordering. Everything not listed runs in the emulator. A listed suite
+still runs, on hardware; nothing leaves the set. A `<suite>/<trial>` entry sends only that trial to the board and its suite's other
+trials to the emulator (both pools compile the whole suite, so atoms and code are the suite's). Where the evidence that an emulator
+is faithful is unclear the entry is on the board. Typos are errors (every entry must name an existing suite or trial). A target with no
+`.hardware_only` has no emulator pool (`ESP32-S3_raw`, `ESP32-S3_idf`): alone it is an error, inside `all` or a list it runs on its boards and says so.
+
+**What runs.** After the preflight of both pools, the hardware pool (the Nucleo) and the emulator pool start together. The emulator pool runs
+`SILICA_MIXED_EMULATOR_SLOTS` programs at once, default half the logical CPUs. A suite's programs are not run one after the other in
+this pool: a window of that many programs of each suite is in flight, and a set of that many work slots shared by all suites bounds
+the image builds and QEMUs together (`BOARD_PARALLEL_PROGRAMS=1`, set by the pool; `board_suite.sh run_programs`). Before this, only
+as many programs ran as there were suites in flight, so 4 slots were mostly idle. Each is the ordinary board run with its own work directory, `trials/.target/<target>/pool_hardware/` and
+`pool_emulator/` (own make, locks `.board.lock*`, runtime cache `.rt`, queue, progress marks, watchdog), and its log
+`pool_hardware.log`, `pool_emulator.log`; a terminal shows one combined line. Locks: the target's own `.integrate.lock.<target>` plus
+`.integrate.lock.<target>.hardware` and `.emulator` (`trial_target.sh status`). The emulator's output is written beside the trial
+as `<trial>.<target>.qemu.sout`, the board's as `<trial>.<target>.sout`: a suite (or trial) belongs to exactly one pool in a run, so
+no output file or work directory is written by two pools; the board's `.sout` is never overwritten by an emulator run.
+
+**Emulator failures are verified on the board.** When the pools are done, every program trial that failed in the emulator (output
+mismatch, hang or timeout, runner failure, image-build failure, not run because QEMU was lost; not golden or compile problems) is
+rerun on the board, through the same pool logic (`pool_verify/`), with its whole suite compiled as in a full
+run. The queue is the hardware pool's end: the boards are busy with the hardware-only suites until then (starting a verification
+while that pool still runs is a possible refinement). `SILICA_MIXED_VERIFY=0` turns the rerun off: emulator failures then count as failures.
+The list is kept in `trials/.target/<target>/emulator_failures.list`.
+
+**The merged report** (`trials/.integrate_report.<target>`, `trials/.target/<target>/.integrate_report`; written by
+[mixed_report.sh](mixed_report.sh)) has the usual `success:` and `fail:` lines, a `pools:` block, `failures:` and `suites by pool:` which
+names the pool that ran every suite (and trial split). For each trial that failed in the emulator it shows both results:
+
+- `failed in QEMU, PASSED on board`: an emulator difference. Listed in its own section, NOT in `fail:`; the board's pass counts as a
+  success. The emulator's output is kept (`<trial>.<target>.qemu.sout`) next to the board's, and a suggestion line says that the
+  trial may belong in the target's `.hardware_only`.
+- `failed in QEMU, FAILED on board`: a real failure. Counted once, with the board's expected/actual (diff) under `failures:`.
+- no board result (the verification could not run it): counted as the emulator failure.
+
+**Preflight.** Before anything is built or started (before the host run too, with `run_trials_all_platforms.sh --board-pools mixed`,
+and for every selected board target) both pools are checked: the compiler, the board tools, EVERY listed board attached and answering
+(a missing listed board is an error, not a note; name the boards you have with `BOARD_PORTS`), and the emulator
+(`qemu-system-arm` 9.1+ given by `SILICA_QEMU_ARM`, else on `PATH`, with the `b-l475e-iot01a` machine, and the Arm tools). A failure names what is missing and where to install it, exits 1 (never SKIPPED) and nothing runs; there is no fallback to one
+pool. `bash trials/targets/trial_target.sh mixed-check STM32-L476RG_raw` does just that check (it probes the boards).
+
+### Rerunning trials on the board after a fix
+
+```
+make integrate TRIAL_TARGET=STM32-L476RG_raw BOARD_RERUN_TRIALS=trials/.target/STM32-L476RG_raw/emulator_failures.list
+make integrate TRIAL_TARGET=STM32-L476RG_raw BOARD_RERUN_TRIALS=my_trials.txt      # suite/trial per line, # comments, a bare suite = all of it
+bash trials/targets/run_one_trial.sh STM32-L476RG_raw timers_addition send_after_fires_once_not_early   # one trial
+```
+
+`BOARD_RERUN_TRIALS=<file>` runs only the listed trials, on the physical boards (it refuses `SILICA_BOARD_EMULATOR=qemu`), each with its
+suite compiled whole, and writes `<trial>.<target>.sout` and its own report, `trials/.integrate_report.<target>.rerun` (it never replaces the report of a full or
+mixed run, `trials/.integrate_report.<target>`; the rerun says so when it ends). The file is searched as given, then from the
+repository root and from `trials/`. Work directory: `trials/.target/<target>/pool_rerun/`.
+
+### The emulator (`qemu-system-arm`)
+
+It needs `qemu-system-arm` 9.1 or later (the STM32L4x5 model; machine `b-l475e-iot01a`) and the Arm toolchain. The preflight, the
+trial runner (`run_in_qemu.py`) and `run_one_trial.sh` all take it from `SILICA_QEMU_ARM`, and only without it from `PATH`.
+**On this Mac the emulators are already installed under `/Volumes/2T/tools`; nothing is installed with Homebrew:**
+
+```
+export SILICA_QEMU_ARM=/Volumes/2T/tools/qemu-arm/install/bin/qemu-system-arm      # the Nucleo emulator (mixed and emulator-only runs)
+export SILICA_QEMU=/Volumes/2T/tools/qemu-esp32/qemu/bin/qemu-system-xtensa        # Espressif's: only SILICA_BOARD_EMULATOR=qemu on ESP32-S3_raw, which faults at start
+bash trials/targets/trial_target.sh mixed-check STM32-L476RG_raw                   # boards and emulator, no trial
+```
+
+Elsewhere (a CI-like machine) the emulators come from the CI install scripts, which are the way to obtain them:
+`.github/scripts/install_stm32_emulator.sh` (Homebrew on macOS, a pinned build on Linux) and `.github/scripts/install_esp32_emulator.sh`
+(`SILICA_ESP32_TOOLS`, `RUNNER_TEMP` and `GITHUB_ENV` set; it writes `SILICA_QEMU=` there).
+
 ## Settings
 
 | Variable | Default | Meaning |
@@ -336,6 +428,12 @@ or a new directory under `$TMPDIR`) and works for both board targets. It refuses
 | `BOARD_FAIL_JOBS` | 4 | compile-failure trials compiled at once |
 | `BOARD_RUN_SLOTS` | the conf's `TARGET_RUN_SLOTS` (1), or `TARGET_EMULATOR_RUN_SLOTS` under `SILICA_BOARD_EMULATOR=qemu` (4 for `STM32-L476RG_raw`) | programs run at once; more than 1 only in an emulator |
 | `SILICA_BOARD_EMULATOR` | (off) | `qemu`: `ESP32-S3_raw` (with `SILICA_QEMU`) and `STM32-L476RG_raw` run in QEMU instead of on the board |
+| `SILICA_BOARD_POOLS` | (unset = hardware, or the emulator with `SILICA_BOARD_EMULATOR`) | `mixed`: one run uses the boards AND the emulator ("Mixed pools") |
+| `SILICA_MIXED_EMULATOR_SLOTS` | half the logical CPUs | mixed: programs run at once in the emulator pool |
+| `SILICA_MIXED_VERIFY` | 1 | mixed: `0` does not rerun emulator failures on the board |
+| `BOARD_RERUN_TRIALS` | (none) | a file of `suite/trial` lines: run only those, on the physical board(s) |
+| `SILICA_QEMU_ARM` | `qemu-system-arm` on `PATH` | the Nucleo emulator (preflight, runner, `run_one_trial.sh`) |
+| `SILICA_QEMU` | (none) | the ESP32-S3 emulator, `qemu-system-xtensa` (emulator-only runs; never mixed) |
 
 ## Files
 
@@ -346,4 +444,6 @@ or a new directory under `$TMPDIR`) and works for both board targets. It refuses
 | [board_suite.sh](board_suite.sh) | one suite on the board |
 | [board_pool.sh](board_pool.sh) | the boards of a run over several boards: the suite queue, which board runs which suite, the `boards:` report section, the suite times |
 | [run_one_trial.sh](run_one_trial.sh) | one trial on the board, through board_suite.sh |
+| [mixed_report.sh](mixed_report.sh) | the merged report of a mixed run: which pool ran each suite, emulator-vs-board results of every emulator failure |
+| `<target>.hardware_only` | mixed mode's routing list (STM32-L476RG_raw only): suites and trials that run on the physical board because the emulator cannot model them |
 | `<target>.conf`, `<target>.skip` | a board target and what it skips |

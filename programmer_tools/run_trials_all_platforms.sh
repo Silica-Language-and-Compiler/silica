@@ -29,6 +29,15 @@
 #                       that platform's goldens back, deletes what this tree no longer has, pushes;
 #                       built artifacts excluded: see sync_excludes.sh)
 #   --sync-only         do that copy and stop; no trial runs
+#   --board-pools mixed   with --board: a board target that has an emulator pool (STM32-L476RG_raw, the one with a
+#                       trials/targets/<target>.hardware_only) runs ONE run that uses BOTH its physical board and its emulator: the
+#                       listed suites on the board, everything else in QEMU, at the same time, then every emulator failure rerun on the
+#                       board (SILICA_BOARD_POOLS=mixed; trials/targets/README.md, "Mixed pools"). ESP32-S3_raw has no emulator pool
+#                       (its images fault in Espressif QEMU) and runs in its ordinary hardware mode on both boards, at the same time
+#                       as the mixed Nucleo run. Before anything starts (also the host run) it checks that the Nucleo AND its
+#                       emulator are present and stops with what is missing. SILICA_QEMU_ARM names qemu-system-arm when it is not on
+#                       PATH; SILICA_MIXED_EMULATOR_SLOTS sets the QEMU programs at a time (default: half the logical CPUs).
+#                       --compiler <board>=<path> (BOARD_SILICA_COMPILER) and BOARD_NORMAL_COMPILER apply to both pools.
 #   --check-ascomp      also compare each trial's generated assembly (.sams) with its golden (.ascomp);
 #                       passed as TRIAL_CHECK_ASCOMP=1 on every make command line: this machine, the
 #                       remote machines and the boards. Without it NO run compares assembly (a difference
@@ -101,6 +110,7 @@ DO_BOARD=0
 LIST_ONLY=0
 SELECTED=""
 CHECK_ASCOMP=0
+BOARD_POOLS=""
 
 usage() {  # every comment line of the header, however long it grows
     awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
@@ -130,6 +140,9 @@ while [ $# -gt 0 ]; do
         --board)    DO_BOARD=1 ;;
         --list)     LIST_ONLY=1 ;;
         --check-ascomp) CHECK_ASCOMP=1 ;;
+        --board-pools) [ $# -ge 2 ] || { echo "--board-pools needs mixed" >&2; exit 1; }
+                    case "$2" in mixed) BOARD_POOLS=mixed ;; hardware) BOARD_POOLS="" ;; *) echo "--board-pools: 'mixed' (or 'hardware', the default), not '$2'" >&2; exit 1 ;; esac
+                    shift ;;
         --log-dir)  LOG_DIR="$2"; shift ;;
         --targets)  SELECTED="$SELECTED $(echo "$2" | tr ',' ' ')"; shift ;;
         --remote)   REMOTE_SPECS+=("$2"); shift ;;
@@ -314,6 +327,16 @@ echo "runs here    :$([ "$RUN_NATIVE" = 1 ] && echo " $HOST_TARGET")$RUN_RAW"
 echo "runs remote  :$([ -n "$RUN_REMOTE" ] && echo "$RUN_REMOTE" || echo " none")"
 [ -n "$SKIPPED" ] && echo "skipped      :$SKIPPED"
 echo "logs         : $LOG_DIR"
+# the board targets that have an emulator pool (a .hardware_only file) run mixed; the others keep their ordinary hardware mode
+MIXED_TARGETS=""
+if [ "$BOARD_POOLS" = mixed ]; then
+    for t in $RUN_RAW; do [ -f "$REPO/trials/targets/$t.hardware_only" ] && MIXED_TARGETS="$MIXED_TARGETS $t"; done
+    HW_MODE_TARGETS=""
+    for t in $RUN_RAW; do
+        if ! echo " $MIXED_TARGETS " | grep -q " $t "; then HW_MODE_TARGETS="$HW_MODE_TARGETS $t"; fi
+    done
+    echo "board pools  : mixed (physical board AND emulator) for:${MIXED_TARGETS:- none}; ordinary hardware mode for:${HW_MODE_TARGETS:- none}"
+fi
 if [ "$CHECK_ASCOMP" = 1 ]; then echo "assembly     : compared with the .ascomp goldens (--check-ascomp: TRIAL_CHECK_ASCOMP=1)"
 else echo "assembly     : NOT compared (default; --check-ascomp turns the comparison on)"; fi
 if [ ${#C_TARGET[@]} -gt 0 ]; then
@@ -326,7 +349,8 @@ fi
 if [ "$LIST_ONLY" = 1 ]; then
     [ "$RUN_NATIVE" = 1 ] && echo "  $HOST_TARGET: make integrate TRIAL_TARGET=host, here; compiler $(compiler_label "$HOST_TARGET")$(compiler_of "$HOST_TARGET" >/dev/null && echo "  [SILICA_COMPILER on the make command line]")"
     for t in $RUN_RAW; do
-        echo "  $t: make integrate TRIAL_TARGET=$t, here, on the attached board(s); compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")"
+        case " $MIXED_TARGETS " in *" $t "*) _mx=" SILICA_BOARD_POOLS=mixed"; _mxe=" and in the emulator" ;; *) _mx=""; _mxe="" ;; esac
+        echo "  $t: make integrate TRIAL_TARGET=$t$_mx, here, on the attached board(s)$_mxe; compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")"
         # every configured board and whether it is attached (a target with several boards runs a suite on each, in parallel)
         bash "$REPO/trials/targets/trial_target.sh" boards "$t" 2>/dev/null | sed 's/^/      /'
     done
@@ -385,6 +409,15 @@ if [ -n "$missing" ]; then
     exit 1
 fi
 
+# Mixed pools: every board and every emulator must be there before any run starts (the host run included).
+if [ -n "$MIXED_TARGETS" ]; then
+    # shellcheck disable=SC2086
+    SILICA_BOARD_POOLS=mixed bash "$REPO/trials/targets/trial_target.sh" mixed-check $MIXED_TARGETS || {
+        echo "Mixed pools need both: no trial run started. Give the emulator by SILICA_QEMU_ARM (trials/targets/README.md, \"The emulator\")." >&2
+        exit 1
+    }
+fi
+
 # ---------------------------------------------------------------- runs
 
 jobs_for() { eval "echo \"\${JOBS_$(echo "$1" | tr '-' '_'):-}\""; }
@@ -415,8 +448,9 @@ run_here() {  # $1 = target, $2 = TRIAL_TARGET value
     # --compiler: the host run gets SILICA_COMPILER on the make command line (the trials ignore the
     # environment); a board run gets BOARD_SILICA_COMPILER in its environment (what trial_target.sh reads).
     local cc="" cmake_arg=() cenv=()
+    case " $MIXED_TARGETS " in *" $t "*) cenv+=("SILICA_BOARD_POOLS=mixed") ;; esac
     if cc="$(compiler_of "$t")"; then
-        if [ "$t" = "$HOST_TARGET" ]; then cmake_arg=("SILICA_COMPILER=$cc"); else cenv=("BOARD_SILICA_COMPILER=$cc"); fi
+        if [ "$t" = "$HOST_TARGET" ]; then cmake_arg=("SILICA_COMPILER=$cc"); else cenv+=("BOARD_SILICA_COMPILER=$cc"); fi
     fi
     echo "  start $t here (TRIAL_TARGET=$tt JOBS=${jobs:-default} SDS_JOBS=$sds) compiler: $(compiler_label "$t")"
     echo "compiler: $(compiler_label "$t")" > "$log"
