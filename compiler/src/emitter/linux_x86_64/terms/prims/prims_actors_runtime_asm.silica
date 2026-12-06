@@ -1180,15 +1180,13 @@ LBB1_ingress_restore_w21:
 LBB1_after_w21:
 	test	ebx, ebx
 	jz	LBB1_free
-# Phase E e4f: take the call wrapper lock before draining supervision ingress so the
-# caller cannot complete actor_call (and free the wrapper) until every enqueued exit
-# notification has been processed. kill_abnormal only signals the victim; deliver_exit
-# runs on child threads while sup_beh is still finishing — without this ordering, main
-# could free the wrapper concurrently with deliver_exit / LBB1_exit (SIGBUS mfm_*) on
-# phase_e4f_rest_for_one.
-	mov	rdi, QWORD PTR [rbp - 16]
-	add	rdi, 72
-	call	silica_rt_lock_lock
+# The supervision ingress is drained before the reply is set, so the caller does not go on until
+# every exit notice enqueued so far has been served. The drain may park this actor (a restart
+# waiting for a child's exit, a wait for the restart token), so it runs with no lock held: the
+# call record stays allocated through this side's hold (+168), reply_set is still unset (or 3 / 4,
+# which the caller acts on by itself), and the record's lock (+72) is taken after the drain, at
+# LBB1_reply_drain_done, for the reply word, the message buffer, reply_set and the wake. A call
+# timer that fires meanwhile takes the lock at once (silica_rt_call_timer_fired).
 # An ingress node served with a reply ([rbp-32]) held the restart token (LBB1_wait): released first.
 	cmp	QWORD PTR [rbp - 32], 0
 	je	LBB1_reply_drain
@@ -1224,6 +1222,9 @@ LBB1_reply_drain_call:
 	mov	rsi, rax
 	call	silica_rt_supervisor_drain_ingress
 LBB1_reply_drain_done:
+	mov	rdi, QWORD PTR [rbp - 16]
+	add	rdi, 72
+	call	silica_rt_lock_lock
 	mov	rax, QWORD PTR [rbp - 16]
 	mov	rcx, QWORD PTR [rbp - 24]
 	mov	QWORD PTR [rax + 144], rcx
@@ -1770,6 +1771,7 @@ silica_rt_actor_signal_call_death:
 	mov	DWORD PTR [rax + 136], 2
 # The call's message buffer (a call record's +40; chunk 15 phase 4c) goes with the target: its state,
 # the only thing that could keep a part, is gone with it. An owned report (+32 != 0) keeps its words.
+LBBsig_buf:
 	cmp	DWORD PTR [rax + 32], 0
 	jne	LBBsig_wake
 	mov	rdi, QWORD PTR [rax + 40]
@@ -1798,6 +1800,11 @@ LBBsig_hold:
 LBBsig_settled:
 # reply_set 3: a call_with_timeout caller gave up before the target ended (spec §16.1.1.2). The
 # message buffer goes as above and the replier side's hold goes; nobody is woken.
+# reply_set 4: the reply did not fit the caller's reservation and the target ended in the same
+# dispatch. The caller is still waiting: the message buffer goes, the caller is woken (it reads the 4)
+# and the replier side's hold goes, as at LBB1_reply_wake.
+	cmp	ebx, 4
+	je	LBBsig_buf
 	cmp	ebx, 3
 	jne	LBBsig_unlock
 	cmp	DWORD PTR [rax + 32], 0

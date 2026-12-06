@@ -1,0 +1,87 @@
+// 10,000 calls of a foreign function that returns a 4,096-byte string, one call per dispatch of a
+// dangerous worker, under a peak-memory ceiling (dangerous_text_pick_loop.max_rss_mb): results that
+// stayed behind would add some 40 MB, well over the ceiling. The worker adds the length of every result
+// to its total and, on the 10,000th message, sends the total (10,000 * 4,096 = 40,960,000) to the sink.
+// silica_text_pick hands its text back unchanged. The piece is built once, from a 16-byte literal
+// doubled eight times.
+// Expected: total: 40960000 / done, then status 0 on the `exit` line.
+use trial_wait_int64;
+
+module dangerous_text_pick_loop;
+
+wrapper_meta "dangerous_exposure_source/text/silica_text_wrapper.meta";
+
+foreign c_wrapper "silica_text_pick"
+fn pick_raw(text_ptr: uint8, text_len: uint64) -> { tag: int64, text_ptr: uint8, text_len: uint64, error_code: int64 };
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print("total: ");
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn grow(text: string, times: int64) -> string {
+    case times == 0 of {
+        true -> text;
+        false -> grow(concatenate(text, text), times - 1)
+    }
+}
+
+fn finish(sink: actor_ref, total: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(sink, total impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn step(msg: int64, state: { sink: actor_ref, piece: string, n: int64, total: int64 }) -> (:no_reply, { sink: actor_ref, piece: string, n: int64, total: int64 }) {
+    sequence proc[external_danger]
+        r: string <- pick_raw(state.piece);
+        len: int64 <- length_bytes(r);
+        _: boolean <- case state.n + 1 == 10000 of {
+            true -> finish(state.sink, state.total + len);
+            false -> true
+        }
+    produces
+        pure (:no_reply, { sink: state.sink, piece: state.piece, n: state.n + 1, total: state.total + len })
+    end
+}
+
+fn blast(worker: dangerous_actor_ref, i: int64) -> boolean {
+    case i == 0 of {
+        true -> true;
+        false -> blast_one(worker, i)
+    }
+}
+
+fn blast_one(worker: dangerous_actor_ref, i: int64) -> boolean {
+    sequence proc[concurrency]
+        _: boolean <- cast(worker, i impl ActorMessage {})
+    produces
+        pure blast(worker, i - 1)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                sink_ref: actor_ref <- spawn(0, result_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                worker_ref: dangerous_actor_ref <- spawn_dangerous({ sink: sink_ref, piece: grow("0123456789abcdef", 8), n: 0, total: 0 }, step, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- blast(worker_ref, 10000)
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

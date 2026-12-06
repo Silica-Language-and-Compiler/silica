@@ -65,7 +65,10 @@ APP_DIRS := \
 	app_retained_buf_size_check \
 	app_foreign_chunk_trials \
 	app_retained_in_segments_trials \
-	app_frame_buf_nonretaining_wrapper
+	app_frame_buf_nonretaining_wrapper \
+	app_text_pick_results \
+	app_text_pick_loop \
+	app_text_pick_round_trip
 
 GUARDED_APP_DIRS := \
 	$(APP_GUARDED_ONCE_DIR) \

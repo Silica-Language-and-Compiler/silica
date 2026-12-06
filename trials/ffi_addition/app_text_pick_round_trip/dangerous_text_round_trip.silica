@@ -1,0 +1,68 @@
+// A foreign string argument and a foreign string result in one call, in the worker:
+// the text is passed to silica_text_pick and what comes back is sent on. The worker sends
+// each answer to the sink inside brackets: "hello" gives [hello], the empty string gives [] and a
+// one-byte text gives [a]. silica_text_pick hands its text back unchanged.
+// Expected: [hello] / [] / [a] / done, then status 0 on the `exit` line.
+use trial_wait_int64;
+
+module dangerous_text_round_trip;
+
+wrapper_meta "dangerous_exposure_source/text/silica_text_wrapper.meta";
+
+foreign c_wrapper "silica_text_pick"
+fn pick_raw(text_ptr: uint8, text_len: uint64) -> { tag: int64, text_ptr: uint8, text_len: uint64, error_code: int64 };
+
+fn say_done() -> boolean {
+    sequence proc[device_io]
+        println("done")
+    produces
+        pure true
+    end
+}
+
+fn done_when(state: int64, last: int64) -> boolean {
+    case state == last of {
+        true -> say_done();
+        false -> true
+    }
+}
+
+fn result_sink(msg: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_string(msg);
+        println("");
+        _: boolean <- done_when(state, 2)
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+
+fn ffi_worker(msg: string, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency]
+        back: string <- pick_raw(msg);
+        line: string <- concatenate("[", concatenate(back, "]"));
+        _: boolean <- cast(reply_to, line impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                sink_ref: actor_ref <- spawn(0, result_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(sink_ref, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, "hello" impl ActorMessage {});
+                _: boolean <- cast(worker_ref, "" impl ActorMessage {});
+                _: boolean <- cast(worker_ref, "a" impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

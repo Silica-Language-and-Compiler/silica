@@ -1102,14 +1102,13 @@ LBB1_ingress_restore_w21:
 	mov	w21, w22
 LBB1_after_w21:
 	cbz	w8, LBB1_free
-; Phase E e4f: take the call wrapper lock before draining supervision ingress so the
-; caller cannot complete actor_call (and free the wrapper) until every enqueued exit
-; notification has been processed. kill_abnormal only signals the victim; deliver_exit
-; runs on child threads while sup_beh is still finishing — without this ordering, main
-; could free the wrapper concurrently with deliver_exit / LBB1_exit (SIGBUS mfm_*) on
-; phase_e4f_rest_for_one.
-	add	x0, x20, #72
-	bl	_silica_rt_nc_os_unfair_lock_lock
+; The supervision ingress is drained before the reply is set, so the caller does not go on until
+; every exit notice enqueued so far has been served. The drain may park this actor (a restart
+; waiting for a child's exit, a wait for the restart token), so it runs with no lock held: the
+; call record stays allocated through this side's hold (+168), reply_set is still unset (or 3 / 4,
+; which the caller acts on by itself), and the record's lock (+72) is taken after the drain, at
+; LBB1_reply_drain_done, for the reply word, the message buffer, reply_set and the wake. A call
+; timer that fires meanwhile takes the lock at once (_silica_rt_call_timer_fired).
 ; An ingress node served with a reply (w22) held the restart token (LBB1_wait): released first.
 	cbz	w22, LBB1_reply_drain
 	mov	x0, x19
@@ -1141,6 +1140,8 @@ LBB1_reply_drain:
 LBB1_reply_drain_call:
 	bl	_silica_rt_supervisor_drain_ingress
 LBB1_reply_drain_done:
+	add	x0, x20, #72
+	bl	_silica_rt_nc_os_unfair_lock_lock
 	str	x21, [x20, #144]
 ; Chunk 15 phase 4c: the call's message buffer (a call record's +40; 0 when inline; never forwarded, a
 ; call node fails _silica_rt_message_forward's +16 test) goes now, after the reply copy (the behaviour
@@ -1646,6 +1647,7 @@ _silica_rt_actor_signal_call_death:
 	str	w8, [x19, #136]
 ; The call's message buffer (a call record's +40; chunk 15 phase 4c) goes with the target: its state,
 ; the only thing that could keep a part, is gone with it. An owned report (+32 != 0) keeps its words.
+LBBsig_buf:
 	ldr	w8, [x19, #32]
 	cbnz	w8, LBBsig_wake
 	ldr	x0, [x19, #40]
@@ -1670,6 +1672,11 @@ LBBsig_hold:
 LBBsig_settled:
 ; reply_set 3: a call_with_timeout caller gave up before the target ended (spec §16.1.1.2). The
 ; message buffer goes as above and the replier side's hold goes; nobody is woken.
+; reply_set 4: the reply did not fit the caller's reservation and the target ended in the same
+; dispatch. The caller is still waiting: the message buffer goes, the caller is woken (it reads the 4)
+; and the replier side's hold goes, as at LBB1_reply_wake.
+	cmp	w8, #4
+	b.eq	LBBsig_buf
 	cmp	w8, #3
 	b.ne	LBBsig_unlock
 	ldr	w8, [x19, #32]

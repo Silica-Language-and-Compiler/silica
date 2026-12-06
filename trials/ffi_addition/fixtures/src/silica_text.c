@@ -40,3 +40,36 @@ silica_text_echo_result silica_text_echo(const uint8_t *text_ptr, uint64_t text_
     result.error_code = 0;
     return result;
 }
+
+/* silica_text_pick: the text handed back unchanged. An empty text gives an ok result with no bytes
+ * (tag 0, null pointer, length 0); a text that starts with '!' gives an error result (tag 1,
+ * error_code 4). Otherwise the bytes are copied into a malloc'd block, as silica_text_echo does; the
+ * hosted runtime releases it (error_code 2 when malloc fails). */
+silica_text_echo_result silica_text_pick(const uint8_t *text_ptr, uint64_t text_len) {
+    silica_text_echo_result result = {0, 0, 0, 0};
+
+    if (text_len == 0) {
+        return result;
+    }
+    if (text_ptr == 0) {
+        result.tag = 1;
+        result.error_code = 1;
+        return result;
+    }
+    if (text_ptr[0] == (uint8_t)'!') {
+        result.tag = 1;
+        result.error_code = 4;
+        return result;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)text_len);
+    if (buf == 0) {
+        result.tag = 1;
+        result.error_code = 2;
+        return result;
+    }
+    memcpy(buf, text_ptr, (size_t)text_len);
+    result.text_ptr = buf;
+    result.text_len = text_len;
+    return result;
+}

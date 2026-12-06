@@ -423,8 +423,9 @@ silica_rt_adopt:
 
 // silica_rt_ev_frame: see the head of the file. Frame: [0] value lo, [4] value hi, [8] kind, [12] aux,
 // [16] p, [20] s, [24] floor, [28] C0 (p's chunk), [32] len, [36] total, [40] dest chunk, [44] acb,
-// [48] unused, [52..64] the caller's a4-a7 (its X1, X2: this entry answers in X0
-// only, so a4-a7 go back at the return).
+// [48] the destination chunk again (the copier's frame rule), [52..64] the caller's a4-a7 (its X1, X2:
+// this entry answers in X0 only, so a4-a7 go back at the return), [68] final low, [72] scratch low,
+// [76] the low end of the callee's bytes in C0.
     // The copier recurses through the descriptors (rt_state.S rt_sm_val / rt_sc_val: at most 13 levels,
     // term_message_copy mc_entry caps the depth at 12, each level 96 bytes of frames plus the leaf's
     // placement calls, under 300). In an actor the two recursive functions are checked frames that
@@ -471,6 +472,14 @@ silica_rt_ev_frame:
     bnez    a5, 1b
     j       8f
 3:  s32i    a5, a1, 28
+    // [76] the low end of what the callee leaves in C0 below p: its SP while it is still in C0, else
+    // C0's limit (it went on into further chunks). The chunk path clears [that, p) when SP leaves C0.
+    rur     a8, threadptr
+    l32i    a8, a8, VRG_ACHUNK
+    l32i    a9, a1, 20
+    beq     a8, a5, 30f
+    l32i    a9, a5, CH_LIMIT
+30: s32i    a9, a1, 76
     // measure the new part of the value (rt_state.S, frame mode: a node is new when it lies in
     // [C0 limit, p) or in a chunk above C0)
     l32i    a10, a1, 0
@@ -481,7 +490,13 @@ silica_rt_ev_frame:
     call8   silica_rt_frame_measure
     s32i    a10, a1, 36                 // total (a multiple of 16), 0: nothing new
     bnez    a10, 4f
-    // nothing new: the callee's frames are dead, SP goes back to p
+    // nothing new: the callee's frames are dead. They are cleared as a frame is at its release
+    // (memory is cleared when it is released: silica_rt_frame_clear, VRG_ARG = p, every byte of the
+    // auxiliary stack between SP and p, across chunks; main as an actor), then SP goes back to p
+    rur     a8, threadptr
+    l32i    a9, a1, 16
+    s32i    a9, a8, VRG_ARG
+    call8   silica_rt_frame_clear
     rur     a8, threadptr
     l32i    a9, a1, 16
     s32i    a9, a8, VRG_VSP
@@ -582,7 +597,14 @@ silica_rt_ev_frame:
     sub     a9, a4, a7
     s32i    a9, a8, VRG_VSP
     s32i    a4, a8, VRG_FLOOR
-    l32i    a2, a1, 0
+    // SP has left C0: what the callee left there below p is cleared (memory is cleared when it is
+    // released; the callee's other chunks were cleared by the heap as they went back)
+    l32i    a10, a1, 76
+    l32i    a11, a1, 16
+    bgeu    a10, a11, 50f
+    sub     a11, a11, a10
+    call8   silica_rt_zero_block
+50: l32i    a2, a1, 0
     l32i    a3, a1, 4
     l32i    a4, a1, 52                  // the caller's X1, X2 back
     l32i    a5, a1, 56
@@ -599,7 +621,7 @@ silica_rt_ev_frame:
     // [72] scratch low. No room in the chunk for the scratch or for the transient part (60:): main has
     // no chunk to append and aborts; an actor takes the fresh chunk (7:). An actor's chunk is then left
     // with nothing of the callee under the new SP: [scratch low, SP) is cleared (memory is cleared when
-    // it is released; on the chunk path the frame clear and the heap do it).
+    // it is released; on the chunk path the clear at its end and the heap do it), in main as in an actor.
     l32i    a2, a1, 16                  // p
     l32i    a3, a1, 36                  // total
     sub     a4, a2, a3                  // a4 = final low (p and total are multiples of 16)
@@ -642,10 +664,7 @@ silica_rt_ev_frame:
     sub     a9, a4, a7
     s32i    a9, a8, VRG_VSP
     s32i    a4, a8, VRG_FLOOR
-    l32i    a2, a1, 44
-    l8ui    a8, a2, ACB_KIND
-    bnez    a8, 62f                     // main: as it was
-    l32i    a10, a1, 72                 // an actor: [scratch low, the new SP) is cleared
+    l32i    a10, a1, 72                 // [scratch low, the new SP) is cleared
     bgeu    a10, a9, 62f                // (a transient part that reaches down past the scratch covers it)
     sub     a11, a9, a10
     call8   silica_rt_zero_block

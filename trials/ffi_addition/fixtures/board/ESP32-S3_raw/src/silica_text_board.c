@@ -53,3 +53,39 @@ silica_text_echo_result silica_text_echo(const uint8_t *text_ptr, uint64_t text_
     result.error_code = 0;
     return result;
 }
+
+/* silica_text_pick: the text handed back unchanged (see fixtures/src/silica_text.c). An empty text gives
+ * an ok result with no bytes; a text that starts with '!' gives tag 1, error_code 4; a text that does
+ * not fit the buffer gives error_code 3. */
+#define PICK_CAPACITY 256
+
+static uint8_t pick_buf[PICK_CAPACITY];
+
+silica_text_echo_result silica_text_pick(const uint8_t *text_ptr, uint64_t text_len) {
+    silica_text_echo_result result = {0, 0, 0, 0};
+
+    if (text_len == 0) {
+        return result;
+    }
+    if (text_ptr == 0) {
+        result.tag = 1;
+        result.error_code = 1;
+        return result;
+    }
+    if (text_ptr[0] == (uint8_t)'!') {
+        result.tag = 1;
+        result.error_code = 4;
+        return result;
+    }
+    if (text_len > (uint64_t)PICK_CAPACITY) {
+        result.tag = 1;
+        result.error_code = 3;
+        return result;
+    }
+    for (size_t i = 0; i < (size_t)text_len; i++) {
+        pick_buf[i] = text_ptr[i];
+    }
+    result.text_ptr = pick_buf;
+    result.text_len = text_len;
+    return result;
+}
