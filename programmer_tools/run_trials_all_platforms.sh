@@ -58,6 +58,17 @@
 #                       part of this run, an unknown target, or two compilers for one target is an error.
 #                       Without --compiler nothing changes. The plan, --list, each log's first line and
 #                       the final summary name the compiler used per target.
+#   --normal-compiler <path>   the NORMAL compiler of THIS machine's own (native host) run, for the suites that test a
+#                       normal build (error_enforcement_addition's NORMAL_COMPILER_TRIALS): SILICA_NORMAL_COMPILER=<absolute
+#                       path> on the make integrate command line. Without it the trials use compiler/build/<target>/silica-compiler
+#                       when it exists, else the compiler beside the one under test (binaries/silica-compiler, a published build).
+#   --normal-compiler <target>=<path>   the same per platform; repeatable. Native host: as the bare form. Remote machine: a
+#                       path ON that machine (a leading ~/ is expanded there), SILICA_NORMAL_COMPILER on its make command line,
+#                       so a fresh build in its compiler/build/<target>/ can be used without installing it into binaries/.
+#                       Board (ESP32-S3_raw, STM32-L476RG_raw): a file on THIS machine, passed as BOARD_NORMAL_COMPILER for that
+#                       board's run only (each board has its own; needs --board). Same checks as --compiler (target must run
+#                       here, no duplicates; a local file must exist and be executable). Without it nothing changes. The plan,
+#                       --list, each log's first line and the final summary name it ("normal: <path>") when given.
 #
 # Short names are accepted anywhere a platform is: mac, pi, nix, esp32, all, hosted.
 #
@@ -119,6 +130,7 @@ usage() {  # every comment line of the header, however long it grows
 
 declare -a REMOTE_SPECS=()
 declare -a COMPILER_SPECS=()
+declare -a NORMAL_SPECS=()
 
 # mac/pi/nix/esp32 are the names this script has always taken; keep them working.
 expand_name() {
@@ -148,6 +160,8 @@ while [ $# -gt 0 ]; do
         --remote)   REMOTE_SPECS+=("$2"); shift ;;
         --compiler) [ $# -ge 2 ] || { echo "--compiler needs <path> or <target>=<path>" >&2; exit 1; }
                     COMPILER_SPECS+=("$2"); shift ;;
+        --normal-compiler) [ $# -ge 2 ] || { echo "--normal-compiler needs <path> or <target>=<path>" >&2; exit 1; }
+                    NORMAL_SPECS+=("$2"); shift ;;
         --mac-jobs) JOBS_apple_silicon_mac="$2"; shift ;;
         --pi-jobs)  JOBS_linux_aarch64="$2"; shift ;;
         --nix-jobs) JOBS_linux_x86_64="$2"; shift ;;
@@ -307,12 +321,56 @@ if [ ${#C_TARGET[@]} -gt 0 ]; then
     done
 fi
 
+# ---------------------------------------------------------------- --normal-compiler
+
+declare -a N_TARGET=() N_PATH=()
+
+normal_of() {  # $1 = target; prints the --normal-compiler path given for it, status 1 when none
+    local i
+    [ ${#N_TARGET[@]} -gt 0 ] || return 1
+    for i in "${!N_TARGET[@]}"; do
+        [ "${N_TARGET[$i]}" = "$1" ] && { echo "${N_PATH[$i]}"; return 0; }
+    done
+    return 1
+}
+
+ndie() { echo "error: --normal-compiler $1" >&2; exit 1; }
+
+for spec in ${NORMAL_SPECS[@]+"${NORMAL_SPECS[@]}"}; do
+    ntarget=""; npath="$spec"
+    case "$spec" in
+        */*=*) ;;
+        *=*)   ntarget="${spec%%=*}"; npath="${spec#*=}" ;;
+    esac
+    [ -n "$npath" ] || ndie "needs a path: $spec"
+    if [ -z "$ntarget" ]; then
+        ntarget="$HOST_TARGET"
+    else
+        ntarget="$(expand_name "$ntarget")"
+        case "$ntarget" in *" "*) ndie "needs one platform, not a list: $spec" ;; esac
+        echo " $ALL_TARGETS " | grep -q " $ntarget " || ndie "unknown platform '${spec%%=*}' (known: $ALL_TARGETS)"
+    fi
+    echo " $([ "$RUN_NATIVE" = 1 ] && echo "$HOST_TARGET") $RUN_RAW $RUN_REMOTE " | grep -q " $ntarget " \
+        || ndie "names $ntarget, which does not run here (runs:$([ "$RUN_NATIVE" = 1 ] && echo " $HOST_TARGET")$RUN_RAW$RUN_REMOTE; skipped:${SKIPPED:- none})"
+    ! normal_of "$ntarget" >/dev/null || ndie "given twice for $ntarget"
+    if [ "$ntarget" != "$HOST_TARGET" ] && ! is_raw "$ntarget"; then
+        conn_of "$ntarget" >/dev/null || ndie "$ntarget has no machine to run on, so '$npath' cannot be used"
+    else
+        case "$npath" in /*) ;; *) npath="$PWD/$npath" ;; esac
+        [ -e "$npath" ] || ndie "$npath: no such file"
+        [ -f "$npath" ] || ndie "$npath: not a file"
+        [ -x "$npath" ] || ndie "$npath: not executable"
+    fi
+    N_TARGET+=("$ntarget"); N_PATH+=("$npath")
+done
+
 compiler_label() {  # $1 = target; what that target's run uses, for the plan, the logs and the summary
-    local c
-    if c="$(compiler_of "$1")"; then echo "$c"; return; fi
-    if [ "$1" = "$HOST_TARGET" ]; then echo "$REPO/binaries/silica-compiler (default)"
-    elif is_raw "$1"; then echo "$REPO/binaries/silica-compiler-$1 (default)"
-    else echo "binaries/silica-compiler on the remote machine (default)"; fi
+    local c n=""
+    n="$(normal_of "$1")" && n="; normal: $n"
+    if c="$(compiler_of "$1")"; then echo "$c$n"; return; fi
+    if [ "$1" = "$HOST_TARGET" ]; then echo "$REPO/binaries/silica-compiler (default)$n"
+    elif is_raw "$1"; then echo "$REPO/binaries/silica-compiler-$1 (default)$n"
+    else echo "binaries/silica-compiler on the remote machine (default)$n"; fi
 }
 
 qremote() {  # quote a path for the remote shell; a leading ~/ stays unquoted so the remote shell expands it
@@ -339,7 +397,7 @@ if [ "$BOARD_POOLS" = mixed ]; then
 fi
 if [ "$CHECK_ASCOMP" = 1 ]; then echo "assembly     : compared with the .ascomp goldens (--check-ascomp: TRIAL_CHECK_ASCOMP=1)"
 else echo "assembly     : NOT compared (default; --check-ascomp turns the comparison on)"; fi
-if [ ${#C_TARGET[@]} -gt 0 ]; then
+if [ ${#C_TARGET[@]} -gt 0 ] || [ ${#N_TARGET[@]} -gt 0 ]; then
     echo "compilers    :"
     for t in $([ "$RUN_NATIVE" = 1 ] && echo "$HOST_TARGET") $RUN_RAW $RUN_REMOTE; do
         echo "  $t: $(compiler_label "$t")"
@@ -347,14 +405,14 @@ if [ ${#C_TARGET[@]} -gt 0 ]; then
 fi
 
 if [ "$LIST_ONLY" = 1 ]; then
-    [ "$RUN_NATIVE" = 1 ] && echo "  $HOST_TARGET: make integrate TRIAL_TARGET=host, here; compiler $(compiler_label "$HOST_TARGET")$(compiler_of "$HOST_TARGET" >/dev/null && echo "  [SILICA_COMPILER on the make command line]")"
+    [ "$RUN_NATIVE" = 1 ] && echo "  $HOST_TARGET: make integrate TRIAL_TARGET=host, here; compiler $(compiler_label "$HOST_TARGET")$(compiler_of "$HOST_TARGET" >/dev/null && echo "  [SILICA_COMPILER on the make command line]")$(normal_of "$HOST_TARGET" >/dev/null && echo "  [SILICA_NORMAL_COMPILER on the make command line]")"
     for t in $RUN_RAW; do
         case " $MIXED_TARGETS " in *" $t "*) _mx=" SILICA_BOARD_POOLS=mixed"; _mxe=" and in the emulator" ;; *) _mx=""; _mxe="" ;; esac
-        echo "  $t: make integrate TRIAL_TARGET=$t$_mx, here, on the attached board(s)$_mxe; compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")"
+        echo "  $t: make integrate TRIAL_TARGET=$t$_mx, here, on the attached board(s)$_mxe; compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [BOARD_SILICA_COMPILER]")$(normal_of "$t" >/dev/null && echo "  [BOARD_NORMAL_COMPILER]")"
         # every configured board and whether it is attached (a target with several boards runs a suite on each, in parallel)
         bash "$REPO/trials/targets/trial_target.sh" boards "$t" 2>/dev/null | sed 's/^/      /'
     done
-    for t in $RUN_REMOTE; do echo "  $t: make integrate TRIAL_TARGET=host on $(conn_of "$t"); compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [SILICA_COMPILER on the remote make command line]")"; done
+    for t in $RUN_REMOTE; do echo "  $t: make integrate TRIAL_TARGET=host on $(conn_of "$t"); compiler $(compiler_label "$t")$(compiler_of "$t" >/dev/null && echo "  [SILICA_COMPILER on the remote make command line]")$(normal_of "$t" >/dev/null && echo "  [SILICA_NORMAL_COMPILER on the remote make command line]")"; done
     exit 0
 fi
 
@@ -430,6 +488,8 @@ run_remote() {  # $1 = target
     log="$LOG_DIR/$t.log"
     local rcomp="" cc
     cc="$(compiler_of "$t")" && rcomp="SILICA_COMPILER=$(qremote "$cc")"
+    local nn
+    nn="$(normal_of "$t")" && rcomp="${rcomp:+$rcomp }SILICA_NORMAL_COMPILER=$(qremote "$nn")"
     echo "  start $t on $conn (JOBS=${jobs:-default} SDS_JOBS=$sds) compiler: $(compiler_label "$t")"
     echo "compiler: $(compiler_label "$t")" > "$log"
     ssh -o BatchMode=yes "$conn" \
@@ -451,6 +511,10 @@ run_here() {  # $1 = target, $2 = TRIAL_TARGET value
     case " $MIXED_TARGETS " in *" $t "*) cenv+=("SILICA_BOARD_POOLS=mixed") ;; esac
     if cc="$(compiler_of "$t")"; then
         if [ "$t" = "$HOST_TARGET" ]; then cmake_arg=("SILICA_COMPILER=$cc"); else cenv+=("BOARD_SILICA_COMPILER=$cc"); fi
+    fi
+    local nn=""
+    if nn="$(normal_of "$t")"; then
+        if [ "$t" = "$HOST_TARGET" ]; then cmake_arg+=("SILICA_NORMAL_COMPILER=$nn"); else cenv+=("BOARD_NORMAL_COMPILER=$nn"); fi
     fi
     echo "  start $t here (TRIAL_TARGET=$tt JOBS=${jobs:-default} SDS_JOBS=$sds) compiler: $(compiler_label "$t")"
     echo "compiler: $(compiler_label "$t")" > "$log"

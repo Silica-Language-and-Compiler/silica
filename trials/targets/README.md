@@ -420,6 +420,7 @@ Elsewhere (a CI-like machine) the emulators come from the CI install scripts, wh
 | `TRIAL_CHECK_ASCOMP` | (off) | make command line only: `1`/`true`/`yes` compares the generated assembly with `<trial>.<platform>.ascomp` (an environment variable is ignored); `run_one_trial.sh --check-ascomp` is the single-trial form |
 | `BOARD_ASCOMP` | (on) | `off`: skip the `<trial>.<platform>.ascomp` check even when `TRIAL_CHECK_ASCOMP=1` |
 | `BOARD_SILICA_COMPILER` | `binaries/silica-compiler-<target>` | the board compiler |
+| `BOARD_NORMAL_COMPILER` | `compiler/build/<emit>/silica-compiler`, else `binaries/silica-compiler-<emit>` | the normal compiler for the error_enforcement_addition trials that expect the normal build's E2007; `run_trials_all_platforms.sh --normal-compiler <board>=<path>` sets it per board |
 | `BOARD_PYTHON` | from `<target>.conf` | Python with esptool and pyserial (pyserial only for the STM32) |
 | `TRIAL_REMOTE_SYNC` | 1 | `0`: a remote run skips the sync step |
 | `SILICA_REMOTE_DRY_RUN` | (off) | `1`: a remote run checks ssh, dry-runs the sync, prints the remote command |
