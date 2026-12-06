@@ -2087,7 +2087,7 @@ export trait ActorMessage;
 // impl (:tag, payload_type);
 ```
 
-Types used as messages in `call()` and `cast()` must implement `ActorMessage` through **`expr impl ActorMessage {}`** (on the payload) and/or explicit type-level `impl ConcreteType;` in `actormessage.silica`. The `expr impl ActorMessage {}` postfix form is syntactic sugar that the compiler desugars to an `impl` lookup in `actormessage.silica`. The compiler does not infer `ActorMessage` from type structure alone. See §16.3.2 for tagged tuple forms.
+The compiler does not yet check a sent message's type against the receiving behaviour (known limitation, §16.3.2). Types used as messages in `call()` and `cast()` must implement `ActorMessage` through **`expr impl ActorMessage {}`** (on the payload) and/or explicit type-level `impl ConcreteType;` in `actormessage.silica`. The `expr impl ActorMessage {}` postfix form is syntactic sugar that the compiler desugars to an `impl` lookup in `actormessage.silica`. The compiler does not infer `ActorMessage` from type structure alone. See §16.3.2 for tagged tuple forms.
 
 **Trait-as-Type:**
 When a trait is used directly as a type (e.g., `ActorMessage`), it represents any concrete type implementing that trait, resolved at compile time.
@@ -4787,7 +4787,7 @@ effect hot_swap_eff = [hot_swap]
 effect register_rwr_eff = [register_rwr]
 ```
 
-**Note**: Message type safety for actors is ensured through function parameter types and the `ActorMessage` rules in §16.3.2.
+**Note**: Message type safety for actors is meant to be ensured through function parameter types and the `ActorMessage` rules in §16.3.2. The check of a sent message against the receiver's behaviour is not yet implemented; see the known limitation in §16.3.2.
 
 #### 9.1.3 User-Defined Effects
 New effects can be declared for domain-specific side effects:
@@ -6118,6 +6118,8 @@ alloc_region(atomic) -> region(R, atomic) proc[mem(atomic)]
 alloc_region(device) -> region(R, device) proc[mem(device)]  // Driver library only
 ```
 
+Region memory reads as zero when it is claimed and is zeroed when it is released, as specified in §12.4.4.
+
 **Memory Space Selection Guidelines:**
 
 - **normal** (write-back): Use for general application data, actor state, most buffers. Provides best performance through caching.
@@ -7069,6 +7071,8 @@ buf(R, Space, T, N)    // buffer of N elements of type T
 
 `N` is accepted as either a non-negative integer literal or a simple runtime identifier bound to an `int64` value in the current context. `alloc_buf(region, n)` allocates using the runtime `n` operand; the buffer type records the same size parameter for type checking and bounds-checking metadata.
 
+Element sizes in a buffer, in bytes: `int8`, `uint8` 1; `int16`, `uint16`, `float16` 2; `int32`, `uint32`, `float32` 4; `int64`, `uint64`, `float64`, `boolean` and `atom` 8. The same size is used for allocation, indexing and the bounds check.
+
 #### 12.3.2 Buffer Operations
 Buffers support indexed access:
 
@@ -7134,6 +7138,17 @@ ref_str: ref(L1, normal, string) <- alloc_ref(r, "hello")
 x: int <- read_ref(ref_int)    // x : int
 y: string <- read_ref(ref_str)    // y : string
 ```
+
+#### 12.4.4 Memory Is Zeroed on Claim and on Release
+Memory is zeroed when it is claimed and again when it is released. This is a normative guarantee, and it is required for security.
+
+**Zero on claim.** Every claim of memory reads as zero in every byte before the program can see it. This covers the allocating primitives (`alloc_buf`, `alloc_ref`, `alloc_rec` and the others), frame allocations, region memory, actor stacks and stack chunks, actor state areas, message buffers, and runtime-internal blocks.
+
+**Zero on release.** Every release writes zero over the whole released memory before anything can use it again. This covers frame allocations at function return, region release, actor end, stack chunks that are returned or trimmed, state areas that are freed or vacated by evacuation and compaction, message buffers, and runtime-internal frees.
+
+**Scope.** The guarantee holds on every target, hosted and bare metal (apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw, and STM32-L476RG_raw), and in every build. A program cannot turn it off. An implementation may not skip either zeroing, not even when it could prove that the memory is already zero or unchanged.
+
+**Method.** The method is the implementation's choice. It may use word or paired stores, `DC ZVA` on AArch64, 128-bit PIE stores on the ESP32-S3, non-temporal stores, or any other means, and it may differ per target, per release kind and per size. Only the result is specified: every byte reads zero.
 
 ## 13. Operational Semantics
 
@@ -7224,6 +7239,8 @@ Processes are executed using the `spawn()` function:
 ─────────────────────────────
 ρ; σ; κ ⊢ alloc_region(Space) ⇓ r; σ'; κ
 ```
+
+The memory of `new_region(Space)` reads as zero in every byte, and releasing the region writes zero over all of its memory, as required by §12.4.4.
 
 #### 13.3.2 Reference Allocation
 ```
@@ -7621,57 +7638,60 @@ Every actor is **pinned** to a core from the moment it is spawned until it termi
 
 #### 15.1.2.2 Actor Stack Architecture
 
-**Runtime-Managed Stacks**: Each actor has its own **dedicated stack** maintained by the Silica runtime, **not** by the operating system. This section is the language's contract for those stacks. The hosted-platform mechanics behind it are in [actor_growable_stack_design.md](actor_growable_stack_design.md) §2, §4 and §7, and the work that implements them is chunk 1 of the [ROADMAP](../../ROADMAP.md), planned in [Phase1_TODOs/actor_stack_growth_plan.md](Phase1_TODOs/actor_stack_growth_plan.md).
+**Runtime-Managed Stacks**: Each actor has its own **dedicated stack** maintained by the Silica runtime, **not** by the operating system. This section is the language's contract for those stacks. The hosted-platform mechanics behind it are in [hosted_chained_stack_chunks.md](hosted_chained_stack_chunks.md), which also gives the earlier design in [actor_growable_stack_design.md](actor_growable_stack_design.md) §2, §4 and §7 for the parts that still apply.
 
 **Key Properties**:
 - **Not OS Threads**: Actors are not backed by OS threads. Multiple actors can execute on the same OS thread
 - **Lightweight**: An idle actor holds no stack memory at all, only its control block and mailbox, so the number of actors a machine can hold is limited by what they are doing, not by how many there are
-- **Dedicated Allocation**: Each actor's stack occupies one contiguous reservation of address space made at spawn
-- **Unbounded**: A stack grows on demand. There is no per-actor maximum and no runtime-wide cap: a single actor may grow until the machine, including its swap, is exhausted
-- **Runtime Managed**: The runtime reserves, commits, releases and finally frees each stack; the program never sees an address
+- **Chained Chunks**: Each actor's stack is a chain of chunks that the actor itself maps from the operating system and unmaps. Nothing is taken at spawn, and the program declares no size
+- **Unbounded**: A stack grows on demand by chaining a further chunk. There is no per-actor maximum and no runtime-wide cap: a single actor may grow until the machine's memory is exhausted. A program that spawns a million actors with default policies works
+- **Runtime Managed**: The runtime maps, clears, keeps, releases and finally unmaps each chunk; the program never sees an address
 
-**Reservation**: At spawn the runtime reserves a contiguous range of address space for the actor's stack and maps it with no access rights. A reservation is address space, not memory. It costs nothing to the process, to other processes or to the operating system until pages inside it are committed, and the runtime makes it in the form the host does not count against its memory commitment (an inaccessible mapping on Linux, the equivalent lazy reservation on macOS).
+**Chunks**: A hosted actor (Apple silicon macOS, Linux AArch64, Linux x86-64) takes no stack memory at spawn: a spawn costs the actor's control block and nothing else, and an actor that is spawned and never dispatched holds no chunk. Its first dispatch maps its **first chunk**: 16,384 bytes on a host with 16 KiB pages (Apple silicon) and 8,192 bytes on a host with 4 KiB pages. When a function's frame does not fit in the current chunk, the actor chains a further chunk and the frame is placed there. Each further chunk is twice the size of the last, up to 262,144 bytes, and a chunk is larger when a single frame or frame allocation needs it. Every chunk size is a whole number of pages. No frame ever moves once it is placed, so a pointer into a frame stays valid across growth. The specification does not fix a page size.
 
-- The **default reservation** is the machine's physical memory plus its swap, read once when the runtime starts and rounded to the platform page. Where a host refuses a single mapping that large by heuristic, the runtime reserves just under the total. The default is therefore always large enough that an actor reaches the machine's limit before the end of its reservation.
-- A program may **lower the reservation** for an actor with a stack policy at spawn (below). A program that spawns millions of actors must: every reservation consumes address space, and a million whole-machine reservations exceed what any processor can address. The program that spawns them is the one that knows their number and their depth, so it chooses.
-- A reservation that cannot be made fails the spawn: the spawning actor fails with `failure_reason` `(:explicit, :stack_reserve_failed)`. When the spawner is `main`, which is not an actor and has no supervisor, the process ends with a runtime abort, reason `stack reservation failed`, exit status 71 (§15.4.5.5). Address space runs out only in a program that has chosen its own reservation sizes, so the failure is that program's to handle.
-- An actor whose stack reaches the end of a **lowered** reservation fails with `failure_reason` `(:explicit, :stack_exhausted)`; no other actor is affected. With the default reservation this cannot happen: memory runs out first.
+- Each actor maps its own chunks from the operating system and unmaps them. There is no process-wide pool, no shared free list and no global lock: the chain is the actor's own bookkeeping, and the limit is available memory.
+- Every chunk is zeroed when it is claimed and cleared before it is kept or unmapped, as §12.4.4 ("Memory Is Zeroed on Claim and on Release") requires; neither clear is ever skipped.
+- **The stack limit check.** Every checked function guarantees that its transient use of the stack (pushes, spills, outgoing arguments, adoption and frame allocation) stays above the limit of the chunk it runs in. The runtime keeps a reserve below that limit for its own routines and for leaf code that is not checked: 2,048 bytes on AArch64 and 4,096 bytes on x86-64. The bound each unit needs is computed by the assembler.
+- The actor's state lives in its own chain of **state segments**, separate from its stack chunks. A segment is one mapping of whole pages; the first is one page and each further one is twice the last, up to 262,144 bytes, and a node larger than that gets a segment sized to it. State nodes never move except when the state is compacted, and a buffer retained for foreign code is allocated in a segment like any other node. Every segment is zeroed when it is claimed and cleared when it is released (§12.4.4); a state hole is cleared when it is freed and is not cleared again when it is reused. Idle actors under every release algorithm keep their state segments; the algorithms decide only what happens to stack chunks. Under `:keep_state_area` the segment a compaction leaves behind is kept as a spare for the next compaction, so the committed state settles at twice the live size one compaction after growth stops.
+- A value of any nesting depth can be sent, replied, passed as the state of a spawn and kept as state. The copy is bounded by memory, not by stack depth; when memory cannot be had the actor ends with `(:explicit, :reservation_exceeded)` or `(:explicit, :out_of_memory)`. Deep recursion in `main` itself is bounded by the operating-system thread stack and ends with fault 70 at the guard page.
+- A foreign (FFI) call runs on a guarded chunk of its own on the actor's chain, with an inaccessible guard page below it, and not on the operating-system thread stack. The chunk's mapping is a header page, a guard page, and then the foreign stack plus the runtime's reserve. It counts against the actor's cap (below), and the actor's release algorithm returns it like any other chunk. A foreign function that runs past its stack faults on the guard page and ends the actor. The foreign stack is 262,144 bytes by default; the environment variable `SILICA_FFI_STACK_BYTES=<bytes>` sets it for the whole process (rounded up to whole pages). The runtime's own libc calls run on the carrier thread's stack, not on the actor's chunks.
+- A mapping the host refuses, for a stack chunk, a state segment or a foreign chunk, ends the actor with `failure_reason` `(:explicit, :out_of_memory)`; no other actor is affected. `(:explicit, :stack_reserve_failed)` remains a defined atom but the hosted runtimes never raise it. On Linux, when a mapping is refused the runtime writes a line on standard error that names the limit `vm.max_map_count` and its value, because a program with very many actors, each holding a chunk, may need the limit raised.
+- A program may **lower the reserve** for an actor with a stack policy at spawn (below). The reserve is an optional **cap** on the bytes of all the actor's stack chunks, state segments and foreign chunk together, rounded up to whole pages; `0` means no cap. The cap is counted in whole chunks and segments. An actor that would pass the cap fails with `failure_reason` `(:explicit, :reservation_exceeded)`; no other actor is affected. A cap smaller than the first chunk ends the actor at its first dispatch. With no cap this cannot happen: memory runs out first.
+- **Tail loops.** A self tail-recursive function whose result is a scalar and whose non-scalar parameters are all flat records or tuples (every field a scalar word, at most 1,024 bytes in total) runs in constant stack. A tail loop whose parameters hold nested nodes (a string, a list, a reference, a buffer, a nested record) keeps each iteration's allocations until the function returns. A self tail-recursive function whose result is a record or a tuple is not compiled as a loop and uses one frame for each iteration.
 
-**Commitment and Growth**: Nothing is committed at spawn. The first stack access of the first message faults in the first chunk, and every later access beyond the committed part faults in the next. The runtime's fault handler commits memory in chunks: the first chunk is one platform page, each further fault commits twice the previous chunk until a chunk reaches 1 MB, and from then on each fault commits 1 MB. Chunk sizes follow the **platform's page size**, 16 KB on Apple silicon and the Raspberry Pi 5, 4 KB on most other Linux systems; the specification does not fix a page size. The committed part of a stack is one mapping and the untouched remainder of the reservation a second, inaccessible one; there is no separate guard mapping. A fault at an address inside an actor's reservation **is stack growth**, and the handler establishes that before it considers any other meaning of the fault, in particular a foreign fault inside a guarded call (§15.4).
+**Message Boundary and Release**: Each message handler execution is a finite call on the actor's stack. When the behavior returns, the stack pointer resets for the next message and the stack is empty. Exactly the chunks that message touched are cleared, under the actor's release algorithm (§12.4.4): a chunk the algorithm keeps is cleared and stays on the chain, and a chunk it returns is cleared and unmapped. Chunks the message did not reach are already clear and are not touched. Whether an idle actor later releases the rest is the algorithm's rule.
 
-**Message Boundary and Release**: Each message handler execution is a finite call on the actor's stack. When the behavior returns, the stack pointer resets for the next message and the stack is empty, so the runtime can release memory without inspecting it. It releases committed chunks it no longer needs, in the same chunk sizes it grew by, down to what the actor's **release algorithm** retains, and whether an idle actor later releases the rest is that algorithm's rule.
-
-**Release Algorithms**: `release` names one of these five. Each is a memory-retention policy that allocators and language runtimes have long used, the name says what the actor keeps, and between them they cover the ways actors behave, from one that handles a message every few microseconds to one that wakes rarely. The two constants, a window of 32 messages and an idle period, are part of the algorithms' definitions. The idle period is one second unless the environment variable `SILICA_IDLE_RELEASE_MS=<milliseconds>` names another (unset, `0` or non-numeric means one second; values above 3,600,000 are clamped to an hour), and it is **an upper bound**: a hosted runtime also keeps a budget for the stacks that idle actors still hold (by default the machine's memory plus swap divided by 32, shared among the carriers, never less than 16 platform pages per carrier; `SILICA_IDLE_STACK_BUDGET=<bytes>` sets the process total), and when the idle stacks exceed it the oldest are released before their period ends.
+**Release Algorithms**: `release` names one of these five. Each is a memory-retention policy that allocators and language runtimes have long used, the name says what the actor keeps, and between them they cover the ways actors behave, from one that handles a message every few microseconds to one that wakes rarely. The two constants, a window of 32 messages and an idle period, are part of the algorithms' definitions. The idle period is one second unless the environment variable `SILICA_IDLE_RELEASE_MS=<milliseconds>` names another (unset, `0` or non-numeric means one second; values above 3,600,000 are clamped to an hour), and it is **an upper bound**: a hosted runtime also keeps a budget for the stack chunks that idle actors still hold, which counts every chunk an actor has kept (by default the machine's memory plus swap divided by 32, shared among the carriers, never less than 16 platform pages per carrier; `SILICA_IDLE_STACK_BUDGET=<bytes>` sets the process total), and when the kept chunks exceed it the oldest are released before their period ends.
 
 | `release` | keeps while idle | releases | choose it for |
 |---|---|---|---|
-| `:release_on_return` | nothing | everything, each time the handler returns | actors that mostly sleep, and very large populations, where an idle actor must cost no stack memory at all; every message pays the growth faults again |
-| `:keep_last_message` | what the last message used | the excess, each time the handler returns | actors whose depth varies from message to message with no pattern; waste is bounded by one message, and a deeper message faults again |
-| `:track_recent_peak` | the most used by any of the last 32 messages | gradually, as the deep messages leave the window | actors with bursts and phases: a burst does not fault on every message, and a quiet stretch drains the memory over 32 messages |
-| `:release_when_idle` | everything, while messages keep arriving | all of it, once no message has arrived for the idle period (one second by default), or sooner when the idle-stack budget is exceeded | request-driven actors that are busy in periods and quiet between them |
-| `:keep_high_water` | the most it has ever used | nothing, until the actor ends | steady high-rate actors that must never fault again once warm, and workers that grow large once and stay busy |
+| `:release_on_return` | nothing | everything, each time the handler returns | actors that mostly sleep, and very large populations, where an idle actor must cost no stack memory at all; every message maps its chunks again |
+| `:keep_last_message` | what the last message used | the excess, each time the handler returns | actors whose depth varies from message to message with no pattern; waste is bounded by one message, and a deeper message maps further chunks again |
+| `:track_recent_peak` | the most used by any of the last 32 messages | gradually, as the deep messages leave the window | actors with bursts and phases: a burst does not map chunks on every message, and a quiet stretch drains the memory over 32 messages |
+| `:release_when_idle` | everything, while messages keep arriving | all of it, once no message has arrived for the idle period (one second by default), or sooner when the budget for kept stack chunks is exceeded | request-driven actors that are busy in periods and quiet between them |
+| `:keep_high_water` | the most it has ever used | nothing, until the actor ends | steady high-rate actors that must never map a chunk again once warm, and workers that grow large once and stay busy |
 
 `get_actor_memory_usage` reports the retained amount an algorithm currently holds (below).
 
 Every spawn example in this specification names its stack policy; the process-execution `spawn(process)` of §11 is a different construct and takes none.
 
-**Stack Policy at Spawn**: Every spawn form takes a stack policy as its last required argument, before the optional core id. There is no spawn without one: the program states, for every actor, how its stack is reserved and released, which is the nothing-hidden rule applied to memory.
+**Stack Policy at Spawn**: Every spawn form takes a stack policy as its last required argument, before the optional core id. There is no spawn without one: the program states, for every actor, how its stack is capped and released, which is the nothing-hidden rule applied to memory.
 
 ```
 stack_policy(reserve: int64, release: atom) -> stack_policy
 ```
 
-`reserve` is the reservation in bytes, rounded up to the platform page; `0` takes the default reservation. `release` names one of the five release algorithms below. The policy is the only knob: there is no initial size, because nothing is committed at spawn, and no maximum, because there is none.
+`reserve` is an optional cap in bytes on all the actor's stack chunks, state segments and foreign chunk together, rounded up to whole pages; `0` means no cap, which is what a program that spawns millions of actors uses. `release` names one of the five release algorithms below. The policy is the only knob: there is no initial size, because the runtime chooses chunk sizes, and no maximum unless the program lowers the reserve.
 
-**Memory Exhaustion**: Stack growth is never a failure and never a supervision event, and there is no cap under which the runtime would refuse to grow a stack or refuse a spawn. When the machine's memory and swap are exhausted, the outcome is the host's: on a hosted platform its out-of-memory handling chooses a process, which may or may not be the Silica program. This is why `:oom` is not a `failure_reason` (§15.4.11.2).
+**Memory Exhaustion**: Stack growth is not a failure and not a supervision event, and with no cap the runtime never refuses to grow a stack or to spawn. When the host refuses a mapping, the actor that needed it ends with `(:explicit, :out_of_memory)` and its supervisor is told as for any exit (§15.4.11.2). When the machine's memory and swap are exhausted the host's own out-of-memory handling may also act first, and it chooses a process, which may or may not be the Silica program.
 
 **The main Function**: `main` is not an actor and does not receive a runtime-managed stack. It runs on the platform's ordinary program stack, with no growth and no release, which is the nothing-hidden rule applied to the program's entry: nothing is provisioned that the program cannot see. A `main` is therefore kept small; a program whose work needs a deep or long-lived stack spawns an actor for it and calls or casts into it. Such a `main` usually waits in `wait_for_exit` until an actor issues `cast_exit`, then returns (§15.1.2.5). The compiler itself is written this way. Exhausting the stack of `main` is a fatal fault: there is no supervisor to notify, so the process ends with the fault report and exit status 70 (§15.4.5.5).
 
-**Platform Notes**: Lazy page migration and NUMA-aware placement of stack pages (design document §4.3, §5.3) apply on platforms that have NUMA nodes and are not implemented on those that do not. Actor stacks as described here require demand paging; the rules for targets without it are decided per target in its port design.
+**Platform Notes**: Lazy page migration and NUMA-aware placement of stack pages (design document §4.3, §5.3) apply on platforms that have NUMA nodes and are not implemented on those that do not. Hosted actor stacks as described here map their chunks from the operating system; the rules for targets without one are decided per target in its port design.
 
-**Implementation status (2026-10-21).** The observable stack rules of this section hold on every target; the mechanics differ from the reservation model above.
-- **Hosted targets** (Apple silicon macOS, Linux AArch64, Linux x86-64) make the reservation, the chunked commit and the release as specified. Actors are not threads: hosted carriers are the only execution model, with one carrier thread per logical core by default (`SILICA_CARRIER_COUNT` overrides it; §15.1.2), and many actors share a carrier, each running on its own reserved stack. Only a dangerous actor (§15.4.13.5) is an operating-system thread of its own, so only dangerous actors are bounded by the number of threads the host allows. On a hosted target `migrate_actor` transfers the actor between carriers (§15.1.2), and `actor_carrier_index` (§22.10) reports which carrier an actor is bound to.
-- **ESP32-S3** (raw, two cores) has no address-space reservation. An actor holds no stack until its first dispatch; its machine stack and its auxiliary stack are then chains of heap chunks (the ESP32-S3 keeps the heap until chunk 15 phase 9) that grow on demand (twice the previous chunk, up to 16 KB machine and 4 KB auxiliary) and are released by the actor's release algorithm. A lowered `reserve` caps what an actor's chunks may hold together; reaching it ends the actor with `(:explicit, :stack_exhausted)`. With the default `reserve` the limit is the heap: when the heap has no block for a stack chunk, the actor that needed it ends with `(:explicit, :out_of_memory)` (for the first chunks, the actor about to run). Allocations inside an exit path (the exit notice, a failure report to a reporter, a supervisor exit report), a timer that fires, and the registry tables at start remain a runtime abort, status 71. `main` has two fixed stacks, sized per image from a static bound, and crossing one is a fatal fault, status 70. The target is sized for 1,000 actors and supervisors resident with heap left for the program ([actor_memory_budget_plan.md](actor_memory_budget_plan.md)).
+**Implementation status (2026-12-04).** The observable stack rules of this section hold on every target; the mechanics differ between hosted targets and boards in detail.
+- **Hosted targets** (Apple silicon macOS, Linux AArch64, Linux x86-64) chain chunks as specified above, as the boards do. Actors are not threads: hosted carriers are the only execution model, with one carrier thread per logical core by default (`SILICA_CARRIER_COUNT` overrides it; §15.1.2), and many actors share a carrier, each running on its own chain of chunks. Only a dangerous actor (§15.4.13.5) is an operating-system thread of its own, so only dangerous actors are bounded by the number of threads the host allows. On a hosted target `migrate_actor` transfers the actor between carriers (§15.1.2), and `actor_carrier_index` (§22.10) reports which carrier an actor is bound to.
+- **ESP32-S3** (raw, two cores) has no address-space reservation. An actor holds no stack until its first dispatch; its machine stack and its auxiliary stack are then chains of heap chunks (the ESP32-S3 keeps the heap until chunk 15 phase 9) that grow on demand (twice the previous chunk, up to 16 KB machine and 4 KB auxiliary) and are released by the actor's release algorithm. A lowered `reserve` caps what an actor's chunks may hold together; reaching it, with the stack or the state area, ends the actor with `(:explicit, :reservation_exceeded)`. With the default `reserve` the limit is the heap: when the heap has no block for a stack chunk, the actor that needed it ends with `(:explicit, :out_of_memory)` (for the first chunks, the actor about to run). Allocations inside an exit path (the exit notice, a failure report to a reporter, a supervisor exit report), a timer that fires, and the registry tables at start remain a runtime abort, status 71. `main` has two fixed stacks, sized per image from a static bound, and crossing one is a fatal fault, status 70. The target is sized for 1,000 actors and supervisors resident with heap left for the program ([actor_memory_budget_plan.md](actor_memory_budget_plan.md)).
 
 **Observing a Stack**:
 
@@ -7679,7 +7699,7 @@ stack_policy(reserve: int64, release: atom) -> stack_policy
 get_actor_memory_usage(ref: actor_ref) -> { reserved: int64, committed: int64, retained: int64, high_water: int64 }   proc[concurrency]
 ```
 
-All four are bytes: the reservation, what is committed now, what the release algorithm holds for the actor while idle, and the most the stack has ever had committed.
+All four are bytes. `reserved` is the cap in force, rounded up to whole pages, or 0 when there is no cap. `committed` is the bytes of stack chunks, state segments and the foreign chunk the actor holds now; `retained` is what the release algorithm holds for the actor's stack while idle (state segments are not counted); `high_water` is the most the actor has ever held, counted the same way. An actor that has been spawned and never dispatched reads 0 in all four. Under `:release_on_return` an idle actor holds no stack chunk. An actor that has ended reads 0 in all four once its memory has been released; the exit notice is sent before that release, so a reader that has just received the notice may briefly see non-zero values.
 
 **Stack Usage**: During message handler execution:
 - Handler runs on the actor's dedicated stack
@@ -7700,9 +7720,9 @@ fn handler(msg: int64, state: int64) -> (:reply, int64, int64) {
 
 fn main() -> atom {
     sequence proc[concurrency]
-        // Nothing is committed yet; the first message faults in the first page.
-        // The stack grows as needed, limited only by machine memory, and this
-        // actor gives it all back after every message.
+        // Nothing is mapped yet; the first message gives the actor its first chunk.
+        // The stack grows as needed by chaining chunks, limited only by machine
+        // memory, and this actor gives them all back after every message.
         actor: actor_ref <- spawn(0, handler, stack_policy(0, :release_on_return));
     produces pure :ok end
 }
@@ -7712,7 +7732,7 @@ fn main() -> atom {
 - **Scalability**: Thousands or millions of actors, because an idle one costs no stack memory
 - **Predictability**: Each actor's stack is isolated; one actor's growth never corrupts another's
 - **Flexibility**: Stack grows naturally; no need to pre-allocate all memory
-- **Efficiency**: Only memory that is actually in use stays committed
+- **Efficiency**: Only chunks the actor needs stay held
 
 **Important**: The behavior function returns a tagged tuple `(:reply, Reply, State) | (:no_reply, State)` that encodes both the reply and new state. This keeps each message handler a finite call stack on the actor's stack (see `actor_growable_stack_design.md`).
 
@@ -8833,7 +8853,7 @@ The signal handler must be async-signal-safe:
 
 - **No allocation**: The handler must not call any allocator.
 - **No locks**: The handler must not acquire any lock that may be held by interrupted code.
-- **No complex runtime logic**: The handler reads pre-established TLS variables and either performs a non-local jump or ends the process with a fatal fault report (§15.4.5.5). When the fault is a growing stack whose memory the runtime cannot commit, it ends the process with a runtime abort instead (§15.4.5.5, §15.4.10.2). It ends the process with `_exit`, never with C `exit()` or `abort()`.
+- **No complex runtime logic**: The handler reads pre-established TLS variables and either performs a non-local jump or ends the process with a fatal fault report (§15.4.5.5). It ends the process with `_exit`, never with C `exit()` or `abort()`.
 - **Minimal state writes**: Only writes to actor metadata fields that are designated async-signal-safe (fault reason).
 
 ##### 15.4.5.3 Signal Handler Decision Algorithm
@@ -8879,7 +8899,7 @@ same on every target, hosted or OS-free; only where the report is written differ
 | Class | When | Report (one line) | Exit status |
 |-------|------|-------------------|-------------|
 | **Fatal fault** | A synchronous hardware exception that is not recovered: the containment gate fails (§15.4.4); the fault is outside any actor, including exhausting the stack of `main`, which is not an actor (§15.1.2.2); the fault is in trusted runtime code; a fault in guarded foreign code (§26) when no actor is current; a fault inside the fault handler itself; or debug mode (§15.4.15.1) | `[silica] fault at 0x<pc>` followed, where available, by ` in <symbol>+0x<offset>`, then `  addr=0x<fault address>` and, on targets with actors, `  actor=0x<actor>  sbase=0x<stack base>  ssize=0x<stack size>` | **70** |
-| **Runtime abort** | The runtime detects a condition it cannot continue from: a failed runtime check in `main` (region capacity, buffer validity or bounds, list index, an internal invariant; inside an actor the same failures end the actor instead, with `(:explicit, :region_alloc_failed)`, `:buf_invalid`, `:buf_bounds` or `:list_index`, and reach its supervisor), a resource the runtime cannot obtain (memory to commit for a growing stack, §15.4.10.2; an actor stack reservation requested by `main`, §15.1.2.2), or a containment failure that was not raised by hardware | `[silica] abort: <reason> at 0x<pc>` followed, where available, by ` in <symbol>+0x<offset>` | **71** |
+| **Runtime abort** | The runtime detects a condition it cannot continue from: a failed runtime check in `main` (region capacity, buffer validity or bounds, list index, an internal invariant; inside an actor the same failures end the actor instead, with `(:explicit, :region_alloc_failed)`, `:buf_invalid`, `:buf_bounds` or `:list_index`, and reach its supervisor), a resource the runtime cannot obtain, or a containment failure that was not raised by hardware | `[silica] abort: <reason> at 0x<pc>` followed, where available, by ` in <symbol>+0x<offset>` | **71** |
 | **Language-level failure in `main`** | A pattern-match or arithmetic failure raised in `main`, which has no supervisor; a `call` from `main` to an ended actor (§16.1.4; a `cast` to one returns `false` and is not a failure); a calling-convention mismatch found at run time (§16.2.6.4) | the failure's atom name (`case_clause`, `badarith`, `actor_not_found`, `language_error`) | **1** |
 
 Rules:
@@ -8893,7 +8913,7 @@ Rules:
   told apart from them by the absence of the report line.
 - The report line is all a process-fatal path writes. It runs in a signal or exception handler, where delivering an unwind report through `FailureReporter` (§15.4.13.4) is not possible, so unwind reports belong to actor failures (§15.4.6.4) and are not part of a process-fatal report.
 - A failure inside an actor that the containment gate recovers, and every actor exit reason in §15.4.11 (including
-  `(:explicit, :stack_exhausted)`, `(:explicit, :stack_reserve_failed)` and `(:explicit, :thread_limit)`), is delivered through supervision and is
+  `(:explicit, :reservation_exceeded)`, `(:explicit, :stack_reserve_failed)` and `(:explicit, :thread_limit)`), is delivered through supervision and is
   not a process-fatal report.
 - **Where the report goes.** Hosted: the report line is written to standard error and the process exits with the
   status. OS-free: the report line is written to the console as program output, followed by the console's exit
@@ -9368,9 +9388,9 @@ The dying actor's behavior function does **not** participate. No user code in th
 
 ##### 15.4.10.2 Stack Growth is Not a Failure
 
-Actor stacks grow on demand without a fixed upper bound (§15.1.2.2). Stack growth — successful or in progress — is transparent to the supervision layer. The supervisor is **never** notified about stack growth events.
+Actor stacks grow on demand without a fixed upper bound (§15.1.2.2). Stack growth that succeeds is transparent to the supervision layer. The supervisor is **never** notified about stack growth events.
 
-If host memory is fully exhausted and a stack grow attempt cannot be satisfied, this is a system-level resource condition. The runtime treats it as a containment gate failure (§15.4.4 condition 4: runtime invariants cannot be guaranteed without memory) and ends the OS process with a runtime abort (§15.4.5.5, exit status 71) rather than delivering a per-actor exit notification.
+If a stack grow attempt cannot get a chunk, the actor that needed it ends with `(:explicit, :out_of_memory)`, and that exit is delivered through supervision like any other (§15.4.11.2). A lowered reserve that growth would pass ends the actor with `(:explicit, :reservation_exceeded)`.
 
 ##### 15.4.10.3 Async-Signal-Safe Constraint
 
@@ -9433,7 +9453,7 @@ The failure reason is an **inline sum type** — a built-in language construct, 
 | `:language_error` | Language-level failure: pattern-match exhaustion, a type mismatch, `panic` (§22.16), or similar |
 | `:memory_fault` | Hardware-detected memory fault (MTE tag mismatch, guard page violation) |
 | `:foreign_fault` | A guarded foreign call faulted inside a dangerous actor (§15.4.13.5); the runtime ends that actor with this reason (reason tag 5) and sends the atom in the exit-report record (Lee, 2026-10-24) |
-| `(:explicit, atom)` | Termination with a reason atom: `fail_self(reason)` or `stop_self((:explicit, reason))` (§15.1.2.3). The runtime uses `(:explicit, :killed)` for `kill_abnormal`, `(:explicit, :stack_exhausted)` for a stack that reached the end of a reservation the program lowered and `(:explicit, :stack_reserve_failed)` for a spawn whose reservation could not be made (§15.1.2.2), `(:explicit, :thread_limit)` for a spawn of a dangerous actor whose thread the host refused (§15.4.13.5), `(:explicit, :shutdown)` for a supervisor's orderly shutdown (§15.4.12.2), `(:explicit, :restart_intensity_breach)` for a supervisor that ends because it breached its restart intensity (§15.4.13.2), and `(:explicit, :identity_exhausted)` for exhausted identities (§15.1.4), and, for a runtime check that fails inside an actor (the same checks abort the process only in `main`), `(:explicit, :buf_bounds)` for a buffer index out of bounds, `(:explicit, :buf_invalid)` for an invalid buffer size, `(:explicit, :list_index)` for a list index out of range and `(:explicit, :region_alloc_failed)` for a region growth or raw allocation failure (Lee, 2026-10-22 and 2026-10-23; the access or allocation is never performed). These four are runtime atoms appended after the existing ones. `:thread_limit` is a runtime atom appended after `:restart_intensity_breach`, so no program atom moves. |
+| `(:explicit, atom)` | Termination with a reason atom: `fail_self(reason)` or `stop_self((:explicit, reason))` (§15.1.2.3). The runtime uses `(:explicit, :killed)` for `kill_abnormal`, `(:explicit, :reservation_exceeded)` for a stack or state area that reached the cap the program lowered (`:stack_exhausted` stays in the atom table so no atom index moves, but the runtime does not report it), `(:explicit, :out_of_memory)` for a stack growth that could not get a chunk (§15.1.2.2) and `(:explicit, :stack_reserve_failed)`, a defined atom that the runtime never raises (§15.1.2.2), `(:explicit, :thread_limit)` for a spawn of a dangerous actor whose thread the host refused (§15.4.13.5), `(:explicit, :shutdown)` for a supervisor's orderly shutdown (§15.4.12.2), `(:explicit, :restart_intensity_breach)` for a supervisor that ends because it breached its restart intensity (§15.4.13.2), and `(:explicit, :identity_exhausted)` for exhausted identities (§15.1.4), and, for a runtime check that fails inside an actor (the same checks abort the process only in `main`), `(:explicit, :buf_bounds)` for a buffer index out of bounds, `(:explicit, :buf_invalid)` for an invalid buffer size, `(:explicit, :list_index)` for a list index out of range and `(:explicit, :region_alloc_failed)` for a region growth or raw allocation failure (Lee, 2026-10-22 and 2026-10-23; the access or allocation is never performed). These four are runtime atoms appended after the existing ones. `:thread_limit` is a runtime atom appended after `:restart_intensity_breach`, so no program atom moves. |
 | `:noproc` | In a `DOWN` message: the monitored actor had already ended when `monitor` was called (§15.4.8.6). The `DOWN` arrives once the runtime has recorded that the actor ended, not necessarily before `monitor` returns. As `(:explicit, :noproc)`: the reason with which an actor ends when it calls `link` on an actor that had already ended (§15.4.8.5) |
 | `:limit_reached` | In a `DOWN` message: the monitored actor had reached its watch limit (§15.4.8.7), so it kept no monitor and the `DOWN` was sent at once. Not an exit reason of any actor. |
 | `:unknown` | Runtime could not determine the reason |
@@ -9442,7 +9462,7 @@ The failure reason is an **inline sum type** — a built-in language construct, 
 
 **Implementation status (2026-11-29).** The rules above are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trial `failure_reason_values_addition`).
 
-**Note**: `:oom` is intentionally absent. Actor stacks grow without bound and without a cap (§15.1.2.2); stack growth is not a failure condition and does not produce a supervision notification, and when the machine's memory and swap run out the outcome is the host's, not a reason any actor reports. System-level host memory exhaustion that prevents stack growth fails the containment gate (§15.4.4) and aborts the process rather than delivering a per-actor exit notification.
+**Note**: `:oom` is intentionally absent. Actor stacks grow without bound unless the program lowers the reserve (§15.1.2.2); successful growth does not produce a supervision notification. A growth that cannot get memory ends the actor with `(:explicit, :out_of_memory)`, which is the reason an actor reports for it, and the host's own out-of-memory handling may act first.
 
 ##### 15.4.11.4 Unwind Report Delivery
 
@@ -9678,7 +9698,9 @@ Outbound FFI call placement, module naming, cast-mediated worker actors, and wra
 
 A fault that occurs inside a foreign (FFI) call is contained using platform hardware rather than the SFT-based unwind path, because foreign frames have no SFT entries and MTE tags are not maintained by foreign code.
 
-**x86-64 — Memory Protection Keys (MPK)**
+**x86-64 — Memory Protection Keys (MPK) and CET shadow stacks: PLANNED AND NOT IMPLEMENTED**
+
+This subsection is a design. No code implements it. A search of `compiler/src` finds no `pkru` or `wrpkru`, and none of `cet`, `endbr`, `ssp`, `rdsspq` or a shadow-stack setup (the word "shadow" occurs only in unrelated register-allocation names), so the CET shadow stack below is equally unimplemented. `linux_x86_64` does not revoke any protection key around a foreign call. What it provides today is described under "x86-64 — what `linux_x86_64` provides today" below.
 
 Available on Intel Skylake+ and AMD Zen 2+. The runtime uses a dedicated protection key for all Silica actor stacks and managed regions. The `PKRU` register (written with a single `wrpkru` instruction from userspace, ~20 cycles, no syscall) revokes access to that key before a foreign call and restores it on return.
 
@@ -9691,30 +9713,39 @@ Protocol for each FFI call site:
 
 CET Shadow Stack (Intel Tiger Lake+, AMD Zen 4+) is additionally enabled where available: return address corruption by foreign code is detected as a `#CP` fault before control is transferred.
 
+**x86-64 — what `linux_x86_64` provides today**
+
+- Foreign code runs on the actor's own foreign-call chunk (§15.1.2.2), with an inaccessible guard page below it.
+- Every thread has a 64 KiB alternate signal stack, so a fault is handled even when the faulting stack is unusable.
+- A fault inside a guarded foreign call is recovered, and the actor ends with reason `:foreign_fault`.
+- A fault with no recovery point ends the process with status 70 (§15.4.5.5).
+
+**Signal handlers installed by foreign code.** Foreign code that installs its own signal handler MUST install it with `SA_ONSTACK`. On the hosted targets, foreign code runs on its own guarded chunk of the actor's chain and emitted code runs on small chained stack chunks; the room kept below a chunk's limit is 2,048 bytes on AArch64 and 4,096 bytes on x86-64, which is less than a kernel signal frame, so a handler must run on the thread's alternate signal stack. The runtime installs an alternate stack on every thread that runs actors, and its own handlers use it. A foreign handler installed without `SA_ONSTACK` is outside the language's guarantees: the behaviour of the program is undefined, as with any other misuse in dangerous foreign code.
+
 **AArch64 — Thread Isolation**
 
-AArch64 has no userspace memory-key primitive equivalent to MPK. FFI calls are dispatched to a dedicated **FFI worker thread** per actor. The calling actor blocks until the thread completes or faults.
+AArch64 has no userspace memory-key primitive equivalent to MPK. A foreign call is made only by a dangerous actor (§15.1.1), and a dangerous actor runs on an operating-system thread of its own for its whole life (below). There is no separate FFI worker thread: the foreign function is called on that same thread, and the calling actor waits for it to return. Foreign code runs on the actor's foreign chunk (§15.1.2.2), a guarded chunk of the actor's own chain, so foreign frames never share a chunk with Silica frames.
 
 Protocol:
-1. Actor enqueues the FFI call and blocks on its mailbox.
-2. FFI worker thread calls the foreign function.
-3. If the thread faults → `SIGSEGV`/`SIGBUS` is delivered to the FFI thread; its signal handler generates the unwind report (foreign frames omitted) and notifies the blocked actor with a `(:ffi_fault, fault_addr)` result.
-4. Actor receives the fault result, treats it as a language-level error, and enters the standard exit path (§15.4.10.1).
-5. MTE catches any foreign access to Silica-tagged heap memory with wrong tags, producing a synchronous fault on the FFI thread.
+1. The guarded sequence arms a recovery point on the actor's thread, then calls the foreign function on the actor's foreign chunk.
+2. If the call faults, including by running past the foreign stack into the guard page below the chunk, `SIGSEGV` or `SIGBUS` is delivered to that thread and handled on its alternate signal stack. A fault inside the guarded call is recovered; a fault anywhere else is a fatal fault (§15.4.5.5).
+3. The handler records the fault address and signal and jumps back to the recovery point, which takes the sequence's fault branch.
+4. The actor ends with reason `:foreign_fault` and enters the standard exit path (§15.4.10.1); its thread ends with it. Pending calls into it are answered as for any ended actor. The unwind report omits the foreign frames.
+5. A guarded fault that occurs with no current actor (in `main`) has no supervisor to receive it and ends the process with fault 70.
 
-PAC-signed return addresses in Silica frames are never on the FFI thread's stack, so return address corruption by foreign code cannot propagate into Silica frames.
+The Silica frames and their return addresses are on the actor's own chunks, not on the foreign chunk, so the foreign function runs on a stack that holds no Silica frame.
 
 **Dangerous actors: one thread each**
 
 A dangerous actor (§15.1.1, `spawn_dangerous`, `spawn_dangerous_registered`, or a `:dangerous` supervisor row) runs on its own OS thread for its whole life; it is not scheduled on a carrier, so a foreign call that blocks suspends only that actor. The number of dangerous actors alive at once is therefore bounded by the host's thread limit (on macOS `kern.num_taskthreads`, 4096, so about the 4,080th `spawn_dangerous` fails; on Linux the host's thread or mapping limit).
 
-When the host refuses to create the thread, the spawn gives back everything it took (identity, stack reservation, alternate stack, control block, the hold on the supervisor and, for a supervisor row, the row child's reference to the supervision block). The **spawning** actor then fails with `failure_reason` `(:explicit, :thread_limit)` (reason tag 4), delivered to its supervisor and to the `FailureReporter` like `(:explicit, :stack_reserve_failed)` (§15.1.2.2). When the spawner is `main`, which is not an actor and has no supervisor, the process ends with a runtime abort, reason `the thread of a dangerous actor could not be created`, exit status 71 (§15.4.5.5). A spawn never returns a null or dead reference. A program that spawns many dangerous actors is the one that knows their number, so the failure is that program's to handle.
+When the host refuses to create the thread, the spawn gives back everything it took (identity, stack chunks, alternate stack, control block, the hold on the supervisor and, for a supervisor row, the row child's reference to the supervision block). The **spawning** actor then fails with `failure_reason` `(:explicit, :thread_limit)` (reason tag 4), delivered to its supervisor and to the `FailureReporter` like `(:explicit, :out_of_memory)` (§15.1.2.2). When the spawner is `main`, which is not an actor and has no supervisor, the process ends with a runtime abort, reason `the thread of a dangerous actor could not be created`, exit status 71 (§15.4.5.5). A spawn never returns a null or dead reference. A program that spawns many dangerous actors is the one that knows their number, so the failure is that program's to handle.
 
 A hosted runtime starts a carrier's thread lazily. If the host refuses that thread because dangerous actors hold every thread, an actor adopted by that carrier goes to a carrier that runs, and the process ends only when no carrier runs at all. `migrate_actor` to such a carrier answers `:migration_blocked`.
 
 **Unwind report for FFI faults**
 
-The `reason` field is `:memory_fault` (or `:language_error` if the fault was a language-level check triggered by the foreign call result). The `stack_trace` notes the FFI boundary:
+The `reason` field is `:foreign_fault` (§15.4.11.2), which is what the report prints today (trials `ffi_addition/app_guarded_fault_trials`; `reason_tag` 5). The design lists a fault raised by a language-level check on the foreign call result as `:language_error`. The `stack_trace` notes the FFI boundary:
 
 ```
   [0]  <ffi call — foreign frames omitted>
@@ -9726,9 +9757,9 @@ The `reason` field is `:memory_fault` (or `:language_error` if the fault was a l
 
 **Limits**
 
-- Only 16 MPK protection keys are available system-wide on x86-64; the runtime uses one for all Silica regions.
-- AArch64 thread isolation adds one thread per actor that makes FFI calls. A dangerous actor is its own thread (above), and the cap on such threads is the host's; a pooled FFI worker that would lift the cap is not built.
-- Faults in foreign code that corrupt the FFI thread's own stack beyond recovery end the process with a fatal fault report (§15.4.5.5, exit status 70). The report line is all that path writes (§15.4.5.5).
+- Planned, not implemented: only 16 MPK protection keys are available system-wide on x86-64; the design uses one for all Silica regions.
+- AArch64 thread isolation costs one thread per dangerous actor, which is the only kind of actor that makes FFI calls. The cap on such threads is the host's; a pooled FFI worker that would lift the cap is not built.
+- Faults in foreign code that corrupt the dangerous actor's thread beyond recovery end the process with a fatal fault report (§15.4.5.5, exit status 70). The report line is all that path writes (§15.4.5.5).
 
 ##### 15.4.13.6 Region Dump Format
 
@@ -9864,7 +9895,7 @@ If the behavior returns `(:reply, int64, State)`, then `call()` returns `int64`.
 - If the behavior returns a union of both `(:reply, ...)` and `(:no_reply, ...)` forms, the compiler reports a **type error**: `"behavior has inconsistent return types; cannot determine if call-safe"`
 - If Reply type does not match expected return type, the compiler reports a **type error**: `"reply type mismatch: expected X, got Y"`
 
-The `message` argument must satisfy `ActorMessage` — typically `expr impl ActorMessage {}` (§3.3, §16.3.2) or a type that has `impl ConcreteType;` registered in `actormessage.silica`.
+The `message` argument must satisfy `ActorMessage` — typically `expr impl ActorMessage {}` (§3.3, §16.3.2) or a type that has `impl ConcreteType;` registered in `actormessage.silica`. The type of the message is not yet checked against the receiver's behaviour (known limitation, §16.3.2).
 
 #### 16.1.1.1 Supervisor Call
 
@@ -9937,7 +9968,7 @@ cast(actor: actor_ref, message: ActorMessage) -> boolean proc[concurrency]
 - If `actor` is spawned with a call-only behavior (returns `(:reply, ...)`), the compiler reports a **type error** E2237 (CastToCallOnlyActor): `"cannot cast() to a call-only actor"`
 - If the behavior returns a union of both `(:reply, ...)` and `(:no_reply, ...)` forms, the compiler reports a **type error**: `"behavior has inconsistent return types; cannot determine if cast-safe"`
 
-Mailboxes are unbounded queues that can grow without limit, so messages are never rejected due to mailbox capacity. The `message` argument must satisfy `ActorMessage` — typically `expr impl ActorMessage {}` (§3.3, §16.3.2) or a type that has `impl ConcreteType;` registered in `actormessage.silica`.
+Mailboxes are unbounded queues that can grow without limit, so messages are never rejected due to mailbox capacity. The `message` argument must satisfy `ActorMessage` — typically `expr impl ActorMessage {}` (§3.3, §16.3.2) or a type that has `impl ConcreteType;` registered in `actormessage.silica`. The type of the message is not yet checked against the receiver's behaviour (known limitation, §16.3.2).
 
 #### 16.1.3 Message Ordering
 Each actor's mailbox is a queue containing all messages from all actors that **call** or **cast** to it. Messages are processed in standard queue ordering: first-received, first-processed (FIFO). Messages from the same origin actor maintain order relative to each other, but messages from different origin actors are interleaved in the order they arrive at the actor's mailbox. Both `call()` and `cast()` messages are interleaved in arrival order.
@@ -10304,6 +10335,8 @@ export trait ActorMessage;
 3. **Tagged tuple alternate spelling** (§16.3.2.1): `(:tag, T1, …, Tn) impl ActorMessage;` — equivalent to `impl (:tag, T1, …, Tn);` in `actormessage.silica`.
 
 **Well-formedness:** For `impl (:tag, T1, …, Tn);` in `actormessage.silica` or for `expr impl ActorMessage {}` where `expr` has a tagged-tuple type, each `Ti` must already satisfy `ActorMessage` (via (1)–(2) at component use sites or type-level `impl`). Similarly for inline records `{ f1: T1, … }`. Mutual recursion is rejected unless resolved by declaration order rules defined by the implementation.
+
+**Known limitation: the message type is not checked against the receiver.** The intent is that the compiler checks the type of the message being sent, when using `ActorMessage`, against the types of the receiving actor's behaviour. This check is not yet implemented. An `actor_ref` carries no message type, so a message whose type differs from the behaviour's message parameter type is accepted, and the receiver reads it as its own parameter type. A bare float literal in a message position is typed `float64` and a bare integer literal `int64`, whatever the receiver declares. The spawn state is checked: `spawn` checks the initial state against the behaviour's state parameter. The message check is planned as separate work; no design for it is given here.
 
 **Identity:** There are no user-declared type names (§3.4.2). Two structurally identical inline types are the same type for matching purposes (§8.2.2). `impl ConcreteType;` in `actormessage.silica` applies to that **exact** inline type; `expr impl ActorMessage {}` establishes the marker for the static type of `expr` at that expression.
 
@@ -14976,7 +15009,7 @@ Returns the 64-bit identity (§15.1.4) of the actor any reference type denotes.
 get_actor_memory_usage(ref: actor_ref) -> { reserved: int64, committed: int64, retained: int64, high_water: int64 }   proc[concurrency]
 ```
 
-Reports the actor's stack in bytes: its reservation, what is committed now, what its release algorithm keeps while it is idle, and the most it has ever had committed (§15.1.2.2).
+Reports the actor's stack in bytes: its cap (0 when there is none), the stack chunks and state segments it holds now, what its release algorithm keeps of the stack while it is idle, and the most it has ever held (§15.1.2.2).
 
 #### Actor Reference Identity Comparison
 ```
@@ -15013,7 +15046,7 @@ kill_abnormal(target: actor_ref | atom) -> :ok          proc[concurrency]
 The `spawn()` function accepts an optional last argument, after the stack policy and the state policy: a **`uint64`** logical core id, or **`core_id(n)`** with **`n: uint64`**. Lists of ids, `performance_cores`, and `efficiency_cores` are not accepted; use topology builtins to pick an id, then pass it here.
 
 **Stack policy parameter:**
-Every spawn form takes a `stack_policy(reserve, release)` value (§15.1.2.2) as its last required argument, before the optional core id. `reserve` lowers the actor's stack reservation from the default, which is the machine's memory plus swap, and is what a program that spawns millions of actors uses; `0` takes the default. `release` names one of the five release algorithms of §15.1.2.2, which decide how much committed stack the actor keeps while idle. There is no spawn without a stack policy.
+Every spawn form takes a `stack_policy(reserve, release)` value (§15.1.2.2) as its last required argument, before the optional core id. `reserve` is an optional cap on the bytes of the actor's stack chunks and state segments; `0` means no cap, and no size is declared for the default. `release` names one of the five release algorithms of §15.1.2.2, which decide how many chunks the actor keeps while idle. There is no spawn without a stack policy.
 
 ### 22.5 Print Functions
 

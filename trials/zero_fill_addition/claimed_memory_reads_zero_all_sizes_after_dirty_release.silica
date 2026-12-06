@@ -1,0 +1,126 @@
+// A block of every size reads zero in every byte when it is claimed again after it was dirtied and
+// released. For each size S in 1 .. 257 and then 4095, 4096, 4097, 8191, 8192 and 8193 bytes (263 sizes) an
+// actor runs two functions one after the other at the same stack depth:
+//   dirty(S):  claims a buffer of S int8 elements in its frame, writes -1 (every bit set) into every byte
+//              and returns, which releases the buffer (the frame is cleared on return);
+//   check(S):  claims a buffer of S int8 elements the same way and adds up every byte read one by one.
+// The sum must be 0 (a byte that kept -1 makes it negative). The sum over all sizes of the nonzero sums is
+// printed as the number of sizes that read nonzero bytes. The sizes cover every start and end alignment
+// of the release clear (byte, 8-byte and 16-byte head and tail on linux_x86_64, DC ZVA on AArch64 hosts)
+// and both sides of its 4,096-byte non-temporal threshold. The loops over the bytes are self tail calls (constant
+// stack on every target; put and get are leaf functions), so the largest claims (up to 8,193 bytes plus chunk overhead)
+// are the only memory the actor needs beyond its small stack chunk. The Nucleo heap (21,888 free bytes at start)
+// cannot hold them: skipped there.
+// Output: "<count> sizes claimed, <bad> read nonzero bytes" and done.
+// Expected: 263 sizes claimed, 0 read nonzero bytes; then done; then the status line (atom index 2).
+
+use trial_support_atom;
+
+// put and get are leaf functions so that dirty_loop and sum_loop are self tail calls (constant stack on every target).
+fn put(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, 0 - 1)
+    produces
+        pure 1
+    end
+}
+
+fn dirty_loop(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> dirty_loop(r, n, b, i + put(r, n, b, i))
+    }
+}
+
+fn dirty(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int8, n) <- alloc_buf(r, n);
+        done: int64 <- dirty_loop(r, n, b, 0)
+    produces
+        pure done
+    end
+}
+
+fn get(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int8 <- read_buf(b, i)
+    produces
+        pure to_int64(v)
+    end
+}
+
+fn sum_loop(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> sum_loop(r, n, b, i + 1, acc + get(r, n, b, i))
+    }
+}
+
+fn check(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int8, n) <- alloc_buf(r, n);
+        total: int64 <- sum_loop(r, n, b, 0, 0)
+    produces
+        pure total
+    end
+}
+
+fn size_of(k: int64) -> int64 {
+    case k of {
+        258 -> 4095;
+        259 -> 4096;
+        260 -> 4097;
+        261 -> 8191;
+        262 -> 8192;
+        263 -> 8193;
+        _: int64 -> k
+    }
+}
+
+fn nonzero(total: int64) -> int64 {
+    case total == 0 of {
+        true -> 0;
+        false -> 1
+    }
+}
+
+fn one_size(n: int64) -> int64 {
+    sequence
+        _: int64 <- dirty(n);
+        total: int64 <- check(n)
+    produces
+        pure nonzero(total)
+    end
+}
+
+fn all_sizes(k: int64, bad: int64) -> int64 {
+    case k > 263 of {
+        true -> bad;
+        false -> all_sizes(k + 1, bad + one_size(size_of(k)))
+    }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[device_io]
+                bad: int64 <- all_sizes(1, 0);
+                print_int64(263);
+                print(" sizes claimed, ");
+                print_int64(bad);
+                println(" read nonzero bytes");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

@@ -47,9 +47,10 @@ rsync -a /Volumes/2T/silica/compiler/src/runtime_asm/linux_x86_64/ lee@nix.local
 rsync -a "/Volumes/2T/silica/compiler/src/emitter/linux_x86_64/ladder/$app/expected.scout" lee@nix.local:/tmp/ladder/$app/
 rsync -a /Volumes/2T/silica/trials/normalize_fatal_reports.awk lee@nix.local:/tmp/ladder/
 
-# nix: assemble (GNU as through cc), link without PIE (data tables hold absolute .quad addresses), run, diff
+# nix: assemble (GNU as through cc), link without PIE (data tables hold absolute .quad addresses) and with
+# -z relro -z now (libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker), run, diff
 ssh lee@nix.local "cd /tmp/ladder/$app && for f in *.sams; do cc -c -x assembler \$f -o \${f%.sams}.o || exit 1; done \
-  && cc -no-pie -rdynamic -o prog *.o ../rt/silica_rt_shim.s ../rt/deviceio_link_thunks.s -lpthread \
+  && cc -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -o prog *.o ../rt/silica_rt_shim.s ../rt/deviceio_link_thunks.s -lpthread \
   && { ./prog > out.txt 2>&1; echo \$? >> out.txt; } \
   ; awk -f ../normalize_fatal_reports.awk out.txt > out.norm && awk -f ../normalize_fatal_reports.awk expected.scout | diff out.norm - && echo PASS"
 ```

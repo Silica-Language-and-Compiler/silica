@@ -50,9 +50,17 @@
 // child's spawner record, kept across its restarts. References that come in (a supervisor, a sink) are
 // resolved by rt_sup_ref_acb.
 //
-// Layouts: rt_defs.h (ROW_*, SPEC_*, SB_*). The child table is a singly linked list of 112-byte rows at
+// Layouts: rt_defs.h (ROW_*, SPEC_*, SB_*). The child table is a singly linked list of 120-byte rows at
 // SB_CT_HEAD, in the init list's order (rows appended), SB_CT_LEN the high-water row count; a row whose
 // child is 0 is a tombstone.
+//
+// A described initial state is copied out of the spec into a block the row owns when the row is filled
+// (materialize, start_child; rt_row_spec_buffer, the hosted emitters' child_table_row_spec_buffer_asm):
+// the spec is a value of the frame that built it (init's, or the start_child caller's), and the row
+// outlives that frame. ROW_INIT is then the root of the row's copy and ROW_BUF its block; every spawn of
+// the row, the first and each restart, copies from it into the new child's state chain (rt_state.S
+// silica_rt_state_install, the descriptor at ROW_DESC). The block goes back when a tombstone row takes a
+// new spec and when the table is freed.
 
 #include "rt_defs.h"
 
@@ -256,6 +264,8 @@ silica_rt_duplicate_child_id_msg:
 3:  cmp     r5, #0
     beq.w   9f
     ldr     r6, [r5, #ROW_NEXT]
+    ldr     r0, [r5, #ROW_BUF]              // the row's spec buffer goes with the row (0 is ignored)
+    bl      silica_rt_free
     mov     r0, r5
     bl      silica_rt_free
     mov     r5, r6
@@ -390,6 +400,33 @@ silica_rt_duplicate_child_id_msg:
     bx      lr
     .size   rt_fill_row_from_spec, . - rt_fill_row_from_spec
 
+// rt_row_spec_buffer(r0 = row): called after the row's words are stored and before its child is spawned.
+// The block of an earlier spec (a tombstone row taking a new one) goes back. When the row's initial
+// state is described (ROW_DESC not 0), it is copied out of the spec by silica_rt_message_buffer (X0 =
+// the value, X1 = the descriptor -> X0 = the root, X2 = the block) into a heap block the row owns
+// (ROW_BUF) and ROW_INIT becomes the copy's root; a scalar or an atom comes back as given with no block.
+// No memory for the copy ends the running actor with (:explicit, :out_of_memory), or aborts in main, as
+// silica_rt_message_buffer does for a message. AAPCS.
+    LFUNC rt_row_spec_buffer
+    push    {r4, r5, r6, lr}
+    mov     r6, r0
+    ldr     r0, [r6, #ROW_BUF]
+    movw    r1, #0
+    str     r1, [r6, #ROW_BUF]
+    bl      silica_rt_free                  // (0 is ignored)
+    ldr     r2, [r6, #ROW_DESC]
+    cmp     r2, #0
+    beq.w   9f
+    movw    r3, #0
+    ldr     r0, [r6, #ROW_INIT]
+    ldr     r1, [r6, #ROW_INIT + 4]
+    bl      silica_rt_message_buffer        // r0:r1 = the root, r4 = the block (0: nothing was copied)
+    str     r0, [r6, #ROW_INIT]
+    str     r1, [r6, #ROW_INIT + 4]
+    str     r4, [r6, #ROW_BUF]
+9:  pop     {r4, r5, r6, pc}
+    .size   rt_row_spec_buffer, . - rt_row_spec_buffer
+
 // silica_rt_supervisor_spawn_child_row(r0 = row, r1 = sup) -> r0 = the child's ACB (the ESP32's
 // ..._by_flavor): the row's previous child lets go of the row, exit_done is cleared, the child is spawned
 // with the row's initial state, behaviour, agent type, trampoline and descriptor under the supervisor
@@ -510,6 +547,8 @@ silica_rt_duplicate_child_id_msg:
     mov     r1, r7
     mov     r7, r0                          // r7 = row
     bl      rt_fill_row_from_spec
+    mov     r0, r7                          // the row keeps its own copy of a described initial state
+    bl      rt_row_spec_buffer
     ldr     r0, [r7, #ROW_ID]
     bl      silica_rt_registry_name_held
     cmp     r0, #0
@@ -561,6 +600,8 @@ silica_rt_duplicate_child_id_msg:
 3:  mov     r0, r6
     mov     r1, r5
     bl      rt_fill_row_from_spec
+    mov     r0, r6                          // the row keeps its own copy of a described initial state
+    bl      rt_row_spec_buffer
     ldr     r0, [r6, #ROW_ID]
     bl      silica_rt_registry_name_held
     cmp     r0, #0

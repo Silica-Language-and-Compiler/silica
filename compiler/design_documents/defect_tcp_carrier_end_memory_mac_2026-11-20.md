@@ -3,6 +3,9 @@
 Recorded 2026-11-20. Status: **fixed 2026-11-28**; the trial runs on the Mac again. The sections below are the record as
 it stood while the defect was open.
 
+Note 2026-12-05: the ESP32-S3 has no stack-chunk free list any more. A released stack chunk goes straight back to the
+heap, cleared on release. The lines below that mention that list describe the board as it was on 2026-11-20.
+
 ## Resolution (2026-11-28)
 
 An ending actor with no supervisor wrote its root-exit note under a process-wide lock before it gave back its stack and

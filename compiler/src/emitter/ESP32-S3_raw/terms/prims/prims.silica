@@ -34,6 +34,7 @@ use prims_list;
 use prims_atom;
 use prims_ordering_identity;
 use reg_conventions;
+use xt_isa;
 
 export emit_prim_op/2;
 
@@ -138,6 +139,47 @@ fn dest_for_type(dest: string, type_name: string) -> string {
     }
 }
 
+// A float prim asked for into a general scratch VR (X8-X15: a spawn state word, an actor message
+// word) is a float value headed for a word. dest_for_type would name the float VR of the same
+// number. X<n> and D<n> are different homes on this target (X9/X10 are registers or frame slots,
+// D8-D15 are the frame slots of float bindings and of shadowed float parameters), so
+// `spawn(p * 2.0, ..)` computed into the slot of D9 over the second float parameter, and the word VR
+// the caller then read was never written. Such a prim is computed in D16/S16/H16 (a frame slot of
+// its own, never a home) and its bits are then copied to the general VR.
+// See trials/compile_defects_float_temp_registers_addition (the aggregate element form of the same
+// rule is term_emit_kind_compound_part1 agg_elem_temp_reg).
+fn float_prim_word_dest(dest: string, type_name: string) -> boolean {
+    case reg_conventions@is_float64_type(type_name) or reg_conventions@is_float32_type(type_name) or reg_conventions@is_float16_type(type_name) of {
+        false -> false;
+        true -> dest == "X8" or dest == "X9" or dest == "X10" or dest == "X11" or dest == "X12" or dest == "X13" or dest == "X14" or dest == "X15"
+    }
+}
+
+// Float home invariant (stated above term_reg_spill@fp_spill_reg_chain_from_outer): float bindings and
+// shadowed float parameters live in D8-D15 or an X29 frame slot, never in D16/D17 (S/H views alike),
+// so this temporary cannot overwrite a live float value.
+fn float_prim_scratch_reg(type_name: string) -> string {
+    case reg_conventions@is_float64_type(type_name) of {
+        true -> "D16";
+        false -> case reg_conventions@is_float32_type(type_name) of {
+            true -> "S16";
+            false -> "H16"
+        }
+    }
+}
+
+// The bit copy from the float scratch to the general register: all 64 bits of a float64, the low word
+// (zero-extended) of a float32 or float16, as the literal and variable paths leave them.
+fn float_prim_word_move(word_dest: boolean, dest: string, scratch: string) -> string {
+    case word_dest of {
+        false -> "";
+        true -> case scratch == "D16" of {
+            true -> xt_isa@xt_mov(dest, scratch);
+            false -> xt_isa@xt_mov(concat("W", substring(dest, 1, length_bytes(dest))), scratch)
+        }
+    }
+}
+
 fn is_comparison_prim(name: string) -> boolean {
     name == "lt" or name == "gt" or name == "le" or name == "ge"
 }
@@ -166,14 +208,18 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         true -> sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
         false -> sir_term_root_node(term).type_name
     };
+    word_dest: boolean <- bool_result_compare_prim(term) == false and float_prim_word_dest(dest, dispatch_type);
     dest_reg: string <- case bool_result_compare_prim(term) of {
         true -> dest;
-        false -> dest_for_type(dest, dispatch_type)
+        false -> case word_dest of {
+            true -> float_prim_scratch_reg(dispatch_type);
+            false -> dest_for_type(dest, dispatch_type)
+        }
     };
     case dispatch_type of {
-        "float64" -> prims_float64@emit_prim_op(term, dest_reg);
-        "float32" -> prims_float32@emit_prim_op(term, dest_reg);
-        "float16" -> prims_float16@emit_prim_op(term, dest_reg);
+        "float64" -> concat(prims_float64@emit_prim_op(term, dest_reg), float_prim_word_move(word_dest, dest, dest_reg));
+        "float32" -> concat(prims_float32@emit_prim_op(term, dest_reg), float_prim_word_move(word_dest, dest, dest_reg));
+        "float16" -> concat(prims_float16@emit_prim_op(term, dest_reg), float_prim_word_move(word_dest, dest, dest_reg));
         "int64" -> prims_int64@emit_prim_op(term, dest_reg);
         "uint64" -> prims_uint64@emit_prim_op(term, dest_reg);
         "bool" -> prims_bool@emit_prim_op(term, dest_reg);

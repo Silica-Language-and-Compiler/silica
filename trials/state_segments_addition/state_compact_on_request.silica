@@ -1,0 +1,91 @@
+// An explicit compaction returns pages: the actor is spawned with state_policy(:compact_on_request).
+// Message 100000 grows its state, a List of records { a: i, b: 2 * i }, by 100,000 records (i = 100,000
+// down to 1) in one dispatch. The driver reads get_actor_memory_usage(w).committed (before). Message 0
+// replaces the state by a fresh 10-record list (i = 1 .. 10) and calls compact_state() in the same
+// dispatch (the new state is not derived from the old one, so the dispatch end copies the live state into
+// a fresh state area and, under this policy, the compaction asked for returns the old pages). The driver
+// reads committed again (after) and prints whether after < before. Then message -1 replies the sum of
+// every field: sum(a) + sum(b) = 3 * (10 * 11 / 2) = 165.
+// Not run: the pass needs committed to include the state area.
+// Forms borrowed from: links_addition/link_survives_compaction_compact_on_request (the spawn policy,
+// `_: unit <- compact_state();` in a sequence proc[mem(normal)] inside the behaviour's case arm),
+// actor_stacks_addition/stack_keep_high_water_holds (usage record, print_boolean).
+// Expected: true, 165, then done, then the status line (atom index 2).
+
+use trial_support_atom;
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: i * 2 };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn sum_of(xs: List[{ a: int64, b: int64 }, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_of(xs.tail, acc + xs.head.a + xs.head.b)
+    }
+}
+
+fn keeper(msg: int64, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:reply, int64, List[{ a: int64, b: int64 }, mem(normal)]) {
+    case msg == 0 of {
+        true -> {
+            sequence proc[mem(normal)]
+                _: unit <- compact_state();
+                empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+                ten: List[{ a: int64, b: int64 }, mem(normal)] <- build(10, empty)
+            produces
+                pure (:reply, 0, ten)
+            end
+        };
+        false -> case msg > 0 of {
+            true -> (:reply, 0, build(msg, state));
+            false -> (:reply, sum_of(state, 0), state)
+        }
+    }
+}
+
+fn new_keeper() -> actor_ref {
+    sequence proc[concurrency, mem(normal)]
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        w: actor_ref <- spawn(empty, keeper, stack_policy(0, :keep_last_message), state_policy(:compact_on_request))
+    produces
+        pure w
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- new_keeper();
+                _: int64 <- call(w, 100000 impl ActorMessage {});
+                before: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- call(w, 0 impl ActorMessage {});
+                after: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                s: int64 <- call(w, 0 - 1 impl ActorMessage {});
+                print_boolean(after.committed < before.committed);
+                println("");
+                print_int64(s);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

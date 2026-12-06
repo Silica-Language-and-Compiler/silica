@@ -1,0 +1,153 @@
+// Board-sized twin of claimed_memory_reads_zero_all_sizes_after_dirty_release: a block of each of 30 sizes reads zero
+// in every byte when it is claimed again after it was dirtied and released. This one sweeps the odd sizes 1 .. 33
+// (every start and end alignment of the release clear on every target) and the sizes around the boundaries
+// 16, 64, 128, 256 and 4096 (3 bytes either side of each power of two), 30 sizes in all, about 14 KB of claims.
+// The loops over the bytes are self tail calls (dirty_loop calls dirty_loop, sum_loop calls sum_loop; put and get are
+// leaf functions), which run in constant stack on every target: an earlier shape recursed once per byte through two
+// functions, which is not a tail call to itself, and the 4,095-byte size needed several hundred KB of stack on the
+// ESP32-S3 (ending in :out_of_memory). Same method: for each size S an actor runs two functions one after the other
+// at the same stack depth:
+//   dirty(S):  claims a buffer of S int8 elements in its frame, writes -1 (every bit set) into every byte
+//              and returns, which releases the buffer (the frame is cleared on return);
+//   check(S):  claims a buffer of S int8 elements the same way and adds up every byte read one by one.
+// The sum must be 0 (a byte that kept -1 makes it negative). The number of sizes with a nonzero sum is printed.
+// The big twin claims up to 8,193 bytes; both run on the ESP32-S3 now. On the Nucleo the largest claim here is 4,097
+// bytes plus chunk overhead (one auxiliary chunk of about 4.7 KB) against 21,888 free heap bytes at start; the big
+// twin's 8,193-byte claims do not fit the Nucleo and it is skipped there (trials/targets/STM32-L476RG_raw.skip).
+// Output: "30 sizes claimed, <bad> read nonzero bytes" and done.
+// Expected: 30 sizes claimed, 0 read nonzero bytes; then done; then the status line (atom index 2).
+
+use trial_support_atom;
+
+// put and get are leaf functions so that dirty_loop and sum_loop are self tail calls (constant stack on every target).
+fn put(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, 0 - 1)
+    produces
+        pure 1
+    end
+}
+
+fn dirty_loop(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> dirty_loop(r, n, b, i + put(r, n, b, i))
+    }
+}
+
+fn dirty(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int8, n) <- alloc_buf(r, n);
+        done: int64 <- dirty_loop(r, n, b, 0)
+    produces
+        pure done
+    end
+}
+
+fn get(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int8 <- read_buf(b, i)
+    produces
+        pure to_int64(v)
+    end
+}
+
+fn sum_loop(r: region(L, normal), n: int64, b: buf(L, normal, int8, n), i: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> sum_loop(r, n, b, i + 1, acc + get(r, n, b, i))
+    }
+}
+
+fn check(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int8, n) <- alloc_buf(r, n);
+        total: int64 <- sum_loop(r, n, b, 0, 0)
+    produces
+        pure total
+    end
+}
+
+fn size_of(k: int64) -> int64 {
+    case k of {
+        1 -> 1;
+        2 -> 3;
+        3 -> 5;
+        4 -> 7;
+        5 -> 9;
+        6 -> 11;
+        7 -> 13;
+        8 -> 15;
+        9 -> 16;
+        10 -> 17;
+        11 -> 19;
+        12 -> 21;
+        13 -> 23;
+        14 -> 25;
+        15 -> 27;
+        16 -> 29;
+        17 -> 31;
+        18 -> 33;
+        19 -> 63;
+        20 -> 64;
+        21 -> 65;
+        22 -> 127;
+        23 -> 128;
+        24 -> 129;
+        25 -> 255;
+        26 -> 256;
+        27 -> 257;
+        28 -> 4095;
+        29 -> 4096;
+        30 -> 4097;
+        _: int64 -> k
+    }
+}
+
+fn nonzero(total: int64) -> int64 {
+    case total == 0 of {
+        true -> 0;
+        false -> 1
+    }
+}
+
+fn one_size(n: int64) -> int64 {
+    sequence
+        _: int64 <- dirty(n);
+        total: int64 <- check(n)
+    produces
+        pure nonzero(total)
+    end
+}
+
+fn all_sizes(k: int64, bad: int64) -> int64 {
+    case k > 30 of {
+        true -> bad;
+        false -> all_sizes(k + 1, bad + one_size(size_of(k)))
+    }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[device_io]
+                bad: int64 <- all_sizes(1, 0);
+                print_int64(30);
+                print(" sizes claimed, ");
+                print_int64(bad);
+                println(" read nonzero bytes");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

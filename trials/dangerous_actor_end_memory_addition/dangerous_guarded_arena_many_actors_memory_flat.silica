@@ -1,0 +1,149 @@
+// Memory stays flat while dangerous actors use their FFI arena and end. 2,000 workers, started one after the
+// other (the next only when the report of the previous end has arrived, so at most two are alive at once);
+// each calls silica_ffi_arena_fill, which maps the worker's own 256 KiB arena (plus its guard page) and
+// writes every byte, then ends with stop_self(:normal). The runtime clears the arena when it is released and
+// unmaps it whole with its guard page (spec 12.4.4), so nothing is left behind: 2,000 leaked arenas are about
+// 500 MiB against the ceiling in .max_rss_mb. The trial also needs exit status 0 and every fill to have
+// returned the full arena size (a worker that got a short count would end with fail_self(:badarg)).
+//
+// Expected output:
+//   2000 dangerous actors used their arena and ended: 2000 normal, 0 other
+//   0
+
+module dangerous_guarded_arena_many_actors_memory_flat;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_arena_fill"
+fn arena_fill_raw() -> int64;
+
+fn rounds() -> int64 {
+    2000
+}
+
+fn end_ok(reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn end_short(reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:badarg)
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn finish_worker(n: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    case n == 262144 of {
+        true -> end_ok(reply_to);
+        false -> end_short(reply_to)
+    }
+}
+
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger]
+        n: int64 <- arena_fill_raw();
+        out: (:no_reply, actor_ref) <- finish_worker(n, reply_to)
+    produces
+        pure out
+    end
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+// state: ended (reports received), good (reports of a normal end)
+fn launch(state: { started: int64, ended: int64, good: int64 }) -> (:no_reply, { started: int64, ended: int64, good: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, ffi_worker, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, { started: state.started + 1, ended: state.ended, good: state.good })
+    end
+}
+
+fn finish(state: { started: int64, ended: int64, good: int64 }) -> boolean {
+    sequence proc[concurrency, device_io]
+        println(concat(concat(concat(concat(concat("", number_text(state.ended)), " dangerous actors used their arena and ended: "), number_text(state.good)), " normal, "), concat(number_text(state.ended - state.good), " other")));
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+fn advance(state: { started: int64, ended: int64, good: int64 }) -> (:no_reply, { started: int64, ended: int64, good: int64 }) {
+    case state.ended == rounds() of {
+        true -> case finish(state) of {
+            _: boolean -> (:no_reply, state)
+        };
+        false -> launch(state)
+    }
+}
+
+fn count(state: { started: int64, ended: int64, good: int64 }, code: int64) -> { started: int64, ended: int64, good: int64 } {
+    case code of {
+        0 -> { started: state.started, ended: state.ended + 1, good: state.good + 1 };
+        _: int64 -> { started: state.started, ended: state.ended + 1, good: state.good }
+    }
+}
+
+fn driver(msg: :start | (:ended, int64), state: { started: int64, ended: int64, good: int64 }) -> (:no_reply, { started: int64, ended: int64, good: int64 }) {
+    case msg of {
+        :start -> launch(state);
+        (:ended, code: int64) -> advance(count(state, code))
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered({ started: 0, ended: 0, good: 0 }, driver, :arena_many_actors_driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes nothing: each
+// report becomes one (:ended, code) message to the driver (0 for :normal, 1 for anything else).
+fn code_of(report: string) -> int64 {
+    case contains(report, ":normal") of {
+        true -> 0;
+        false -> 1
+    }
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:arena_many_actors_driver, (:ended, code_of(report)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

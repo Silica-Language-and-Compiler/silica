@@ -1,0 +1,238 @@
+// §15.1.2.2: the reserve in stack_policy(reserve, ...) is one cap over the actor's stack chunks and state
+// segments together. One actor, with a cap of 1,048,576 bytes and :release_on_return (its stack goes back at
+// every return, so a dispatch's stack is counted only while the dispatch runs), is taken through three steps:
+//   1. a deep message (the stack alone: 4,500 frames of depth(), some 290 to 450 KB of frames) is answered;
+//   2. 38 fill messages of 250 records each (a small recursion each, so a small stack at every fill) grow
+//      its state to some 770 KB, and a probe is answered with the state held: the state alone is under
+//      the cap;
+//   3. the same deep message again (:deep_again, so that a survivor is told from the first answer): the
+//      stack now needs room on top of the state, the two together pass the cap, and the actor ends with
+//      (:explicit, :reservation_exceeded).
+// Neither the stack nor the state alone ever passes the cap; only their sum does. The cap counts whole
+// chunks, and chunks double from a page-dependent first chunk up to 262,144 bytes, so the stack is counted
+// in tiers. First chunk 16,384 (16 KiB pages): 16,384 + 32,768 + 65,536 + 131,072 + 262,144 = 507,904
+// after five chunks, 770,048 after six. First chunk 8,192 (linux_x86_64): 8,192 + ... + 262,144 = 516,096
+// after six chunks, 778,240 after seven.
+// The frame of depth() differs a lot between the hosts, so the depth is one that lands in a tier at about
+// half the cap on both. Measured frame size: on the Mac (16 KiB pages) about 98 to 101 bytes (5,000
+// frames fit five chunks, 5,200 need six); on linux_x86_64 (4 KiB pages) about 65 to 80 bytes (6,400
+// frames fit six chunks, 8,000 need seven; 3,000 fit five chunks, 4,000 need six). 4,500 frames are
+// 440 KB on the Mac (five chunks, 507,904 counted, 48% of the cap) and 290 to 360 KB on x86-64 (six
+// chunks, 516,096 counted, 49% of the cap): the stack alone fits, with the depth 2,500 to 5,100 frames
+// (Mac) and 3,500 to 6,400 frames (x86-64) away from either edge of the tier. The state needs the rest:
+// with the state held (38 fills) committed is 786,432 on the Mac and 765,952 on x86-64 (73% to 75% of
+// the cap; each fill adds about 20 KB on both hosts): it fits. Together some 1.27 to 1.29 MB, 121% to
+// 123% of the cap, over it by 220 KB or more.
+// (Measured: with 30 fills the state is about 606 KB and the sum 1.12 MB, still over the cap; with 22 fills
+// and 4,500 frames the sum would be under it, which is why the fill count is 38.) If the keeper survives
+// the third step the driver prints false for the reason line and ends.
+// The driver monitors the keeper (monitor only in a behaviour, E2091) and sends every message by cast (a call
+// to an actor that dies during the message would end the caller); the keeper answers each step with a cast
+// to the driver, which prints. After the DOWN the driver polls the keeper's usage until every field reads
+// zero (the DOWN is sent before the ended actor's memory is unmapped, so one read right after it is a
+// race), through a self-cast (:again, tries), at most 1,000,000 times, and then ends the program with
+// cast_exit(0).
+//
+// Expected output, one line each:
+//   true   step 1: the deep message's result is 4,500
+//   true   step 2: committed > 0 and committed < 1,048,576 with the state held
+//   true   step 3: the DOWN reason is (:explicit, :reservation_exceeded)
+//   true   the keeper's usage reads zero in every field afterwards
+//   done
+//   0      the status line
+
+fn depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: i };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn run_deep(n: int64, who: actor_ref, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    sequence proc[concurrency]
+        r: int64 <- depth(n);
+        _: boolean <- cast(who, (:deep_ok, r) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn run_deep_again(n: int64, who: actor_ref, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    sequence proc[concurrency]
+        r: int64 <- depth(n);
+        _: boolean <- cast(who, (:survived, r) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn answer_probe(who: actor_ref, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    sequence proc[concurrency]
+        _: boolean <- cast(who, :filled impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn keeper(msg: (:deep, int64, actor_ref) | (:deep_again, int64, actor_ref) | (:fill, int64) | (:probe, actor_ref), state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    case msg of {
+        (:deep, n: int64, who: actor_ref) -> run_deep(n, who, state);
+        (:deep_again, n: int64, who: actor_ref) -> run_deep_again(n, who, state);
+        (:fill, _: int64) -> (:no_reply, build(250, state));
+        (:probe, who: actor_ref) -> answer_probe(who, state)
+    }
+}
+
+fn blast(w: actor_ref, i: int64) -> boolean {
+    case i == 0 of {
+        true -> true;
+        false -> blast_one(w, i)
+    }
+}
+
+fn blast_one(w: actor_ref, i: int64) -> boolean {
+    sequence proc[concurrency]
+        _: boolean <- cast(w, (:fill, i) impl ActorMessage {})
+    produces
+        pure blast(w, i - 1)
+    end
+}
+
+fn begin(state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: monitor_ref <- monitor(state);
+        _: boolean <- cast(state, (:deep, 4500, me) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn after_deep(r: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print_boolean(r == 4500);
+        println("");
+        me: actor_ref <- self();
+        _: boolean <- blast(state, 38);
+        _: boolean <- cast(state, (:probe, me) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn after_fill(state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state);
+        print_boolean(u.committed > 0 and u.committed < 1048576);
+        println("");
+        me: actor_ref <- self();
+        _: boolean <- cast(state, (:deep_again, 4500, me) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn finish(ok: boolean, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print_boolean(ok);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn retry(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(me, (:again, tries) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn decide(zero: boolean, tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    case zero or tries <= 0 of {
+        true -> finish(zero, state);
+        false -> retry(tries - 1, state)
+    }
+}
+
+fn poll(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state)
+    produces
+        pure decide(u.reserved == 0 and u.committed == 0 and u.retained == 0 and u.high_water == 0, tries, state)
+    end
+}
+
+fn reason_seen(why: atom, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[device_io]
+        print_boolean(why == :reservation_exceeded);
+        println("")
+    produces
+        pure poll(1000000, state)
+    end
+}
+
+fn driver(msg: :start | (:deep_ok, int64) | :filled | (:survived, int64) | (:again, int64) | (:down, monitor_ref, actor_ref, (:explicit, atom)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> begin(state);
+        (:deep_ok, r: int64) -> after_deep(r, state);
+        :filled -> after_fill(state);
+        (:survived, _: int64) -> finish(false, state);
+        (:again, n: int64) -> poll(n, state);
+        (:down, _: monitor_ref, _: actor_ref, (:explicit, why: atom)) -> reason_seen(why, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        k: actor_ref <- spawn(empty, keeper, stack_policy(1048576, :release_on_return), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(k, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: registered before anything is started (E2236); it keeps every report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

@@ -18,29 +18,56 @@
 // The state area (chunk15_stack_memory_design.md §2.1, §2.3, §4.2-§4.7, §5.4; chunk 15 phase 3b, 2026-10-29;
 // phase 3c, 2026-10-30: dispatch end).
 //
-// An actor's state lives at the top of its own reservation: the 1,040-byte header at [top - 1040, top)
-// holds 129 free-list heads (head i, i = 0..127, for nodes of 8 * (i + 1) bytes; head 128 for every size
-// above 1,024), and the state area [edge, top - 1040) holds the nodes, growing down as the edge
-// (ACB #528) moves. Every node has an exact size, a multiple of 8, known from its descriptor; nodes never
-// move once placed (decision 21). ACB #568 counts the bytes allocated and not freed.
+// THE STATE CHAIN (state chain slice B, 2026-12-04; the boards' design, ESP32-S3_raw board/runtime/rt_state.S,
+// on the hosts). An actor's state lives in its own chain of SEGMENTS, disjoint from its stack: each segment
+// is one mapping the actor makes itself (_silica_rt_chunk_map: zeroed for the claim) and gives back itself
+// (_silica_rt_chunk_unmap: cleared, then unmapped); no pool, no shared list, no lock. ACB #160 is the first
+// segment (0: the actor holds no state memory), #168 the current one (always the last: bumps come from it),
+// #632 the bytes of every segment the actor holds (the spare included), #640 the most #632 has been; #568
+// counts the bytes allocated and not freed. A segment's 64-byte header:
+//   +0  the next segment (0: the last)             +8  the mapping's bytes (whole pages)
+//   +16 the bump cursor (nodes go UP from it)       +24 the mapping's end
+//   +32 the owning ACB                              +40 FIRST segment only: the segment the last containment
+//   +48 the segment + 64 (what                           test hit (0: none)
+//       _silica_rt_chunk_unmap reads as a           +56 FIRST segment only: the spare segment a
+//       plain chunk's low word)                          :keep_state_area compaction kept (0: none)
+// The FIRST segment holds, after its header, the 1,040-byte head table: 129 free-list heads (head i,
+// i = 0..127, for nodes of 8 * (i + 1) bytes; head 128 for every size above 1,024); its nodes start at
+// +1104, every other segment's at +64. The lists are per ACTOR: a hole in any segment serves. Every node
+// has an exact size, a multiple of 8, known from its descriptor; nodes never move once placed except at a
+// compaction (decision 21). Sizes: the first segment is one page, each later one twice the one before up to
+// 262,144 bytes, and a node that does not fit that gets a segment of its own size rounded up to whole
+// pages; so both clears of a segment run whole 64-byte turns. What is left of the current segment when a
+// node does not fit it goes on the free lists as one hole. A lowered reservation (#376) is the cap of the
+// committed stack plus the segments; otherwise no actor's segments may pass the machine's memory plus swap
+// (_silica_rt_stack_default_reserve). #528 is the dispatch SP, the reservation's top, set once.
 //
-//   _silica_rt_state_alloc(X0 = ACB, X1 = bytes)           -> X0 = the node, or 0 when the reservation
-//        cannot hold it. The header's page is committed first when the committed run (#288) does not reach
-//        top - 1040 (the reservation is PROT_NONE with nothing committed when the spawn's install calls
-//        here; a fresh commit reads as zero, so the heads are empty). n <= 1024: pop head n/8 - 1 when it is
-//        not empty; n > 1024: walk head 128 for a node of exactly n bytes (its size is in its second word);
-//        otherwise extend the edge by n, committing the pages below the run through _silica_rt_stack_grow_to.
+//   _silica_rt_state_alloc(X0 = ACB, X1 = bytes)           -> X0 = the node, or 0 when the cap is passed or
+//        the host refused a mapping. n <= 1024: pop head n/8 - 1 when it is not empty; n > 1024: walk head
+//        128 for a node of exactly n bytes (its size is in its second word); otherwise bump the current
+//        segment, else map a new one. Callable anywhere (a boundary or inside a behaviour): the stack is
+//        not involved. _silica_rt_state_alloc_above_edge is the same entry under its old name.
 //   _silica_rt_state_hole_pop(X0 = ACB, X1 = bytes)        -> X0 = a free node of exactly that size, or 0
-//        when none is free (the edge is not moved): the evacuation's "an exact-size hole first" (decision 21).
-//   _silica_rt_state_free(X0 = ACB, X1 = node, X2 = bytes)  : push the node on the list for its size. Leaf.
-//        The release-log drain and the old root's release call it (§4.2, §4.3). Its node came from
-//        _silica_rt_state_alloc, so the header is committed and the area is non-empty (never decommitted
-//        while the actor lives, decision 27): the leaf needs no commit of its own.
+//        when none is free.
+//   _silica_rt_state_free(X0 = ACB, X1 = node, X2 = bytes)  : clear the node and push it on the list for
+//        its size. The release-log drain, the old root's release and the halves call it (§4.2, §4.3); its
+//        node came from _silica_rt_state_alloc, so the first segment exists.
+//   _silica_rt_state_chain_release(X0 = ACB): every segment and the spare cleared and unmapped (the
+//        actor's end, _silica_rt_actor_stack_free; an emptied state).
+//   THE COPY UNDER WAY (ACB #648; the boards' silica_rt_copier_abandon, rt_state.S). While a copy whose
+//        destination no record of the actor names yet is running, the actor that would be ended from
+//        inside it holds the destination here, tagged in its low two bits: 1 a mailbox block
+//        (_silica_rt_message_buffer), 2 a state segment that is not on the chain (the to-space of
+//        _silica_rt_state_copy_all), 3 the control block of a child being started
+//        (_silica_rt_state_install: from before the measure, the spawner being the current actor). The
+//        word is cleared as soon as the copy returns. _silica_rt_copy_abandon(X0 = ACB) releases what the
+//        word names, each through its clearing release, and clears it; _silica_rt_actor_stack_free calls
+//        it first, so every way an actor ends gives the destination back with the rest of its memory.
+//   Lstc_is_state (X9 = pointer, X10 = ACB -> X9 = 1 when the pointer lies in a segment of the chain, else
+//        0; leaf, X9-X11): the positive containment walk, the last segment hit tried first. Lstc_is_old is
+//        the same with the ACB taken from the copy control block.
 //
-// Dispatch end (phase 3c; §4.2-§4.7). The behaviour ran with SP switched to the edge, so its frame lies
-// directly below the state area: nothing can be placed at the edge until the behaviour has returned and
-// the runtime is back on the carrier's stack. The behaviour's epilogue therefore only records what the
-// runtime needs (prims_actors@behaviour_result_move_asm: the state type's root-word descriptor at ACB
+// Dispatch end (phase 3c; §4.2-§4.7). The behaviour's epilogue only records what the runtime needs (prims_actors@behaviour_result_move_asm: the state type's root-word descriptor at ACB
 // #592, the proof flag at #560), and the runtime's dispatch loop calls, before the release algorithm:
 //
 //   _silica_rt_state_dispatch_end(X0 = ACB, X1 = the new state as the behaviour returned it) -> X0 = the
@@ -52,42 +79,36 @@
 //        new state no longer keeps (retired by the behaviour epilogue, prims_actors@
 //        bmv_state_buffer_retire_asm, §4.2). A proven behaviour whose described state became a scalar has
 //        its old root shell freed and its log drained the same way. An unproven behaviour, or a dispatch that called compact_state() under
-//        :compact_on_request (#584), has its whole live state copied into a fresh area laid over the old
-//        one (_silica_rt_state_copy_all, §4.4); the log is then dropped (every retired node is unreachable
-//        by the proof and the copy walks reachable nodes only; the free lists are empty afterwards). After
-//        a compaction the state policy (#576, §4.7) decides the edge: :keep_state_area keeps the old edge
-//        (it moves down only when the compacted state is larger than the old area); :shrink_after_compaction
-//        and :compact_on_request set it to the compacted end and give the pages between the old and the new
-//        edge back (_silica_rt_stack_release_to, which also zeroes the gap so the stack measurer never
-//        reads old state bytes as frame depth). #584, #560, #544 and #592 are cleared at the end. A state
-//        that does not fit the reservation ends the actor with (:explicit, :reservation_exceeded) when the
-//        program lowered the reservation (#376) and (:explicit, :out_of_memory) otherwise (decision 39).
+//        :compact_on_request (#584), has its whole live state copied into ONE fresh segment
+//        (_silica_rt_state_copy_all, §4.4); the log is then dropped (every retired node is unreachable
+//        by the proof and the copy walks reachable nodes only; the free lists are empty afterwards). The
+//        state policy (#576, §4.7) decides what becomes of the old chain there: :keep_state_area keeps its
+//        first segment, cleared, as the spare the next compaction copies into (an actor compacted at every
+//        dispatch maps nothing per dispatch); :shrink_after_compaction and :compact_on_request unmap it
+//        all. #584, #560, #544 and #592 are cleared at the end. A state the cap does not let grow ends the
+//        actor with (:explicit, :reservation_exceeded) when the program lowered the reservation (#376)
+//        and a refused mapping with (:explicit, :out_of_memory) (decision 39).
 //   _silica_rt_state_evacuate(X0 = ACB, X1 = root, X2 = root descriptor) -> X0 = the root's final address,
-//        X1 = 0 (1: no table). The copier in EVACUATION mode: a pointer into [edge, top) is an OLD state
-//        node, kept and not followed (old nodes never point at new ones, §4.3 step 1); every other pointer
-//        is a new node and is copied. A new node goes first into an exact-size hole (_silica_rt_state_hole_pop:
-//        a hole is dead memory above the edge, written in place), else into the SCRATCH, which grows down
-//        from the bottom of the committed run (below every dead frame, §2.5; pages are committed as it
-//        grows) with its final address assigned at once as scratch + (edge - run bottom): the edge-bound
-//        nodes therefore lie in the scratch in their final order and pass 2 is one memmove of them to
-//        [edge - E, edge) (overlapping the dead frames, which is why they went through the scratch).
-//        Sharing within a slot is kept by the table, keyed by source and holding FINAL addresses, so every
-//        pointer written into a copy is final (the design's forwarding words are replaced by the table the
-//        3b copier already has). The new edge is edge - E rounded down to 16 (the edge is an SP).
+//        X1 = 0 (1: no table). The copier in EVACUATION mode: a pointer into a segment of the chain is an
+//        OLD state node, kept and not followed (old nodes never point at new ones, §4.3 step 1); every
+//        other pointer (a frame, the mailbox buffer, read-only data) is a new node and is copied, once, to
+//        its final address: a node from _silica_rt_state_alloc. Sharing within a slot is kept by the table,
+//        keyed by source and holding final addresses.
 //   _silica_rt_state_copy_all(X0 = ACB, X1 = root, X2 = root descriptor) -> X0 = the new root, X1 = 0
-//        (1: no table; 2: the reservation cannot hold the scratch or the area). The fallback: measure the
-//        live state (every reachable node, old or new, one table per slot), copy it into a scratch block
-//        below both the committed run and the new area's bottom, move the block to [top - 1040 - B, top -
-//        1040), zero the 129 heads, set #528 to the compacted end and #568 to B.
+//        (1: no table; 2: no segment for the copy). The fallback: measure the live state (every reachable
+//        node, old or new, one table per slot) plus the halves, B bytes; take a to-space of 1,104 + B
+//        bytes (the spare when it is large enough, else a new mapping of whole pages), copy into it at
+//        final addresses, make it the whole chain (#568 = B, empty heads), then clear and unmap the old
+//        chain or keep its first segment as the spare. B = 0 leaves no chain at all.
 //   _silica_rt_state_retire(X0 = node, X1 = bytes): the retire(r) builtin's runtime half (§4.2). Nothing
-//        while #560 is 0 or the node is not in [edge, top); else appends (node, bytes) to the actor's
+//        while #560 is 0 or the node is not in the state chain; else appends (node, bytes) to the actor's
 //        release log (#536 base, #544 count, #552 capacity; malloc'd, doubled when full, 64 entries first).
 //   _silica_rt_state_log_drain(X0 = ACB): frees every logged node into its free list; count 0.
 //        The log's block is freed at the actor's end (_silica_rt_actor_final_release).
 //   The copier's table when memory runs out: a refused first allocation answers "no table"; a refused growth
 //        marks the table (X24 = -1, Lstc_grow), the walk winds down without entering anything more, and the
 //        root frees the table and answers as for no table (the measure -1, the copy X1 = 1). An evacuation
-//        that fails the actor from inside the walk (the scratch cannot be committed, a KIND 10 word) frees
+//        that fails the actor from inside the walk (no segment for a node, a KIND 10 word) frees
 //        its table first.
 //
 // The state copier (§4.4 step 1, §5.4; P5, confirmed by Lee 2026-10-24: one copier table per state SLOT).
@@ -114,13 +135,13 @@
 //        allocated (X0 = the value as given). Nodes are laid out by a bump cursor from X2; a cursor past X3
 //        is an invariant violation (the measure and the copy disagree) and aborts the process. Every pointer
 //        the copy writes (and the root it answers) is the node's destination address plus X4: 0 at a spawn,
-//        where the block is the node's final place; copy_all's scratch block is moved up afterwards.
+//        and in copy_all, where the block is the node's final place.
 //
 // The copy control block (CCB), on the root routine's frame, X20 while the walkers run:
 //   +0  destination end (mode 0; the bump-overrun check)        +8  mode: 0 bump up, 1 evacuate
-//   +16 ACB (mode 1)                                            +24 old-node range low = the entry edge
-//   +32 old-node range high = top (mode 1)                      +40 edge-bound bytes E (mode 1, running)
-//   +48 the lowest committed address, kept current (mode 1)     +56 relocation delta of a bumped node
+//   +16 ACB (mode 1)                                            +24, +32, +40 the walk block (Lstw_far)
+//   +48 unused
+//   +56 relocation delta of a bumped node (mode 0)
 // Lstc_bump(X7 = bytes) -> X0 = where the node's bytes are written, X1 = the node's final address.
 //   _silica_rt_message_measure / _silica_rt_message_copy (chunk 15 phase 4a, design §5.1): the same two
 //        routines with the spine flag OFF at the root, so the table is never emptied: ONE table for the whole
@@ -141,7 +162,7 @@
 //   _silica_rt_state_install(X0 = ACB, X1 = value, X2 = root descriptor or 0) -> X0 = 0, or 1 when the
 //        child's reservation cannot hold the state. Stores the value at ACB #0; when the descriptor is not 0
 //        and the value is a pointer, measures, takes one block of the measured size rounded to 16 from the
-//        state area (the edge is also the first SP of every dispatch, so it stays 16-byte aligned), copies
+//        state chain (a block larger than a segment gets a segment of its own), copies
 //        the value into it with the per-slot tables and stores the copy's root at ACB #0. Called by
 //        _silica_rt_actor_spawn and LBBsl_common (prims_actors_runtime_asm) after the reservation is made
 //        and before the actor can run, for every plain spawn, every spawn_linked and every start or
@@ -156,19 +177,10 @@
 //   - the evacuation of a proven behaviour and the release-log drain leave every old node where it is, so
 //     the halves stay in place and the list is untouched;
 //   - _silica_rt_state_copy_all (an unproven behaviour's dispatch end, compact_state() under
-//     :compact_on_request, a described state that became a scalar) lays a fresh area over the old one: it
-//     counts the halves (32 bytes each), adds them to the measured size, copies each into the scratch block
-//     directly above the state's copy with its link already final, stores the new head at ACB #608, and
-//     the one move to [top - 1040 - B, top - 1040) carries them; #568 counts them. The halves therefore
-//     survive under every state policy, since the policy only decides the edge afterwards.
-// The kept gap (ACB #160 low, #168 high; both 0 when there is none): under :keep_state_area a compaction
-// leaves the edge where it was, so the bytes between the old edge and the compacted end are dead until the
-// next compaction. _silica_rt_state_dispatch_end records that range, and _silica_rt_state_alloc takes a
-// node from its top (after the exact-size holes, before extending the edge), so an actor whose area is
-// compacted at every dispatch does not move its edge down by one half per monitor or link. Every
-// compaction sets the two words again (0, 0 under the other two policies and when there is no gap).
-//   _silica_rt_state_alloc_above_edge(X0 = ACB, X1 = bytes) -> X0 = a node from an exact-size hole or the
-//        kept gap, or 0: _silica_rt_state_alloc without the edge extension, callable inside a behaviour.
+//     :compact_on_request, a described state that became a scalar) builds a fresh chain: it counts the
+//     halves (32 bytes each), adds them to the measured size, copies each into the to-space directly above
+//     the state's copy with its link final and stores the new head at ACB #608; #568 counts them. The
+//     halves therefore survive under every state policy.
 //   _silica_rt_state_fail_actor(X0 = ACB): the actor ends with the reason of decision 39
 //        ((:explicit, :reservation_exceeded) when the program lowered the reservation, #376, else
 //        (:explicit, :out_of_memory)); never returns. The entry the monitor and link code uses when a half,
@@ -177,7 +189,8 @@
 // Callee-saved registers of the walkers: X19 the bump cursor, X20 the copy control block, X21 the spine flag
 // (1 while the walk is on the root's by-value spine, 0 inside a node), X22 the table entries, X23 the
 // table capacity (a power of two), X24 the table count, X25 the measure's running total; X26-X28 are the
-// walkers' per-frame scratch. Every routine clobbers X0-X17.
+// walkers' per-frame scratch. Every routine clobbers X0-X17. In the measure X19 is the walk block and
+// X20 the refused flag.
 
 export emit_actor_state_runtime_asm/0;
 
@@ -186,8 +199,8 @@ fn state_asm_alloc_free() -> string {
 	.globl	_silica_rt_state_hole_pop
 	.p2align	2
 _silica_rt_state_hole_pop:
-; X0 = ACB, X1 = bytes -> X0 = a free node of exactly that size, or 0 when none is free. The edge is not
-; moved: the evacuation bumps its scratch instead (Lstc_bump). X22 = 1 marks the pop-only entry below.
+; X0 = ACB, X1 = bytes -> X0 = a free node of exactly that size, or 0 when none is free. X22 = 1 marks the
+; pop-only entry below.
 	stp	x29, x30, [sp, #-48]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -197,24 +210,14 @@ _silica_rt_state_hole_pop:
 	mov	x22, #1
 	b	Lsta_common
 	.globl	_silica_rt_state_alloc_above_edge
-	.p2align	2
-_silica_rt_state_alloc_above_edge:
-; X0 = ACB, X1 = bytes -> X0 = a node taken from above the edge (an exact-size hole, else the top of the
-; kept gap), or 0 when there is none. The edge is not moved, so this entry may be called while a
-; behaviour runs with SP at the edge (the monitor and link halves, prims_actors_runtime_asm.silica).
-; X22 = 2 marks the entry below.
-	stp	x29, x30, [sp, #-48]!
-	mov	x29, sp
-	stp	x19, x20, [sp, #16]
-	stp	x21, x22, [sp, #32]
-	mov	x19, x0
-	mov	x20, x1
-	mov	x22, #2
-	b	Lsta_common
 	.globl	_silica_rt_state_alloc
 	.p2align	2
+_silica_rt_state_alloc_above_edge:
 _silica_rt_state_alloc:
-; X0 = ACB, X1 = bytes (a multiple of 8, above 0) -> X0 = the node, 0 when the reservation cannot hold it.
+; X0 = ACB, X1 = bytes (a multiple of 8, above 0) -> X0 = the node, 0 when the chain cannot hold it (the
+; cap, or a mapping the host refused). The stack is not involved, so the entry may be called at a dispatch
+; boundary and while a behaviour runs (the monitor and link halves, prims_actors_runtime_asm.silica, under
+; the second name).
 	stp	x29, x30, [sp, #-48]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -223,32 +226,10 @@ _silica_rt_state_alloc:
 	mov	x20, x1
 	mov	x22, xzr
 Lsta_common:
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x21, x8, x9
-	sub	x21, x21, #1040
-; The header is read below, so its page must be committed first. The reservation is made PROT_NONE
-; with nothing committed (_silica_rt_actor_stack_reserve stores 0 at #288), and the first call here is
-; the spawn's install, before the child has run a single instruction; a release of an EMPTY area
-; (_silica_rt_stack_release_to) also leaves the header decommitted. When the committed run [top - #288,
-; top) does not reach top - 1040, commit the top chunk through _silica_rt_stack_grow_to: a fresh commit
-; (first mprotect, or the anonymous MAP_FIXED remap of a release) reads as zero, so the 129 heads are
-; empty without initialisation (§2.3); the chunk is the same first chunk a fault would commit (#304),
-; so the release algorithms' chunk sequence is unchanged. Answer 1 (a lowered reservation of one
-; page: the lowest page is never committed) or 2 (the host refused) is a state the reservation cannot
-; hold, 0 to the caller (decision 39). Answer 3 cannot occur here: it means the run already reaches
-; the address.
-	ldr	x10, [x19, #288]
-	cmp	x10, #1040
-	b.hs	Lsta_header_committed
-	mov	x0, x19
-	mov	x1, x21
-	bl	_silica_rt_stack_grow_to
-	cmp	x0, #1
-	b.eq	Lsta_fail
-	cmp	x0, #2
-	b.eq	Lsta_fail
-Lsta_header_committed:
+; X21 = the head table (the first segment + 64); no first segment, no holes.
+	ldr	x21, [x19, #160]
+	cbz	x21, Lsta_extend
+	add	x21, x21, #64
 	cmp	x20, #1024
 	b.hi	Lsta_large
 	lsr	x9, x20, #3
@@ -276,45 +257,76 @@ Lsta_large_hit:
 	mov	x0, x10
 	b	Lsta_live
 Lsta_extend:
-; No hole of this size: the pop-only entry answers 0 here. Else the node is [edge - n, edge). The pages
-; below the committed run are committed first; the lowest page of the reservation is never committed
-; (_silica_rt_stack_grow_to), so a lowered reservation that cannot hold the node answers 0.
-	cmp	x22, #1
-	b.eq	Lsta_fail
-; The kept gap of a :keep_state_area compaction (#160 low, #168 high; the header comment): a node is
-; taken from its top while it holds one. The range is above the edge and committed.
-	ldp	x9, x10, [x19, #160]
-	sub	x11, x10, x9
-	cmp	x11, x20
-	b.lo	Lsta_edge
-	sub	x10, x10, x20
-	str	x10, [x19, #168]
-	mov	x0, x10
-	b	Lsta_live
-Lsta_edge:
-; The entry that may not move the edge (X22 = 2) answers 0 here.
+; No hole of this size: the pop-only entry answers 0 here. A size of 2^40 bytes or more is refused before
+; any rounding. Else the node is bumped from the current segment (#168) when it has the room.
 	cbnz	x22, Lsta_fail
-	ldr	x9, [x19, #528]
-	sub	x9, x9, x20
-	ldr	x8, [x19, #272]
-	ldr	x10, [x19, #280]
-	add	x10, x8, x10
-	ldr	x11, [x19, #288]
-	sub	x10, x10, x11
-	cmp	x9, x10
-	b.hs	Lsta_committed
+	lsr	x9, x20, #40
+	cbnz	x9, Lsta_fail
+	ldr	x21, [x19, #168]
+	cbz	x21, Lsta_seg
+	ldr	x0, [x21, #16]
+	ldr	x9, [x21, #24]
+	sub	x9, x9, x0
+	cmp	x9, x20
+	b.lo	Lsta_tail
+	add	x9, x0, x20
+	str	x9, [x21, #16]
+	b	Lsta_live
+Lsta_tail:
+; The current segment cannot hold the node: what is left of it (X9 bytes at X0, a multiple of 8) becomes
+; one hole of its exact size. It is counted live first, since _silica_rt_state_free takes it off #568.
+	cbz	x9, Lsta_seg
+	add	x10, x0, x9
+	str	x10, [x21, #16]
+	ldr	x10, [x19, #568]
+	add	x10, x10, x9
+	str	x10, [x19, #568]
+	mov	x1, x0
+	mov	x2, x9
+	mov	x0, x19
+	bl	_silica_rt_state_free
+Lsta_seg:
+; A new segment, linked at the tail and made current. X9 = its bytes: one page for the first, else twice
+; the current one's up to 262,144; X11 = what the node needs with the header (and the head table in the
+; first segment): when that is more, the segment is that rounded up to whole pages.
+	adrp	x10, _silica_rt_stack_page@PAGE
+	ldr	x10, [x10, _silica_rt_stack_page@PAGEOFF]
+	mov	x9, x10
+	add	x11, x20, #1104
+	ldr	x21, [x19, #168]
+	cbz	x21, Lsta_seg_sized
+	ldr	x9, [x21, #8]
+	lsl	x9, x9, #1
+	mov	x11, #262144
+	cmp	x9, x11
+	csel	x9, x9, x11, lo
+	add	x11, x20, #64
+Lsta_seg_sized:
+	cmp	x9, x11
+	b.hs	Lsta_seg_map
+	sub	x10, x10, #1
+	add	x11, x11, x10
+	bic	x9, x11, x10
+Lsta_seg_map:
 	mov	x0, x19
 	mov	x1, x9
-	bl	_silica_rt_stack_grow_to
-	cmp	x0, #1
-	b.eq	Lsta_fail
-	cmp	x0, #2
-	b.eq	Lsta_fail
-	ldr	x9, [x19, #528]
-	sub	x9, x9, x20
-Lsta_committed:
-	str	x9, [x19, #528]
-	mov	x0, x9
+	bl	Lsts_map
+	cbz	x0, Lsta_fail
+	ldr	x21, [x19, #168]
+	cbz	x21, Lsta_seg_first
+	str	x0, [x21]
+	b	Lsta_seg_linked
+Lsta_seg_first:
+; The first segment: its nodes start after the head table, which is zero from the claim (129 empty heads).
+	add	x9, x0, #1104
+	str	x9, [x0, #16]
+	str	x0, [x19, #160]
+Lsta_seg_linked:
+	str	x0, [x19, #168]
+	mov	x21, x0
+	ldr	x0, [x21, #16]
+	add	x9, x0, x20
+	str	x9, [x21, #16]
 Lsta_live:
 	ldr	x9, [x19, #568]
 	add	x9, x9, x20
@@ -327,17 +339,119 @@ Lsta_ret:
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #48
 	ret
+Lsts_map:
+; X0 = ACB, X1 = bytes (whole pages) -> X0 = a new state segment, or 0. The cap is tested before the host
+; is asked: under a cap (#280, the stack policy's reserve) the actor's stack chunks (the stack context's
+; +40) plus every segment (#632) may not pass it; otherwise the segments may not pass the machine's memory plus swap
+; (_silica_rt_stack_default_reserve), as for the stack chunks. The mapping is zeroed for the claim
+; (_silica_rt_chunk_map). The header is filled (bytes, cursor and low word = segment + 64, end, owner),
+; #632 and its high water #640 count it; linking is the caller's.
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	mov	x19, x0
+	mov	x20, x1
+	ldr	x9, [x19, #632]
+	adds	x9, x9, x20
+	b.cs	Lsts_map_fail
+	adrp	x10, _silica_rt_stack_default_reserve@PAGE
+	ldr	x10, [x10, _silica_rt_stack_default_reserve@PAGEOFF]
+	ldr	x11, [x19, #280]
+	cbz	x11, Lsts_map_limit
+	ldr	x10, [x19, #624]
+	cbz	x10, Lsts_map_cap
+	ldr	x10, [x10, #40]
+	adds	x9, x9, x10
+	b.cs	Lsts_map_fail
+Lsts_map_cap:
+	mov	x10, x11
+Lsts_map_limit:
+	cmp	x9, x10
+	b.hi	Lsts_map_fail
+	mov	x0, x20
+	bl	_silica_rt_chunk_map
+	cbz	x0, Lsts_map_refused
+	str	x20, [x0, #8]
+	add	x9, x0, #64
+	str	x9, [x0, #16]
+	str	x9, [x0, #48]
+	add	x9, x0, x20
+	str	x9, [x0, #24]
+	str	x19, [x0, #32]
+	ldr	x9, [x19, #632]
+	add	x9, x9, x20
+	str	x9, [x19, #632]
+	ldr	x10, [x19, #640]
+	cmp	x9, x10
+	csel	x10, x9, x10, hi
+	str	x10, [x19, #640]
+	b	Lsts_map_ret
+Lsts_map_refused:
+	bl	_silica_rt_chunk_map_failed_note
+Lsts_map_fail:
+	mov	x0, xzr
+Lsts_map_ret:
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	ret
+Lsts_unmap:
+; X0 = ACB, X1 = a segment of its (off the chain already, or about to be): #632 gives its bytes up and
+; the mapping is cleared and unmapped (_silica_rt_chunk_unmap; spec 12.4.4).
+	ldr	x9, [x1, #8]
+	ldr	x10, [x0, #632]
+	sub	x10, x10, x9
+	str	x10, [x0, #632]
+	mov	x0, x1
+	mov	x1, x9
+	b	_silica_rt_chunk_unmap
+	.globl	_silica_rt_state_chain_release
+	.p2align	2
+_silica_rt_state_chain_release:
+; X0 = ACB: the whole state chain goes back, the spare first, then every segment (each cleared, then
+; unmapped); #160 and #168 are 0 afterwards and #632 has given every byte up. Called at the actor's end
+; (_silica_rt_actor_stack_free) and by a compaction that leaves no state memory.
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	mov	x19, x0
+	ldr	x20, [x19, #160]
+	stp	xzr, xzr, [x19, #160]
+	cbz	x20, Lscr_done
+	ldr	x1, [x20, #56]
+	cbz	x1, Lscr_loop
+	mov	x0, x19
+	bl	Lsts_unmap
+Lscr_loop:
+	mov	x1, x20
+	ldr	x20, [x20]
+	mov	x0, x19
+	bl	Lsts_unmap
+	cbnz	x20, Lscr_loop
+Lscr_done:
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	ret
 	.globl	_silica_rt_state_free
 	.p2align	2
 _silica_rt_state_free:
-; X0 = ACB, X1 = a node of the state area, X2 = its bytes. The node's first word becomes the list link; a
+; X0 = ACB, X1 = a node of the state chain, X2 = its bytes. The node's first word becomes the list link; a
 ; node above 1,024 bytes keeps its size in its second word. Leaf; X8-X10. The node was handed out by
-; _silica_rt_state_alloc, which committed the header's page before it read a head, and a state area
-; holding nodes is never decommitted (decision 27), so the header is committed here.
-	ldr	x8, [x0, #272]
-	ldr	x9, [x0, #280]
-	add	x9, x8, x9
-	sub	x9, x9, #1040
+; _silica_rt_state_alloc, so the first segment (whose head table this writes) exists. The node is
+; cleared when it is released, before its link (and size) words are written.
+; The clear is a runtime release (_silica_rt_clear_release clobbers X0, X8, X9; X0-X2 are kept here, so
+; the callers still see X8-X10 as the only registers changed).
+	stp	x29, x30, [sp, #-48]!
+	mov	x29, sp
+	stp	x0, x1, [sp, #16]
+	str	x2, [sp, #32]
+	mov	x0, x1
+	mov	x1, x2
+	bl	_silica_rt_clear_release
+	ldp	x0, x1, [sp, #16]
+	ldr	x2, [sp, #32]
+	ldp	x29, x30, [sp], #48
+	ldr	x9, [x0, #160]
+	add	x9, x9, #64
 	cmp	x2, #1024
 	b.hi	Lstfr_large
 	lsr	x10, x2, #3
@@ -358,70 +472,137 @@ Lstfr_push:
 	.globl	_silica_rt_state_retain_node
 	.p2align	2
 _silica_rt_state_retain_node:
-; alloc_buf_retained's runtime half (chunk 15 phase 7, the pin rule; design §7). X0 = a 16-aligned block of
-; X1 bytes in the running behaviour's own frame (L_dyn_alloc), X2 = the element count -> X0 = the element
-; pointer, or 0 when there is no current actor or the state header cannot be committed.
-; Block (X1 = round16(n + 24) bytes): the buffer NODE is the block's last round8(n + 8) bytes, laid out as
-; every buffer's (the count, then the bytes, zeroed; the value points past the count), so that once
-; placed it is exactly the node an alloc_buf buffer of n bytes is and the epilogue's retire
-; (prims_actors@bmv_state_buffer_retire_asm: node buf - 8, length word plus elements rounded to 8) frees
-; all of it. The block's first G = X1 - round8(n + 8) bytes (16 or 24) are the front gap: +0 the pending
-; link, +8 G. An exact-size hole of the state area is taken when one is free (it is a state node already,
-; counted by _silica_rt_state_alloc's Lsta_live): its front gap is pushed back on the free lists at once
-; and the frame block is simply left to the frame. Otherwise the frame block is pushed on the PENDING
-; list, whose head is the spare word of the state header at top - 8 (the 129 free-list heads end at
-; top - 16), and _silica_rt_state_dispatch_end makes its node a state node in place and its front gap a
-; hole. Blocks of one dispatch are taken from one frame's dynamic part, whose floor only goes down, so
-; the list runs from the lowest block (the head) upwards.
+; alloc_buf_retained's runtime half (chunk 15 phase 7, the pin rule; design §7). X2 = the element count n
+; -> X0 = the element pointer of a zeroed uint8 buffer NODE of the calling actor's state chain (the boards'
+; silica_rt_state_retain_node), or 0 when there is no current actor. The node is round8(n + 8) bytes, the
+; count and then the bytes: exactly the node an alloc_buf buffer of n bytes is once placed, so the
+; epilogue's retire (prims_actors@bmv_state_buffer_retire_asm: node buf - 8, length word plus elements
+; rounded to 8) frees all of it. It is a state node from its first instruction: never in a frame, old to
+; the evacuation, and never moved (a pinned actor never compacts). X2 is the only argument. A node the chain cannot hold ends the
+; actor (Lstc_fail_actor: the cap or a refused mapping).
 	stp	x29, x30, [sp, #-48]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
 	stp	x21, x22, [sp, #32]
-	mov	x20, x0
-	mov	x21, x1
 	mov	x22, x2
 	bl	_silica_rt_tls_current_actor_get
 	cbz	x0, Lstrn_fail
 	mov	x19, x0
+	add	x21, x22, #15
+	and	x21, x21, #0xfffffffffffffff8
+	cmp	x21, x22
+	b.lo	Lstrn_none
 	mov	x1, x21
-	bl	_silica_rt_state_hole_pop
-	ldr	x9, [x19, #288]
-	cmp	x9, #1040
-	b.lo	Lstrn_fail
-	add	x11, x22, #15
-	and	x11, x11, #0xfffffffffffffff8
-	sub	x11, x21, x11
-	cbz	x0, Lstrn_pending
+	bl	_silica_rt_state_alloc
+	cbz	x0, Lstrn_none
 	mov	x20, x0
-; The hole's front gap goes back on its free list (a leaf: X8-X10 only, so X11 survives).
-	mov	x0, x19
-	mov	x1, x20
-	mov	x2, x11
-	bl	_silica_rt_state_free
-	b	Lstrn_fill
-Lstrn_pending:
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	ldr	x10, [x9, #-8]
-	str	x10, [x20]
-	str	x20, [x9, #-8]
-	str	x11, [x20, #8]
-Lstrn_fill:
-	add	x12, x20, x11
-	str	x22, [x12]
-	add	x0, x12, #8
+; The node is zeroed whole (a hole keeps its link and size words), then the count is written.
 	add	x10, x20, x21
-	mov	x9, x0
-Lstrn_zero:
-	cmp	x9, x10
-	b.hs	Lstrn_ret
+	mov	x9, x20
+; 256 bytes or more, 8-aligned, with a 64-byte DC ZVA block: stores up to the first block boundary,
+; DC ZVA per whole block (x12 = the last block boundary), then the loop below for the rest.
+	sub	x12, x10, x9
+	cmp	x12, #256
+	b.lo	Lstrn_zero
+	adrp	x12, _silica_rt_zva_block_bytes@PAGE
+	ldr	x12, [x12, _silica_rt_zva_block_bytes@PAGEOFF]
+	cmp	x12, #64
+	b.ne	Lstrn_zero
+	tbz	x9, #3, Lstrn_zva_16
 	str	xzr, [x9], #8
+Lstrn_zva_16:
+	tbz	x9, #4, Lstrn_zva_32
+	stp	xzr, xzr, [x9], #16
+Lstrn_zva_32:
+	tbz	x9, #5, Lstrn_zva_blocks
+	stp	xzr, xzr, [x9], #16
+	stp	xzr, xzr, [x9], #16
+Lstrn_zva_blocks:
+	and	x12, x10, #0xffffffffffffffc0
+Lstrn_zva:
+	dc	zva, x9
+	add	x9, x9, #64
+	cmp	x9, x12
+	b.lo	Lstrn_zva
+Lstrn_zero:
+	add	x12, x9, #64
+	cmp	x12, x10
+	b.hi	Lstrn_z8
+	stp	xzr, xzr, [x9]
+	stp	xzr, xzr, [x9, #16]
+	stp	xzr, xzr, [x9, #32]
+	stp	xzr, xzr, [x9, #48]
+	mov	x9, x12
 	b	Lstrn_zero
+Lstrn_z8:
+	cmp	x9, x10
+	b.hs	Lstrn_filled
+	str	xzr, [x9], #8
+	b	Lstrn_z8
+Lstrn_filled:
+	str	x22, [x20]
+	add	x0, x20, #8
+	b	Lstrn_ret
 Lstrn_fail:
 	mov	x0, xzr
 Lstrn_ret:
 	ldp	x21, x22, [sp, #32]
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #48
+	ret
+Lstrn_none:
+	mov	x0, x19
+	b	Lstc_fail_actor
+	.globl	_silica_rt_free_clear
+	.p2align	2
+_silica_rt_free_clear:
+; X0 = a block from malloc, calloc or realloc, or 0 (nothing to do). Every runtime block is released
+; through here instead of free: its usable size (_malloc_size) is cleared, then the block is freed.
+; The C calling convention (X19 kept).
+	cbz	x0, Lsfc_none
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	str	x19, [sp, #16]
+	mov	x19, x0
+	bl	_silica_rt_nc_malloc_size
+	mov	x1, x0
+	mov	x0, x19
+	bl	_silica_rt_clear_release
+	mov	x0, x19
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	b	_silica_rt_nc_free
+Lsfc_none:
+	ret
+	.globl	_silica_rt_realloc_clear
+	.p2align	2
+_silica_rt_realloc_clear:
+; X0 = a block or 0, X1 = the new size -> X0 = a block of that size holding the old contents (as far as
+; they fit), the old block cleared and freed (_silica_rt_free_clear); or 0, the old block untouched
+; (realloc's contract). Every runtime block that grows or shrinks goes through here instead of realloc.
+	stp	x29, x30, [sp, #-48]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	str	x21, [sp, #32]
+	mov	x19, x0
+	mov	x20, x1
+	mov	x0, x1
+	bl	_silica_rt_nc_malloc
+	mov	x21, x0
+	cbz	x0, Lsrc_ret
+	cbz	x19, Lsrc_ret
+	mov	x0, x19
+	bl	_silica_rt_nc_malloc_size
+	cmp	x0, x20
+	csel	x2, x0, x20, lo
+	mov	x0, x21
+	mov	x1, x19
+	bl	_memcpy
+	mov	x0, x19
+	bl	_silica_rt_free_clear
+Lsrc_ret:
+	mov	x0, x21
+	ldr	x21, [sp, #32]
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #48
 	ret
@@ -433,25 +614,38 @@ fn state_asm_install() -> string {
 	.p2align	2
 _silica_rt_state_install:
 ; X0 = ACB, X1 = the initial state, X2 = its root descriptor (0: a scalar type, or one the descriptors do
-; not follow: the value is stored as given) -> X0 = 0, or 1 when the reservation cannot hold the state.
+; not follow: the value is stored as given) -> X0 = 0; 1 when the child's state chain cannot hold the
+; state (its cap, a refused mapping) or the state has a word the descriptors cannot follow; 2 when the
+; copier could get no memory for its table. X24 = the current actor (the spawner; 0 in main): while the
+; measure and the copy run, its copy-under-way word (#648) names the child, so a spawner ended from
+; inside either gives the child back (_silica_rt_copy_abandon).
 	stp	x29, x30, [sp, #-64]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
 	stp	x21, x22, [sp, #32]
-	str	x23, [sp, #48]
+	stp	x23, x24, [sp, #48]
 	mov	x19, x0
 	mov	x20, x1
 	mov	x21, x2
+	mov	x24, xzr
 	str	x20, [x19]
 	cbz	x21, Lsti_ok
 	cmp	x20, #65536
 	b.lo	Lsti_ok
+	bl	_silica_rt_tls_current_actor_get
+	mov	x24, x0
+	cbz	x24, Lsti_measure
+	orr	x9, x19, #3
+	str	x9, [x24, #648]
+Lsti_measure:
 	mov	x0, x20
 	mov	x1, x21
 	bl	_silica_rt_state_measure
+	cmn	x0, #1
+	b.eq	Lsti_fail_table
 	tbnz	x0, #63, Lsti_fail
 	cbz	x0, Lsti_ok
-; The block is rounded to 16: the edge is the SP every dispatch starts from.
+; The node is rounded to 16.
 	add	x22, x0, #15
 	and	x22, x22, #0xfffffffffffffff0
 	mov	x0, x19
@@ -465,19 +659,95 @@ _silica_rt_state_install:
 	add	x3, x23, x22
 	mov	x4, xzr
 	bl	_silica_rt_state_copy
-	cbnz	x1, Lsti_fail
+	cbnz	x1, Lsti_fail_table
 	str	x0, [x19]
 Lsti_ok:
 	mov	x0, xzr
 	b	Lsti_ret
+Lsti_fail_table:
+	mov	x0, #2
+	b	Lsti_ret
 Lsti_fail:
 	mov	x0, #1
 Lsti_ret:
-	ldr	x23, [sp, #48]
+	cbz	x24, Lsti_out
+	str	xzr, [x24, #648]
+Lsti_out:
+	ldp	x23, x24, [sp, #48]
 	ldp	x21, x22, [sp, #32]
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #64
 	ret
+	.globl	_silica_rt_copy_abandon
+	.p2align	2
+_silica_rt_copy_abandon:
+; X0 = ACB: the destination of a copy this actor was ended inside (the copy-under-way word, #648; 0:
+; none) is released and the word cleared. Tag 1, a mailbox block: cleared and freed
+; (_silica_rt_free_clear). Tag 2, a state segment that is not on the chain: its bytes leave #632 and the
+; mapping is cleared and unmapped (Lsts_unmap). Tag 3, the control block of a child being started: what
+; the spawn took for it goes back as on the spawn's own failure paths (prims_actors_runtime_asm
+; LBB0_state_failed / LBBsl_state_failed): its identity, its state chain and reservation, its own
+; supervision block (#216: a supervisor's), the block, its hold on its supervisor and, for a row child,
+; the row's reference on the supervision block. Called by
+; _silica_rt_actor_stack_free, on a stack that is not this actor's.
+	ldr	x9, [x0, #648]
+	cbz	x9, Lcab_ret
+	str	xzr, [x0, #648]
+	and	x10, x9, #3
+	and	x1, x9, #0xfffffffffffffffc
+	cmp	x10, #2
+	b.eq	Lsts_unmap
+	b.hi	Lcab_child
+	mov	x0, x1
+	b	_silica_rt_free_clear
+Lcab_child:
+	stp	x29, x30, [sp, #-48]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	str	x21, [sp, #32]
+	mov	x19, x1
+	mov	x0, x19
+	bl	_silica_rt_idt_remove
+	mov	x0, x19
+	mov	x1, xzr
+	bl	_silica_rt_actor_stack_free
+	ldr	x20, [x19, #192]
+	ldr	x21, [x19, #208]
+	ldr	x0, [x19, #216]
+	bl	_silica_rt_sb_unref
+	mov	x0, x19
+	bl	_silica_rt_free_clear
+	mov	x0, x20
+	bl	_silica_rt_acb_release
+	cbz	x20, Lcab_child_done
+	cmp	x21, #4096
+	b.lo	Lcab_child_done
+	ldr	x0, [x21, #88]
+	bl	_silica_rt_sb_unref
+Lcab_child_done:
+	ldr	x21, [sp, #32]
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #48
+Lcab_ret:
+	ret
+	.globl	_silica_rt_spawn_state_no_table
+	.p2align	2
+_silica_rt_spawn_state_no_table:
+; The copier could get no memory for its table while a spawn's initial state was placed
+; (_silica_rt_state_install answered 2). The spawning actor fails with (:explicit, :out_of_memory), the
+; reason of a table that cannot be had at a dispatch end (decision 39); in main the process ends with the
+; runtime abort of a message whose block cannot be had, status 71. Never returns.
+	stp	x29, x30, [sp, #-16]!
+	mov	x29, sp
+	bl	_silica_rt_tls_current_actor_get
+	cbz	x0, Lsnt_main
+	adrp	x8, _silica_rt_out_of_memory_atom@PAGE
+	add	x8, x8, _silica_rt_out_of_memory_atom@PAGEOFF
+	ldr	x1, [x8]
+	bl	_silica_rt_actor_fail_current
+Lsnt_main:
+	ldp	x29, x30, [sp], #16
+	b	_silica_rt_abort_region_overflow
 	.globl	_silica_rt_spawn_state_too_large
 	.p2align	2
 _silica_rt_spawn_state_too_large:
@@ -506,11 +776,15 @@ _silica_rt_message_buffer:
 ; table for the whole message, every node once, so the root is the first node bumped and lies at the
 ; block's start for every kind but a bare buffer (whose root is its element pointer, block + 8; the node
 ; keeps the block in a word of its own for the free). No memory for the block or the table fails the
-; sender as an arena growth failure does (_silica_rt_region_alloc_failed; main aborts).
-	stp	x29, x30, [sp, #-48]!
+; sender as an arena growth failure does (_silica_rt_region_alloc_failed; main aborts). While the copy
+; runs the block is the sender's copy under way (X23 = the current actor, 0 in main; its #648 = the block,
+; tag 1), so a sender ended from inside the copy gives it back (_silica_rt_copy_abandon); the word is
+; cleared when the copy returns, before the block is handed on or freed here.
+	stp	x29, x30, [sp, #-64]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
 	stp	x21, x22, [sp, #32]
+	str	x23, [sp, #48]
 	mov	x19, x0
 	mov	x20, x1
 	cmp	x19, #65536
@@ -521,15 +795,24 @@ _silica_rt_message_buffer:
 	tbnz	x0, #63, Lmbf_fail
 	cbz	x0, Lmbf_inline
 	mov	x21, x0
-	bl	_malloc
+	bl	_silica_rt_nc_malloc
 	cbz	x0, Lmbf_fail
 	mov	x22, x0
+	bl	_silica_rt_tls_current_actor_get
+	mov	x23, x0
+	cbz	x23, Lmbf_copy
+	orr	x9, x22, #1
+	str	x9, [x23, #648]
+Lmbf_copy:
 	mov	x0, x19
 	mov	x1, x20
 	mov	x2, x22
 	add	x3, x22, x21
 	mov	x4, xzr
 	bl	_silica_rt_message_copy
+	cbz	x23, Lmbf_copied
+	str	xzr, [x23, #648]
+Lmbf_copied:
 	cbnz	x1, Lmbf_fail_block
 	mov	x1, x21
 	mov	x2, x22
@@ -539,14 +822,15 @@ Lmbf_inline:
 	mov	x1, xzr
 	mov	x2, xzr
 Lmbf_ret:
+	ldr	x23, [sp, #48]
 	ldp	x21, x22, [sp, #32]
 	ldp	x19, x20, [sp, #16]
-	ldp	x29, x30, [sp], #48
+	ldp	x29, x30, [sp], #64
 	ret
 Lmbf_fail_block:
 ; The copy could not get its table: the block taken for it above goes back before the sender fails.
 	mov	x0, x22
-	bl	_free
+	bl	_silica_rt_free_clear
 Lmbf_fail:
 	bl	_silica_rt_region_alloc_failed
 	.globl	_silica_rt_message_forward
@@ -612,11 +896,11 @@ _silica_rt_reply_place:
 ; copied: a scalar or atom (below 65536), no current actor, no node being served (ACB #240), a node that
 ; needs no reply (+16 = 0: a cast that reached a call-style behaviour), or a measure of 0 (a literal string).
 ; Otherwise the copy goes to [dest, dest + bytes), dest = (the SP the caller published at the call record's
-; +152, less the bytes) rounded down to 16. When the published SP lies in the caller's managed reservation
-; (node +56 names the caller; main and a path on a carrier thread's own stack need no growth) the
-; reservation is grown to dest first (_silica_rt_stack_grow_to, with the caller's ACB: a foreign stack is
-; committed here, never faulted in); a reply the reservation cannot take (dest below its base, or grow_to
-; answering 1 exhausted or 2 refused) sets reply_set (+136) to 4 and leaves the reply as given, and the
+; +152, less the bytes) rounded down to 16. A caller on its own stack (node +56 names the caller and its
+; context, ACB #624, has a chunk around the published SP; main and a path on a thread's own stack need
+; nothing) must have the copy above that chunk's limit; a reply that does not fit there goes to the
+; caller's next chunk, and one whose chunk cannot be had (the caller's cap, a refused mapping) sets
+; reply_set (+136) to 4 and leaves the reply as given, and the
 ; caller fails with (:explicit, :reservation_exceeded) on waking (LBB4_8). The bytes go to +160. Sources are
 ; read where they lie (the behaviour's frame, live during the epilogue; the state area; the message
 ; buffer) with ONE table, so sharing inside the reply is kept (R4.2). No table or an overrun fails this
@@ -642,25 +926,28 @@ _silica_rt_reply_place:
 	tbnz	x0, #63, Lrpl_fail
 	cbz	x0, Lrpl_as_is
 	mov	x22, x0
-; call_with_timeout (spec §16.1.1.2): a timed record (+184) is claimed under its lock (+72) before
-; anything is written into the caller's stack or its reservation is grown. A caller that has given up
-; (reply_set 3) gets nothing: the reply stays where it lies and goes with the replier's frame, state
-; and buffer. Once claimed (+176) the caller waits for the copy even when its timer fires.
+; The call record's lock (+72) is held from here until the copy's place is settled (Lrpl_copy,
+; Lrpl_too_large). The caller takes the same lock for its park test (LBB4_wait_start:
+; silica_rt_on_actor_stack reads its context and chunk headers) and may still be on its way to parking
+; when this replier is already here, so the growth of its chain below (silica_rt_stack_next_chunk_try:
+; chunks unlinked, unmapped and mapped, the context re-pointed) never runs beside that read.
+; call_with_timeout (spec §16.1.1.2): a timed record (+184) is claimed under the lock before anything is
+; written into the caller's stack or its chain is grown. A caller that has given up (reply_set 3) gets
+; nothing: the reply stays where it lies and goes with the replier's frame, state and buffer. Once
+; claimed (+176) the caller waits for the copy even when its timer fires (the timer then wakes nobody).
+	add	x0, x21, #72
+	bl	_silica_rt_nc_os_unfair_lock_lock
 	ldr	w9, [x21, #184]
 	cbz	w9, Lrpl_claimed
-	add	x0, x21, #72
-	bl	_os_unfair_lock_lock
 	ldr	w9, [x21, #136]
 	cmp	w9, #3
 	b.eq	Lrpl_abandoned
 	mov	w9, #1
 	str	w9, [x21, #176]
-	add	x0, x21, #72
-	bl	_os_unfair_lock_unlock
 	b	Lrpl_claimed
 Lrpl_abandoned:
 	add	x0, x21, #72
-	bl	_os_unfair_lock_unlock
+	bl	_silica_rt_nc_os_unfair_lock_unlock
 	b	Lrpl_as_is
 Lrpl_claimed:
 	ldr	x9, [x21, #152]
@@ -668,24 +955,38 @@ Lrpl_claimed:
 	and	x23, x23, #0xfffffffffffffff0
 	ldr	x24, [x21, #56]
 	cbz	x24, Lrpl_copy
-	ldr	x10, [x24, #272]
-	cbz	x10, Lrpl_copy
-	ldr	x11, [x24, #280]
-	add	x11, x10, x11
-	cmp	x9, x10
-	b.lo	Lrpl_copy
-	cmp	x9, x11
-	b.hs	Lrpl_copy
+; A caller on stack chunks (its context, ACB #624, has a chunk around the published SP): the reply must
+; lie above that chunk's limit. It does: it is copied there. It does not: the reply goes to the top of
+; the caller's next chunk
+; (silica_rt_stack_next_chunk_try; the caller is parked, so its chain is written only here) and the
+; published SP (+152) becomes the copy's end, so the caller's wake-up (LBB4_8: SP = published SP less the
+; bytes, rounded down to 16) lands on the copy, and its call site adopts across the chunks. A chunk that
+; cannot be had is the reply that does not fit (reply_set 4).
+	ldr	x17, [x24, #624]
+	cbz	x17, Lrpl_copy
+	mov	x16, x9
+	bl	_silica_rt_stack_chunk_in
+	cbz	x16, Lrpl_copy
+	cmp	x22, x9
+	b.hs	Lrpl_next
+	ldr	x10, [x16, #40]
 	cmp	x23, x10
-	b.lo	Lrpl_too_large
-	mov	x0, x24
-	mov	x1, x23
-	bl	_silica_rt_stack_grow_to
-	cmp	x0, #1
-	b.eq	Lrpl_too_large
-	cmp	x0, #2
-	b.eq	Lrpl_too_large
+	b.hs	Lrpl_copy
+Lrpl_next:
+	ldr	x0, [x24, #624]
+	mov	x1, x16
+	add	x2, x22, #64
+	bl	_silica_rt_stack_next_chunk_try
+	cbz	x0, Lrpl_too_large
+	ldr	x9, [x0, #32]
+	sub	x23, x9, x22
+	and	x23, x23, #0xfffffffffffffff0
+	add	x9, x23, x22
+	str	x9, [x21, #152]
+	b	Lrpl_copy
 Lrpl_copy:
+	add	x0, x21, #72
+	bl	_silica_rt_nc_os_unfair_lock_unlock
 	mov	x0, x19
 	mov	x1, x20
 	mov	x2, x23
@@ -698,6 +999,8 @@ Lrpl_copy:
 Lrpl_too_large:
 	mov	w9, #4
 	str	w9, [x21, #136]
+	add	x0, x21, #72
+	bl	_silica_rt_nc_os_unfair_lock_unlock
 Lrpl_as_is:
 	mov	x0, x19
 Lrpl_ret:
@@ -714,8 +1017,50 @@ Lrpl_fail:
 // The per-copy table: open addressing over (key, value) pairs, grown at half load; emptied at every slot.
 // Lstc_lookup(X0 = key) -> X0 = value or 0 (X9-X12). Lstc_insert(X0 = key, X1 = value).
 // Lstc_sum_desc(X0 = value, X1 = sum table) -> X1 = the alternative's descriptor or 0; X0 kept (X9-X12).
+//
+// The containment test (the one place that answers "is this pointer a node of the actor's state chain"):
+// Lstc_is_state(X9 = pointer, X10 = ACB) -> X9 = 1 when the pointer lies in [segment + 64, the segment's end)
+//   of a segment of the chain (#160), else 0. Leaf: X9-X11 only. The segment that answered last (the first
+//   segment's +40) is tried first, so a run of pointers into one segment costs two compares each; a hit
+//   found by the walk is stored there. The spare is not on the chain and is never hit.
+// Lstc_is_old(X9 = pointer) -> the same for the copier in evacuation mode: the ACB comes from the copy
+//   control block (X20: +16). A caller that has not saved X30 yet keeps it in X12 across the call.
 fn state_asm_table() -> string {
-    "Lstc_lookup:
+    "Lstc_is_old:
+	ldr	x10, [x20, #16]
+Lstc_is_state:
+	ldr	x10, [x10, #160]
+	cbz	x10, Lstc_is_state_no
+	ldr	x11, [x10, #40]
+	cbz	x11, Lstc_is_state_walk
+	add	x11, x11, #64
+	cmp	x9, x11
+	b.lo	Lstc_is_state_walk
+	ldr	x11, [x11, #-40]
+	cmp	x9, x11
+	b.lo	Lstc_is_state_yes
+Lstc_is_state_walk:
+	add	x11, x10, #64
+	cmp	x9, x11
+	b.lo	Lstc_is_state_next
+	ldr	x11, [x10, #24]
+	cmp	x9, x11
+	b.lo	Lstc_is_state_hit
+Lstc_is_state_next:
+	ldr	x10, [x10]
+	cbnz	x10, Lstc_is_state_walk
+Lstc_is_state_no:
+	mov	x9, xzr
+	ret
+Lstc_is_state_hit:
+; The hit is remembered in the first segment's +40 (the first segment through the owner, +32).
+	ldr	x11, [x10, #32]
+	ldr	x11, [x11, #160]
+	str	x10, [x11, #40]
+Lstc_is_state_yes:
+	mov	x9, #1
+	ret
+Lstc_lookup:
 	sub	x9, x23, #1
 	lsr	x10, x0, #3
 	and	x10, x10, x9
@@ -779,7 +1124,7 @@ Lstc_grow:
 	mov	x27, x23
 	lsl	x0, x23, #1
 	mov	x1, #16
-	bl	_calloc
+	bl	_silica_rt_nc_calloc
 	cbz	x0, Lstc_gr_refused
 	mov	x22, x0
 	lsl	x23, x23, #1
@@ -798,7 +1143,7 @@ Lstc_gr_next:
 	b	Lstc_gr_loop
 Lstc_gr_free:
 	mov	x0, x26
-	bl	_free
+	bl	_silica_rt_free_clear
 	b	Lstc_gr_done
 Lstc_gr_refused:
 ; No memory for the larger table: the old one is kept as it is (X22, X23) and the count becomes the
@@ -849,17 +1194,243 @@ Lstc_sd_none:
 }
 
 // The measure: the same walk as the copy, adding each node's size to X25 once per slot.
+// The walkers' stack (B1, 2026-12-04; the boards' checked frames of rt_sm_val / rt_sc_val, rt_state.S).
+// The copier and the measurer recurse once per nesting level of the value, on the stack they are called
+// on. Each has a three-word WALK BLOCK (the copier's CCB +24 .. +40; the measurer's on its root frame, X19):
+//   +0 the floor of the stack the walk is on (-1: not looked up yet; 0: none, the walk never moves)
+//   +8 the chunk of the walk's own chain SP is in (0: not on that chain)
+//   +16 the bytes kept under the floor on the walk's own chain (0, or 65,536 with no current actor)
+// Lstc_word / Lstm_word enter a pointer-following kind (aggregate, sum, list, ref, buffer) only while SP
+// less the LEVEL MARGIN, 768 bytes, is at or above the floor; otherwise they come here. The margin is what
+// one level can put under the SP its test passed at before another test passes: the runtime's own frames,
+// summed from this text and the routines it calls (the C library runs on the thread's stack through the
+// silica_rt_nc_ thunks; memset, memcpy and pthread_getspecific are called where the walk stands and are
+// not in the sums). Mac figures, linux_aarch64 in brackets where they differ (its thunks' lock is 32 deeper):
+//   a level's frames at its deepest word call: measure 128 (list 80 + inline aggregate 48), copy 176
+//     (list 112 + inline aggregate 64);
+//   a level with its deepest helper: measure 336 [368] and copy 368 [400] (list, Lstc_insert 32,
+//     Lstc_grow 48, silica_rt_free_clear 32, the thunk's probe 96 + 48 [80]); evacuation 400 [464] (list
+//     112, Lstc_bump_evac 32, silica_rt_state_alloc 48, Lsts_map 32, the mapping and its thunk 176 [240]);
+//   a string, which is not tested, under the deepest word call: measure 128 + 288 [320], copy 176 + 304
+//     [336], evacuation 176 + 336 [400] = 512 [576];
+//   Lstw_far under the deepest word call, when that word's test does not pass: its 272-byte frame and
+//     silica_rt_stack_next_chunk_try 256 [288]: measure 128 + 528 [560], copy 176 + 528 [560] = 704 [736].
+// 768 covers the largest, 736. Lstw_stay below applies the same figure, and a chunk taken for a level has
+// at least 1,024 bytes above its limit.
+// Lstw_far(X0, X1, X2 = the word, kind and aux; X9 = the walk block; X16 = the
+// walker's entry past the test) -> the walker's answer:
+//   - no current actor (main): as the third case, except that nothing sends the C library elsewhere, so
+//     each chunk of the walk's chain keeps 65,536 bytes under the floor for it and #368 is not involved;
+//     a chunk that cannot be had fails main as a message block that cannot be had does.
+//   - SP in a chunk of the current actor's own chain: the floor is that chunk's limit. With room the level
+//     runs where it is; without, it runs at the top of the next chunk of the chain
+//     (_silica_rt_stack_next_chunk_try: a linked chunk is reused, a new one counts against the cap), and SP
+//     comes back afterwards. The context is left naming the deeper chunk (hosted_chained_stack_chunks.md §5).
+//   - a current actor, SP not in its chain (the dispatch end on a carrier's or a dangerous actor's thread):
+//     the first time the floor is SP less 32,768. Past that the level runs on a chain of the walk's own:
+//     a 144-byte context and anchor in this frame, chunks mapped and cleared like every chunk, no cap (the
+//     machine's memory bounds it). While SP is on that chain ACB #368 names this frame, so the runtime's C
+//     library calls run on the thread's stack under it; #368 is put back and the whole chain is cleared
+//     and unmapped when the level that took its first chunk returns.
+//   A chunk that cannot be had ends the actor: the table (X22) is freed, a chain of the walk's own is
+//   given back, and the reason is the one _silica_rt_stack_next_chunk would give ((:explicit,
+//   :reservation_exceeded) under a cap that would be passed, else (:explicit, :out_of_memory)).
+// Lstw_abandon(X9 = the walk block): for a walk that ends its actor from inside (Lstc_bump_exhausted,
+//   Lstc_opaque): when SP is on the walk's own chain, SP goes back to the frame that took its first chunk
+//   and the chain is given back. X19, X23 and X29 change; the caller does not return to the walk.
+// Frame (272 bytes, X29): +16 X0, X1; +32 X2, X16; +48 the walk block; +56 the floor to put back; +64 the
+// chunk word to put back; +72 the ACB; +80 1 when this frame owns the walk's chain; +88 #368 as it was;
+// +128 the chain's context (80 bytes) and anchor (64).
+fn state_asm_walk_far() -> string {
+    "Lstw_far:
+	stp	x29, x30, [sp, #-272]!
+	mov	x29, sp
+	stp	x0, x1, [sp, #16]
+	stp	x2, x16, [sp, #32]
+	ldp	x10, x11, [x9]
+	stp	x9, x10, [sp, #48]
+	str	x11, [sp, #64]
+	stp	xzr, xzr, [sp, #72]
+	cbnz	x11, Lstw_own_next
+	bl	_silica_rt_tls_current_actor_get
+	str	x0, [sp, #72]
+	cbz	x0, Lstw_native
+	ldr	x17, [x0, #624]
+	cbz	x17, Lstw_native
+	mov	x16, sp
+	bl	_silica_rt_stack_chunk_in
+	cbz	x16, Lstw_native
+	ldr	x9, [x16, #40]
+	ldr	x10, [sp, #48]
+	str	x9, [x10]
+	str	x9, [sp, #56]
+; The walker's test again, now with the floor known: its SP (X29 + 272) less the level margin, 768.
+	sub	x11, x29, #496
+	cmp	x11, x9
+	b.hs	Lstw_stay
+	ldr	x10, [sp, #72]
+	ldr	x0, [x10, #624]
+	mov	x1, x16
+	mov	x2, #1024
+	bl	_silica_rt_stack_next_chunk_try
+	cbz	x0, Lstw_refused
+	b	Lstw_run
+Lstw_native:
+	ldr	x10, [sp, #48]
+	ldr	x11, [sp, #56]
+	cmn	x11, #1
+	b.ne	Lstw_own_first
+	add	x11, x29, #272
+	sub	x11, x11, #8, lsl #12
+	str	x11, [x10]
+Lstw_stay:
+	ldp	x0, x1, [sp, #16]
+	ldp	x2, x16, [sp, #32]
+	ldp	x29, x30, [sp], #272
+	br	x16
+Lstw_own_first:
+	add	x9, x29, #128
+	stp	xzr, xzr, [x9]
+	stp	xzr, xzr, [x9, #16]
+	stp	xzr, xzr, [x9, #32]
+	stp	xzr, xzr, [x9, #48]
+	stp	xzr, xzr, [x9, #64]
+	stp	xzr, xzr, [x9, #80]
+	stp	xzr, xzr, [x9, #96]
+	stp	xzr, xzr, [x9, #112]
+	stp	xzr, xzr, [x9, #128]
+	add	x10, x9, #80
+	str	x10, [x9, #16]
+	str	x10, [x9, #32]
+	str	x9, [x10, #56]
+; With no current actor (main) nothing sends the C library to another stack, so 65,536 bytes are left
+; for it under the floor of each chunk of the walk's chain (walk block +16).
+	ldr	x11, [x29, #72]
+	mov	x12, #65536
+	cmp	x11, #0
+	csel	x12, x12, xzr, eq
+	ldr	x11, [x29, #48]
+	str	x12, [x11, #16]
+	mov	x0, x9
+	mov	x1, x10
+	add	x2, x12, x12, lsr #1
+	add	x2, x2, #1024
+	bl	_silica_rt_stack_next_chunk_try
+	cbz	x0, Lstw_refused
+	mov	x11, #1
+	ldr	x10, [x29, #72]
+	cbz	x10, Lstw_of_owned
+	ldr	x12, [x10, #368]
+	str	x12, [x29, #88]
+	str	x29, [x10, #368]
+Lstw_of_owned:
+	str	x11, [x29, #80]
+	ldr	x10, [x29, #48]
+	str	x0, [x10, #8]
+	b	Lstw_run
+Lstw_own_next:
+	ldr	x0, [x11, #56]
+	mov	x1, x11
+	ldr	x12, [x9, #16]
+	add	x2, x12, x12, lsr #1
+	add	x2, x2, #1024
+	bl	_silica_rt_stack_next_chunk_try
+	cbz	x0, Lstw_refused
+	ldr	x10, [x29, #48]
+	str	x0, [x10, #8]
+Lstw_run:
+; X0 = the chunk the level runs on: its limit is the floor, its stack top the SP.
+	ldr	x9, [x0, #40]
+	ldr	x10, [x29, #48]
+	ldr	x11, [x10, #8]
+	cbz	x11, Lstw_run_floor
+	ldr	x11, [x10, #16]
+	add	x9, x9, x11
+Lstw_run_floor:
+	str	x9, [x10]
+	ldr	x9, [x0, #32]
+	mov	sp, x9
+	ldp	x0, x1, [x29, #16]
+	ldp	x2, x16, [x29, #32]
+	blr	x16
+	mov	sp, x29
+	str	x0, [sp, #16]
+	ldp	x9, x10, [sp, #48]
+	ldr	x11, [sp, #64]
+	stp	x10, x11, [x9]
+	ldr	x9, [sp, #80]
+	cbz	x9, Lstw_out
+	bl	Lstw_own_drop
+Lstw_out:
+	ldr	x0, [sp, #16]
+	ldp	x29, x30, [sp], #272
+	ret
+Lstw_refused:
+; X1 = the reason atom (silica_rt_stack_next_chunk_try). Nothing returns from here.
+	mov	x21, x1
+	ldr	x20, [x29, #48]
+	bl	_silica_rt_tls_current_actor_get
+	cbz	x0, Lstw_refused_main
+	mov	x9, x20
+	bl	Lstw_abandon
+	mov	x0, x22
+	bl	_silica_rt_free_clear
+	bl	_silica_rt_tls_current_actor_get
+	mov	x1, x21
+	bl	_silica_rt_actor_fail_current
+	b	_silica_rt_abort_region_overflow
+Lstw_refused_main:
+; No actor to end: main fails as it does when a message's block cannot be had.
+	bl	_silica_rt_region_alloc_failed
+	b	_silica_rt_abort_region_overflow
+Lstw_own_drop:
+; X29 = the frame that owns the walk's chain, SP on the thread's stack: #368 is put back and every chunk
+; of the chain is cleared and unmapped.
+	stp	x19, x30, [sp, #-16]!
+	ldr	x9, [x29, #72]
+	cbz	x9, Lstw_od_chain
+	ldr	x10, [x29, #88]
+	str	x10, [x9, #368]
+Lstw_od_chain:
+	ldr	x19, [x29, #208]
+	str	xzr, [x29, #208]
+Lstw_od_loop:
+	cbz	x19, Lstw_od_ret
+	mov	x0, x19
+	ldr	x1, [x19, #16]
+	ldr	x19, [x19]
+	bl	_silica_rt_chunk_unmap
+	b	Lstw_od_loop
+Lstw_od_ret:
+	ldp	x19, x30, [sp], #16
+	ret
+Lstw_abandon:
+	ldr	x10, [x9, #8]
+	cbz	x10, Lstw_ab_ret
+	str	xzr, [x9, #8]
+	mov	x23, x30
+	bl	_silica_rt_tls_current_actor_get
+	ldr	x29, [x0, #368]
+	mov	sp, x29
+	bl	Lstw_own_drop
+	mov	x30, x23
+Lstw_ab_ret:
+	ret
+"
+}
+
 fn state_asm_measure_root() -> string {
     "	.globl	_silica_rt_state_measure
 	.p2align	2
 _silica_rt_state_measure:
-; X0 = value, X1 = root descriptor -> X0 = bytes (-1: no table). One table per state slot (X21 = 1 at the root).
+; X0 = value, X1 = root descriptor -> X0 = bytes (-1: no table; -2: the value has a word the descriptors
+; cannot follow). One table per state slot (X21 = 1 at the root).
 	mov	x5, #1
 	b	Lstm_root_entry
 	.globl	_silica_rt_message_measure
 	.p2align	2
 _silica_rt_message_measure:
-; X0 = value, X1 = root descriptor -> X0 = bytes (-1: no table): the same walk with ONE table for the whole
+; X0 = value, X1 = root descriptor -> X0 = bytes (-1: no table; -2: as above): the same walk with ONE table for the whole
 ; value (the spine flag off at the root, so nothing empties it): the size of a message copy, in which two
 ; parts of one message that share a node share its copy (chunk 15 phase 4a, design §5.1; R4.2).
 	mov	x5, xzr
@@ -871,32 +1442,41 @@ Lstm_root_entry:
 	stp	x23, x24, [sp, #-16]!
 	stp	x25, x26, [sp, #-16]!
 	stp	x27, x28, [sp, #-16]!
-	mov	x19, x0
+; The walk block (Lstw_far) is the 32 bytes under the saves, X19; the value waits in X26.
+	sub	sp, sp, #32
+	mov	x19, sp
+	mov	x9, #-1
+	stp	x9, xzr, [x19]
+	stp	xzr, xzr, [x19, #16]
+	mov	x26, x0
 	mov	x20, x1
 	mov	x21, x5
 	mov	x25, #0
 	mov	x0, #64
 	mov	x1, #16
-	bl	_calloc
+	bl	_silica_rt_nc_calloc
 	mov	x22, x0
 	mov	x23, #64
 	mov	x24, #0
 	cbz	x22, Lstm_root_notable
 	ldp	x1, x2, [x20, #16]
 	mov	x20, xzr
-	mov	x0, x19
+	mov	x0, x26
 	bl	Lstm_word
 	mov	x0, x22
-	bl	_free
+	bl	_silica_rt_free_clear
 ; A table whose growth was refused during the walk (X24 = -1, Lstc_grow): no measure, as for no table.
 	cmn	x24, #1
 	b.eq	Lstm_root_notable
 	cbz	x20, Lstm_root_done
-	b	Lstm_root_notable
+; A word the descriptors cannot follow was met (Lstm_opaque): -2.
+	mov	x25, #-2
+	b	Lstm_root_done
 Lstm_root_notable:
 	mov	x25, #-1
 Lstm_root_done:
 	mov	x0, x25
+	add	sp, sp, #32
 	ldp	x27, x28, [sp], #16
 	ldp	x25, x26, [sp], #16
 	ldp	x23, x24, [sp], #16
@@ -913,20 +1493,34 @@ Lstm_word:
 	b.eq	Lstm_w_ret
 	cmp	x1, #9
 	b.eq	Lstm_w_ret
+	cmp	x0, #65536
+	b.lo	Lstm_w_ret
+	cmp	x1, #8
+	b.eq	Lstm_str
+	cmp	x1, #10
+	b.eq	Lstm_opaque
+; A kind that is entered: only with the level margin, 768 bytes, above the floor of the stack the walk
+; is on (Lstw_far, where the figure is summed).
+	ldr	x9, [x19]
+	mov	x10, sp
+	sub	x10, x10, #768
+	cmp	x10, x9
+	b.lo	Lstm_word_far
+Lstm_word_go:
 	cmp	x1, #4
 	b.eq	Lstm_w_agg
 	cmp	x1, #5
 	b.eq	Lstm_w_sum
 	cmp	x1, #7
 	b.eq	Lstm_list
-	cmp	x1, #8
-	b.eq	Lstm_str
-	cmp	x1, #10
-	b.eq	Lstm_opaque
 	b	Lstm_ref
+Lstm_word_far:
+	mov	x9, x19
+	adr	x16, Lstm_word_go
+	b	Lstw_far
 Lstm_opaque:
 ; KIND 10: a word the descriptors cannot follow. Below 65536 (an atom, a small scalar) it is counted as a
-; word; any other value marks the measure refused (X20 = 1, cleared at the root): the measure answers -1,
+; word; any other value marks the measure refused (X20 = 1, cleared at the root): the measure answers -2,
 ; which every caller already turns into a contained failure of the copying actor.
 	cmp	x0, #65536
 	b.lo	Lstm_w_ret
@@ -1218,9 +1812,9 @@ Lstm_str_ret:
 
 // The copy. Lstc_bump(X7 = bytes) -> X0 = where the node's bytes go, X1 = its final address. Mode 0 bumps
 // the cursor X19 up from the destination; past the end (CCB +0) the measure and the copy disagree, which
-// aborts the process (never a silent overrun of the state area). Mode 1 (evacuation) takes an exact-size
-// hole first, else bumps the scratch cursor X19 DOWN, committing the pages it reaches, and counts the
-// bytes in CCB +40; a reservation that cannot hold the scratch ends the actor (Lstc_fail_actor).
+// aborts the process (never a silent overrun of the state area). Mode 1 (evacuation) takes the node from
+// the state chain (_silica_rt_state_alloc: an exact-size hole first, else a bump, else a new segment), its
+// final address at once; a chain that cannot hold it ends the actor (Lstc_fail_actor). X7 is kept.
 fn state_asm_copy_root() -> string {
     "	.globl	_silica_rt_state_copy
 	.p2align	2
@@ -1253,6 +1847,8 @@ Lstc_copy_entry:
 	stp	xzr, xzr, [x20, #32]
 	str	xzr, [x20, #48]
 	str	x4, [x20, #56]
+	mov	x9, #-1
+	str	x9, [x20, #24]
 	mov	x26, x0
 	mov	x27, x1
 	cbz	x5, Lstc_copy_flat
@@ -1284,7 +1880,7 @@ Lstc_run_flat:
 Lstc_run_go:
 	mov	x0, #64
 	mov	x1, #16
-	bl	_calloc
+	bl	_silica_rt_nc_calloc
 	mov	x22, x0
 	mov	x23, #64
 	mov	x24, #0
@@ -1298,13 +1894,13 @@ Lstc_run_go:
 	b.eq	Lstc_run_refused
 	mov	x26, x0
 	mov	x0, x22
-	bl	_free
+	bl	_silica_rt_free_clear
 	mov	x0, x26
 	mov	x1, #0
 	b	Lstc_run_done
 Lstc_run_refused:
 	mov	x0, x22
-	bl	_free
+	bl	_silica_rt_free_clear
 Lstc_run_notable:
 	mov	x0, x26
 	mov	x1, #1
@@ -1330,45 +1926,19 @@ Lstc_bump_evac:
 	str	x7, [sp, #16]
 	ldr	x0, [x20, #16]
 	mov	x1, x7
-	bl	_silica_rt_state_hole_pop
-	cbz	x0, Lstc_bump_edge
+	bl	_silica_rt_state_alloc
+	cbz	x0, Lstc_bump_exhausted
 	mov	x1, x0
-	b	Lstc_bump_evac_ret
-Lstc_bump_edge:
 	ldr	x7, [sp, #16]
-	sub	x19, x19, x7
-	ldr	x9, [x20, #48]
-	cmp	x19, x9
-	b.hs	Lstc_bump_edge_committed
-	ldr	x0, [x20, #16]
-	mov	x1, x19
-	bl	_silica_rt_stack_grow_to
-	cmp	x0, #1
-	b.eq	Lstc_bump_exhausted
-	cmp	x0, #2
-	b.eq	Lstc_bump_exhausted
-	ldr	x0, [x20, #16]
-	ldr	x8, [x0, #272]
-	ldr	x9, [x0, #280]
-	add	x9, x8, x9
-	ldr	x10, [x0, #288]
-	sub	x9, x9, x10
-	str	x9, [x20, #48]
-Lstc_bump_edge_committed:
-	ldr	x7, [sp, #16]
-	ldr	x9, [x20, #40]
-	add	x9, x9, x7
-	str	x9, [x20, #40]
-	mov	x0, x19
-	ldr	x9, [x20, #56]
-	add	x1, x0, x9
-Lstc_bump_evac_ret:
 	ldp	x29, x30, [sp], #32
 	ret
 Lstc_bump_exhausted:
-; The evacuation's table (X22) goes back before the actor fails: the walk is abandoned here.
+; The evacuation's table (X22) goes back before the actor fails: the walk is abandoned here (a chain of
+; the walk's own first, Lstw_abandon).
+	add	x9, x20, #24
+	bl	Lstw_abandon
 	mov	x0, x22
-	bl	_free
+	bl	_silica_rt_free_clear
 	ldr	x0, [x20, #16]
 	b	Lstc_fail_actor
 Lstc_word:
@@ -1382,17 +1952,31 @@ Lstc_word:
 	b.eq	Lstc_w_ret
 	cmp	x1, #9
 	b.eq	Lstc_w_ret
+	cmp	x0, #65536
+	b.lo	Lstc_w_ret
+	cmp	x1, #8
+	b.eq	Lstc_str
+	cmp	x1, #10
+	b.eq	Lstc_opaque
+; A kind that is entered: only with the level margin, 768 bytes, above the floor of the stack the walk
+; is on (Lstw_far, where the figure is summed).
+	ldr	x9, [x20, #24]
+	mov	x10, sp
+	sub	x10, x10, #768
+	cmp	x10, x9
+	b.lo	Lstc_word_far
+Lstc_word_go:
 	cmp	x1, #4
 	b.eq	Lstc_w_agg
 	cmp	x1, #5
 	b.eq	Lstc_w_sum
 	cmp	x1, #7
 	b.eq	Lstc_list
-	cmp	x1, #8
-	b.eq	Lstc_str
-	cmp	x1, #10
-	b.eq	Lstc_opaque
 	b	Lstc_ref
+Lstc_word_far:
+	add	x9, x20, #24
+	adr	x16, Lstc_word_go
+	b	Lstw_far
 Lstc_opaque:
 ; KIND 10 (Lstm_opaque): below 65536 copied as is. Otherwise, in evacuation mode (no measure ran) the actor
 ; fails as a state that cannot be placed does (Lstc_fail_actor); a bump copy always follows a measure, which
@@ -1401,8 +1985,10 @@ Lstc_opaque:
 	b.lo	Lstc_w_ret
 	ldr	x9, [x20, #8]
 	cbz	x9, Lstc_bump_overrun
+	add	x9, x20, #24
+	bl	Lstw_abandon
 	mov	x0, x22
-	bl	_free
+	bl	_silica_rt_free_clear
 	ldr	x0, [x20, #16]
 	b	Lstc_fail_actor
 Lstc_w_agg:
@@ -1427,19 +2013,18 @@ Lstc_w_ret:
 // rewritten in place (an inline aggregate slot of a copied list chunk). [sp] = where the words are written,
 // [sp, #8] = the copy's final address (the answer). On the spine (X21) a node-bearing word (kinds 2, 3, 6,
 // 7, 8) starts a slot: the table is emptied first (P5). In evacuation mode (CCB +8) an aggregate inside
-// [edge, top) is an old state node: answered as it is, not entered.
+// a segment of the chain is an old state node: answered as it is, not entered.
 fn state_asm_copy_agg() -> string {
     "Lstc_agg:
 	cmp	x0, #65536
 	b.lo	Lstc_agg_ret
 	ldr	x9, [x20, #8]
 	cbz	x9, Lstc_agg_new
-	ldr	x10, [x20, #24]
-	cmp	x0, x10
-	b.lo	Lstc_agg_new
-	ldr	x10, [x20, #32]
-	cmp	x0, x10
-	b.lo	Lstc_agg_ret
+	mov	x12, x30
+	mov	x9, x0
+	bl	Lstc_is_old
+	mov	x30, x12
+	cbnz	x9, Lstc_agg_ret
 Lstc_agg_new:
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
@@ -1509,44 +2094,18 @@ Lstc_agg_ret:
 // is written, X28 = aux (REFTUP: the payload tuple's descriptor); [sp] = the payload word index, [sp, #8]
 // = the copy's final address (the answer; what the table and the cell word hold). A REF1 cell is entered
 // in the table before its content is copied (a cell can hold a ref to itself). Off the spine inside the
-// node. In evacuation mode a node inside [edge, top) is old: answered as it is.
+// node. In evacuation mode a node inside a segment of the chain is old: answered as it is.
 fn state_asm_copy_ref() -> string {
     "Lstc_ref:
 	cmp	x0, #65536
 	b.lo	Lstc_ref_asis
 	ldr	x9, [x20, #8]
 	cbz	x9, Lstc_ref_new
-	ldr	x10, [x20, #24]
-	cmp	x0, x10
-	b.lo	Lstc_ref_retained
-	ldr	x10, [x20, #32]
-	cmp	x0, x10
-	b.lo	Lstc_ref_asis
-	b	Lstc_ref_new
-; Below the old range: a buffer whose node is on this dispatch's pending retained list (alloc_buf_retained,
-; design §7) is kept where it is, like an old node; dispatch_end has lowered the edge to it. Exact: the
-; element pointer is compared with every pending node's (+24); the list holds the dispatch's retained
-; buffers only.
-Lstc_ref_retained:
-	cmp	x1, #6
-	b.ne	Lstc_ref_new
-	ldr	x10, [x20, #16]
-	ldr	x9, [x10, #288]
-	cmp	x9, #1040
-	b.lo	Lstc_ref_new
-	ldr	x9, [x10, #272]
-	ldr	x10, [x10, #280]
-	add	x10, x9, x10
-	ldr	x10, [x10, #-8]
-Lstc_ref_rt_loop:
-	cbz	x10, Lstc_ref_new
-	ldr	x9, [x10, #8]
-	add	x9, x10, x9
-	add	x9, x9, #8
-	cmp	x9, x0
-	b.eq	Lstc_ref_asis
-	ldr	x10, [x10]
-	b	Lstc_ref_rt_loop
+	mov	x12, x30
+	mov	x9, x0
+	bl	Lstc_is_old
+	mov	x30, x12
+	cbnz	x9, Lstc_ref_asis
 Lstc_ref_new:
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
@@ -1695,7 +2254,7 @@ Lstc_ref_asis:
 // [sp] = elements left, [sp, #8] = slot offset, [sp, #16] = CDATA, [sp, #24] = the handle copy (where it is
 // written), [sp, #32] = the link word the next chunk copy's FINAL address is stored to, [sp, #40] = the slot
 // offset across a word copy, [sp, #48] = the handle copy's final address (the answer). X27 is the chunk
-// being copied (the copy once its bytes are in place). In evacuation mode a handle inside [edge, top) is
+// being copied (the copy once its bytes are in place). In evacuation mode a handle inside a segment of the chain is
 // old: answered as it is (an old handle's chunks are old too: nothing new is reached through an old node).
 // Lstc_str(X0 = string) -> X0: a literal (marker -2) as is, an old string as is; a run-time string copied
 // once: the header (marker -1, the bytes pointer = the copy's FINAL address + 24, the length), then the
@@ -1706,12 +2265,11 @@ fn state_asm_copy_list_str() -> string {
 	b.lo	Lstc_ml_ret
 	ldr	x9, [x20, #8]
 	cbz	x9, Lstc_ml_new
-	ldr	x10, [x20, #24]
-	cmp	x0, x10
-	b.lo	Lstc_ml_new
-	ldr	x10, [x20, #32]
-	cmp	x0, x10
-	b.lo	Lstc_ml_ret
+	mov	x12, x30
+	mov	x9, x0
+	bl	Lstc_is_old
+	mov	x30, x12
+	cbnz	x9, Lstc_ml_ret
 Lstc_ml_new:
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
@@ -1750,15 +2308,12 @@ Lstc_ml_chunk:
 	cbz	x27, Lstc_ml_done
 ; Evacuation: an old chunk ends the walk; the copy before it links to the old chunk as it is (the rest of
 ; the spine is old too). Without this a cons onto the state's list would copy the whole list every
-; dispatch and leave the copies as garbage above the edge.
+; dispatch and leave the copies as garbage in the chain.
 	ldr	x9, [x20, #8]
 	cbz	x9, Lstc_ml_chunk_new
-	ldr	x10, [x20, #24]
-	cmp	x27, x10
-	b.lo	Lstc_ml_chunk_new
-	ldr	x10, [x20, #32]
-	cmp	x27, x10
-	b.hs	Lstc_ml_chunk_new
+	mov	x9, x27
+	bl	Lstc_is_old
+	cbz	x9, Lstc_ml_chunk_new
 	ldr	x11, [sp, #32]
 	str	x27, [x11]
 	b	Lstc_ml_done
@@ -1847,12 +2402,11 @@ Lstc_str:
 	b.eq	Lstc_str_ret
 	ldr	x9, [x20, #8]
 	cbz	x9, Lstc_str_new
-	ldr	x10, [x20, #24]
-	cmp	x0, x10
-	b.lo	Lstc_str_new
-	ldr	x10, [x20, #32]
-	cmp	x0, x10
-	b.lo	Lstc_str_ret
+	mov	x12, x30
+	mov	x9, x0
+	bl	Lstc_is_old
+	mov	x30, x12
+	cbnz	x9, Lstc_str_ret
 Lstc_str_new:
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
@@ -1904,12 +2458,9 @@ fn state_asm_evacuate_copy_all() -> string {
     "	.globl	_silica_rt_state_evacuate
 	.p2align	2
 _silica_rt_state_evacuate:
-; X0 = ACB, X1 = root, X2 = root descriptor, X3 = the low end of the old-node range (the entry edge)
-; -> X0 = the root's final address, X1 = 0 (1: no table). The
-; scratch cursor X19 starts at the bottom of the committed run and goes down; a scratch node's final address
-; is its scratch address + (edge - run bottom), so the edge-bound block is moved to [edge - E, edge) by one
-; memmove (the two ranges overlap when the dead frames are shallower than E). The new edge is edge - E
-; rounded down to 16; #568 grows by E (hole pops counted themselves in _silica_rt_state_alloc).
+; X0 = ACB, X1 = root, X2 = root descriptor -> X0 = the root's final address, X1 = 0 (1: no table). Every
+; new node is written once, at its final address in the state chain (Lstc_bump_evac), which counts it in
+; #568; a pointer into the chain is old and kept (Lstc_is_old). No scratch and no move.
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #-16]!
@@ -1922,57 +2473,17 @@ _silica_rt_state_evacuate:
 	mov	x25, x0
 	mov	x26, x1
 	mov	x27, x2
-	ldr	x8, [x25, #272]
-	ldr	x9, [x25, #280]
-	add	x9, x8, x9
-	ldr	x10, [x25, #528]
-	ldr	x11, [x25, #288]
-	sub	x11, x9, x11
-	mov	x19, x11
+	mov	x19, xzr
 	str	xzr, [x20]
 	mov	x12, #1
 	str	x12, [x20, #8]
 	str	x25, [x20, #16]
-; The OLD range is [X3, top): X3 is the entry edge, which is #528 except after a dispatch that took
-; retained buffers, where #528 is already the lowest retained block (dispatch_end, design §7).
-	stp	x3, x9, [x20, #24]
-	str	xzr, [x20, #40]
-	str	x11, [x20, #48]
-	sub	x12, x10, x11
-	str	x12, [x20, #56]
+	stp	xzr, xzr, [x20, #24]
+	stp	xzr, xzr, [x20, #40]
+	str	xzr, [x20, #56]
+	mov	x9, #-1
+	str	x9, [x20, #24]
 	bl	Lstc_run
-	cbnz	x1, Lste_done
-	mov	x26, x0
-	ldr	x2, [x20, #40]
-	cbz	x2, Lste_placed
-	ldr	x9, [x20, #56]
-	add	x0, x19, x9
-	mov	x1, x19
-	bl	_memmove
-	ldr	x10, [x25, #528]
-	ldr	x2, [x20, #40]
-; SD-41: X11 = the run bottom at entry (the scratch started there: entry edge - CCB +56).
-	ldr	x11, [x20, #56]
-	sub	x11, x10, x11
-	sub	x10, x10, x2
-	and	x10, x10, #0xfffffffffffffff0
-	str	x10, [x25, #528]
-	ldr	x9, [x25, #568]
-	add	x9, x9, x2
-	str	x9, [x25, #568]
-; The scratch below min(new edge, entry run bottom) is dead now: give it back.
-	cmp	x10, x11
-	csel	x11, x10, x11, lo
-	ldr	x8, [x25, #272]
-	ldr	x9, [x25, #280]
-	add	x9, x8, x9
-	sub	x1, x9, x11
-	mov	x0, x25
-	bl	_silica_rt_stack_trim_scratch
-Lste_placed:
-	mov	x0, x26
-	mov	x1, #0
-Lste_done:
 	add	sp, sp, #64
 	ldp	x27, x28, [sp], #16
 	ldp	x25, x26, [sp], #16
@@ -1984,15 +2495,16 @@ Lste_done:
 	.globl	_silica_rt_state_copy_all
 	.p2align	2
 _silica_rt_state_copy_all:
-; X0 = ACB, X1 = root, X2 = root descriptor -> X0 = the new root, X1 = 0 (1: no table, 2: the reservation
-; cannot hold the scratch). The live state is measured (B, rounded to 16), copied into a scratch block
-; just below the lower of the committed run's bottom and the new area's bottom (so the block overlaps
-; neither a source nor its destination), moved to [top - 1040 - B, top - 1040), the 129 heads are zeroed,
-; #528 = the compacted end, #568 = B. The caller applies the state policy to the edge (§4.7).
-; The monitor and link halves (the list at ACB #608, 32-byte nodes of the old area; the header comment) are
-; the area's second root: X27 = their bytes, added to B; each is copied into the scratch directly above
-; the state's copy, its link written as the final address of the next, and the new head stored at #608
-; before the one move, which carries them to the top of the new area.
+; X0 = ACB, X1 = root, X2 = root descriptor -> X0 = the new root, X1 = 0 (1: no table, 2: no segment for
+; the copy). The live state is measured (rounded to 16) and the monitor and link halves (the list at ACB
+; #608, 32-byte nodes of the old chain; the header comment) are added: B = X22, the halves X27 of it. The
+; to-space X25 is one segment of at least 1,104 + B bytes: the spare of the old first segment (X24) when
+; it is large enough, else a new mapping of whole pages (a spare too small goes back first). The state is
+; copied to [X28, ...) = the segment + 1104 at final addresses (delta 0), each half directly above it with
+; its link final and the new head at #608. The to-space then IS the chain (#160 = #168, cursor past B,
+; empty heads, #568 = B) and the old chain goes: under :keep_state_area (#576 = 0) its first segment is
+; cleared whole and kept as the new first segment's spare, every other segment is cleared and unmapped.
+; B = 0 (a scalar root and no halves) leaves no chain.
 	stp	x29, x30, [sp, #-96]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -2018,49 +2530,71 @@ Lsca_half_count:
 	b	Lsca_half_count
 Lsca_half_counted:
 	add	x22, x22, x27
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	sub	x23, x9, #1040
-	sub	x23, x23, x22
-	ldr	x10, [x19, #288]
-	sub	x10, x9, x10
-	cmp	x23, x10
-	csel	x24, x23, x10, lo
-	sub	x25, x24, x22
-	cmp	x25, x10
-	b.hs	Lsca_committed
+	cbz	x22, Lsca_empty
+	lsr	x9, x22, #40
+	cbnz	x9, Lsca_noroom
+	add	x23, x22, #1104
+	ldr	x24, [x19, #160]
+	cbz	x24, Lsca_map
+	ldr	x25, [x24, #56]
+	cbz	x25, Lsca_map
+	str	xzr, [x24, #56]
+	ldr	x9, [x25, #8]
+	cmp	x9, x23
+	b.hs	Lsca_spare
 	mov	x0, x19
 	mov	x1, x25
-	bl	_silica_rt_stack_grow_to
-	cmp	x0, #1
-	b.eq	Lsca_noroom
-	cmp	x0, #2
-	b.eq	Lsca_noroom
-Lsca_committed:
+	bl	Lsts_unmap
+Lsca_map:
+	adrp	x10, _silica_rt_stack_page@PAGE
+	ldr	x10, [x10, _silica_rt_stack_page@PAGEOFF]
+	sub	x10, x10, #1
+	add	x1, x23, x10
+	bic	x1, x1, x10
+	mov	x0, x19
+	bl	Lsts_map
+	cbz	x0, Lsca_noroom
+	mov	x25, x0
+	b	Lsca_to
+Lsca_spare:
+; The spare was cleared whole, header and head table included, when it was kept (the release clear, where
+; the old chain is given up below), and its bytes (+8) and low word (+48) were written again after that
+; clear. It never left the actor, so it is not cleared a second time here, like a kept stack chunk and a
+; state hole (owner decision 2026-12-04). Every other header word and the 129 heads read zero; the end
+; and the owner are written here, the cursor at Lsca_to.
+	ldr	x28, [x25, #8]
+	add	x9, x25, x28
+	str	x9, [x25, #24]
+	str	x19, [x25, #32]
+Lsca_to:
+; The to-space is on no chain until the copy is done: while it runs it is the actor's copy under way
+; (#648, tag 2), so an actor ended from inside the copy gives it back (_silica_rt_copy_abandon).
+	orr	x9, x25, #2
+	str	x9, [x19, #648]
+	add	x28, x25, #1104
+	add	x9, x28, x22
+	str	x9, [x25, #16]
 	mov	x0, x20
 	mov	x1, x21
-	mov	x2, x25
-	mov	x3, x24
-	sub	x4, x23, x25
+	mov	x2, x28
+	sub	x3, x9, x27
+	mov	x4, xzr
 	bl	_silica_rt_state_copy
-	cbnz	x1, Lsca_notable
+	str	xzr, [x19, #648]
+	cbnz	x1, Lsca_copy_failed
 	mov	x26, x0
-; The halves: X9 the scratch cursor (the state's copy ends at X25 + B - X27), X10 the relocation delta,
-; X11 the old node, X12 the final address of the copy after this one (0 after the last).
+; The halves: X9 the cursor in the to-space (the state's copy ends at X28 + B - X27), X11 the old node,
+; X12 the address of the copy after this one (0 after the last).
 	cbz	x27, Lsca_half_done
-	sub	x9, x22, x27
-	add	x9, x25, x9
-	sub	x10, x23, x25
+	add	x9, x28, x22
+	sub	x9, x9, x27
 	ldr	x11, [x19, #608]
-	add	x12, x9, x10
-	str	x12, [x19, #608]
+	str	x9, [x19, #608]
 Lsca_half_copy:
 	ldp	x13, x14, [x11, #8]
 	ldr	x15, [x11, #24]
 	ldr	x11, [x11]
 	add	x12, x9, #32
-	add	x12, x12, x10
 	cmp	x11, #0
 	csel	x12, xzr, x12, eq
 	str	x12, [x9]
@@ -2069,29 +2603,55 @@ Lsca_half_copy:
 	add	x9, x9, #32
 	cbnz	x11, Lsca_half_copy
 Lsca_half_done:
-	mov	x0, x23
-	mov	x1, x25
-	mov	x2, x22
-	bl	_memcpy
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x0, x8, x9
-	sub	x0, x0, #1040
-	mov	x1, xzr
-	mov	x2, #1040
-	bl	_memset
-	str	x23, [x19, #528]
+	str	x25, [x19, #160]
+	str	x25, [x19, #168]
 	str	x22, [x19, #568]
-; SD-41: the scratch [x25, x24) is dead now; keep [x24, top) (the new area and the run as it was).
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	sub	x1, x9, x24
+; The old chain (X24 its first segment, 0: there was none; its spare is detached already). X23 walks
+; what is unmapped.
+	mov	x23, x24
+	cbz	x24, Lsca_ok
+	ldr	x9, [x19, #576]
+	cbnz	x9, Lsca_drop
+	ldr	x23, [x24]
+	ldr	x28, [x24, #8]
+	mov	x0, x24
+	mov	x1, x28
+	bl	_silica_rt_clear_release
+	str	x28, [x24, #8]
+	add	x9, x24, #64
+	str	x9, [x24, #48]
+	str	x24, [x25, #56]
+Lsca_drop:
+	cbz	x23, Lsca_ok
+	mov	x1, x23
+	ldr	x23, [x23]
 	mov	x0, x19
-	bl	_silica_rt_stack_trim_scratch
+	bl	Lsts_unmap
+	b	Lsca_drop
+Lsca_ok:
 	mov	x0, x26
 	mov	x1, #0
 	b	Lsca_ret
+Lsca_empty:
+; Nothing live: the copy runs for its answer only (a root that measures 0 is answered as it is; nothing is
+; bumped), then every segment goes back.
+	mov	x0, x20
+	mov	x1, x21
+	mov	x2, xzr
+	mov	x3, xzr
+	mov	x4, xzr
+	bl	_silica_rt_state_copy
+	cbnz	x1, Lsca_notable
+	mov	x26, x0
+	mov	x0, x19
+	bl	_silica_rt_state_chain_release
+	str	xzr, [x19, #568]
+	b	Lsca_ok
+Lsca_copy_failed:
+; No table for the copy: the to-space goes back; the old chain is as it was (less its spare).
+	mov	x0, x19
+	mov	x1, x25
+	bl	Lsts_unmap
 Lsca_notable:
 	mov	x0, x20
 	mov	x1, #1
@@ -2115,7 +2675,7 @@ fn state_asm_retire_log() -> string {
 	.p2align	2
 _silica_rt_state_retire:
 ; X0 = node, X1 = its bytes (the static size the emitter computed from the ref's type, the copier's
-; sizes). Logged only while #560 is set and the node lies in [edge, top): a node in a frame or a mailbox
+; sizes). Logged only while #560 is set and the node lies in the state chain: a node in a frame or a mailbox
 ; buffer dies with its owner. The log doubles when full (64 entries first); a failed growth ends the actor.
 	stp	x29, x30, [sp, #-48]!
 	mov	x29, sp
@@ -2128,14 +2688,10 @@ _silica_rt_state_retire:
 	mov	x21, x0
 	ldr	x9, [x21, #560]
 	cbz	x9, Lstr_done
-	ldr	x9, [x21, #528]
-	cmp	x19, x9
-	b.lo	Lstr_done
-	ldr	x8, [x21, #272]
-	ldr	x9, [x21, #280]
-	add	x9, x8, x9
-	cmp	x19, x9
-	b.hs	Lstr_done
+	mov	x9, x19
+	mov	x10, x21
+	bl	Lstc_is_state
+	cbz	x9, Lstr_done
 	ldr	x9, [x21, #544]
 	ldr	x10, [x21, #552]
 	cmp	x9, x10
@@ -2146,7 +2702,7 @@ _silica_rt_state_retire:
 	csel	x10, x10, x11, hs
 	ldr	x0, [x21, #536]
 	lsl	x1, x10, #4
-	bl	_realloc
+	bl	_silica_rt_realloc_clear
 	cbz	x0, Lstr_oom
 	str	x0, [x21, #536]
 ; The new capacity (the same doubling, 64 entries first) is stored only now that the block has it; a
@@ -2206,8 +2762,8 @@ fn state_asm_dispatch_end() -> string {
 _silica_rt_state_dispatch_end:
 ; X0 = ACB, X1 = the new state as the behaviour returned it -> X0 = the root to store at ACB #0. Runs on
 ; the carrier's stack after the behaviour returned (the actor's frames are dead) and before the release
-; algorithm. X19 ACB, X20 the returned state, X21 the descriptor (#592), X22 the edge at entry, X23 the
-; old root (#0), X24 compacted, X25 the answer.
+; algorithm. X19 ACB, X20 the returned state, X21 the descriptor (#592), X23 the old root (#0), X25 the
+; answer. A retained buffer (alloc_buf_retained) is a node of the state chain already: nothing to place.
 	stp	x29, x30, [sp, #-80]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -2217,26 +2773,8 @@ _silica_rt_state_dispatch_end:
 	mov	x19, x0
 	mov	x20, x1
 	ldr	x21, [x19, #592]
-	ldr	x22, [x19, #528]
 	ldr	x23, [x19]
-	mov	x24, xzr
 	mov	x25, x20
-; Retained buffers (alloc_buf_retained, design §7, the pin rule): X26 = the pending list (top - 8; read only
-; when the header is committed), lowest block first. The edge goes down to that block now, so the blocks
-; are inside [edge, top) when the walk and the next dispatch see them; the evacuation is told the entry
-; edge (X3 = X22) as the low end of the OLD range, so the frame nodes between the blocks are still copied
-; (their gaps become holes at Lsde_policy), and its edge-bound block goes below the lowest retained one.
-	mov	x26, xzr
-	ldr	x9, [x19, #288]
-	cmp	x9, #1040
-	b.lo	Lsde_no_retained
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	ldr	x26, [x9, #-8]
-	cbz	x26, Lsde_no_retained
-	str	x26, [x19, #528]
-Lsde_no_retained:
 	cbz	x21, Lsde_scalar
 	cmp	x20, #65536
 	b.lo	Lsde_scalar
@@ -2251,20 +2789,16 @@ Lsde_no_retained:
 	mov	x0, x19
 	mov	x1, x20
 	mov	x2, x21
-	mov	x3, x22
 	bl	_silica_rt_state_evacuate
 	cbnz	x1, Lsde_no_room
 	mov	x25, x0
 	cmp	x23, x25
 	b.eq	Lsde_drain
 Lsde_old_shell:
-	cmp	x23, x22
-	b.lo	Lsde_drain
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	cmp	x23, x9
-	b.hs	Lsde_drain
+	mov	x9, x23
+	mov	x10, x19
+	bl	Lstc_is_state
+	cbz	x9, Lsde_drain
 	ldp	x1, x2, [x21, #16]
 	cmp	x1, #4
 	b.eq	Lsde_root_agg
@@ -2309,14 +2843,13 @@ Lsde_copy_all:
 	bl	_silica_rt_state_copy_all
 	cbnz	x1, Lsde_no_room
 	mov	x25, x0
-	mov	x24, #1
 	str	xzr, [x19, #544]
 	b	Lsde_policy
 Lsde_scalar:
 ; A scalar new state of a DESCRIBED type (an atom replacing a record or a buffer) reaches no node. An
 ; unproven behaviour, or a compaction request, takes the fallback as a pointer state does: copy_all of a
 ; scalar root measures 0, copies nothing and leaves an empty area (every old node, buffers included, is
-; dropped; the state policy then applies as after any compaction). A proven one frees the old root shell
+; dropped; the state policy applies as at any compaction). A proven one frees the old root shell
 ; as on the evacuating path, then drains the log (which holds the old buffers the epilogue retired). A
 ; state type with no descriptor has no nodes: only the log is drained.
 	cbz	x21, Lsde_scalar_undescribed
@@ -2332,78 +2865,8 @@ Lsde_scalar_undescribed:
 	cbz	x9, Lsde_policy
 	b	Lsde_drain
 Lsde_policy:
-	cbz	x26, Lsde_policy_go
-; The pending blocks are state nodes now; the dead frame bytes between them, and between the highest one
-; and the entry edge, become holes (each piece a multiple of 16: the blocks and the entry edge are
-; 16-aligned). #568 grows by the whole [lowest block, entry edge) and each hole's push takes its piece
-; off again, so it ends up counting the retained bytes. Then the pending list is emptied.
-	ldr	x8, [x19, #568]
-	sub	x9, x22, x26
-	add	x8, x8, x9
-	str	x8, [x19, #568]
-	mov	x20, x26
-Lsde_rt_loop:
-; Each block's front gap G ([x20, x20 + G), the pending link and G itself, both read first) becomes a hole;
-; its node [x20 + G, + round8(count + 8)) stays; the block ends where the node does.
-	ldr	x21, [x20]
-	ldr	x11, [x20, #8]
-	add	x12, x20, x11
-	ldr	x13, [x12]
-	add	x13, x13, #15
-	and	x13, x13, #0xfffffffffffffff8
-	mov	x0, x19
-	mov	x1, x20
-	mov	x2, x11
-	bl	_silica_rt_state_free
-	add	x1, x12, x13
-	sub	x2, x22, x1
-	cbz	x21, Lsde_rt_piece
-	sub	x2, x21, x1
-Lsde_rt_piece:
-	cmp	x2, #16
-	b.lt	Lsde_rt_next
-	mov	x0, x19
-	bl	_silica_rt_state_free
-Lsde_rt_next:
-	mov	x20, x21
-	cbnz	x20, Lsde_rt_loop
-	ldr	x8, [x19, #272]
-	ldr	x9, [x19, #280]
-	add	x9, x8, x9
-	str	xzr, [x9, #-8]
-Lsde_policy_go:
-	cbz	x24, Lsde_done
-; A compaction ran: the kept gap of the last one (#160, #168) is gone with the old layout.
-	stp	xzr, xzr, [x19, #160]
-	ldr	x9, [x19, #576]
-	cbnz	x9, Lsde_shrink
-; :keep_state_area: the edge never moves up (the area keeps its largest size); it moves down only when
-; the compacted state is larger than the old area. The gap above the old edge is reclaimed by the next
-; compaction; it is above the edge, so the stack measurer never scans it. Until then it is recorded as
-; the kept gap [old edge, compacted end) (#160, #168), from which _silica_rt_state_alloc serves the
-; runtime's own nodes (the monitor and link halves; the header comment).
-	ldr	x9, [x19, #528]
-	cmp	x9, x22
-	b.ls	Lsde_done
-	stp	x22, x9, [x19, #160]
-	str	x22, [x19, #528]
-	b	Lsde_done
-Lsde_shrink:
-; :shrink_after_compaction / :compact_on_request: the edge is the compacted end; the pages between the
-; old edge and the new one go back (keep = the committed bytes below the old edge), and the gap is zeroed
-; so no old state word reads as frame depth.
-	ldr	x9, [x19, #528]
-	cmp	x9, x22
-	b.ls	Lsde_done
-	ldr	x8, [x19, #272]
-	ldr	x10, [x19, #280]
-	add	x10, x8, x10
-	ldr	x11, [x19, #288]
-	sub	x10, x10, x11
-	sub	x1, x22, x10
-	sub	x2, x9, x22
-	mov	x0, x19
-	bl	_silica_rt_stack_release_to
+; The state policy (#576) was applied by the compaction itself (_silica_rt_state_copy_all: the old chain
+; unmapped, or its first segment kept as the spare); an evacuation moves nothing, so nothing is left to do.
 Lsde_done:
 	str	xzr, [x19, #584]
 	str	xzr, [x19, #560]
@@ -2421,7 +2884,7 @@ Lsde_no_room:
 	.globl	_silica_rt_state_fail_actor
 _silica_rt_state_fail_actor:
 Lstc_fail_actor:
-; X0 = ACB: the state does not fit the reservation, or the runtime's own table or log could not be
+; X0 = ACB: the state chain cannot grow, or the runtime's own table or log could not be
 ; allocated (decision 39): (:explicit, :reservation_exceeded) when the program lowered the reservation
 ; (#376), (:explicit, :out_of_memory) otherwise. _silica_rt_actor_fail_current leaves this stack (the
 ; carrier's base, or the thread's alternate stack) and never returns.
@@ -2439,6 +2902,116 @@ Lstc_fail_default:
 "
 }
 
+// The release clear (spec 12.4.4, release kinds). A frame is cleared by the emitted code on return and is
+// reused almost at once, so that clear keeps the memory in cache (emitter_core frame_clear_on_return_asm). A
+// runtime release (silica_rt_free_clear and silica_rt_realloc_clear for every runtime block, state nodes,
+// the state and scratch ranges evacuation and compaction vacate) goes through silica_rt_clear_release, which
+// clears with non-temporal stores from release_clear_nt_min_bytes up.
+//
+// release_clear_nt_min_bytes is the one place the threshold lives, to be tuned after measurement. 256 bytes:
+// below four cache lines the ordinary stores of the unaligned head and tail are most of the work and a
+// non-temporal store would cover only part of a line (on x86-64 a partly written write-combining buffer is
+// flushed as partial writes, the slow case); small blocks (mailbox nodes, timer records, list cells) are
+// also the ones malloc hands out again soonest, while they are still in cache. At 256 bytes or more the
+// head and tail are at most 63 bytes each and three whole lines or more go out non-temporally.
+fn release_clear_nt_min_bytes() -> string {
+    "256"
+}
+
+fn state_asm_release_clear() -> string {
+    concat(concat("	.globl	_silica_rt_clear_release
+	.p2align	2
+_silica_rt_clear_release:
+; X0 = address, X1 = bytes (any alignment; 0 stores nothing): writes zero over [X0, X0 + X1) for a
+; runtime release (spec 12.4.4: memory is zeroed when it is released). What the runtime takes back
+; (a freed block, a vacated state or scratch range) may not be touched again for a long time, so from
+; release_clear_nt_min_bytes up the clear uses non-temporal stores (STNP), which do not fill the cache:
+; ordinary stores up to a 64-byte boundary, four STNPs per 64 bytes, ordinary stores for the tail, then
+; DMB ISHST, so the zeros are ordered before every later store of this thread (the free-list link, the
+; unlock, the hand-back) that lets another thread reuse the memory. Below the threshold ordinary stores
+; clear it and no barrier is needed (they are ordinary stores, ordered by the release that follows).
+; Leaf, no stack; clobbers X0, X8 and X9 only (X1-X7 and X10-X17 survive).
+	add	x9, x0, x1
+	cmp	x1, #", release_clear_nt_min_bytes()), "
+	b.hs	Lclr_nt
+Lclr_b:
+	cmp	x0, x9
+	b.hs	Lclr_ret
+	tst	x0, #7
+	b.eq	Lclr_16
+	strb	wzr, [x0], #1
+	b	Lclr_b
+Lclr_16:
+	add	x8, x0, #16
+	cmp	x8, x9
+	b.hi	Lclr_8
+	stp	xzr, xzr, [x0], #16
+	b	Lclr_16
+Lclr_8:
+	add	x8, x0, #8
+	cmp	x8, x9
+	b.hi	Lclr_1
+	str	xzr, [x0], #8
+Lclr_1:
+	cmp	x0, x9
+	b.hs	Lclr_ret
+	strb	wzr, [x0], #1
+	b	Lclr_1
+Lclr_ret:
+	ret
+; At least release_clear_nt_min_bytes (256 or more): the head (at most 63 bytes) leaves three whole
+; 64-byte blocks or more, so the block loop runs at least once.
+Lclr_nt:
+	tst	x0, #7
+	b.eq	Lclr_nt_8
+	strb	wzr, [x0], #1
+	b	Lclr_nt
+Lclr_nt_8:
+	tbz	x0, #3, Lclr_nt_16
+	str	xzr, [x0], #8
+Lclr_nt_16:
+	tbz	x0, #4, Lclr_nt_32
+	stp	xzr, xzr, [x0], #16
+Lclr_nt_32:
+	tbz	x0, #5, Lclr_nt_blocks
+	stp	xzr, xzr, [x0], #16
+	stp	xzr, xzr, [x0], #16
+Lclr_nt_blocks:
+	and	x8, x9, #0xffffffffffffffc0
+Lclr_nt_loop:
+	stnp	xzr, xzr, [x0]
+	stnp	xzr, xzr, [x0, #16]
+	stnp	xzr, xzr, [x0, #32]
+	stnp	xzr, xzr, [x0, #48]
+	add	x0, x0, #64
+	cmp	x0, x8
+	b.lo	Lclr_nt_loop
+; The tail: X8 = the bytes left (under 64) from a 64-byte boundary, largest piece first.
+	sub	x8, x9, x0
+	tbz	x8, #5, Lclr_nt_t16
+	stp	xzr, xzr, [x0], #16
+	stp	xzr, xzr, [x0], #16
+Lclr_nt_t16:
+	tbz	x8, #4, Lclr_nt_t8
+	stp	xzr, xzr, [x0], #16
+Lclr_nt_t8:
+	tbz	x8, #3, Lclr_nt_t4
+	str	xzr, [x0], #8
+Lclr_nt_t4:
+	tbz	x8, #2, Lclr_nt_t2
+	str	wzr, [x0], #4
+Lclr_nt_t2:
+	tbz	x8, #1, Lclr_nt_t1
+	strh	wzr, [x0], #2
+Lclr_nt_t1:
+	tbz	x8, #0, Lclr_nt_fence
+	strb	wzr, [x0], #1
+Lclr_nt_fence:
+	dmb	ishst
+	ret
+")
+}
+
 fn emit_actor_state_runtime_asm() -> string {
-    concat(concat(concat(concat(state_asm_alloc_free(), state_asm_install()), concat(state_asm_table(), concat(state_asm_measure_root(), state_asm_measure_agg()))), concat(concat(state_asm_measure_ref(), state_asm_measure_list_str()), concat(concat(state_asm_copy_root(), state_asm_copy_agg()), concat(state_asm_copy_ref(), state_asm_copy_list_str())))), concat(state_asm_evacuate_copy_all(), concat(state_asm_retire_log(), state_asm_dispatch_end())))
+    concat(concat(concat(concat(state_asm_alloc_free(), state_asm_install()), concat(concat(state_asm_table(), state_asm_walk_far()), concat(state_asm_measure_root(), state_asm_measure_agg()))), concat(concat(state_asm_measure_ref(), state_asm_measure_list_str()), concat(concat(state_asm_copy_root(), state_asm_copy_agg()), concat(state_asm_copy_ref(), state_asm_copy_list_str())))), concat(state_asm_evacuate_copy_all(), concat(state_asm_retire_log(), concat(state_asm_dispatch_end(), state_asm_release_clear()))))
 }

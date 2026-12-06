@@ -27,8 +27,8 @@
 //   silica_rt_ordering_bundle_make(fn, orient) -> (fn ^ orient * K2) & 0x7fff_ffff_ffff_ffff
 //   silica_rt_canonical_arena_lookup(key)      -> region base for a non-zero specialization key
 //                                                (a 512-entry open-addressing table; the region is a
-//                                                4128-byte block laid out as prims_memory's regions,
-//                                                so silica_rt_region_grow can extend it)
+//                                                4128-byte block laid out as prims_memory's regions;
+//                                                it is never extended)
 //   silica_rt_canonical_arena_same(a, b)       -> 0/1
 //   silica_rt_checked_i64_add(a, b), _mul(a, b), _add1(a)
 //                                              -> a2 = 1 when the result fits, 0 on overflow;

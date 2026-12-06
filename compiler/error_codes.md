@@ -68,6 +68,7 @@ The lexer stops at the first lexical error and the driver reports it as a `Lexic
 - E1070 FunctionTooManyParameters — a function has more than 8 parameters (parse time)
 - E1071 FunctionLiteralMissingReturnType — a function literal has no `-> type` before its body (the return type is never inferred, and the retired `: type` form is rejected; spec 3.3.6)
 - E1072 UnsupportedFunctionLiteralCapture — a function literal captures a binding that is not an integer-typed binding of an integer literal where the literal is written (a parameter, a computed value, a non-integer literal, a rebound name or an enclosing literal's formal); closure environments are not supported (spec 3.3.6)
+- E1073 CaseMissingOf — a `case` expression has no `of` after its scrutinee (`case <expr> {`); reported at the `case` keyword instead of reading on to a later `of` (spec 3.3.3)
 - E1080 ForeignDeclarationSyntax — malformed FFI surface (for example wrapper_meta not followed by a string literal path and `;`)
 
 ### Type checker (E2000-E2999)

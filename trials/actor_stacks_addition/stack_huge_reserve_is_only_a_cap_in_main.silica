@@ -1,0 +1,75 @@
+// §15.1.2.2: a reserve given in stack_policy(reserve, ...) is only a cap over the actor's stack chunks
+// and state segments; nothing is reserved or mapped at spawn. main spawns an actor with a reserve of
+// 2^62 bytes, far beyond any address space: the spawn succeeds (it used to end the program with a
+// runtime abort, "stack reservation failed", exit status 71), the actor runs and replies, and its
+// usage reads the cap as `reserved`, with nothing committed before the first dispatch.
+// Each reading is a boolean, because the committed byte counts depend on the host's page and chunk size.
+//
+// Expected output, one line each: true (reserved == 2^62), true (committed == 0 right after the
+// spawn), 2 (call(w, 1) on state 1), true (committed > 0 afterwards, :keep_high_water), true (reserved
+// still 2^62), after; then the status line 0.
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg + state, state)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(1, beh, stack_policy(4611686018427387904, :keep_high_water), state_policy(:keep_state_area));
+        before: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+        print_boolean(before.reserved == 4611686018427387904);
+        println("");
+        print_boolean(before.committed == 0);
+        println("");
+        r: int64 <- call(w, 1 impl ActorMessage {});
+        print_int64(r);
+        println("");
+        after: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+        print_boolean(after.committed > 0);
+        println("");
+        print_boolean(after.reserved == 4611686018427387904);
+        println("");
+        println("after")
+    produces
+        pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236).
+// region_dump_limit is called once at registration; 0 disables region dumps.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report: no supervisor (a null pointer prints as 0x0 on
+// Darwin, (nil) on glibc, 0x00000000 on the ESP32-S3 board) and frame #0 `<unknown behavior>`,
+// the runtime-owned supervisor behaviour. A worker's report always names its behaviour.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+// A registered reporter receives every report the runtime would otherwise write to stderr, so it
+// writes the report there itself. The root supervisor's report ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Spawns the FailureReporter and registers it.
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

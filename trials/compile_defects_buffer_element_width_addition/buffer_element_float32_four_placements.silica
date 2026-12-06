@@ -1,0 +1,105 @@
+// Defect family: buffer element size, scale and width. A float32 buffer in four placements:
+//   frame:   a buffer allocated and dropped inside one small function (fr_frame); the region-less alloc_buf(n) form is
+//            rejected outside FFI (E2323), so the frame buffer is the function's own region buffer, as in the repro of this defect
+//   region:  a buffer of alloc_region held ACROSS a call (fr_region): written, then dirty(float32) runs (it makes its own
+//            frame buffer, writes sentinel values 9.5 at every index and returns), then the buffer is read back
+//   main:    main calls both functions itself and prints
+//   actor:   the same two calls inside an actor (trial_support_atom@run)
+// val(0..4) = 1234.5, 0.0625, -8.25, 100000.5, 0.375. fr_frame writes val(1), val(3) at indices 3 and 1 (parameters) and returns their
+// element sum val(1)+val(3) = 0.0625 + 100000.5; fr_region writes val(0), val(2), val(4), calls dirty, reads them
+// back and returns true when the three reads equal what was written and dirty(2) returned 9.5 (each comparison is turned into 0 or 1 at once; no float is kept in a local across a later call, see the note in the README).
+// The frame function's result is compared with the same sum computed in the caller (exact: both operands and the sum are
+// exact in float32). Expected: four lines of true (main frame, main region, actor frame, actor region), done, then the
+// status line (atom index 2).
+// Today (2026-12-04): fails to ASSEMBLE ('LDR S0, [X1, X2, LSL #3]' is rejected).
+
+use trial_support_atom;
+
+fn val(k: int64) -> float32 {
+    case k of {
+        0 -> 1234.5;
+        1 -> 0.0625;
+        2 -> -8.25;
+        3 -> 100000.5;
+        _: int64 -> 0.375
+    }
+}
+
+fn fr_frame(ia: int64, ib: int64) -> float32 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, float32, 4) <- alloc_buf(r, 4);
+        _: atom <- write_buf(b, ia, val(1));
+        _: atom <- write_buf(b, ib, val(3));
+        x: float32 <- read_buf(b, ia);
+        y: float32 <- read_buf(b, ib)
+    produces
+        pure x + y
+    end
+}
+
+fn dirty(n: int64) -> float32 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, float32, 4) <- alloc_buf(r, 4);
+        _: atom <- write_buf(b, 0, 9.5);
+        _: atom <- write_buf(b, 1, 9.5);
+        _: atom <- write_buf(b, 2, 9.5);
+        _: atom <- write_buf(b, 3, 9.5);
+        x: float32 <- read_buf(b, n)
+    produces
+        pure x
+    end
+}
+
+fn fr_region(i0: int64, i2: int64, i4: int64) -> boolean {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, float32, 5) <- alloc_buf(r, 5);
+        _: atom <- write_buf(b, i0, val(i0));
+        _: atom <- write_buf(b, i2, val(i2));
+        _: atom <- write_buf(b, i4, val(i4));
+        c9: int64 <- case dirty(2) == 9.5 of { true -> 0; false -> 1 };
+        c0: int64 <- case read_buf(b, i0) == val(0) of { true -> 0; false -> 1 };
+        c2: int64 <- case read_buf(b, i2) == val(2) of { true -> 0; false -> 1 };
+        c4: int64 <- case read_buf(b, i4) == val(4) of { true -> 0; false -> 1 }
+    produces
+        pure (c9 + c0 + c2 + c4) == 0
+    end
+}
+
+fn frame_ok() -> boolean {
+    sequence
+        s: float32 <- fr_frame(3, 1);
+        e: float32 <- val(1) + val(3)
+    produces
+        pure s == e
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        print_boolean(frame_ok());
+        println("");
+        print_boolean(fr_region(0, 2, 4));
+        println("");
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[device_io]
+                print_boolean(frame_ok());
+                println("");
+                print_boolean(fr_region(0, 2, 4));
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

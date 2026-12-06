@@ -120,13 +120,13 @@ action (status 139).
 
    Why this test and not the alternatives: a per-thread "in handler" flag needs TLS the handler can
    reach without allocating, and it stays set when the handler leaves by `siglongjmp` (guarded-FFI
-   recovery, an actor failing on `:stack_exhausted`) unless every such exit clears it; the stack pointer
+   recovery, an actor failing on `:reservation_exceeded`) unless every such exit clears it; the stack pointer
    test keeps no state, so nothing can go stale. `SA_RESETHAND` resets the action for the whole process,
    which would take stack growth away from every other actor thread while one thread reports. A second
    handler would still need this test to know it was nested.
 1. a fault inside the current actor's reservation is stack growth (`silica_rt_stack_grow_to`): grown,
    return; the end of a reservation the program lowered, the actor fails with
-   `(:explicit, :stack_exhausted)` (supervision, not a process report); **the host refused to commit
+   `(:explicit, :reservation_exceeded)` (supervision, not a process report); **the host refused to commit
    memory: runtime abort** `cannot commit memory for a growing actor stack`, status 71, reported at the
    faulting pc read from the `ucontext` (§15.4.10.2);
 2. only now are the report fields recorded: the pc (`ucontext`), the fault address (`si_addr`), the current
@@ -335,7 +335,7 @@ Where it is applied:
   reports, but a fault on another thread does not take the abort's claim word.
 - On Linux the symbol is missing from most reports until the emitters write `.size` for their functions.
 - On the board a CPU exception in an actor ends only that actor (`silica_rt_actor_fault_hook`; a stack-guard hit in an actor ends it with
-  `(:explicit, :stack_exhausted)`); a fault in `main`, in the scheduler or in the
+  `(:explicit, :reservation_exceeded)`); a fault in `main`, in the scheduler or in the
   runtime's own code is fatal. The fatal report still has no actor fields.
 - **Implemented in defect batch 2 (2026-09-19):** a spawn whose stack reservation fails while `main` is the
   spawner is a runtime abort (`stack reservation failed`, 71; spec §15.1.2.2; trial

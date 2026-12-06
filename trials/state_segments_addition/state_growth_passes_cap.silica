@@ -1,0 +1,121 @@
+// A state that grows past a lowered reserve: the victim is spawned with stack_policy(1048576, ...), a
+// reserve of 1 MiB, and its state is a List of records { a: i, b: i }; every message (the value is
+// ignored) builds a new state with 1,000 more records on the old one (about 40 KB a message, so the
+// reserve is passed within a few dozen messages). A driver monitors the victim, casts it 500 messages
+// (a bound: a runtime that never ends the victim does not hang) and arms a 5 second timer. The victim
+// must end with (:explicit, :reservation_exceeded): the driver's DOWN arm prints that reason in the
+// form the passing trials use ("explicit reservation_exceeded") and ends the program with cast_exit(0).
+// If the timer fires first the driver prints "victim did not fail" and ends with status 1, a definite
+// wrong answer. The victim fails, so no root note is written, and the FailureReporter keeps the report
+// (the report text is not printed, nothing depends on it).
+// Forms borrowed from: actor_end_memory_addition/state_growth_past_reservation_returns_memory (lowered
+// reserve, reason_text with :reservation_exceeded, silent reporter, finish/give_up),
+// release_clear_addition/release_clear_zero_after_actor_end (send_after timer, :timeout).
+// Expected: explicit reservation_exceeded, then the status line (main returns 0).
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: i };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn grower(msg: int64, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    (:no_reply, build(1000, state))
+}
+
+fn blast(w: actor_ref, i: int64) -> boolean {
+    case i == 0 of {
+        true -> true;
+        false -> blast_one(w, i)
+    }
+}
+
+fn blast_one(w: actor_ref, i: int64) -> boolean {
+    sequence proc[concurrency]
+        _: boolean <- cast(w, i impl ActorMessage {})
+    produces
+        pure blast(w, i - 1)
+    end
+}
+
+fn reason_text(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> string {
+    case fr of {
+        :normal -> "normal";
+        :language_error -> "language_error";
+        :memory_fault -> "memory_fault";
+        :noproc -> "noproc";
+        :foreign_fault -> "foreign_fault";
+        :unknown -> "unknown";
+        (:explicit, a: atom) -> case a of {
+            :reservation_exceeded -> "explicit reservation_exceeded";
+            _: atom -> "explicit other"
+        }
+    }
+}
+
+fn say_and_exit(text: string, code: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        println(text);
+        _: boolean <- cast_exit(code)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn driver(msg: :start | :timeout | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                _: monitor_ref <- monitor(state);
+                _: boolean <- blast(state, 500);
+                _: timer_ref <- send_after(5000, me, :timeout impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        :timeout -> say_and_exit("victim did not fail", 1, state);
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> say_and_exit(reason_text(fr), 0, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        v: actor_ref <- spawn(empty, grower, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(v, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: keeps the failure report of the victim to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

@@ -66,9 +66,12 @@ is a fixed program-wide cost, not per actor. The numbers are per target: §7.1 (
 
 **Recycling (board).** ACBs and message nodes go to their own free lists and are never returned to the
 general heap, so a program's *peak historical* actor count, not its current one, sets a heap floor for the
-rest of its life. Stack chunks of a live actor go to a free list for its next dispatch; the chunks of an ended
-actor go back to the heap (`silica_rt_stack_to_heap`), so the peak of chunks ever in use at once is not kept
-for good (§7.1).
+rest of its life. There is no stack free list: a stack chunk that an actor releases goes straight back to the
+heap (cleared on release, and cleared again by the heap when it is next claimed), and an actor holds only the
+chunks its release algorithm keeps. An idle actor that holds no chunks takes first chunks from the heap at its
+next dispatch; if the heap cannot give them it is ended with (`:explicit`, `:out_of_memory`). An idle actor's
+state is always kept (the control block's state word, or its state chain), and a stateless actor allocates no
+state memory (§7.1).
 Hosted ACBs, rows and message nodes are `calloc`'d and `free`'d individually (§14), so no such floor exists
 there.
 
@@ -321,7 +324,7 @@ target as of 2026-10-07; board status checked against `board/runtime` that day.
   ~1.1 KB of frames after the reserve, header and band: every measured replying actor) and 512 B auxiliary
   (384 usable; measured ≤ 160); a later chunk doubles its predecessor up to 16 KB / 4 KB or holds the frame
   or slab plus 1 KB / 256 B of headroom, so a ten-child `init` (5.7 KB) takes one 6.9 KB chunk. A lowered
-  reservation caps the chunks of both stacks together and ends the actor with `(:explicit, :stack_exhausted)`
+  reservation caps the chunks of both stacks together and ends the actor with `(:explicit, :reservation_exceeded)`
   when reached; the heap exhausted is a runtime abort (71), the host's out-of-memory outcome; `main` keeps
   D's per-image fixed stacks and its fatal fault. D's stack table, per-role defaults and
   `silica_rt_spawn_reserve_failed` are gone (`build_image.sh`, `main_stack_bound.py`, which now reads
@@ -1573,7 +1576,7 @@ section; per-function sections landed 2026-10-05, item G, and these two have not
 **Failure modes.** Every stack — `main`'s two, each actor's two — ends in a 64-byte guard band watched by
 one of the two Xtensa data breakpoints, re-armed at every context switch for the context about to run. A
 store into the band is a debug exception (cause 1006). In an actor it ends only that actor with
-`(:explicit, :stack_exhausted)` (`rt_actors.S`); in `main` it is a fatal fault, exit status 70
+`(:explicit, :reservation_exceeded)` (`rt_actors.S`); in `main` it is a fatal fault, exit status 70
 (`board/README.md`, `esp32s3_port_status.md`). Neither corrupts memory, so a stack that turns out too small
 fails loudly. The one gap is §8.2.
 
@@ -1584,14 +1587,14 @@ is heap pressure. Verified 2026-09-29:
 
 | Item | Bytes | Source |
 | --- | ---: | --- |
-| ACB — any actor (item I, 2026-10-09: 128, 264 before; 144 since the identity words of 2026-10-12) | 144 | `rt_actors.S` `ACB_SIZE`, via `silica_rt_alloc_acb` |
+| ACB — any actor (item I, 2026-10-09: 128, 264 before; 144 since the identity words of 2026-10-12; 208 since the later words) | 208 | `rt_actors.S` `ACB_SIZE`, via `silica_rt_alloc_acb` |
 | Supervision block — a supervisor's only (ingress queue, trampoline, strategy, restart accounting, child table head/len/users/pending); also made for an actor that receives an exit notice through `add_child` | 64 | `rt_actors.S` `SB_SIZE`, via `silica_rt_sb_require` |
 | `:track_recent_peak` ring — that algorithm's actors only | 32 | `rt_actors.S` `RING_SIZE`, in `silica_rt_spawn_common` |
 | Stacks (item F, 2026-10-08): none at spawn, none while idle under `:release_on_return`. An actor dispatched with none takes a first machine chunk of 2,048 and an auxiliary chunk of 512; later chunks double up to 16,384 / 4,096, or hold the frame or slab plus 1,024 / 256 of headroom. A lowered `stack_policy` reserve caps both stacks together (first chunks at least 768 / 256) | 0 at rest; 2,560 per first dispatch | `rt_actors.S` `MCHUNK_FIRST`, `ACHUNK_FIRST`, `MCHUNK_CAP`, `ACHUNK_CAP`, `MCHUNK_HEADROOM`, `ACHUNK_HEADROOM`, `*_LOWERED_MIN`; `silica_rt_alloc_stack` |
 | Allocator overhead per stack chunk: 16 B header + up to 63 B of 64-byte alignment slack, plus a 64 B chunk header and a 64 B guard band inside it | ≤79 + 128 | `silica_rt_alloc_stack`; `rt_actors.S` "Growable stacks" |
 | Supervisor child-table row, one per child it has *ever* held; freed when the supervisor ends (item A) | 112 | `rt_supervisors.S` `ROW_SIZE` (96 before the spawner record of 2026-10-12), via `silica_rt_alloc`, chained off the supervision block |
 
-One actor at rest: the 144 B ACB plus the heap's 8 B block header, **152 B**, and no stack (derived from the
+One actor at rest: the 208 B ACB plus the heap's 8 B block header, **216 B** on the ESP32-S3 (8 B heap header) and **224 B** on the Nucleo (16 B heap header), and no stack (derived from the
 constants above; the 1,005-actor measurement of item I, 190,696 B in use, was taken with the 128 B ACB). A
 dispatched actor adds its chunks, 2,560 B plus overhead for the first pair, until its release algorithm
 gives them back. A supervisor costs 64 more once (its supervision block), plus a 112 B row per child. Before
@@ -1600,15 +1603,13 @@ the 264 B one). The registry actor every `main` injects at startup (~3.5 KB) is 
 not per actor.
 
 **Recycling.** ACBs and message nodes go to their own free lists (`silica_rt_acb_free`, `silica_rt_node_free`)
-and are never returned to the general heap — `silica_rt_free_acb` only pushes. Stack chunks of a live actor
-are pushed on `silica_rt_stack_free` by `silica_rt_free_stack` for the actor's next dispatch (no zeroing, no
-search), and `silica_rt_alloc_stack` reuses a free block only on an **exact** size match (`beq` on the
-header's size word); the chunks of an ended actor go back to the general heap with `silica_rt_stack_to_heap`
-(fix of 2026-10, found by `stack_budget_board_addition/supervisor_end_frees_child_table`: kept on the free
-list they held the peak of chunks ever in use at once, so heap use varied with the timing of the two cores).
-Two consequences remain: a program's *peak historical* actor count, not its current one, sets a heap floor
-for the rest of its life through the ACB list; and chunks of many different sizes strand memory in the stack
-free list, which is why the chunk sizes double from fixed starting points.
+and are never returned to the general heap — `silica_rt_free_acb` only pushes. Stack chunks are not recycled
+through a list of their own (since 2026-12): `silica_rt_alloc_stack` takes every chunk from the heap, and
+`silica_rt_chunks_free_from` gives a released chunk's heap block straight back with `silica_rt_free`, which
+clears it. The heap clears it again when a later claim takes it. An actor holds only the chunks its release
+algorithm keeps, so the peak of chunks ever in use at once is not kept. One consequence remains: a program's
+*peak historical* actor count, not its current one, sets a heap floor for the rest of its life through the
+ACB list.
 
 **Leak (item A), fixed 2026-10-09.** `silica_rt_child_table_free` (run when a supervisor ends) used to zero
 `ACB_CT_HEAD`/`ACB_CT_LEN` without walking the row chain and freeing each row, unlike
@@ -2098,7 +2099,7 @@ Checked from the hosted runtime source on 2026-10-07 and again on 2026-10-16 (si
 
 - A, B: §6. A is already satisfied by the source; B: the two trials are run on each hosted path (done, 2026-11-14 check; see §17 row B).
 - The existing chunk-1 gate stays: deep recursion past 8 MB in an actor, shrink after a message under each
-  algorithm, a lowered reservation reporting `(:explicit, :stack_exhausted)`, `:stack_reserve_failed` on an
+  algorithm, a lowered reservation reporting `(:explicit, :reservation_exceeded)`, `:stack_reserve_failed` on an
   actor and a reported exit from `main`, and a foreign call from deep inside a grown stack.
 - J: a registration beyond the table fails loudly; a name-keyed lookup of the last registered child resolves.
 - The target, millions (carriers now exist; Mac measured 10^3 to 10^6 in §16, 2026-10-19/20; **still open (2026-11-14 check):** Linux counts, the zero-committed-stack probe and the `vm.max_map_count` record; no trial holds more than 1,000 actors): not gated until carriers exist. Then, in stages with each count measured on the host

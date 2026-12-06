@@ -266,7 +266,8 @@ build_prog() {   # DIR NAME MODULE_PATH...: DIR/NAME.silica is already in place;
             clang $objs dangerous_exposure_source/lib/libsilica_tls.a $LIBS -o "$N" -Wl,-e,main -Wl,-macos_version_min,26.0 || exit 1
         else
             for s in *.sams; do cc -c -x assembler "$s" -o "${s%.sams}.o" || exit 1; objs="$objs ${s%.sams}.o"; done
-            cc $objs dangerous_exposure_source/lib/libsilica_tls.a -o "$N" -no-pie -rdynamic -lpthread $LIBS || exit 1
+            # -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+            cc $objs dangerous_exposure_source/lib/libsilica_tls.a -o "$N" -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread $LIBS || exit 1
         fi
     )
 }

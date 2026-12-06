@@ -19,41 +19,43 @@
 // glibc, futex, sysconf/sysinfo) (silica-specification §15.1.2.2, revised 2026-09-17;
 // actor_growable_stack_design.md §2.1, §2.2, §4.2, §4.4, §7; Phase1_TODOs/actor_stack_growth_plan.md).
 //
-// One contiguous inaccessible reservation per actor, made at spawn: the default is the machine's
-// memory plus swap (sysconf(_SC_PHYS_PAGES) and sysinfo().totalswap, read once, page rounded) and `stack_policy(reserve, ...)`
-// lowers it. The reservation is made with nothing committed; a scalar initial state leaves it so until
-// the actor's first instruction faults, while a composite initial state has silica_rt_state_alloc
-// (prims_actors_state_asm, called by the spawn's silica_rt_state_install) commit the top chunk first,
-// since the state-area header it reads lives at top - 1040. The synchronous fault handler commits chunks below the
-// committed run: one platform page first, doubling per fault to 1 MB, then 1 MB per fault. The committed
-// run is one mapping and the untouched remainder the second; there is no guard mapping. At the message
-// boundary the actor's release algorithm decides what stays committed, and a release is an anonymous
-// MAP_FIXED remap to PROT_NONE (the same primitive as on Darwin; on Linux it also keeps the two
-// mappings merged, which matters against vm.max_map_count).
+// An actor's stack is a chain of chunks the actor maps for itself and gives back with munmap
+// (hosted_chained_stack_chunks.md, design A): no pool, no shared free list, no process-wide lock. Nothing
+// is taken at spawn: silica_rt_actor_stack_reserve only records the policy. The first time the actor is to
+// run on its own stack (a behaviour, its start trampoline, a supervisor's own work, its exit's delivering
+// phase) silica_rt_stack_dispatch_sp takes its first chunk; a function entry whose need does not fit the
+// chunk SP is in moves on to the next chunk (silica_rt_stack_grow), and no frame ever moves. Every chunk is
+// one anonymous private mapping of whole pages, zeroed when it is claimed (silica_rt_chunk_map) and cleared
+// before it is kept or unmapped (silica_rt_stack_chunks_boundary, silica_rt_chunk_unmap; spec 12.4.4:
+// neither clear is ever skipped). There is no reservation, no fault-driven growth and no measuring scan:
+// a fault at an address in a chunk is a fault, not growth. `stack_policy(reserve, ...)` is an optional cap
+// on the bytes of the actor's stack chunks and state segments together: passing it ends the actor with
+// (:explicit, :reservation_exceeded); a chunk the host refuses ends it with (:explicit, :out_of_memory).
+// At the message boundary the actor's release algorithm keeps or returns whole chunks.
 //
 // ACB fields owned by this module (the control block is 608 B on Linux: 0..271 and 392..527 are the actor
 // runtime's, actor_memory_budget_plan.md items I and N; 528..591 and 600 are the stack-based memory
 // model's, chunk15_stack_memory_design.md §2.2, the same offsets as the Mac except the state descriptor
 // (#600 here, the Mac's #592); #592 is the dangerous actor thread's own-stack SP,
 // prims_actors_runtime_asm.silica):
-//   #272 stack base (reservation low address; 0 = none)   #280 reservation bytes
-//   #288 committed bytes (the run [top-committed, top))     #296 high-water committed bytes
-//   #304 next growth chunk bytes                           #312 release algorithm 1..5
-//   #320 retained bytes (what the algorithm holds now)     #328 32-entry usage ring (track_recent_peak)
+//   #272 1 while the actor has a stack to take (set at spawn, 0 once silica_rt_actor_stack_free has run)
+//   #280 the cap in bytes (the policy's reserve, page rounded; 0 = none): what get_actor_memory_usage
+//        reports as `reserved`                              #288, #296, #304 unused (0)
+//   #312 release algorithm 1..5
+//   #320 retained bytes (what the algorithm holds now)     #328 the reach ring (track_recent_peak; +256)
 //   #336 ring index                                        #344 last message time, monotonic ns
 //   #352 per-thread signal alt stack (64 KB mapping; 0 for a carrier actor, whose carrier has one)
 //   #360 policy as given (for children to inherit)
-//   #368 runtime SP saved while a behavior runs on the actor stack   #376 1 = reservation was lowered
+//   #368 runtime SP saved while a behavior runs on the actor stack   #376 1 = the policy gave a cap
 //   #384 pending (:explicit, atom) reason atom for the exit payload; under tag 2 the language error's
 //        detail code for the report's reason line (0 none, 1 division by zero, 2 no case arm matched)
-//   #528 the state edge (chunk15_stack_memory_design.md §2.1, §2.2, §2.4): the lowest address of the
-//        state area at the top of the reservation; top - 1040 at the reservation (the 1,040 bytes above
-//        it are the state-area header: 129 free-list heads, §2.3, and the pending-list word at top - 8,
-//        never used by a frame), lower once a composite initial state has been copied in at spawn or a
-//        dispatch end placed new nodes (prims_actors_state_asm.silica; the edge stays 16-aligned, it is
-//        an SP). Every SP switch into user code starts at the edge, silica_rt_stack_measure measures down
-//        from it and silica_rt_stack_release_to keeps and zeroes relative to it. A non-empty state area
-//        is never decommitted while the actor lives (decision 27); an empty one is released with the rest.
+//   #528 unused (0; it was the reservation's top)
+//   #624 the stack context (made at the first dispatch, freed with the control block): the 80-byte context
+//        and behind it (+80) the chain's anchor, a 64-byte header with no stack part whose next word is
+//        the first chunk. The actor's state is not on the stack: it lives in its own chain of segments
+//        (prims_actors_state_asm.silica: #160 the first segment, #168 the current one, #632 the segments'
+//        bytes, #640 the most #632 has been), which the release algorithms and the boundary clear never
+//        touch.
 //   #568 state bytes live: allocated minus freed in the state area (silica_rt_state_alloc / _free).
 // Release algorithms: 1 :release_on_return, 2 :keep_last_message, 3 :track_recent_peak,
 // 4 :release_when_idle, 5 :keep_high_water. The packed stack_policy word is (reserve & ~63) | state policy
@@ -61,10 +63,9 @@
 // 1 :shrink_after_compaction, 2 :compact_on_request; stored at ACB #576, never inherited; chunk 15
 // phase 3a, the Mac packing). #584 is the compaction request compact_state() sets under policy 2.
 //
-// Per-message usage for :keep_last_message and :track_recent_peak is measured, not guessed: the run is
-// zero at the start of every message (fresh pages are zero and the runtime zeroes what a message used
-// before the next one), so the lowest page holding a nonzero word after the behavior returns is the
-// message's depth. The scan costs the untouched pages, which are exactly the ones about to be released.
+// Per-message usage for :keep_last_message and :track_recent_peak is the deepest chain index the message
+// was given (the context's +56, set when a chunk is handed out): nothing is scanned. A kept chunk the
+// message reached is cleared whole at the boundary; a kept chunk it did not reach is already clear.
 // :release_when_idle: a carrier actor is swept by its carrier (prims_actors_carrier_asm.silica,
 // silica_rt_carrier_sweep) once the idle period has passed since its last message
 // (silica_rt_stack_idle_due, against one clock reading per sweep), or sooner, oldest first, while
@@ -113,8 +114,9 @@ silica_rt_idle_sweep_ns:
 	.globl	silica_rt_idle_stack_budget
 silica_rt_idle_stack_budget:
 	.zero	8
-# The growth lock (silica_rt_stack_grow_to): the owning thread's pointer (fs:0), 0 when free.
-silica_rt_stack_grow_lock:
+# vm.max_map_count (/proc/sys/vm/max_map_count), read once by silica_rt_stack_runtime_init; 0 when unreadable.
+	.globl	silica_rt_max_map_count
+silica_rt_max_map_count:
 	.zero	8
 	.data
 	.p2align	3
@@ -143,6 +145,12 @@ L_srt_idle_release_env:
 	.asciz	\"SILICA_IDLE_RELEASE_MS\"
 L_srt_idle_budget_env:
 	.asciz	\"SILICA_IDLE_STACK_BUDGET\"
+L_srt_ffi_stack_env:
+	.asciz	\"SILICA_FFI_STACK_BYTES\"
+L_srt_max_map_path:
+	.asciz	\"/proc/sys/vm/max_map_count\"
+L_srt_cmf_text:
+	.ascii	\"[silica] a stack chunk could not be mapped; vm.max_map_count is \"
 ")
 }
 
@@ -165,7 +173,7 @@ silica_rt_stack_runtime_init:
 	cmp	QWORD PTR [rax], 0
 	jne	Lsri_done
 	mov	edi, 30
-	call	sysconf
+	call	silica_rt_nc_sysconf
 	cmp	rax, 0
 	jg	Lsri_have_page
 	mov	eax, 4096
@@ -174,14 +182,14 @@ Lsri_have_page:
 	lea	rcx, [rip + silica_rt_stack_page]
 	mov	QWORD PTR [rcx], rax
 	mov	edi, 85
-	call	sysconf
+	call	silica_rt_nc_sysconf
 	xor	ecx, ecx
 	cmp	rax, 0
 	cmovle	rax, rcx
 	imul	rax, QWORD PTR [rbp - 16]
 	mov	QWORD PTR [rsp + 32], rax
 	lea	rdi, [rsp + 48]
-	call	sysinfo
+	call	silica_rt_nc_sysinfo
 	test	eax, eax
 	jz	Lsri_swap_ok
 	mov	QWORD PTR [rsp + 112], 0
@@ -207,12 +215,49 @@ Lsri_have_total:
 	and	r10, r11
 	lea	rax, [rip + silica_rt_stack_default_reserve]
 	mov	QWORD PTR [rax], r10
+# vm.max_map_count, read once (hosted_chained_stack_chunks.md, design A: every stack chunk is one mapping,
+# and a refused chunk mapping names this limit, silica_rt_chunk_map_failed_note); 0 when unreadable. The
+# sysinfo area at [rsp + 48] is free again here.
+	lea	rdi, [rip + L_srt_max_map_path]
+	xor	esi, esi
+	xor	eax, eax
+	call	silica_rt_nc_open
+	test	eax, eax
+	js	Lsri_mmc_done
+	mov	DWORD PTR [rsp + 40], eax
+	mov	edi, eax
+	lea	rsi, [rsp + 48]
+	mov	edx, 31
+	call	silica_rt_nc_read
+	mov	QWORD PTR [rsp + 96], rax
+	mov	edi, DWORD PTR [rsp + 40]
+	call	silica_rt_nc_close
+	mov	r11, QWORD PTR [rsp + 96]
+	test	r11, r11
+	jle	Lsri_mmc_done
+	lea	r8, [rsp + 48]
+	lea	r9, [r8 + r11]
+	xor	r10d, r10d
+Lsri_mmc_digit:
+	cmp	r8, r9
+	jae	Lsri_mmc_have
+	movzx	eax, BYTE PTR [r8]
+	inc	r8
+	sub	eax, 48
+	cmp	eax, 9
+	ja	Lsri_mmc_have
+	imul	r10, r10, 10
+	add	r10, rax
+	jmp	Lsri_mmc_digit
+Lsri_mmc_have:
+	mov	QWORD PTR [rip + silica_rt_max_map_count], r10
+Lsri_mmc_done:
 # The carrier count (item N): SILICA_CARRIER_COUNT=<n> in the environment (decimal, n >= 1; unset,
 # 0 or anything else is ignored), else the machine's logical cores (hw.logicalcpu through the
 # sysctl shim: sysconf(_SC_NPROCESSORS_ONLN)), at least 1. Carriers are the only model
 # (prims_actors_carrier_asm.silica header): there is no gate. r10 = the count being parsed.
 	lea	rdi, [rip + L_srt_carrier_count_env]
-	call	getenv
+	call	silica_rt_nc_getenv
 	xor	r10d, r10d
 	test	rax, rax
 	jz	Lsri_count_sysctl
@@ -259,7 +304,7 @@ Lsri_pcore_have:
 # other character; unset, 0 or no digits keeps spec §15.1.2.2's 1000 ms; clamped to 3,600,000 ms, an
 # hour), kept in nanoseconds; and a busy carrier's sweep cadence, min(250 ms, the period / 4).
 	lea	rdi, [rip + L_srt_idle_release_env]
-	call	getenv
+	call	silica_rt_nc_getenv
 	xor	r10d, r10d
 	test	rax, rax
 	jz	Lsri_idle_parsed
@@ -292,7 +337,7 @@ Lsri_idle_have:
 # counting once the value passes 2^60) over the carrier count (silica_rt_carrier_count, stored above,
 # at least 1), at least 16 platform pages ([rbp - 16]).
 	lea	rdi, [rip + L_srt_idle_budget_env]
-	call	getenv
+	call	silica_rt_nc_getenv
 	xor	r10d, r10d
 	test	rax, rax
 	jz	Lsri_budget_parsed
@@ -321,31 +366,38 @@ Lsri_budget_have:
 	cmp	rax, r10
 	cmovb	rax, r10
 	mov	QWORD PTR [rip + silica_rt_idle_stack_budget], rax
+# The foreign-call stack: SILICA_FFI_STACK_BYTES=<bytes> (decimal) replaces the default; the value in
+# use is rounded up to whole pages (silica_rt_ffi_stack_bytes).
+	lea	rdi, [rip + L_srt_ffi_stack_env]
+	call	silica_rt_nc_getenv
+	xor	r10d, r10d
+	test	rax, rax
+	jz	Lsri_ffi_parsed
+Lsri_ffi_digit:
+	movzx	ecx, BYTE PTR [rax]
+	sub	ecx, 48
+	cmp	ecx, 9
+	ja	Lsri_ffi_parsed
+	imul	r10, r10, 10
+	add	r10, rcx
+	inc	rax
+	mov	r11, r10
+	shr	r11, 40
+	jz	Lsri_ffi_digit
+Lsri_ffi_parsed:
+	test	r10, r10
+	jnz	Lsri_ffi_have
+	mov	r10, QWORD PTR [rip + silica_rt_ffi_stack_bytes]
+Lsri_ffi_have:
+	mov	rcx, QWORD PTR [rip + silica_rt_stack_page]
+	lea	r10, [r10 + rcx - 1]
+	neg	rcx
+	and	r10, rcx
+	mov	QWORD PTR [rip + silica_rt_ffi_stack_bytes], r10
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax], 1
 Lsri_done:
 	leave
-	ret
-	.globl	silica_rt_stack_prefix_for
-	.p2align	2
-silica_rt_stack_prefix_for:
-# X0 = bytes to keep -> X0 = the smallest chunk-sequence prefix sum >= X0, X1 = the chunk after it.
-# Leaf: rdx = chunk (x9), rcx = prefix (x10), r8 = 1 MB (x11).
-	lea	rax, [rip + silica_rt_stack_page]
-	mov	rdx, QWORD PTR [rax]
-	xor	ecx, ecx
-	mov	r8d, 1048576
-Lspf_loop:
-	cmp	rcx, rdi
-	jae	Lspf_done
-	add	rcx, rdx
-	cmp	rdx, r8
-	jae	Lspf_loop
-	shl	rdx, 1
-	jmp	Lspf_loop
-Lspf_done:
-	mov	rdi, rcx
-	mov	rsi, rdx
 	ret
 	.globl	silica_rt_stack_now_ns
 	.p2align	2
@@ -356,7 +408,7 @@ silica_rt_stack_now_ns:
 	sub	rsp, 16
 	mov	edi, 1
 	mov	rsi, rsp
-	call	clock_gettime
+	call	silica_rt_nc_clock_gettime
 	mov	rdi, QWORD PTR [rsp]
 	mov	rsi, QWORD PTR [rsp + 8]
 	imul	rdi, rdi, 1000000000
@@ -371,9 +423,13 @@ fn stack_asm_reserve() -> string {
 	.p2align	2
 silica_rt_actor_stack_reserve:
 # X0 = ACB, X1 = packed stack_policy (0 = inherit the spawning actor's, else the default with
-# :keep_last_message). Returns X0 = 0 on success, 1 when no reservation could be made.
-# Frame: [rbp - 8] ACB (x19), [rbp - 16] policy (x20), [rbp - 24] algorithm (x21), [rbp - 32] reserve
-# bytes (x22), [rbp - 40] page (x23), [rbp - 48] 1 = lowered (x24).
+# :keep_last_message). Records the actor's stack policy and maps nothing (hosted_chained_stack_chunks.md
+# §2: the first dispatch takes the first chunk, silica_rt_stack_dispatch_sp). +272 = 1 marks an actor that
+# has a stack to take; +280 = the cap, the policy's reserve rounded up to whole pages, 0 for none, and
+# +376 = 1 when there is one. Always returns X0 = 0: nothing here can fail, so no spawn ends with
+# :stack_reserve_failed any more (the atom keeps its index).
+# Frame: [rbp - 8] ACB (x19), [rbp - 16] policy (x20), [rbp - 24] algorithm (x21), [rbp - 32] the cap
+# (x22), [rbp - 48] 1 = there is a cap (x24).
 	push	rbp
 	mov	rbp, rsp
 	sub	rsp, 80
@@ -401,67 +457,28 @@ Lasr_alg_ok:
 	mov	rax, QWORD PTR [rbp - 16]
 	and	rax, -64
 	mov	QWORD PTR [rbp - 32], rax
-	lea	rcx, [rip + silica_rt_stack_page]
-	mov	rcx, QWORD PTR [rcx]
-	mov	QWORD PTR [rbp - 40], rcx
 	mov	QWORD PTR [rbp - 48], 0
 	test	rax, rax
-	jz	Lasr_default
+	jz	Lasr_recorded
 	mov	QWORD PTR [rbp - 48], 1
-	mov	r10, rcx
+	mov	r10, QWORD PTR [rip + silica_rt_stack_page]
 	sub	r10, 1
 	add	rax, r10
+	jnc	Lasr_round
+	mov	rax, -1
+Lasr_round:
 	not	r10
 	and	rax, r10
 	mov	QWORD PTR [rbp - 32], rax
-	jmp	Lasr_try
-Lasr_default:
-	lea	rax, [rip + silica_rt_stack_default_reserve]
-	mov	rax, QWORD PTR [rax]
-	mov	QWORD PTR [rbp - 32], rax
-Lasr_try:
-# mmap(0, reserve, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE = 0x4022, -1, 0)
-	xor	edi, edi
-	mov	rsi, QWORD PTR [rbp - 32]
-	xor	edx, edx
-	mov	ecx, 16418
-	mov	r8d, -1
-	xor	r9d, r9d
-	call	mmap
-	mov	rdi, rax
-	cmp	rdi, -1
-	jne	Lasr_mapped
-	cmp	QWORD PTR [rbp - 48], 0
-	jne	Lasr_fail
-# The host refused the whole-machine reservation by heuristic: reserve just under it, in
-# sixteenths, down to half of the default.
-	lea	rax, [rip + silica_rt_stack_default_reserve]
-	mov	r10, QWORD PTR [rax]
-	mov	r11, r10
-	shr	r11, 4
-	mov	rax, QWORD PTR [rbp - 40]
-	sub	rax, 1
-	add	r11, rax
-	not	rax
-	and	r11, rax
-	mov	rax, QWORD PTR [rbp - 32]
-	sub	rax, r11
-	mov	QWORD PTR [rbp - 32], rax
-	shr	r10, 1
-	cmp	rax, r10
-	jb	Lasr_fail
-	jmp	Lasr_try
-Lasr_mapped:
+Lasr_recorded:
 	mov	rax, QWORD PTR [rbp - 8]
-	mov	QWORD PTR [rax + 272], rdi
+	mov	QWORD PTR [rax + 272], 1
 	mov	rcx, QWORD PTR [rbp - 32]
 	mov	QWORD PTR [rax + 280], rcx
-	lea	r9, [rdi + rcx - 1040]
-	mov	QWORD PTR [rax + 528], r9
+	mov	QWORD PTR [rax + 528], 0
 	mov	QWORD PTR [rax + 288], 0
 	mov	QWORD PTR [rax + 296], 0
-	mov	rcx, QWORD PTR [rbp - 40]
-	mov	QWORD PTR [rax + 304], rcx
+	mov	QWORD PTR [rax + 304], 0
 	mov	rcx, QWORD PTR [rbp - 24]
 	mov	QWORD PTR [rax + 312], rcx
 	mov	QWORD PTR [rax + 320], 0
@@ -485,26 +502,21 @@ Lasr_mapped:
 	mov	QWORD PTR [rax + 384], 0
 	cmp	QWORD PTR [rbp - 24], 3
 	jne	Lasr_no_ring
-	mov	edi, 32
+# Two rows of 32 words; the second, from +256, holds the deepest chunk index each of the last 32
+# messages reached (silica_rt_stack_chunks_boundary). The first row is not used.
+	mov	edi, 64
 	mov	esi, 8
-	call	calloc
+	call	silica_rt_nc_calloc
 	mov	rcx, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rcx + 328], rax
 Lasr_no_ring:
 	xor	edi, edi
-	jmp	Lasr_ret
-Lasr_fail:
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	QWORD PTR [rax + 272], 0
-	mov	QWORD PTR [rax + 528], 0
-	mov	edi, 1
-Lasr_ret:
 	leave
 	ret
 	.globl	silica_rt_actor_altstack_install
 	.p2align	2
 silica_rt_actor_altstack_install:
-# X0 = ACB. Every actor thread faults with SP inside its own inaccessible reservation, so the
+# X0 = ACB. A fault may be taken with rsp anywhere in an actor's chunk or on a foreign call's chunk, so the
 # handler needs an alternate stack of its own on this thread (#352). A carrier installs one for
 # its thread the same way (silica_rt_altstack_install_at, the word in its own block).
 	add	rdi, 352
@@ -524,51 +536,83 @@ silica_rt_altstack_install_at:
 	mov	ecx, 34
 	mov	r8d, -1
 	xor	r9d, r9d
-	call	mmap
+	call	silica_rt_nc_mmap
 	cmp	rax, -1
 	je	Lsai_ret
 	mov	rcx, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rcx], rax
 	mov	QWORD PTR [rsp], rax
+# The mapping is zeroed for the claim before the kernel is told of it, like every runtime mapping (spec
+# 12.4.4: the claim zeroing is not skipped for a fresh mapping).
+	mov	rdi, rax
+	mov	esi, 65536
+	call	silica_rt_clear_claim
 	mov	QWORD PTR [rsp + 8], 0
 	mov	QWORD PTR [rsp + 16], 65536
 	mov	rdi, rsp
 	xor	esi, esi
-	call	sigaltstack
+	call	silica_rt_nc_sigaltstack
 Lsai_ret:
 	leave
 	ret
 	.globl	silica_rt_actor_stack_free
 	.p2align	2
 silica_rt_actor_stack_free:
-# X0 = ACB, X1 = 1 when called on the alt stack (keep it mapped). Unmaps the reservation.
-# Frame: [rbp - 8] ACB (x19), [rbp - 16] on-alt-stack flag (x20).
+# X0 = ACB, X1 = 1 when called on the alt stack (keep it mapped). Gives back the actor's memory: every
+# state segment and every stack chunk, each cleared with the release clear before its munmap
+# (silica_rt_state_chain_release, silica_rt_stack_chunks_drop: both go through silica_rt_chunk_unmap; spec
+# 12.4.4). The caller is not standing on a chunk of this actor. +272 goes to 0 last, so a reader of the
+# usage sees zeros only once nothing is mapped.
+# Frame: [rbp - 8] ACB (x19), [rbp - 16] on-alt-stack flag (x20), a stack_t at [rbp - 48] (ss_sp @0,
+# ss_flags (int) @8, ss_size @16).
 	push	rbp
 	mov	rbp, rsp
 	sub	rsp, 80
 	mov	QWORD PTR [rbp - 8], rdi
 	mov	QWORD PTR [rbp - 16], rsi
-# The monitor and link halves (the list at ACB +616) are nodes of the state area and go with the
-# reservation: every exit path has answered them (silica_rt_watch_end, prims_actors_runtime_asm_b.silica)
-# before it calls here.
-	mov	rdi, QWORD PTR [rdi + 272]
-	test	rdi, rdi
-	jz	Lsaf_alt
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	rsi, QWORD PTR [rax + 280]
-	call	munmap
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	QWORD PTR [rax + 272], 0
-	mov	QWORD PTR [rax + 528], 0
-Lsaf_alt:
+# The destination of a copy the actor was ended inside (the copy-under-way word, +648) goes first:
+# silica_rt_copy_abandon (prims_actors_state_asm.silica).
+	call	silica_rt_copy_abandon
+	mov	rdi, QWORD PTR [rbp - 8]
+# Then the state chain: every segment and the spare cleared and unmapped
+# (silica_rt_state_chain_release). The monitor and link halves (the list at ACB +616) are nodes of it:
+# every exit path has answered them (silica_rt_watch_end, prims_actors_runtime_asm_b.silica) before it
+# calls here.
+	call	silica_rt_state_chain_release
 	cmp	QWORD PTR [rbp - 16], 0
 	jne	Lsaf_ring
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rdi, QWORD PTR [rax + 352]
 	test	rdi, rdi
 	jz	Lsaf_ring
+# The kernel is told first that the thread has no alternate stack any more (SS_DISABLE, 2), when the
+# one this thread has registered is this mapping (sigaltstack with no new stack answers the current one).
+	mov	QWORD PTR [rbp - 48], 0
+	xor	edi, edi
+	lea	rsi, [rbp - 48]
+	call	silica_rt_nc_sigaltstack
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rax, QWORD PTR [rax + 352]
+	cmp	rax, QWORD PTR [rbp - 48]
+	jne	Lsaf_alt_clear
+	mov	QWORD PTR [rbp - 48], 0
+	mov	QWORD PTR [rbp - 40], 2
+	mov	QWORD PTR [rbp - 32], 0
+	lea	rdi, [rbp - 48]
+	xor	esi, esi
+	call	silica_rt_nc_sigaltstack
+Lsaf_alt_clear:
+# The thread's signal alternate stack is cleared with the release clear before it is unmapped, like every
+# runtime mapping (spec 12.4.4). This thread is not standing on it: a caller that is passes rsi = 1 and
+# the mapping stays, until silica_rt_thread_actor_end calls here again from the thread's own stack.
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 352]
 	mov	esi, 65536
-	call	munmap
+	call	silica_rt_clear_release
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rax + 352]
+	mov	esi, 65536
+	call	silica_rt_nc_munmap
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 352], 0
 Lsaf_ring:
@@ -576,372 +620,65 @@ Lsaf_ring:
 	mov	rdi, QWORD PTR [rax + 328]
 	test	rdi, rdi
 	jz	Lsaf_done
-	call	free
+	call	silica_rt_free_clear
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 328], 0
 Lsaf_done:
+# The stack chunks. The stack context (#624) stays until the control
+# block is freed (silica_rt_acb_release): a holder of the block may be reading its counts
+# (silica_rt_get_actor_memory_usage_acb), which are zero from here on. A thread whose context words
+# still name it gets the words of a thread that is not on chunks.
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_stack_chunks_drop
 	mov	rax, QWORD PTR [rbp - 8]
-	mov	QWORD PTR [rax + 288], 0
+	mov	rdi, QWORD PTR [rax + 624]
+	test	rdi, rdi
+	jz	Lsaf_no_ctx
+	mov	QWORD PTR [rdi + 56], 0
+	cmp	rdi, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	jne	Lsaf_no_ctx
+	mov	rcx, -1
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rcx
+	xor	ecx, ecx
+	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, rcx
+Lsaf_no_ctx:
+	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 320], 0
+	mov	QWORD PTR [rax + 272], 0
 	leave
 	ret
 "
 }
 
 fn stack_asm_grow_release() -> string {
-    "	.globl	silica_rt_stack_grow_to
-	.p2align	2
-silica_rt_stack_grow_to:
-# X0 = ACB, X1 = faulting address inside the reservation. Commits chunks below the committed run
-# until the address is covered. X0 = 0 grown, 1 the lowered reservation is exhausted, 2 the host
-# refused the commit, 3 the address was already committed (not stack growth).
-# Two threads may grow one reservation at once: the actor's own fault handler and a replier placing a
-# reply under the parked caller's SP (prims_actors_state_asm silica_rt_reply_place). The read of #288,
-# the commit and the update run under silica_rt_stack_grow_lock, a leaf spin lock (nothing else is
-# taken under it; mprotect holds the kernel's per-process mapping lock anyway, so one process-wide lock
-# serialises nothing more). It holds the owning thread's pointer: a fault handler nested on the thread
-# that holds it (this routine's own frame faulting on the actor stack) runs unlocked, as before,
-# instead of waiting on itself.
-# Frame: [rbp - 8] ACB (x19), [rbp - 16] address (x20), [rbp - 24] run low address (x21),
-# [rbp - 32] chunk (x22), [rbp - 40] 1 = grew (x23), [rbp - 48] 1 = this call took the lock.
-	push	rbp
-	mov	rbp, rsp
-	sub	rsp, 80
-	mov	QWORD PTR [rbp - 8], rdi
-	mov	QWORD PTR [rbp - 16], rsi
-	mov	QWORD PTR [rbp - 40], 0
-	mov	QWORD PTR [rbp - 48], 0
-	mov	rcx, QWORD PTR fs:0
-	lea	rdx, [rip + silica_rt_stack_grow_lock]
-	cmp	QWORD PTR [rdx], rcx
-	je	Lsgt_loop
-Lsgt_lock:
-	xor	eax, eax
-	lock cmpxchg	QWORD PTR [rdx], rcx
-	je	Lsgt_locked
-	pause
-	jmp	Lsgt_lock
-Lsgt_locked:
-	mov	QWORD PTR [rbp - 48], 1
-Lsgt_loop:
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	r8, QWORD PTR [rax + 272]
-	mov	r10, QWORD PTR [rax + 280]
-	add	r10, r8
-	mov	r11, QWORD PTR [rax + 288]
-	mov	rcx, r10
-	sub	rcx, r11
-	mov	QWORD PTR [rbp - 24], rcx
-	cmp	QWORD PTR [rbp - 16], rcx
-	jae	Lsgt_covered
-# The lowest page of the reservation is never committed: reaching it is the end of the
-# reservation whatever mapping sits below (the remainder stays a second, inaccessible mapping).
-	mov	rdx, QWORD PTR [rax + 304]
-	mov	QWORD PTR [rbp - 32], rdx
-	mov	r11, rcx
-	sub	r11, r8
-	lea	rax, [rip + silica_rt_stack_page]
-	mov	rax, QWORD PTR [rax]
-	sub	r11, rax
-	jbe	Lsgt_exhausted
-	cmp	rdx, r11
-	cmova	rdx, r11
-	mov	QWORD PTR [rbp - 32], rdx
-	mov	rdi, rcx
-	sub	rdi, rdx
-	mov	rsi, rdx
-	mov	edx, 3
-	call	mprotect
-	test	eax, eax
-	jnz	Lsgt_commit_failed
-	mov	QWORD PTR [rbp - 40], 1
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	r11, QWORD PTR [rax + 288]
-	add	r11, QWORD PTR [rbp - 32]
-	mov	QWORD PTR [rax + 288], r11
-	cmp	r11, QWORD PTR [rax + 296]
-	jbe	Lsgt_no_hw
-	mov	QWORD PTR [rax + 296], r11
-Lsgt_no_hw:
-	mov	rcx, QWORD PTR [rax + 304]
-	cmp	rcx, 1048576
-	jae	Lsgt_loop
-	shl	rcx, 1
-	mov	QWORD PTR [rax + 304], rcx
-	jmp	Lsgt_loop
-Lsgt_covered:
-	cmp	QWORD PTR [rbp - 40], 0
-	je	Lsgt_not_ours
-	xor	edi, edi
-	jmp	Lsgt_ret
-Lsgt_not_ours:
-	mov	edi, 3
-	jmp	Lsgt_ret
-Lsgt_exhausted:
-	mov	edi, 1
-	jmp	Lsgt_ret
-Lsgt_commit_failed:
-	mov	edi, 2
-Lsgt_ret:
-	cmp	QWORD PTR [rbp - 48], 0
-	je	Lsgt_unlocked
-	lea	rdx, [rip + silica_rt_stack_grow_lock]
-	mov	QWORD PTR [rdx], 0
-Lsgt_unlocked:
-	leave
-	ret
-	.globl	silica_rt_stack_measure
-	.p2align	2
-silica_rt_stack_measure:
-# X0 = ACB -> X0 = bytes from the state edge (#528) down to the lowest page holding a nonzero word
-# (0 = none). The scan runs from the bottom of the committed run up to the edge; the state area
-# above the edge is never scanned (chunk15_stack_memory_design.md §2.4, decision 27).
-# Leaf: rsi = base (x8), rdx = the edge (x9), rcx = committed (x10), r8 = page cursor (x11),
-# r9 = page size (x12), r10 = word cursor (x13), r11 = page end (x14).
-	mov	rsi, QWORD PTR [rdi + 272]
-	mov	rdx, QWORD PTR [rdi + 280]
-	add	rdx, rsi
-	mov	rcx, QWORD PTR [rdi + 288]
-	mov	r8, rdx
-	sub	r8, rcx
-	mov	rdx, QWORD PTR [rdi + 528]
-	lea	r9, [rip + silica_rt_stack_page]
-	mov	r9, QWORD PTR [r9]
-Lsm_page:
-	cmp	r8, rdx
-	jae	Lsm_none
-	mov	r10, r8
-	mov	r11, r8
-	add	r11, r9
-Lsm_word:
-	mov	rax, QWORD PTR [r10]
-	or	rax, QWORD PTR [r10 + 8]
-	lea	r10, [r10 + 16]
-	jnz	Lsm_found
-	cmp	r10, r11
-	jb	Lsm_word
-	mov	r8, r11
-	jmp	Lsm_page
-Lsm_found:
-	mov	rdi, rdx
-	sub	rdi, r8
-	ret
-Lsm_none:
-	xor	edi, edi
-	ret
-	.globl	silica_rt_stack_release_to
-	.p2align	2
-silica_rt_stack_release_to:
-# X0 = ACB, X1 = bytes to keep below the state edge, X2 = bytes below the edge the last message used
-# (zeroed if kept). Releases whole chunks below the smallest chunk prefix (measured from the top,
-# so the state area above the edge is inside it) that covers the edge's offset plus X1, in the sizes
-# they grew by. While the state area holds nodes (the edge is below top - 1040: a composite state was
-# copied in at spawn or placed at a dispatch end, prims_actors_state_asm) it is never decommitted,
-# whatever X1 says (decision 27; chunk15_stack_memory_design.md §2.4). With an empty area X1 = 0 keeps
-# nothing: the 1,040-byte header is all zero then and comes back zero with the next page commit, so a
-# scalar-state actor under :release_on_return holds no stack between messages (spec §15.1.2.2).
-# Frame: [rbp - 8] ACB (x19), [rbp - 16] keep prefix (x20), [rbp - 24] used (x21), [rbp - 32] next chunk (x22).
-	push	rbp
-	mov	rbp, rsp
-	sub	rsp, 80
-	mov	QWORD PTR [rbp - 8], rdi
-	mov	QWORD PTR [rbp - 24], rdx
-	mov	rax, rdi
-	mov	rdi, rsi
-	mov	r8, QWORD PTR [rax + 272]
-	add	r8, QWORD PTR [rax + 280]
-	sub	r8, QWORD PTR [rax + 528]
-	cmp	r8, 1040
-	ja	Lsrt_keep_area
-	test	rdi, rdi
-	jz	Lsrt_zero_keep
-Lsrt_keep_area:
-	add	rdi, r8
-	call	silica_rt_stack_prefix_for
-	jmp	Lsrt_have
-Lsrt_zero_keep:
-	xor	edi, edi
-	lea	rax, [rip + silica_rt_stack_page]
-	mov	rsi, QWORD PTR [rax]
-Lsrt_have:
-	mov	QWORD PTR [rbp - 16], rdi
-	mov	QWORD PTR [rbp - 32], rsi
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	r11, QWORD PTR [rax + 288]
-	cmp	rdi, r11
-	jae	Lsrt_zero
-	mov	r8, QWORD PTR [rax + 272]
-	mov	r10, QWORD PTR [rax + 280]
-	add	r10, r8
-	mov	rdi, r10
-	sub	rdi, r11
-	mov	rsi, r11
-	sub	rsi, QWORD PTR [rbp - 16]
-# mmap(run low, committed - keep, PROT_NONE, MAP_FIXED|MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE = 0x4032, -1, 0)
-	xor	edx, edx
-	mov	ecx, 16434
-	mov	r8d, -1
-	xor	r9d, r9d
-	call	mmap
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	rcx, QWORD PTR [rbp - 16]
-	mov	QWORD PTR [rax + 288], rcx
-	mov	rcx, QWORD PTR [rbp - 32]
-	mov	QWORD PTR [rax + 304], rcx
-	cmp	QWORD PTR [rbp - 16], 0
-	jne	Lsrt_zero
-	mov	rdi, QWORD PTR [rax + 352]
-	test	rdi, rdi
-	jz	Lsrt_zero
-	mov	esi, 65536
-	mov	edx, 4
-	call	madvise
-Lsrt_zero:
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	r11, QWORD PTR [rax + 288]
-	mov	QWORD PTR [rax + 320], r11
-	mov	rcx, QWORD PTR [rbp - 24]
-	test	rcx, rcx
-	jz	Lsrt_ret
-# committed bytes below the edge: committed - (top - edge), 0 when the run ends above the edge
-	mov	r8, QWORD PTR [rax + 272]
-	add	r8, QWORD PTR [rax + 280]
-	sub	r8, QWORD PTR [rax + 528]
-	sub	r11, r8
-	jae	Lsrt_zero_below
-	xor	r11d, r11d
-Lsrt_zero_below:
-	cmp	rcx, r11
-	cmova	rcx, r11
-	mov	QWORD PTR [rbp - 24], rcx
-	test	rcx, rcx
-	jz	Lsrt_ret
-	mov	rdi, QWORD PTR [rax + 528]
-	sub	rdi, rcx
-	xor	esi, esi
-	mov	rdx, rcx
-	call	memset
-Lsrt_ret:
-	leave
-	ret
-	.globl	silica_rt_stack_trim_scratch
-	.p2align	2
-silica_rt_stack_trim_scratch:
-# X0 = ACB, X1 = bytes below top that must stay committed. SD-41 (2026-11-13): a dispatch end's scratch
-# (silica_rt_state_copy_all, silica_rt_state_evacuate) lies below the committed run, so placing it
-# commits at least one growth chunk; it is dead once its block has been moved up, and it is not frame
-# depth, so no release algorithm may keep it (:keep_high_water kept every one: the run crept down one
-# chunk per message until the reservation ended the actor). Its callers pass the state area plus the
-# run as it was before the scratch grew it; the chunks below the smallest chunk prefix covering that
-# are given back here, whatever the release algorithm (anonymous MAP_FIXED PROT_NONE remap, as in
-# silica_rt_stack_release_to), #288 = that prefix, #304 = the chunk after it. #296 (high water) keeps
-# the transient peak; #320 is set by the release algorithm that runs next. Nothing is zeroed: the
-# released pages come back zero.
-# Frame: [rbp - 8] ACB (x19), [rbp - 16] keep prefix (x20), [rbp - 24] next chunk (x21).
-	mov	rax, QWORD PTR [rdi + 288]
-	cmp	rsi, rax
-	jae	Lstrim_ret
-	push	rbp
-	mov	rbp, rsp
-	sub	rsp, 32
-	mov	QWORD PTR [rbp - 8], rdi
-	mov	rdi, rsi
-	call	silica_rt_stack_prefix_for
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	r11, QWORD PTR [rax + 288]
-	cmp	rdi, r11
-	jae	Lstrim_done
-	mov	QWORD PTR [rbp - 16], rdi
-	mov	QWORD PTR [rbp - 24], rsi
-	mov	r10, QWORD PTR [rax + 272]
-	add	r10, QWORD PTR [rax + 280]
-	mov	rdi, r10
-	sub	rdi, r11
-	mov	rsi, r11
-	sub	rsi, QWORD PTR [rbp - 16]
-# mmap(run low, committed - keep, PROT_NONE, MAP_FIXED|MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE = 0x4032, -1, 0)
-	xor	edx, edx
-	mov	ecx, 16434
-	mov	r8d, -1
-	xor	r9d, r9d
-	call	mmap
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	rcx, QWORD PTR [rbp - 16]
-	mov	QWORD PTR [rax + 288], rcx
-	mov	rcx, QWORD PTR [rbp - 24]
-	mov	QWORD PTR [rax + 304], rcx
-Lstrim_done:
-	leave
-Lstrim_ret:
-	ret
-	.globl	silica_rt_stack_on_message_return
+    "	.globl	silica_rt_stack_on_message_return
 	.p2align	2
 silica_rt_stack_on_message_return:
-# X0 = ACB. The behavior has returned and the stack is empty: apply the actor's release algorithm.
-# Frame: [rbp - 8] ACB (x19), [rbp - 16] measured depth (x20), [rbp - 24] bytes to keep (x21).
+# rdi = ACB. The behaviour has returned and no frame is left on any chunk: the actor's release algorithm
+# is applied to its stack chunks (silica_rt_stack_chunks_boundary, which also sets the retained bytes,
+# +320). First what the algorithm needs from here: under :track_recent_peak the ring's index moves on
+# (the boundary writes this message's reach at the slot before it), and under :release_when_idle the
+# time of this message is recorded (+344) for the idle period. Frame: [rbp - 8] ACB.
 	push	rbp
 	mov	rbp, rsp
-	sub	rsp, 80
+	sub	rsp, 16
 	mov	QWORD PTR [rbp - 8], rdi
 	cmp	QWORD PTR [rdi + 272], 0
 	je	Lsmr_ret
-	mov	r10, QWORD PTR [rdi + 312]
-	cmp	r10, 5
-	je	Lsmr_keep_all
-	cmp	r10, 4
-	je	Lsmr_idle_stamp
-	cmp	r10, 1
-	je	Lsmr_release_all
-	call	silica_rt_stack_measure
-	mov	QWORD PTR [rbp - 16], rdi
-	mov	rax, QWORD PTR [rbp - 8]
-	cmp	QWORD PTR [rax + 312], 3
-	jne	Lsmr_keep_depth
-	mov	r11, QWORD PTR [rax + 328]
-	test	r11, r11
-	jz	Lsmr_keep_depth
-	mov	rcx, QWORD PTR [rax + 336]
-	mov	rdx, rcx
-	and	rdx, 31
-	mov	QWORD PTR [r11 + rdx*8], rdi
-	add	rcx, 1
-	mov	QWORD PTR [rax + 336], rcx
-	xor	edx, edx
-	xor	r8d, r8d
-Lsmr_ring_max:
-	mov	r9, QWORD PTR [r11 + rdx*8]
-	cmp	r9, r8
-	cmova	r8, r9
-	add	rdx, 1
-	cmp	rdx, 32
-	jb	Lsmr_ring_max
-	mov	QWORD PTR [rbp - 24], r8
-	jmp	Lsmr_release_keep
-Lsmr_keep_depth:
-	mov	rax, QWORD PTR [rbp - 16]
-	mov	QWORD PTR [rbp - 24], rax
-Lsmr_release_keep:
-	mov	rdi, QWORD PTR [rbp - 8]
-	mov	rsi, QWORD PTR [rbp - 24]
-	mov	rdx, QWORD PTR [rbp - 16]
-	call	silica_rt_stack_release_to
-	jmp	Lsmr_ret
-Lsmr_keep_all:
-	mov	r11, QWORD PTR [rdi + 288]
-	mov	QWORD PTR [rdi + 320], r11
-	jmp	Lsmr_ret
-Lsmr_idle_stamp:
-	mov	r11, QWORD PTR [rdi + 288]
-	mov	QWORD PTR [rdi + 320], r11
+	mov	rax, QWORD PTR [rdi + 312]
+	cmp	rax, 3
+	jne	Lsmr_not_ring
+	add	QWORD PTR [rdi + 336], 1
+Lsmr_not_ring:
+	cmp	rax, 4
+	jne	Lsmr_boundary
 	call	silica_rt_stack_now_ns
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 344], rdi
-	jmp	Lsmr_ret
-Lsmr_release_all:
+Lsmr_boundary:
 	mov	rdi, QWORD PTR [rbp - 8]
-	xor	esi, esi
-	xor	edx, edx
-	call	silica_rt_stack_release_to
+	call	silica_rt_stack_chunks_boundary
 Lsmr_ret:
 	leave
 	ret
@@ -960,8 +697,9 @@ silica_rt_stack_idle_check:
 	mov	QWORD PTR [rbp - 8], rdi
 	cmp	QWORD PTR [rdi + 312], 4
 	jne	Lsic_none
-	cmp	QWORD PTR [rdi + 288], 0
-	je	Lsic_none
+	call	silica_rt_stack_held
+	test	r10, r10
+	jz	Lsic_none
 	call	silica_rt_stack_now_ns
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rcx, QWORD PTR [rax + 344]
@@ -971,9 +709,7 @@ silica_rt_stack_idle_check:
 	cmp	rdx, r8
 	jb	Lsic_wait
 	mov	rdi, rax
-	xor	esi, esi
-	xor	edx, edx
-	call	silica_rt_stack_release_to
+	call	silica_rt_stack_idle_release
 	jmp	Lsic_none
 Lsic_wait:
 	sub	r8, rdx
@@ -1066,18 +802,17 @@ fn stack_asm_fail_and_report() -> string {
 	.p2align	2
 silica_rt_actor_fail_current:
 # X0 = the current actor's ACB, X1 = reason atom. Ends the actor with (:explicit, atom): wakes its
-# waiters, delivers the exit to its supervisor, frees what it owns and exits the thread. For a
-# dangerous actor (a thread of its own) it runs on the signal alt stack (stack exhaustion) or on
-# the actor stack (a spawn whose reservation failed). For a carrier actor it is entered on the
-# carrier's stack (the fault handler returns into it there, through the signal frame with
-# rsp = the carrier's base - 8, so the carrier's alternate-stack state is intact for the next
-# fault) or on the actor's own (a failed spawn inside a behaviour or a start trampoline, a
-# duplicate child id) and ends in the carrier loop; the reservation is freed first, before any
-# waiter is woken, unless the actor has a supervision block ([rbp - 16] = 1): then its children
-# are shut down in the delivering phase, each waited for, and the waits park, which needs a stack
-# the carrier loop leaves alone: the top of its own reservation (every frame below it is
-# abandoned: a fault's signal frame was unwound by the kernel, a failed spawn never returns),
-# unmapped after that phase instead.
+# waiters, delivers the exit to its supervisor, frees what it owns and exits the thread. It is entered
+# on the stack the failing code stands on: a chunk of the actor's own (a chunk that cannot be had, a
+# failed spawn inside a behaviour or a start trampoline, a duplicate child id, a copy that cannot go
+# on) or the thread's own stack (a dispatch end). No fault handler enters it: a fault outside a guarded
+# foreign call ends the process. A dangerous actor (a thread of its own) moves to its thread's signal
+# alternate stack; a carrier actor to the carrier's stack, and ends in the carrier loop. The actor's
+# memory (its stack chunks and state chain, silica_rt_actor_stack_free) is given back first, before
+# any waiter is woken, unless the actor has a supervision block ([rbp - 16] = 1): then its children are
+# shut down in the delivering phase, each waited for, and the waits park, which needs a stack the
+# carrier loop leaves alone: the top of the actor's first chunk (every frame below it is abandoned: a
+# failed spawn never returns), given back after that phase instead.
 # Frame: [rbp - 8] ACB (x19), [rbp - 16] 1 = delivering on the reservation (x20), [rbp - 24] the
 # carrier (x21; 0 for a dangerous actor). Every stack switch below opens a fresh frame and
 # rewrites the three slots (they are memory, not registers): this routine never returns, so the
@@ -1094,20 +829,39 @@ silica_rt_actor_fail_current:
 	jz	Lafc_thread_actor
 	cmp	QWORD PTR [rdi + 216], 0
 	je	Lafc_carrier_stack
-	mov	r10, QWORD PTR [rdi + 272]
+# The top of the actor's first chunk (silica_rt_stack_dispatch_sp_try: taken now when the actor holds
+# none; when it cannot be had the phase runs on the carrier's stack, where a wait does not park).
+	mov	rax, rdi
+	call	silica_rt_stack_dispatch_sp_try
+	mov	r10, r11
+	mov	r11, QWORD PTR [rbp - 24]
 	test	r10, r10
 	jz	Lafc_carrier_stack
-	mov	r10, QWORD PTR [rdi + 528]
+# The delivering phase runs at the top of the actor's stack. Entered from the carrier's own stack with
+# no saved runtime rsp (+368 = 0: outside a dispatch, or a fault inside a native-stack call), it is
+# stored first, as a resume leaves it (Lcar_resume: 192 bytes below the carrier's base), so the
+# runtime's C library calls run on the carrier's stack (silica_rt_nc_in); cleared below with the move back.
+	cmp	QWORD PTR [rdi + 368], 0
+	jne	Lafc_native_known
+	mov	rax, QWORD PTR [r11 + 48]
+	sub	rax, 192
+	mov	QWORD PTR [rdi + 368], rax
+Lafc_native_known:
 	mov	rsp, r10
 	mov	rbp, rsp
 	sub	rsp, 80
 	mov	QWORD PTR [rbp - 8], rdi
 	mov	QWORD PTR [rbp - 16], 1
 	mov	QWORD PTR [rbp - 24], r11
+# The thread's stack context: this phase runs on the actor's first chunk. rsp at the call is rbp - 80,
+# inside the chunk the context names.
+	mov	rax, rdi
+	call	silica_rt_stack_ctx_load
 	jmp	Lafc_deliver
 Lafc_carrier_stack:
 	mov	r10, QWORD PTR [r11 + 48]
 	mov	rsp, r10
+	mov	QWORD PTR [rdi + 368], 0
 	mov	rbp, rsp
 	sub	rsp, 80
 	mov	QWORD PTR [rbp - 8], rdi
@@ -1158,6 +912,10 @@ Lafc_on_stack:
 	call	silica_rt_actor_stack_free
 	jmp	Lafc_ended
 Lafc_deliver:
+# The destination of a copy the actor was ended inside goes back before the delivering phase (a child
+# being started must be gone before the children are shut down): silica_rt_copy_abandon.
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_copy_abandon
 	mov	rdi, QWORD PTR [rbp - 8]
 	add	rdi, 16
 	call	silica_rt_lock_lock
@@ -1210,6 +968,7 @@ Lafc_started_set:
 	mov	rbp, rsp
 	sub	rsp, 80
 	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rdi + 368], 0
 	mov	QWORD PTR [rbp - 16], 1
 	mov	QWORD PTR [rbp - 24], r11
 	xor	esi, esi
@@ -1349,7 +1108,7 @@ silica_rt_get_actor_memory_usage_acb:
 	sub	rsp, 80
 	mov	QWORD PTR [rbp - 8], rdi
 	mov	edi, 40
-	call	malloc
+	call	silica_rt_nc_malloc
 	mov	rdi, rax
 	test	rdi, rdi
 	jz	Lgmu_ret
@@ -1361,11 +1120,26 @@ silica_rt_get_actor_memory_usage_acb:
 	je	Lgmu_zero
 	mov	rcx, QWORD PTR [rax + 280]
 	mov	QWORD PTR [rdi + 8], rcx
+# committed and high water count the mapped stack chunks too (the stack context, #624: +40 the bytes
+# held now, +72 the most held); retained (#320) already includes what the last boundary left mapped.
+	xor	r8d, r8d
+	xor	r9d, r9d
+	mov	rdx, QWORD PTR [rax + 624]
+	test	rdx, rdx
+	jz	Lgmu_no_ctx
+	mov	r8, QWORD PTR [rdx + 40]
+	mov	r9, QWORD PTR [rdx + 72]
+Lgmu_no_ctx:
+# committed and high water count the state chain's segments too (+632 held now, +640 the most held).
 	mov	rcx, QWORD PTR [rax + 288]
+	add	rcx, r8
+	add	rcx, QWORD PTR [rax + 632]
 	mov	QWORD PTR [rdi + 16], rcx
 	mov	rcx, QWORD PTR [rax + 320]
 	mov	QWORD PTR [rdi + 24], rcx
 	mov	rcx, QWORD PTR [rax + 296]
+	add	rcx, r9
+	add	rcx, QWORD PTR [rax + 640]
 	mov	QWORD PTR [rdi + 32], rcx
 	jmp	Lgmu_ret
 Lgmu_zero:
@@ -1466,11 +1240,8 @@ silica_rt_stack_room:
 # rax = bytes emitted code is about to take below rsp in one step (L_dyn_alloc, L_adopt, the evacuation's
 # scratch, a prologue whose fixed part is too large to probe inline). Returns only when [rsp - rax, rsp)
 # lies in the stack the thread is running on; every register is kept (the flags change). rsp may have any
-# alignment at the call. On an actor's reservation the request is compared with the room above the
-# reservation's floor (the base, the never-committed lowest page and 256 bytes); the fault handler commits
-# any address above that floor, so nothing is touched here. Too large: the actor ends as it does when a
-# touch reaches the lowest page (L_sfh_exhausted): (:explicit, :reservation_exceeded) under a lowered
-# reservation, (:explicit, :out_of_memory) under the default one. Nothing was allocated.
+# alignment at the call. On an actor's chunk the request is compared with the room above the chunk's low
+# word (below).
 # On any other stack (main, a thread's own stack) the bounds are the platform's: one byte is read every
 # 4,096 from rsp down to rsp - rax, so the stack's guard is reached before anything below it.
 	push	rbp
@@ -1512,22 +1283,31 @@ silica_rt_stack_room:
 	lea	r10, [rbp + 16]
 	test	rdi, rdi
 	jz	Lsrm_probe
-	mov	r11, QWORD PTR [rdi + 272]
+# On a mapped stack chunk (the actor's context, ACB #624, has a chunk of index 1 or more around the
+# caller's rsp) the request must fit above the chunk's low word with 256 bytes to spare. The helpers that
+# take run-time-sized room on chunks (L_dyn_alloc, L_adopt, the evacuation) move to the next chunk before
+# they would ask for more than is there, so a request that does not fit here ends the actor with
+# (:explicit, :out_of_memory) and nothing below the chunk is touched.
+	mov	r11, QWORD PTR [rdi + 624]
 	test	r11, r11
 	jz	Lsrm_probe
-	cmp	r10, r11
-	jb	Lsrm_probe
-	mov	rcx, QWORD PTR [rdi + 280]
-	add	rcx, r11
-	cmp	r10, rcx
-	jae	Lsrm_probe
-	lea	rcx, [rip + silica_rt_stack_page]
-	add	r11, QWORD PTR [rcx]
-	add	r11, 256
-	sub	r10, r11
-	jbe	Lsrm_fail
-	cmp	rax, r10
-	ja	Lsrm_fail
+	mov	rax, r10
+	call	silica_rt_stack_chunk_in
+	mov	rcx, rax
+	mov	rax, QWORD PTR [rbp - 8]
+	test	rcx, rcx
+	jz	Lsrm_probe
+	mov	r11, r10
+	sub	r11, QWORD PTR [rcx + 48]
+	jbe	Lsrm_fail_chunk
+	sub	r11, 256
+	jbe	Lsrm_fail_chunk
+	cmp	rax, r11
+	ja	Lsrm_fail_chunk
+	jmp	Lsrm_ok
+Lsrm_fail_chunk:
+	mov	rsi, QWORD PTR [rip + silica_rt_out_of_memory_atom]
+	jmp	Lsrm_fail_reason
 Lsrm_ok:
 	movdqu	xmm0, XMMWORD PTR [rsp + 0]
 	movdqu	xmm1, XMMWORD PTR [rsp + 16]
@@ -1576,15 +1356,2084 @@ Lsrm_probe_loop:
 Lsrm_probe_last:
 	mov	cl, BYTE PTR [r11]
 	jmp	Lsrm_ok
-Lsrm_fail:
-	mov	rsi, QWORD PTR [rip + silica_rt_out_of_memory_atom]
-	cmp	QWORD PTR [rdi + 376], 0
-	je	Lsrm_fail_reason
-	mov	rsi, QWORD PTR [rip + silica_rt_reservation_exceeded_atom]
 Lsrm_fail_reason:
 	call	silica_rt_actor_fail_current
 	jmp	silica_rt_abort_region_overflow
 ")
+}
+
+// Stack chunks (hosted_chained_stack_chunks.md, stage 1, design A): the primitives the chained stacks are
+// built from. Each actor maps its own chunks and unmaps them; a chunk is zeroed on claim (cache-allocating)
+// and cleared before it is unmapped (non-temporal), spec 12.4.4. Then the chained stacks themselves
+// (stages 3 and 4a of the same document, ported from emitter/linux_aarch64): the thread's context words,
+// the chunk search, growth at a function entry, the frame helpers' slow paths, the evacuation's chunks.
+// Chunks are the only stack an actor has (slice D): there is no reservation and no switch.
+fn stack_asm_chunks() -> string {
+    "# Native-stack calls (hosted_chained_stack_chunks.md §9, D7). The runtime's calls into the C library go
+# through silica_rt_nc_<name>: libc's stack depth is not the runtime's to bound, so while a thread is on
+# an actor's stack the call is made on the thread's native stack instead. That is the case exactly when
+# the thread's current actor has a saved runtime rsp (ACB +368: stored when the dispatch switches rsp to
+# the actor's stack, cleared when it switches back, when the actor parks, and when an exit path moves to
+# the carrier's or the thread's own stack): the native stack is free below that rsp. For the call's
+# duration +368 is 0, so a nested call (an atexit handler, a signal handler on the alternate stack) is
+# made where it stands and cannot land on the frames of the interrupted one. On any other stack
+# the thunk is a plain tail jump. The leaf
+# block routines (memcpy, memmove, memset), pthread_getspecific / pthread_key_create (the probe itself
+# uses them) and __sigsetjmp / siglongjmp (they record the caller's own stack) are called directly.
+	.globl	silica_rt_nc_probe
+	.p2align	4
+silica_rt_nc_probe:
+# -> r11 = the current actor's ACB when this thread is on that actor's stack (+368 is not 0), else 0.
+# Every other register is kept (the call's arguments, rax of a variadic call, r10). Entered from a thunk
+# that was itself entered by a call, so rsp is 16-aligned here.
+	xor	r11d, r11d
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 72
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	QWORD PTR [rbp - 40], r8
+	mov	QWORD PTR [rbp - 48], r9
+	mov	QWORD PTR [rbp - 56], rax
+	mov	QWORD PTR [rbp - 64], r10
+	call	silica_rt_tls_current_actor_get
+	mov	r11, rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	r8, QWORD PTR [rbp - 40]
+	mov	r9, QWORD PTR [rbp - 48]
+	mov	rax, QWORD PTR [rbp - 56]
+	mov	r10, QWORD PTR [rbp - 64]
+	leave
+	test	r11, r11
+	jz	Lncp_ret
+	cmp	QWORD PTR [r11 + 368], 0
+	jne	Lncp_ret
+	xor	r11d, r11d
+Lncp_ret:
+	ret
+	.globl	silica_rt_nc_in
+	.p2align	4
+silica_rt_nc_in:
+# r11 = the ACB (silica_rt_nc_probe); entered by a call from the thunk. A 48-byte frame is made at the top
+# of the free native stack (N = the saved runtime rsp, rounded down to 16): N - 8 the caller's rsp (at
+# the thunk's return address), N - 16 the ACB, N - 24 the saved runtime rsp, N - 40 the return into the
+# thunk; +368 = 0; rsp = N - 48. Only r10, r11 and rsp change.
+	mov	r10, QWORD PTR [r11 + 368]
+	and	r10, -16
+	pop	QWORD PTR [r10 - 40]
+	mov	QWORD PTR [r10 - 8], rsp
+	mov	QWORD PTR [r10 - 16], r11
+	mov	rsp, QWORD PTR [r11 + 368]
+	mov	QWORD PTR [r10 - 24], rsp
+	mov	QWORD PTR [r11 + 368], 0
+	lea	rsp, [r10 - 48]
+	jmp	QWORD PTR [r10 - 40]
+	.globl	silica_rt_nc_in_va
+	.p2align	4
+silica_rt_nc_in_va:
+# The same for a variadic function called with arguments on the stack (the System V ABI passes the 7th
+# integer argument onward there): the caller's first 32 bytes of outgoing stack arguments (they lie right
+# above the thunk's return address) are copied under the frame, N - 80 .. N - 48, and rsp = N - 80, so the
+# function finds them where it looks, at its entry rsp + 8. The thunk drops the copy (add rsp, 32) before
+# silica_rt_nc_out. Only r10, r11 and rsp change (rax, a variadic call's vector count, is kept).
+	mov	r10, QWORD PTR [r11 + 368]
+	and	r10, -16
+	pop	QWORD PTR [r10 - 40]
+	mov	QWORD PTR [r10 - 8], rsp
+	mov	QWORD PTR [r10 - 16], r11
+	mov	r11, QWORD PTR [rsp + 8]
+	mov	QWORD PTR [r10 - 80], r11
+	mov	r11, QWORD PTR [rsp + 16]
+	mov	QWORD PTR [r10 - 72], r11
+	mov	r11, QWORD PTR [rsp + 24]
+	mov	QWORD PTR [r10 - 64], r11
+	mov	r11, QWORD PTR [rsp + 32]
+	mov	QWORD PTR [r10 - 56], r11
+	mov	r11, QWORD PTR [r10 - 16]
+	mov	rsp, QWORD PTR [r11 + 368]
+	mov	QWORD PTR [r10 - 24], rsp
+	mov	QWORD PTR [r11 + 368], 0
+	lea	rsp, [r10 - 80]
+	jmp	QWORD PTR [r10 - 40]
+	.globl	silica_rt_nc_out
+	.p2align	4
+silica_rt_nc_out:
+# The call has returned (rsp = the frame silica_rt_nc_in made; rax, rdx and xmm0 are the results): +368
+# is put back and the thunk's caller is returned to on its own stack.
+	mov	r11, QWORD PTR [rsp + 32]
+	mov	r10, QWORD PTR [rsp + 24]
+	mov	QWORD PTR [r11 + 368], r10
+	mov	rsp, QWORD PTR [rsp + 40]
+	ret
+	.globl	silica_rt_nc__exit
+	.p2align	4
+silica_rt_nc__exit:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	_exit
+	jmp	silica_rt_nc_out
+1:	jmp	_exit
+	.globl	silica_rt_nc_atexit
+	.p2align	4
+silica_rt_nc_atexit:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	atexit
+	jmp	silica_rt_nc_out
+1:	jmp	atexit
+	.globl	silica_rt_nc_calloc
+	.p2align	4
+silica_rt_nc_calloc:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	calloc
+	jmp	silica_rt_nc_out
+1:	jmp	calloc
+	.globl	silica_rt_nc_clock_gettime
+	.p2align	4
+silica_rt_nc_clock_gettime:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	clock_gettime
+	jmp	silica_rt_nc_out
+1:	jmp	clock_gettime
+	.globl	silica_rt_nc_close
+	.p2align	4
+silica_rt_nc_close:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	close
+	jmp	silica_rt_nc_out
+1:	jmp	close
+	.globl	silica_rt_nc_dladdr
+	.p2align	4
+silica_rt_nc_dladdr:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	dladdr
+	jmp	silica_rt_nc_out
+1:	jmp	dladdr
+	.globl	silica_rt_nc_exit
+	.p2align	4
+silica_rt_nc_exit:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	exit
+	jmp	silica_rt_nc_out
+1:	jmp	exit
+	.globl	silica_rt_nc_free
+	.p2align	4
+silica_rt_nc_free:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	free
+	jmp	silica_rt_nc_out
+1:	jmp	free
+	.globl	silica_rt_nc_getenv
+	.p2align	4
+silica_rt_nc_getenv:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	getenv
+	jmp	silica_rt_nc_out
+1:	jmp	getenv
+	.globl	silica_rt_nc_madvise
+	.p2align	4
+silica_rt_nc_madvise:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	madvise
+	jmp	silica_rt_nc_out
+1:	jmp	madvise
+	.globl	silica_rt_nc_malloc
+	.p2align	4
+silica_rt_nc_malloc:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	malloc
+	jmp	silica_rt_nc_out
+1:	jmp	malloc
+	.globl	silica_rt_nc_malloc_usable_size
+	.p2align	4
+silica_rt_nc_malloc_usable_size:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	malloc_usable_size
+	jmp	silica_rt_nc_out
+1:	jmp	malloc_usable_size
+	.globl	silica_rt_nc_mmap
+	.p2align	4
+silica_rt_nc_mmap:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	mmap
+	jmp	silica_rt_nc_out
+1:	jmp	mmap
+	.globl	silica_rt_nc_mprotect
+	.p2align	4
+silica_rt_nc_mprotect:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	mprotect
+	jmp	silica_rt_nc_out
+1:	jmp	mprotect
+	.globl	silica_rt_nc_munmap
+	.p2align	4
+silica_rt_nc_munmap:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	munmap
+	jmp	silica_rt_nc_out
+1:	jmp	munmap
+	.globl	silica_rt_nc_open
+	.p2align	4
+silica_rt_nc_open:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	open
+	jmp	silica_rt_nc_out
+1:	jmp	open
+	.globl	silica_rt_nc_pipe2
+	.p2align	4
+silica_rt_nc_pipe2:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pipe2
+	jmp	silica_rt_nc_out
+1:	jmp	pipe2
+	.globl	silica_rt_nc_poll
+	.p2align	4
+silica_rt_nc_poll:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	poll
+	jmp	silica_rt_nc_out
+1:	jmp	poll
+	.globl	silica_rt_nc_pthread_attr_destroy
+	.p2align	4
+silica_rt_nc_pthread_attr_destroy:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_attr_destroy
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_attr_destroy
+	.globl	silica_rt_nc_pthread_attr_init
+	.p2align	4
+silica_rt_nc_pthread_attr_init:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_attr_init
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_attr_init
+	.globl	silica_rt_nc_pthread_attr_setstacksize
+	.p2align	4
+silica_rt_nc_pthread_attr_setstacksize:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_attr_setstacksize
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_attr_setstacksize
+	.globl	silica_rt_nc_pthread_create
+	.p2align	4
+silica_rt_nc_pthread_create:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_create
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_create
+	.globl	silica_rt_nc_pthread_detach
+	.p2align	4
+silica_rt_nc_pthread_detach:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_detach
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_detach
+	.globl	silica_rt_nc_pthread_exit
+	.p2align	4
+silica_rt_nc_pthread_exit:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_exit
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_exit
+	.globl	silica_rt_nc_pthread_self
+	.p2align	4
+silica_rt_nc_pthread_self:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_self
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_self
+	.globl	silica_rt_nc_pthread_setaffinity_np
+	.p2align	4
+silica_rt_nc_pthread_setaffinity_np:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_setaffinity_np
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_setaffinity_np
+	.globl	silica_rt_nc_pthread_setspecific
+	.p2align	4
+silica_rt_nc_pthread_setspecific:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	pthread_setspecific
+	jmp	silica_rt_nc_out
+1:	jmp	pthread_setspecific
+	.globl	silica_rt_nc_read
+	.p2align	4
+silica_rt_nc_read:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	read
+	jmp	silica_rt_nc_out
+1:	jmp	read
+	.globl	silica_rt_nc_select
+	.p2align	4
+silica_rt_nc_select:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	select
+	jmp	silica_rt_nc_out
+1:	jmp	select
+	.globl	silica_rt_nc_sigaction
+	.p2align	4
+silica_rt_nc_sigaction:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	sigaction
+	jmp	silica_rt_nc_out
+1:	jmp	sigaction
+	.globl	silica_rt_nc_sigaltstack
+	.p2align	4
+silica_rt_nc_sigaltstack:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	sigaltstack
+	jmp	silica_rt_nc_out
+1:	jmp	sigaltstack
+	.globl	silica_rt_nc_snprintf
+	.p2align	4
+silica_rt_nc_snprintf:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in_va
+	call	snprintf
+	add	rsp, 32
+	jmp	silica_rt_nc_out
+1:	jmp	snprintf
+	.globl	silica_rt_nc_sysconf
+	.p2align	4
+silica_rt_nc_sysconf:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	sysconf
+	jmp	silica_rt_nc_out
+1:	jmp	sysconf
+	.globl	silica_rt_nc_sysinfo
+	.p2align	4
+silica_rt_nc_sysinfo:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	sysinfo
+	jmp	silica_rt_nc_out
+1:	jmp	sysinfo
+	.globl	silica_rt_nc_time
+	.p2align	4
+silica_rt_nc_time:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	time
+	jmp	silica_rt_nc_out
+1:	jmp	time
+	.globl	silica_rt_nc_usleep
+	.p2align	4
+silica_rt_nc_usleep:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	usleep
+	jmp	silica_rt_nc_out
+1:	jmp	usleep
+	.globl	silica_rt_nc_write
+	.p2align	4
+silica_rt_nc_write:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	write
+	jmp	silica_rt_nc_out
+1:	jmp	write
+# Foreign calls (hosted_chained_stack_chunks.md §9; the boards' silica_rt_ffi_call, rt_ffi.S). The emitted
+# guarded sequence calls a foreign function through here with the function in r10, al and the argument
+# registers in place (rdi rsi rdx rcx r8 r9, xmm0-xmm7) and the 7th / 8th integer arguments, when there
+# are any, in the two words above the return address (x86_isa x86_call_c). In an actor on stack chunks
+# (the thread's silica_rt_stack_ctx is not 0) the call runs on a chunk of the actor's own chain with
+# silica_rt_ffi_stack_bytes free: the chunk after the one rsp is in is taken as a function entry takes
+# one (silica_rt_stack_ffi_chunk), rsp goes to its stack top, the two argument words are pushed there,
+# and rsp comes back to this frame afterwards. The foreign frames therefore never share a chunk with
+# Silica frames, a foreign stack overflow reaches the chunk's guard page and is a guarded foreign fault
+# (the recovery point, silica_rt_ffi_guarded_setjmp's frame, is on the Silica chunk and is untouched),
+# and the chunk is kept, cleared and returned by the actor's release algorithm like every chunk. The
+# context is left naming that chunk: the next entry check or frame helper re-points it (§5). Anywhere
+# else (main, an actor on a contiguous reservation, stack chunks off) the call is a tail jump and runs
+# where the caller stands. rbp names this frame across the call (callee-saved); r11 changes.
+# Frame: [rbp-8] the function, [rbp-16 .. rbp-56] rdi rsi rdx rcx r8 r9, [rbp-64] rax, [rbp-72 .. rbp-104]
+# rbx r12 r13 r14 r15, [rbp-128 .. rbp-240] xmm0-xmm7.
+	.globl	silica_rt_ffi_call
+	.p2align	4
+silica_rt_ffi_call:
+	cmp	QWORD PTR fs:silica_rt_stack_ctx@tpoff, 0
+	jne	Lffc_chunk
+	jmp	r10
+Lffc_chunk:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 240
+	mov	QWORD PTR [rbp - 8], r10
+	mov	QWORD PTR [rbp - 16], rdi
+	mov	QWORD PTR [rbp - 24], rsi
+	mov	QWORD PTR [rbp - 32], rdx
+	mov	QWORD PTR [rbp - 40], rcx
+	mov	QWORD PTR [rbp - 48], r8
+	mov	QWORD PTR [rbp - 56], r9
+	mov	QWORD PTR [rbp - 64], rax
+	mov	QWORD PTR [rbp - 72], rbx
+	mov	QWORD PTR [rbp - 80], r12
+	mov	QWORD PTR [rbp - 88], r13
+	mov	QWORD PTR [rbp - 96], r14
+	mov	QWORD PTR [rbp - 104], r15
+	movups	XMMWORD PTR [rbp - 128], xmm0
+	movups	XMMWORD PTR [rbp - 144], xmm1
+	movups	XMMWORD PTR [rbp - 160], xmm2
+	movups	XMMWORD PTR [rbp - 176], xmm3
+	movups	XMMWORD PTR [rbp - 192], xmm4
+	movups	XMMWORD PTR [rbp - 208], xmm5
+	movups	XMMWORD PTR [rbp - 224], xmm6
+	movups	XMMWORD PTR [rbp - 240], xmm7
+	mov	rax, rbp
+	call	silica_rt_stack_chunk_of
+	mov	r11, rsp
+	test	rax, rax
+	jz	Lffc_call
+	mov	rdi, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	mov	rsi, rax
+	mov	rdx, QWORD PTR [rip + silica_rt_ffi_stack_bytes]
+	call	silica_rt_stack_ffi_chunk
+	mov	r11, QWORD PTR [rdi + 32]
+Lffc_call:
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	rsi, QWORD PTR [rbp - 24]
+	mov	rdx, QWORD PTR [rbp - 32]
+	mov	rcx, QWORD PTR [rbp - 40]
+	mov	r8, QWORD PTR [rbp - 48]
+	mov	r9, QWORD PTR [rbp - 56]
+	mov	rax, QWORD PTR [rbp - 64]
+	mov	rbx, QWORD PTR [rbp - 72]
+	mov	r12, QWORD PTR [rbp - 80]
+	mov	r13, QWORD PTR [rbp - 88]
+	mov	r14, QWORD PTR [rbp - 96]
+	mov	r15, QWORD PTR [rbp - 104]
+	movups	xmm0, XMMWORD PTR [rbp - 128]
+	movups	xmm1, XMMWORD PTR [rbp - 144]
+	movups	xmm2, XMMWORD PTR [rbp - 160]
+	movups	xmm3, XMMWORD PTR [rbp - 176]
+	movups	xmm4, XMMWORD PTR [rbp - 192]
+	movups	xmm5, XMMWORD PTR [rbp - 208]
+	movups	xmm6, XMMWORD PTR [rbp - 224]
+	movups	xmm7, XMMWORD PTR [rbp - 240]
+	mov	rsp, r11
+	push	QWORD PTR [rbp + 24]
+	push	QWORD PTR [rbp + 16]
+	call	QWORD PTR [rbp - 8]
+	leave
+	ret
+	.globl	silica_rt_clear_claim
+	.p2align	4
+silica_rt_clear_claim:
+# rdi = address, rsi = bytes (any alignment, any count; 0 stores nothing): zeroes [rdi, rdi + rsi) and
+# nothing outside it for a claim (spec 12.4.4) with SSE2 stores that keep the memory in cache, since it
+# is used at once (SSE2 is part of the x86-64 baseline: one path, no CPUID test). MOVDQA needs a
+# 16-aligned address, and the callers do not all give one (a chunk or segment is whole pages, but the
+# frame clear passes any rsp, which is 8-aligned only, and the small release clear passes any block):
+# byte stores up to an 8-byte boundary, one 8-byte store up to a 16-byte boundary, then 64 bytes a turn
+# (four MOVDQA from a zeroed xmm15), 16 bytes a turn, one 8-byte store and byte stores for the tail.
+# Every store is tested against the end first. Leaf, no stack; clobbers rdi, rcx, rax, the flags and
+# xmm15 only (rsi is kept). xmm15 is no home and no scratch of the emitted code (regs/README.md: floats
+# live in xmm0-xmm7 and frame slots, the helpers use xmm8-xmm11), it is caller-saved under the C ABI,
+# and the runtime routines that keep every xmm register for their caller (the chunk-crossing and
+# foreign-call paths) save and restore it around everything they call.
+	lea	rcx, [rdi + rsi]
+Lcc_h1:
+	cmp	rdi, rcx
+	jae	Lcc_ret
+	test	dil, 7
+	jz	Lcc_h8
+	mov	BYTE PTR [rdi], 0
+	inc	rdi
+	jmp	Lcc_h1
+Lcc_h8:
+	test	dil, 8
+	jz	Lcc_blocks
+	lea	rax, [rdi + 8]
+	cmp	rax, rcx
+	ja	Lcc_t1
+	mov	QWORD PTR [rdi], 0
+	mov	rdi, rax
+Lcc_blocks:
+	pxor	xmm15, xmm15
+	mov	rax, rcx
+	sub	rax, rdi
+	and	rax, -64
+	jz	Lcc_16
+	add	rax, rdi
+Lcc_64:
+	movdqa	XMMWORD PTR [rdi], xmm15
+	movdqa	XMMWORD PTR [rdi + 16], xmm15
+	movdqa	XMMWORD PTR [rdi + 32], xmm15
+	movdqa	XMMWORD PTR [rdi + 48], xmm15
+	add	rdi, 64
+	cmp	rdi, rax
+	jb	Lcc_64
+Lcc_16:
+	lea	rax, [rdi + 16]
+	cmp	rax, rcx
+	ja	Lcc_t8
+	movdqa	XMMWORD PTR [rdi], xmm15
+	mov	rdi, rax
+	jmp	Lcc_16
+Lcc_t8:
+	lea	rax, [rdi + 8]
+	cmp	rax, rcx
+	ja	Lcc_t1
+	mov	QWORD PTR [rdi], 0
+	mov	rdi, rax
+Lcc_t1:
+	cmp	rdi, rcx
+	jae	Lcc_ret
+	mov	BYTE PTR [rdi], 0
+	inc	rdi
+	jmp	Lcc_t1
+Lcc_ret:
+	ret
+	.globl	silica_rt_chunk_map
+	.p2align	4
+silica_rt_chunk_map:
+# rdi = bytes (a multiple of the platform page) -> rdi = a new stack chunk, or 0 when the host refused
+# the mapping (hosted_chained_stack_chunks.md, design A: each actor maps its own chunks; the caller ends
+# the actor with :out_of_memory after silica_rt_chunk_map_failed_note). The chunk is one anonymous
+# private read/write mapping, zeroed for the claim (silica_rt_clear_claim): a fresh mapping reads zero,
+# but spec 12.4.4 does not let the claim zeroing be skipped. rbx and r12 are kept.
+	push	rbp
+	mov	rbp, rsp
+	push	rbx
+	push	r12
+	mov	rbx, rdi
+	mov	rsi, rdi
+	xor	edi, edi
+	mov	edx, 3
+	mov	ecx, 0x22
+	mov	r8d, -1
+	xor	r9d, r9d
+	call	silica_rt_nc_mmap
+	cmp	rax, -1
+	je	Lcmap_fail
+	mov	r12, rax
+	mov	rdi, rax
+	mov	rsi, rbx
+	call	silica_rt_clear_claim
+	mov	rdi, r12
+	jmp	Lcmap_ret
+Lcmap_fail:
+	xor	edi, edi
+Lcmap_ret:
+	pop	r12
+	pop	rbx
+	pop	rbp
+	ret
+	.globl	silica_rt_chunk_unmap
+	.p2align	4
+silica_rt_chunk_unmap:
+# rdi = a stack chunk's base, rsi = its bytes: the chunk is cleared with the non-temporal release clear
+# (silica_rt_clear_release, which orders the zeros with SFENCE; spec 12.4.4: memory is zeroed when it
+# is released) and unmapped.
+	push	rbp
+	mov	rbp, rsp
+	push	rdi
+	push	rsi
+# A chunk taken for foreign calls (silica_rt_stack_ffi_chunk: its low word is not the header's end) has
+# an inaccessible guard page right under low: it is made read/write again first, so the release clear
+# covers the whole mapping as for every chunk.
+	mov	rax, QWORD PTR [rdi + 48]
+	mov	rcx, rax
+	sub	rcx, rdi
+	cmp	rcx, 64
+	je	Lcum_plain
+	mov	rsi, QWORD PTR [rip + silica_rt_stack_page]
+	mov	rdi, rax
+	sub	rdi, rsi
+	mov	edx, 3
+	call	silica_rt_nc_mprotect
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 16]
+Lcum_plain:
+	call	silica_rt_clear_release
+	pop	rsi
+	pop	rdi
+	call	silica_rt_nc_munmap
+	pop	rbp
+	ret
+	.globl	silica_rt_chunk_map_failed_note
+	.p2align	4
+silica_rt_chunk_map_failed_note:
+# A stack chunk mapping was refused: one line on standard error naming the host's mapping limit, which
+# every chunk counts against (silica_rt_max_map_count, read at start; 0 when unreadable).
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 48
+	mov	edi, 2
+	lea	rsi, [rip + L_srt_cmf_text]
+	mov	edx, 64
+	call	silica_rt_nc_write
+	mov	rax, QWORD PTR [rip + silica_rt_max_map_count]
+	lea	r8, [rbp - 1]
+	mov	BYTE PTR [r8], 10
+	mov	ecx, 10
+Lcmf_digit:
+	xor	edx, edx
+	div	rcx
+	add	dl, 48
+	dec	r8
+	mov	BYTE PTR [r8], dl
+	test	rax, rax
+	jnz	Lcmf_digit
+	mov	edi, 2
+	mov	rsi, r8
+	mov	rdx, rbp
+	sub	rdx, r8
+	call	silica_rt_nc_write
+	leave
+	ret
+	.section	.tdata,\"awT\",@progbits
+	.p2align	3
+# The running thread's stack context (hosted_chained_stack_chunks.md §4.1), three words read fs-relative:
+# silica_rt_stack_top and silica_rt_stack_span are the top and the span of the chunk the thread's context
+# names (what every function-entry check reads), silica_rt_stack_ctx is the context block of the actor the
+# thread is running, or 0 for a thread that is not on chunks (main, the runtime's own stacks, an actor on
+# its contiguous reservation): then top = span = -1, which no rsp fails, and every helper takes its
+# contiguous path. The block (ACB #624: 80 bytes, the first chunk's header behind it) is laid out as on
+# AArch64: +0 top, +8 span, +16 the current chunk's header, +24 the native SP (unused yet), +32 the first
+# chunk, +40 the bytes held in mapped chunks, +48 the cap (0: none), +56 the deepest chain index this
+# message reached, +64 the ACB, +72 the most bytes held. The block's top and span are the master copy:
+# whoever re-points the running context writes the block and the two words here, and a parked actor's
+# words are reloaded from its block when it is resumed (prims_actors_carrier_asm silica_rt_ctx_resume).
+# A stale top or span can only fail an entry check (it compares with both ends of the chunk); the block
+# pointer is set at every entry into emitted code (silica_rt_stack_ctx_load) and at every resume.
+	.globl	silica_rt_stack_top
+	.type	silica_rt_stack_top, @tls_object
+	.size	silica_rt_stack_top, 8
+silica_rt_stack_top:
+	.quad	-1
+	.globl	silica_rt_stack_span
+	.type	silica_rt_stack_span, @tls_object
+	.size	silica_rt_stack_span, 8
+silica_rt_stack_span:
+	.quad	-1
+	.globl	silica_rt_stack_ctx
+	.type	silica_rt_stack_ctx, @tls_object
+	.size	silica_rt_stack_ctx, 8
+silica_rt_stack_ctx:
+	.quad	0
+	.data
+	.p2align	3
+# The reserve of a mapped chunk: the bytes under its limit for what runs below a checked function's
+# deepest rsp without a check of its own (the callee's frame record, an unchecked leaf, the runtime's
+# routines; the runtime's C library calls run on the native stack and the value walkers move to
+# another chunk, prims_actors_state_asm Lstw_far). 4,096 bytes (it was 65,536 until 2026-12-04).
+	.globl	silica_rt_stack_reserve_bytes
+silica_rt_stack_reserve_bytes:
+	.quad	4096
+# The smallest chunk, and so an actor's first: 8,192 bytes, whole pages, holding the header, the
+# reserve and 4,032 bytes above the limit (it was 81,920 until 2026-12-04). Later chunks double up to
+# 262,144 (silica_rt_stack_next_chunk).
+	.globl	silica_rt_stack_chunk_min
+silica_rt_stack_chunk_min:
+	.quad	8192
+# The bytes of stack a foreign call gets on the chunk silica_rt_ffi_call takes for it: 262,144 by default;
+# SILICA_FFI_STACK_BYTES=<bytes> (decimal) replaces it (a program whose foreign code goes deeper sets it).
+# Either is rounded up to whole pages by silica_rt_stack_runtime_init, so the chunk's usable part starts
+# and ends on a page and both of its clears run whole 64-byte turns.
+	.globl	silica_rt_ffi_stack_bytes
+silica_rt_ffi_stack_bytes:
+	.quad	262144
+	.text
+	.globl	silica_rt_stack_chunk_of
+	.p2align	4
+silica_rt_stack_chunk_of:
+# rax = an address -> rax = the header of the chunk of the running thread's context (silica_rt_stack_ctx)
+# whose stack part [low, stack top] holds it, or 0 when no chunk of the chain does or the thread is not on
+# chunks. A chunk's header (64 bytes): +0 next (deeper), +8 prev (older), +16 size (the mapping's bytes),
+# +24 index in the chain, +32 stack top (the mapping's end), +40 limit (what the entry check compares
+# with: low + the reserve), +48 low (the lowest address a frame may reach: the mapping's base + 64, right
+# above the header), +56 the owning context. Every chunk's header is at its mapping's base. The chain
+# starts at the anchor that follows the context (context + 80): a header with no stack part (index 0,
+# every bound 0, so no address is ever in it) whose next word is the actor's first chunk, index 1, or 0
+# while the actor holds none. The top itself counts: an
+# empty chunk's rsp is its stack top. The context's current chunk is tried first, then the chain from the
+# first chunk. Only rax, r11 and the flags change; the one word used below rsp is cleared.
+	mov	r11, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	.globl	silica_rt_stack_chunk_in
+silica_rt_stack_chunk_in:
+# The same search with the context in r11 (0: none): for a context that is not the running thread's (a
+# replier looking at its parked caller) and for runtime routines that take it from the ACB.
+	test	r11, r11
+	jz	Lsco_none
+	push	r11
+	mov	r11, QWORD PTR [r11 + 16]
+	test	r11, r11
+	jz	Lsco_chain
+	cmp	rax, QWORD PTR [r11 + 48]
+	jb	Lsco_chain
+	cmp	rax, QWORD PTR [r11 + 32]
+	jbe	Lsco_done
+Lsco_chain:
+	mov	r11, QWORD PTR [rsp]
+	mov	r11, QWORD PTR [r11 + 32]
+Lsco_walk:
+	test	r11, r11
+	jz	Lsco_done
+	cmp	rax, QWORD PTR [r11 + 48]
+	jb	Lsco_next
+	cmp	rax, QWORD PTR [r11 + 32]
+	jbe	Lsco_done
+Lsco_next:
+	mov	r11, QWORD PTR [r11]
+	jmp	Lsco_walk
+Lsco_done:
+	mov	rax, r11
+	lea	rsp, [rsp + 8]
+	mov	QWORD PTR [rsp - 8], 0
+	ret
+Lsco_none:
+	xor	eax, eax
+	ret
+	.globl	silica_rt_on_actor_stack
+	.p2align	4
+silica_rt_on_actor_stack:
+# rdi = an actor's ACB (not 0), r10 = an address (a caller's rsp) -> r10 = 1 when the address is on that
+# actor's own stack, else 0: in the stack part of a chunk of its context (ACB +624). The test of every
+# place that parks a carrier actor instead of blocking or spinning its carrier. Only r10, r11 and the
+# flags change; the one word used below rsp is cleared.
+	mov	r11, QWORD PTR [rdi + 624]
+	test	r11, r11
+	jz	Loas_none
+	push	rax
+	mov	rax, r10
+	call	silica_rt_stack_chunk_in
+	mov	r10, rax
+	pop	rax
+	mov	QWORD PTR [rsp - 8], 0
+	test	r10, r10
+	jz	Loas_no
+	mov	r10d, 1
+Loas_no:
+	ret
+Loas_none:
+	xor	r10d, r10d
+	ret
+	.globl	silica_rt_frame_clear_span
+	.p2align	4
+silica_rt_frame_clear_span:
+# The frame clear on return (spec 12.4.4; emitter_core frame_clear_on_return_asm) for a thread on chunks:
+# clears the frame [rsp, rbp), which may run through several chunks when the frame took its dynamic part
+# or adopted a callee in a deeper chunk: [rsp, the stack top of rsp's chunk), each older chunk's stack
+# part from its low word (whatever lies under the frame's part of an older chunk is dead with it), and in
+# rbp's chunk up to rbp. The frame record at rbp is never written. The stores keep the memory in cache
+# (silica_rt_clear_claim: SSE2 MOVDQA from xmm15, with scalar stores where a part's start or end is only
+# 8-aligned, as rsp and rbp may be): it is reused at once.
+# Called from the epilogue: rax, r12, r13, xmm15 and the flags change (the inline clear's scratch),
+# everything else is kept (the result registers rdi and xmm0 among them), and the words this routine
+# used below rsp are cleared before it returns.
+	pop	r12
+	mov	r13, rsp
+	sub	rsp, 48
+	mov	QWORD PTR [rsp], rdi
+	mov	QWORD PTR [rsp + 8], rsi
+	mov	QWORD PTR [rsp + 16], rcx
+	mov	QWORD PTR [rsp + 24], rbx
+	mov	QWORD PTR [rsp + 32], r11
+	mov	rax, r13
+	call	silica_rt_stack_chunk_of
+	mov	rbx, rax
+	test	rbx, rbx
+	jz	Lfcs_last
+Lfcs_chunk:
+	cmp	rbp, QWORD PTR [rbx + 48]
+	jb	Lfcs_older
+	cmp	rbp, QWORD PTR [rbx + 32]
+	jbe	Lfcs_last
+Lfcs_older:
+	mov	rsi, QWORD PTR [rbx + 32]
+	sub	rsi, r13
+	mov	rdi, r13
+	call	silica_rt_clear_claim
+	mov	rbx, QWORD PTR [rbx + 8]
+	test	rbx, rbx
+	jz	Lfcs_done
+	mov	r13, QWORD PTR [rbx + 48]
+	jmp	Lfcs_chunk
+Lfcs_last:
+	mov	rdi, r13
+	mov	rsi, rbp
+	sub	rsi, r13
+	call	silica_rt_clear_claim
+Lfcs_done:
+	mov	rdi, QWORD PTR [rsp]
+	mov	rsi, QWORD PTR [rsp + 8]
+	mov	rcx, QWORD PTR [rsp + 16]
+	mov	rbx, QWORD PTR [rsp + 24]
+	mov	r11, QWORD PTR [rsp + 32]
+	xor	eax, eax
+	mov	QWORD PTR [rsp - 8], rax
+	mov	QWORD PTR [rsp], rax
+	mov	QWORD PTR [rsp + 8], rax
+	mov	QWORD PTR [rsp + 16], rax
+	mov	QWORD PTR [rsp + 24], rax
+	mov	QWORD PTR [rsp + 32], rax
+	mov	QWORD PTR [rsp + 40], rax
+	add	rsp, 48
+	jmp	r12
+	.globl	silica_rt_stack_ctx_load
+	.p2align	4
+silica_rt_stack_ctx_load:
+# rax = the ACB about to run emitted code (or the runtime's own work) on the stack rsp is on now (0:
+# none); called right after rsp moved, so the caller's rsp ([rbp + 16] here) is where that code starts.
+# Sets the thread's three context words: the actor's own context (ACB +624) when that rsp lies in the
+# chunk the context names, which is the case right after the dispatch moved rsp to
+# silica_rt_stack_dispatch_sp's answer; otherwise the words of a thread that is not on chunks (the
+# runtime's own stack, an actor whose first chunk could not be had and that runs where the thread
+# stands). Every register but rax and r11 is kept (the behaviour's arguments and the call target are
+# live).
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	QWORD PTR [rbp - 40], r8
+	mov	QWORD PTR [rbp - 48], r9
+	mov	rcx, -1
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rcx
+	xor	ecx, ecx
+	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, rcx
+	test	rax, rax
+	jz	Lscl_ret
+	mov	r8, QWORD PTR [rax + 624]
+	test	r8, r8
+	jz	Lscl_ret
+	mov	r9, QWORD PTR [r8 + 16]
+	test	r9, r9
+	jz	Lscl_ret
+	lea	rdx, [rbp + 16]
+	cmp	rdx, QWORD PTR [r9 + 48]
+	jb	Lscl_ret
+	cmp	rdx, QWORD PTR [r9 + 32]
+	ja	Lscl_ret
+	mov	rcx, QWORD PTR [r8]
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, rcx
+	mov	rcx, QWORD PTR [r8 + 8]
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, r8
+Lscl_ret:
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	r8, QWORD PTR [rbp - 40]
+	mov	r9, QWORD PTR [rbp - 48]
+	leave
+	ret
+	.globl	silica_rt_stack_dispatch_sp
+	.p2align	4
+silica_rt_stack_dispatch_sp:
+# rax = an ACB whose actor is about to run on its own stack (a behaviour, its start trampoline, a
+# supervisor's own work in the dispatch loop) -> r11 = the rsp to start at: the stack top of the actor's
+# first chunk, the chunk after the chain's anchor. A first chunk the last boundary kept is used as it is;
+# an actor that holds none (its first dispatch, or its release algorithm returned every chunk) takes one
+# now (silica_rt_stack_next_chunk: mapped, zeroed for the claim, counted against the cap), and with it,
+# the first time, its stack context (ACB +624: 80 bytes of context and the 64-byte anchor, zeroed, the
+# cap copied from +280). The context names the chunk (top, span, current) and its reach is at least 1, so
+# the boundary clears it. r11 = 0 only for an actor that has no stack to take (+272 = 0: its memory was
+# given back): the caller then stays on the stack it is on. When the chunk cannot be had the actor ends
+# here and this does not return: (:explicit, :reservation_exceeded) when its cap would be passed,
+# (:explicit, :out_of_memory) when the host refused the mapping (or the context). Called on the thread's
+# own stack (a carrier's, a dangerous actor's thread), at any rsp alignment. Every register but r11 is
+# kept; the flags change.
+# Frame: [rbp - 8] rdi, [rbp - 16] rsi, [rbp - 24] rdx, [rbp - 32] rcx, [rbp - 40] r8, [rbp - 48] r9,
+# [rbp - 56] r10, [rbp - 64] rax (the ACB), [rbp - 72] 1 = the _try entry.
+	xor	r11d, r11d
+	jmp	Lsds_enter
+	.globl	silica_rt_stack_dispatch_sp_try
+	.p2align	4
+silica_rt_stack_dispatch_sp_try:
+# The same for a caller that is ending the actor already (the exit's delivering phase,
+# silica_rt_actor_fail_current): r11 = 0 also when the chunk cannot be had, and nobody is ended here.
+	mov	r11d, 1
+Lsds_enter:
+	cmp	QWORD PTR [rax + 272], 0
+	je	Lsds_none
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 96
+	and	rsp, -16
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	QWORD PTR [rbp - 40], r8
+	mov	QWORD PTR [rbp - 48], r9
+	mov	QWORD PTR [rbp - 56], r10
+	mov	QWORD PTR [rbp - 64], rax
+	mov	QWORD PTR [rbp - 72], r11
+	mov	rdi, QWORD PTR [rax + 624]
+	test	rdi, rdi
+	jz	Lsds_ctx
+	mov	rcx, QWORD PTR [rdi + 80]
+	test	rcx, rcx
+	jz	Lsds_map
+	mov	r11, QWORD PTR [rcx + 32]
+	mov	rdx, r11
+	sub	rdx, QWORD PTR [rcx + 40]
+	mov	QWORD PTR [rdi], r11
+	mov	QWORD PTR [rdi + 8], rdx
+	mov	QWORD PTR [rdi + 16], rcx
+	cmp	QWORD PTR [rdi + 56], 0
+	jne	Lsds_out
+	mov	QWORD PTR [rdi + 56], 1
+	jmp	Lsds_out
+Lsds_ctx:
+	mov	edi, 1
+	mov	esi, 144
+	call	silica_rt_nc_calloc
+	test	rax, rax
+	jz	Lsds_no_ctx
+	mov	rdi, rax
+	mov	rax, QWORD PTR [rbp - 64]
+	lea	rcx, [rdi + 80]
+	mov	QWORD PTR [rdi + 16], rcx
+	mov	QWORD PTR [rdi + 32], rcx
+	mov	rdx, QWORD PTR [rax + 280]
+	mov	QWORD PTR [rdi + 48], rdx
+	mov	QWORD PTR [rdi + 64], rax
+	mov	QWORD PTR [rcx + 56], rdi
+	mov	QWORD PTR [rax + 624], rdi
+Lsds_map:
+	lea	rsi, [rdi + 80]
+	xor	edx, edx
+	cmp	QWORD PTR [rbp - 72], 0
+	jne	Lsds_try
+	call	silica_rt_stack_next_chunk
+	jmp	Lsds_got
+Lsds_try:
+	call	silica_rt_stack_next_chunk_try
+Lsds_got:
+	mov	r11, rdi
+	test	r11, r11
+	jz	Lsds_out
+	mov	r11, QWORD PTR [r11 + 32]
+Lsds_out:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	r8, QWORD PTR [rbp - 40]
+	mov	r9, QWORD PTR [rbp - 48]
+	mov	r10, QWORD PTR [rbp - 56]
+	mov	rax, QWORD PTR [rbp - 64]
+	leave
+	ret
+Lsds_none:
+	xor	r11d, r11d
+	ret
+Lsds_no_ctx:
+	xor	r11d, r11d
+	cmp	QWORD PTR [rbp - 72], 0
+	jne	Lsds_out
+	mov	rdi, QWORD PTR [rbp - 64]
+	mov	rsi, QWORD PTR [rip + silica_rt_out_of_memory_atom]
+	call	silica_rt_actor_fail_current
+	jmp	silica_rt_abort_region_overflow
+	.globl	silica_rt_stack_chunks_drop
+	.p2align	4
+silica_rt_stack_chunks_drop:
+# rdi = an ACB whose actor is not running on its chunks (an idle release, the actor's end): every chunk
+# of its chain, the first included, is cleared with the non-temporal release clear and unmapped
+# (silica_rt_chunk_unmap; spec 12.4.4), and the chain is the anchor alone again.
+# Frame: [rbp - 8] the chunk to give back next.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	rax, QWORD PTR [rdi + 624]
+	test	rax, rax
+	jz	Lskd_ret
+	lea	rcx, [rax + 80]
+	mov	rdx, QWORD PTR [rcx]
+	mov	QWORD PTR [rbp - 8], rdx
+	mov	QWORD PTR [rcx], 0
+	mov	QWORD PTR [rax + 16], rcx
+	mov	QWORD PTR [rax + 40], 0
+Lskd_loop:
+	mov	rdi, QWORD PTR [rbp - 8]
+	test	rdi, rdi
+	jz	Lskd_ret
+	mov	rax, QWORD PTR [rdi]
+	mov	QWORD PTR [rbp - 8], rax
+	mov	rsi, QWORD PTR [rdi + 16]
+	call	silica_rt_chunk_unmap
+	jmp	Lskd_loop
+Lskd_ret:
+	leave
+	ret
+	.globl	silica_rt_stack_chunks_boundary
+	.p2align	4
+silica_rt_stack_chunks_boundary:
+# rdi = ACB, at the message boundary (the behaviour has returned: no frame is left on any chunk). The
+# actor's release algorithm (+312) applied to its chunks, whole chunks at a time
+# (hosted_chained_stack_chunks.md §8). reach = the deepest chain index the message was given (context
+# +56, set by silica_rt_stack_dispatch_sp and silica_rt_stack_next_chunk; cleared here for the next
+# message); the first chunk is index 1. Kept: under :release_on_return none; :keep_last_message the
+# chunks up to reach; :track_recent_peak those up to the largest reach of the last 32 messages (the
+# second row of the ring, +328 + 256, at the slot before the index silica_rt_stack_on_message_return has
+# just moved on); :release_when_idle and :keep_high_water all. A kept chunk the message reached is
+# cleared over its whole stack part (spec 12.4.4: silica_rt_clear_release); a kept chunk it did not
+# reach was cleared when it was last used and is not touched. Every chunk past the kept ones is cleared
+# and unmapped (silica_rt_chunk_unmap). The context names the anchor again, and the bytes still held are
+# the retained bytes (+320).
+# Frame: [rbp - 8] ACB, [rbp - 16] context, [rbp - 24] reach, [rbp - 32] the deepest index kept,
+# [rbp - 40] the last chunk kept, [rbp - 48] the chunk looked at.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 48
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	rax, QWORD PTR [rdi + 624]
+	test	rax, rax
+	jz	Lscb_ret
+	mov	QWORD PTR [rbp - 16], rax
+	mov	rcx, QWORD PTR [rax + 56]
+	mov	QWORD PTR [rbp - 24], rcx
+	mov	QWORD PTR [rax + 56], 0
+	mov	rdx, QWORD PTR [rdi + 312]
+	mov	r8, -1
+	cmp	rdx, 4
+	jae	Lscb_have_keep
+	xor	r8d, r8d
+	cmp	rdx, 1
+	jbe	Lscb_have_keep
+	mov	r8, rcx
+	cmp	rdx, 3
+	jne	Lscb_have_keep
+	mov	r9, QWORD PTR [rdi + 328]
+	test	r9, r9
+	jz	Lscb_have_keep
+	mov	r10, QWORD PTR [rdi + 336]
+	sub	r10, 1
+	and	r10, 31
+	mov	QWORD PTR [r9 + r10*8 + 256], rcx
+	xor	r10d, r10d
+	xor	r8d, r8d
+Lscb_ring_max:
+	mov	r11, QWORD PTR [r9 + r10*8 + 256]
+	cmp	r11, r8
+	cmova	r8, r11
+	add	r10, 1
+	cmp	r10, 32
+	jb	Lscb_ring_max
+Lscb_have_keep:
+	mov	QWORD PTR [rbp - 32], r8
+	lea	rcx, [rax + 80]
+	mov	QWORD PTR [rax + 16], rcx
+	mov	QWORD PTR [rbp - 40], rcx
+	mov	rcx, QWORD PTR [rcx]
+	mov	QWORD PTR [rbp - 48], rcx
+Lscb_walk:
+	mov	rcx, QWORD PTR [rbp - 48]
+	test	rcx, rcx
+	jz	Lscb_done
+	mov	rdx, QWORD PTR [rcx + 24]
+	cmp	rdx, QWORD PTR [rbp - 32]
+	ja	Lscb_cut
+	cmp	rdx, QWORD PTR [rbp - 24]
+	ja	Lscb_kept
+# The chunk's stack part, [low, stack top): everything above the header, and for a chunk taken for
+# foreign calls everything above its guard page (nothing under the guard is ever written).
+	mov	rdi, QWORD PTR [rcx + 48]
+	mov	rsi, QWORD PTR [rcx + 32]
+	sub	rsi, rdi
+	call	silica_rt_clear_release
+Lscb_kept:
+	mov	rcx, QWORD PTR [rbp - 48]
+	mov	QWORD PTR [rbp - 40], rcx
+	mov	rcx, QWORD PTR [rcx]
+	mov	QWORD PTR [rbp - 48], rcx
+	jmp	Lscb_walk
+Lscb_cut:
+	mov	rax, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax], 0
+Lscb_drop:
+	mov	rdi, QWORD PTR [rbp - 48]
+	test	rdi, rdi
+	jz	Lscb_done
+	mov	rax, QWORD PTR [rdi]
+	mov	QWORD PTR [rbp - 48], rax
+	mov	rsi, QWORD PTR [rdi + 16]
+	mov	rax, QWORD PTR [rbp - 16]
+	sub	QWORD PTR [rax + 40], rsi
+	call	silica_rt_chunk_unmap
+	jmp	Lscb_drop
+Lscb_done:
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	rcx, QWORD PTR [rax + 40]
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rax + 320], rcx
+Lscb_ret:
+	leave
+	ret
+	.globl	silica_rt_stack_held
+	.p2align	4
+silica_rt_stack_held:
+# rdi = ACB -> r10 = the stack bytes the actor holds: its chunks (the stack context's +40). What the
+# idle-stack budget counts for an idle :release_when_idle actor (prims_actors_carrier_asm). Leaf; only
+# r10 and r11 change.
+	xor	r10d, r10d
+	mov	r11, QWORD PTR [rdi + 624]
+	test	r11, r11
+	jz	Lshl_ret
+	mov	r10, QWORD PTR [r11 + 40]
+Lshl_ret:
+	ret
+	.globl	silica_rt_stack_idle_release
+	.p2align	4
+silica_rt_stack_idle_release:
+# rdi = the ACB of an idle :release_when_idle actor whose idle period has passed, or that a carrier's
+# sweep takes for its budget (the actor is not running; its lock is the caller's business): it holds
+# what a :release_on_return actor holds after a message, no chunk at all. Every chunk is cleared and
+# unmapped (silica_rt_stack_chunks_drop); its next dispatch takes a first chunk again.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
+# Retained (#320) goes to 0 before the chunks do: a get_actor_memory_usage on another thread that
+# reads committed 0 (the context's held bytes, cleared at the start of the drop) must not read the
+# old retained while the chunks are still being cleared and unmapped.
+	mov	QWORD PTR [rdi + 320], 0
+	call	silica_rt_stack_chunks_drop
+	leave
+	ret
+	.globl	silica_rt_stack_next_chunk
+	.p2align	4
+silica_rt_stack_next_chunk:
+# rdi = a stack context, rsi = the header of the chunk that holds the running rsp, rdx = the bytes wanted
+# under the next chunk's stack top -> rdi = the header of the chunk after rsi, with at least rdx bytes
+# between its stack top and its limit, and the context naming it (top, span, current chunk, the deepest
+# index reached; the thread's two words too when the context is the thread's own). The chunk already
+# linked there is reused when it is large enough (everything in it is dead: it lies under the running rsp
+# in the chain). One that is too small goes back with every chunk after it, and a new chunk is mapped and
+# linked: twice the size of rsi's up to 262,144 bytes, at least silica_rt_stack_chunk_min, or, when rdx
+# needs more, rdx + the reserve + the header + one page, page rounded. The mapping is zeroed for the claim
+# (silica_rt_chunk_map). No actor's chunks may pass the machine's memory plus swap
+# (silica_rt_stack_default_reserve, what one reservation was): a chunk that would is not asked of the
+# host. When the chunk cannot be had the actor ends with (:explicit, :out_of_memory), after
+# silica_rt_chunk_map_failed_note when the host refused the mapping: this does not return then.
+# rsp must be 16-aligned at the call (libc runs below). rbx, r12-r15 are not written here.
+# Frame: [rbp - 8] context, [rbp - 16] the chunk given, [rbp - 24] bytes, [rbp - 32] the next chunk,
+# [rbp - 40] the new chunk's size, [rbp - 48] the reserve, [rbp - 56] 1 = the _try entry.
+	xor	ecx, ecx
+	jmp	Lsnc_enter
+	.globl	silica_rt_stack_next_chunk_try
+	.p2align	4
+silica_rt_stack_next_chunk_try:
+# The same for a context that is not the running actor's (a replier placing a reply in the parked
+# caller's stack, prims_actors_state_asm silica_rt_reply_place): rdi = 0 comes back when the chunk cannot
+# be had, and nobody is ended here. The context's owner is parked in the runtime and runs no emitted
+# code until it is woken, so its chain has this one writer.
+	mov	ecx, 1
+	jmp	Lsnc_enter
+	.globl	silica_rt_stack_ffi_chunk
+	.p2align	4
+silica_rt_stack_ffi_chunk:
+# The chunk for a foreign call (silica_rt_ffi_call): the same, with rdx = the foreign stack bytes, but the
+# chunk is one made for foreign calls: the mapping is the header's page, one guard page without access
+# (a foreign stack overflow faults there, into the guarded foreign fault path), then rdx + the reserve
+# rounded up to whole pages# low = the guard's end, limit = low + the reserve. A linked next chunk that
+# is not of this kind goes back first. Kept, cleared and returned by the release algorithm like every
+# chunk, and reused by an ordinary function entry when it is the next one. Ends the actor with
+# (:explicit, :out_of_memory) when the chunk or its guard cannot be had.
+	mov	ecx, 2
+Lsnc_enter:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 64
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 56], rcx
+	mov	rax, QWORD PTR [rip + silica_rt_stack_reserve_bytes]
+	mov	QWORD PTR [rbp - 48], rax
+	mov	rax, QWORD PTR [rsi]
+	mov	QWORD PTR [rbp - 32], rax
+	test	rax, rax
+	jz	Lsnc_map
+	mov	rcx, QWORD PTR [rax + 32]
+	sub	rcx, QWORD PTR [rax + 40]
+	cmp	rcx, rdx
+	jb	Lsnc_unlink
+	test	QWORD PTR [rbp - 56], 2
+	jz	Lsnc_have
+	mov	rcx, QWORD PTR [rax + 48]
+	sub	rcx, rax
+	cmp	rcx, 64
+	jne	Lsnc_have
+Lsnc_unlink:
+# Every chunk after the one given is unmapped below. A context that names one of them (a callee took it
+# and has returned) is made to name the chunk given first, and the thread's two words with it when the
+# context is the thread's own, so the context names a mapped chunk at every step from here on.
+	mov	rsi, QWORD PTR [rbp - 16]
+	mov	r8, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [r8 + 16]
+	test	rcx, rcx
+	jz	Lsnc_cut
+	mov	rcx, QWORD PTR [rcx + 24]
+	cmp	rcx, QWORD PTR [rsi + 24]
+	jbe	Lsnc_cut
+	mov	rcx, QWORD PTR [rsi + 32]
+	mov	rdx, rcx
+	sub	rdx, QWORD PTR [rsi + 40]
+	mov	QWORD PTR [r8], rcx
+	mov	QWORD PTR [r8 + 8], rdx
+	mov	QWORD PTR [r8 + 16], rsi
+	cmp	r8, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	jne	Lsnc_cut
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rdx
+Lsnc_cut:
+	mov	QWORD PTR [rsi], 0
+Lsnc_drop:
+	mov	rdi, QWORD PTR [rbp - 32]
+	test	rdi, rdi
+	jz	Lsnc_map
+	mov	rax, QWORD PTR [rdi]
+	mov	QWORD PTR [rbp - 32], rax
+	mov	rsi, QWORD PTR [rdi + 16]
+	mov	rax, QWORD PTR [rbp - 8]
+	sub	QWORD PTR [rax + 40], rsi
+	call	silica_rt_chunk_unmap
+	jmp	Lsnc_drop
+Lsnc_map:
+	test	QWORD PTR [rbp - 56], 2
+	jz	Lsnc_plain_size
+	mov	r8, QWORD PTR [rip + silica_rt_stack_page]
+	mov	rcx, QWORD PTR [rbp - 24]
+	add	rcx, QWORD PTR [rbp - 48]
+	lea	rcx, [rcx + r8 - 1]
+	mov	rdx, r8
+	neg	rdx
+	and	rcx, rdx
+	lea	rcx, [rcx + 2*r8]
+	jmp	Lsnc_sized
+Lsnc_plain_size:
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	rcx, QWORD PTR [rax + 16]
+	shl	rcx, 1
+	mov	edx, 262144
+	cmp	rcx, rdx
+	cmova	rcx, rdx
+	mov	rdx, QWORD PTR [rip + silica_rt_stack_chunk_min]
+	cmp	rcx, rdx
+	cmovb	rcx, rdx
+	mov	rdx, QWORD PTR [rbp - 24]
+	add	rdx, QWORD PTR [rbp - 48]
+	add	rdx, 64
+	cmp	rcx, rdx
+	jae	Lsnc_sized
+	mov	r8, QWORD PTR [rip + silica_rt_stack_page]
+	add	rdx, r8
+	lea	rdx, [rdx + r8 - 1]
+	neg	r8
+	and	rdx, r8
+	mov	rcx, rdx
+Lsnc_sized:
+	mov	QWORD PTR [rbp - 40], rcx
+# The cap (context +48: the stack policy's reserve; hosted_chained_stack_chunks.md §10) is on the bytes
+# of the actor's stack chunks, a foreign call's chunk included, and of its state segments (ACB +632)
+# together: a chunk that would pass it is not mapped and the actor ends with (:explicit,
+# :reservation_exceeded). With no cap the bound is the machine's memory plus swap
+# (silica_rt_stack_default_reserve): a chunk that would pass it is not asked of the host; the actor ends
+# with (:explicit, :out_of_memory).
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdx, QWORD PTR [rax + 40]
+	add	rdx, rcx
+	jc	Lsnc_fail_reason
+	mov	r8, QWORD PTR [rax + 64]
+	test	r8, r8
+	jz	Lsnc_no_state
+	add	rdx, QWORD PTR [r8 + 632]
+	jc	Lsnc_fail_reason
+Lsnc_no_state:
+	mov	r8, QWORD PTR [rax + 48]
+	test	r8, r8
+	jnz	Lsnc_cap
+	mov	r8, QWORD PTR [rip + silica_rt_stack_default_reserve]
+Lsnc_cap:
+	cmp	rdx, r8
+	ja	Lsnc_fail_reason
+	mov	rdi, rcx
+	call	silica_rt_chunk_map
+	test	rdi, rdi
+	jz	Lsnc_fail
+	mov	QWORD PTR [rbp - 32], rdi
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	rcx, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rdi], 0
+	mov	QWORD PTR [rdi + 8], rax
+	mov	QWORD PTR [rdi + 16], rcx
+	mov	rdx, QWORD PTR [rax + 24]
+	add	rdx, 1
+	mov	QWORD PTR [rdi + 24], rdx
+	lea	rdx, [rdi + rcx]
+	mov	QWORD PTR [rdi + 32], rdx
+	lea	rdx, [rdi + 64]
+	test	QWORD PTR [rbp - 56], 2
+	jz	Lsnc_low
+	mov	rdx, QWORD PTR [rip + silica_rt_stack_page]
+	lea	rdx, [rdi + 2*rdx]
+Lsnc_low:
+	mov	QWORD PTR [rdi + 48], rdx
+	add	rdx, QWORD PTR [rbp - 48]
+	mov	QWORD PTR [rdi + 40], rdx
+	mov	r8, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rdi + 56], r8
+	mov	QWORD PTR [rax], rdi
+	mov	rdx, QWORD PTR [r8 + 40]
+	add	rdx, rcx
+	mov	QWORD PTR [r8 + 40], rdx
+	cmp	rdx, QWORD PTR [r8 + 72]
+	jbe	Lsnc_guard
+	mov	QWORD PTR [r8 + 72], rdx
+Lsnc_guard:
+	test	QWORD PTR [rbp - 56], 2
+	jz	Lsnc_have
+	mov	rsi, QWORD PTR [rip + silica_rt_stack_page]
+	mov	rdi, QWORD PTR [rbp - 32]
+	add	rdi, rsi
+	xor	edx, edx
+	call	silica_rt_nc_mprotect
+	test	eax, eax
+	jnz	Lsnc_fail
+Lsnc_have:
+	mov	rdi, QWORD PTR [rbp - 32]
+	mov	r8, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rdi + 32]
+	mov	rdx, rcx
+	sub	rdx, QWORD PTR [rdi + 40]
+	mov	QWORD PTR [r8], rcx
+	mov	QWORD PTR [r8 + 8], rdx
+	mov	QWORD PTR [r8 + 16], rdi
+	mov	rax, QWORD PTR [rdi + 24]
+	cmp	rax, QWORD PTR [r8 + 56]
+	jbe	Lsnc_reach
+	mov	QWORD PTR [r8 + 56], rax
+Lsnc_reach:
+	cmp	r8, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	jne	Lsnc_ret
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rdx
+Lsnc_ret:
+	leave
+	ret
+Lsnc_fail:
+# The host refused the mapping (or the guard): the reserve slot is zeroed to mark it, so the reason is
+# :out_of_memory even under a cap.
+	call	silica_rt_chunk_map_failed_note
+	mov	QWORD PTR [rbp - 48], 0
+Lsnc_fail_reason:
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rip + silica_rt_out_of_memory_atom]
+	cmp	QWORD PTR [rbp - 48], 0
+	je	Lsnc_fail_atom
+	cmp	QWORD PTR [rax + 48], 0
+	je	Lsnc_fail_atom
+	mov	rsi, QWORD PTR [rip + silica_rt_reservation_exceeded_atom]
+Lsnc_fail_atom:
+# rsi = the reason atom; the try entry answers rdi = 0 with it (the value walkers end their actor with it
+# themselves, prims_actors_state_asm Lstw_far).
+	test	QWORD PTR [rbp - 56], 1
+	jz	Lsnc_fail_end
+	xor	edi, edi
+	jmp	Lsnc_ret
+Lsnc_fail_end:
+	mov	rdi, QWORD PTR [rax + 64]
+	call	silica_rt_actor_fail_current
+	jmp	silica_rt_abort_region_overflow
+	.globl	silica_rt_stack_take
+	.p2align	4
+silica_rt_stack_take:
+# For a runtime routine that leaves a run-time-sized block in its caller's frame (which_children's list
+# area, prims_actors_child_table_asm): rax = the block's bytes (a multiple of 16) -> rsp = the block's
+# bottom. On a contiguous stack, and where the block and 256 bytes fit above the limit of the chunk rsp is
+# in, rsp is lowered by rax after silica_rt_stack_room has agreed; otherwise the block is the top rax
+# bytes of the next chunk (silica_rt_stack_next_chunk; the actor ends when it cannot be had). The
+# routine's own frames stay where they are (they are addressed through rbp), and the emitted call site
+# adopts whatever lies between rsp and its pre-call rsp. The context is the current actor's (ACB #624).
+# Every register but rax is kept. The return address is moved under the new rsp, so the return is a ret.
+# Frame: the save layout of silica_rt_stack_room; [rbp - 128] the context, [rbp - 136] the new rsp.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 448
+	and	rsp, -16
+	mov	QWORD PTR [rbp - 8], rax
+	mov	QWORD PTR [rbp - 16], rcx
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rbx
+	mov	QWORD PTR [rbp - 40], rsi
+	mov	QWORD PTR [rbp - 48], rdi
+	mov	QWORD PTR [rbp - 56], r8
+	mov	QWORD PTR [rbp - 64], r9
+	mov	QWORD PTR [rbp - 72], r10
+	mov	QWORD PTR [rbp - 80], r11
+	mov	QWORD PTR [rbp - 88], r12
+	mov	QWORD PTR [rbp - 96], r13
+	mov	QWORD PTR [rbp - 104], r14
+	mov	QWORD PTR [rbp - 112], r15
+	movdqu	XMMWORD PTR [rsp + 0], xmm0
+	movdqu	XMMWORD PTR [rsp + 16], xmm1
+	movdqu	XMMWORD PTR [rsp + 32], xmm2
+	movdqu	XMMWORD PTR [rsp + 48], xmm3
+	movdqu	XMMWORD PTR [rsp + 64], xmm4
+	movdqu	XMMWORD PTR [rsp + 80], xmm5
+	movdqu	XMMWORD PTR [rsp + 96], xmm6
+	movdqu	XMMWORD PTR [rsp + 112], xmm7
+	movdqu	XMMWORD PTR [rsp + 128], xmm8
+	movdqu	XMMWORD PTR [rsp + 144], xmm9
+	movdqu	XMMWORD PTR [rsp + 160], xmm10
+	movdqu	XMMWORD PTR [rsp + 176], xmm11
+	movdqu	XMMWORD PTR [rsp + 192], xmm12
+	movdqu	XMMWORD PTR [rsp + 208], xmm13
+	movdqu	XMMWORD PTR [rsp + 224], xmm14
+	movdqu	XMMWORD PTR [rsp + 240], xmm15
+	call	silica_rt_tls_current_actor_get
+	test	rdi, rdi
+	jz	Lstk_plain
+	mov	r11, QWORD PTR [rdi + 624]
+	test	r11, r11
+	jz	Lstk_plain
+	mov	QWORD PTR [rbp - 128], r11
+	lea	rax, [rbp + 16]
+	call	silica_rt_stack_chunk_in
+	test	rax, rax
+	jz	Lstk_plain
+	mov	rsi, rax
+	lea	rcx, [rbp + 16]
+	sub	rcx, QWORD PTR [rsi + 40]
+	jb	Lstk_next
+	mov	rdx, QWORD PTR [rbp - 8]
+	add	rdx, 256
+	cmp	rcx, rdx
+	jae	Lstk_plain
+Lstk_next:
+	mov	rdi, QWORD PTR [rbp - 128]
+	mov	rdx, QWORD PTR [rbp - 8]
+	add	rdx, 64
+	call	silica_rt_stack_next_chunk
+	mov	rax, QWORD PTR [rdi + 32]
+	sub	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp - 136], rax
+	mov	rcx, QWORD PTR [rbp + 8]
+	mov	QWORD PTR [rax - 8], rcx
+	movdqu	xmm0, XMMWORD PTR [rsp + 0]
+	movdqu	xmm1, XMMWORD PTR [rsp + 16]
+	movdqu	xmm2, XMMWORD PTR [rsp + 32]
+	movdqu	xmm3, XMMWORD PTR [rsp + 48]
+	movdqu	xmm4, XMMWORD PTR [rsp + 64]
+	movdqu	xmm5, XMMWORD PTR [rsp + 80]
+	movdqu	xmm6, XMMWORD PTR [rsp + 96]
+	movdqu	xmm7, XMMWORD PTR [rsp + 112]
+	movdqu	xmm8, XMMWORD PTR [rsp + 128]
+	movdqu	xmm9, XMMWORD PTR [rsp + 144]
+	movdqu	xmm10, XMMWORD PTR [rsp + 160]
+	movdqu	xmm11, XMMWORD PTR [rsp + 176]
+	movdqu	xmm12, XMMWORD PTR [rsp + 192]
+	movdqu	xmm13, XMMWORD PTR [rsp + 208]
+	movdqu	xmm14, XMMWORD PTR [rsp + 224]
+	movdqu	xmm15, XMMWORD PTR [rsp + 240]
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rbx, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	mov	rdi, QWORD PTR [rbp - 48]
+	mov	r8, QWORD PTR [rbp - 56]
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	r10, QWORD PTR [rbp - 72]
+	mov	r11, QWORD PTR [rbp - 80]
+	mov	r12, QWORD PTR [rbp - 88]
+	mov	r13, QWORD PTR [rbp - 96]
+	mov	r14, QWORD PTR [rbp - 104]
+	mov	r15, QWORD PTR [rbp - 112]
+	mov	rax, QWORD PTR [rbp - 136]
+	mov	rbp, QWORD PTR [rbp]
+	lea	rsp, [rax - 8]
+	ret
+Lstk_plain:
+	movdqu	xmm0, XMMWORD PTR [rsp + 0]
+	movdqu	xmm1, XMMWORD PTR [rsp + 16]
+	movdqu	xmm2, XMMWORD PTR [rsp + 32]
+	movdqu	xmm3, XMMWORD PTR [rsp + 48]
+	movdqu	xmm4, XMMWORD PTR [rsp + 64]
+	movdqu	xmm5, XMMWORD PTR [rsp + 80]
+	movdqu	xmm6, XMMWORD PTR [rsp + 96]
+	movdqu	xmm7, XMMWORD PTR [rsp + 112]
+	movdqu	xmm8, XMMWORD PTR [rsp + 128]
+	movdqu	xmm9, XMMWORD PTR [rsp + 144]
+	movdqu	xmm10, XMMWORD PTR [rsp + 160]
+	movdqu	xmm11, XMMWORD PTR [rsp + 176]
+	movdqu	xmm12, XMMWORD PTR [rsp + 192]
+	movdqu	xmm13, XMMWORD PTR [rsp + 208]
+	movdqu	xmm14, XMMWORD PTR [rsp + 224]
+	movdqu	xmm15, XMMWORD PTR [rsp + 240]
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rbx, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	mov	rdi, QWORD PTR [rbp - 48]
+	mov	r8, QWORD PTR [rbp - 56]
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	r10, QWORD PTR [rbp - 72]
+	mov	r11, QWORD PTR [rbp - 80]
+	mov	r12, QWORD PTR [rbp - 88]
+	mov	r13, QWORD PTR [rbp - 96]
+	mov	r14, QWORD PTR [rbp - 104]
+	mov	r15, QWORD PTR [rbp - 112]
+	leave
+	call	silica_rt_stack_room
+	push	rcx
+	mov	rcx, QWORD PTR [rsp + 8]
+	neg	rax
+	lea	rax, [rsp + rax + 16]
+	mov	QWORD PTR [rax - 8], rcx
+	pop	rcx
+	lea	rsp, [rax - 8]
+	ret
+	.globl	silica_rt_stack_ev_chunk
+	.p2align	4
+silica_rt_stack_ev_chunk:
+# For the evacuation (prims_memory L_ev_frame) on stack chunks: rax = the bytes wanted under a chunk's
+# stack top, rbx = the header of the deepest chunk the evacuation uses so far -> rax = the header of the
+# chunk after it (silica_rt_stack_next_chunk: reused, or mapped; the actor ends when it cannot be had).
+# Every other register is kept: the walk's registers are all live.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 448
+	and	rsp, -16
+	mov	QWORD PTR [rbp - 8], rax
+	mov	QWORD PTR [rbp - 16], rcx
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rbx
+	mov	QWORD PTR [rbp - 40], rsi
+	mov	QWORD PTR [rbp - 48], rdi
+	mov	QWORD PTR [rbp - 56], r8
+	mov	QWORD PTR [rbp - 64], r9
+	mov	QWORD PTR [rbp - 72], r10
+	mov	QWORD PTR [rbp - 80], r11
+	mov	QWORD PTR [rbp - 88], r12
+	mov	QWORD PTR [rbp - 96], r13
+	mov	QWORD PTR [rbp - 104], r14
+	mov	QWORD PTR [rbp - 112], r15
+	movdqu	XMMWORD PTR [rsp + 0], xmm0
+	movdqu	XMMWORD PTR [rsp + 16], xmm1
+	movdqu	XMMWORD PTR [rsp + 32], xmm2
+	movdqu	XMMWORD PTR [rsp + 48], xmm3
+	movdqu	XMMWORD PTR [rsp + 64], xmm4
+	movdqu	XMMWORD PTR [rsp + 80], xmm5
+	movdqu	XMMWORD PTR [rsp + 96], xmm6
+	movdqu	XMMWORD PTR [rsp + 112], xmm7
+	movdqu	XMMWORD PTR [rsp + 128], xmm8
+	movdqu	XMMWORD PTR [rsp + 144], xmm9
+	movdqu	XMMWORD PTR [rsp + 160], xmm10
+	movdqu	XMMWORD PTR [rsp + 176], xmm11
+	movdqu	XMMWORD PTR [rsp + 192], xmm12
+	movdqu	XMMWORD PTR [rsp + 208], xmm13
+	movdqu	XMMWORD PTR [rsp + 224], xmm14
+	movdqu	XMMWORD PTR [rsp + 240], xmm15
+	mov	rdi, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	mov	rsi, rbx
+	mov	rdx, rax
+	call	silica_rt_stack_next_chunk
+	mov	QWORD PTR [rbp - 128], rdi
+	movdqu	xmm0, XMMWORD PTR [rsp + 0]
+	movdqu	xmm1, XMMWORD PTR [rsp + 16]
+	movdqu	xmm2, XMMWORD PTR [rsp + 32]
+	movdqu	xmm3, XMMWORD PTR [rsp + 48]
+	movdqu	xmm4, XMMWORD PTR [rsp + 64]
+	movdqu	xmm5, XMMWORD PTR [rsp + 80]
+	movdqu	xmm6, XMMWORD PTR [rsp + 96]
+	movdqu	xmm7, XMMWORD PTR [rsp + 112]
+	movdqu	xmm8, XMMWORD PTR [rsp + 128]
+	movdqu	xmm9, XMMWORD PTR [rsp + 144]
+	movdqu	xmm10, XMMWORD PTR [rsp + 160]
+	movdqu	xmm11, XMMWORD PTR [rsp + 176]
+	movdqu	xmm12, XMMWORD PTR [rsp + 192]
+	movdqu	xmm13, XMMWORD PTR [rsp + 208]
+	movdqu	xmm14, XMMWORD PTR [rsp + 224]
+	movdqu	xmm15, XMMWORD PTR [rsp + 240]
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rbx, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	mov	rdi, QWORD PTR [rbp - 48]
+	mov	r8, QWORD PTR [rbp - 56]
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	r10, QWORD PTR [rbp - 72]
+	mov	r11, QWORD PTR [rbp - 80]
+	mov	r12, QWORD PTR [rbp - 88]
+	mov	r13, QWORD PTR [rbp - 96]
+	mov	r14, QWORD PTR [rbp - 104]
+	mov	r15, QWORD PTR [rbp - 112]
+	mov	rax, QWORD PTR [rbp - 128]
+	leave
+	ret
+	.globl	silica_rt_stack_dyn_room
+	.p2align	4
+silica_rt_stack_dyn_room:
+# The slow path of L_dyn_alloc on stack chunks (prims_memory emit_frame_helpers): rax = the bytes of a
+# frame allocation (a multiple of 16) that did not fit the context's chunk; rbp = the allocating frame;
+# the caller's rsp points at L_dyn_alloc's own return address, the lowest 8 bytes of what is moved, with
+# the frame's transient area above it up to the floor ([rbp - 8] of the allocating frame).
+# Returns ZF set when the allocation fits where rsp is after all (the context named another chunk; it
+# names rsp's chunk now): nothing was done and L_dyn_alloc goes on as on a contiguous stack. Returns ZF
+# clear when the allocation was made in the next chunk (silica_rt_stack_next_chunk): the block is the top
+# rax bytes of that chunk's stack part, the transient area (with L_dyn_alloc's return address) was copied
+# right under it, the floor and rax are the block and rsp is the copy's bottom, so L_dyn_alloc returns
+# with a plain ret. Nothing that was already placed moves: the frame's dynamic part simply continues in
+# the next chunk. Every register but rax is kept (the sixteen xmm registers too); the flags are the answer.
+# Frame: the save layout of silica_rt_stack_room; [rbp - 128] the block's bytes (0: adoption),
+# [rbp - 136] the start of what is moved, [rbp - 144] its bytes, [rbp - 152] what must fit above the
+# limit to stay ([rbp - 120]: the unit's transient bound, passed in xmm9 by L_dyn_alloc and L_adopt, is
+# part of it and of what the next chunk is asked for), [rbp - 160] the context, [rbp - 168] the chunk rsp is in, [rbp - 176] the new rsp.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 448
+	and	rsp, -16
+	mov	QWORD PTR [rbp - 8], rax
+	mov	QWORD PTR [rbp - 16], rcx
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rbx
+	mov	QWORD PTR [rbp - 40], rsi
+	mov	QWORD PTR [rbp - 48], rdi
+	mov	QWORD PTR [rbp - 56], r8
+	mov	QWORD PTR [rbp - 64], r9
+	mov	QWORD PTR [rbp - 72], r10
+	mov	QWORD PTR [rbp - 80], r11
+	mov	QWORD PTR [rbp - 88], r12
+	mov	QWORD PTR [rbp - 96], r13
+	mov	QWORD PTR [rbp - 104], r14
+	mov	QWORD PTR [rbp - 112], r15
+	movdqu	XMMWORD PTR [rsp + 0], xmm0
+	movdqu	XMMWORD PTR [rsp + 16], xmm1
+	movdqu	XMMWORD PTR [rsp + 32], xmm2
+	movdqu	XMMWORD PTR [rsp + 48], xmm3
+	movdqu	XMMWORD PTR [rsp + 64], xmm4
+	movdqu	XMMWORD PTR [rsp + 80], xmm5
+	movdqu	XMMWORD PTR [rsp + 96], xmm6
+	movdqu	XMMWORD PTR [rsp + 112], xmm7
+	movdqu	XMMWORD PTR [rsp + 128], xmm8
+	movdqu	XMMWORD PTR [rsp + 144], xmm9
+	movdqu	XMMWORD PTR [rsp + 160], xmm10
+	movdqu	XMMWORD PTR [rsp + 176], xmm11
+	movdqu	XMMWORD PTR [rsp + 192], xmm12
+	movdqu	XMMWORD PTR [rsp + 208], xmm13
+	movdqu	XMMWORD PTR [rsp + 224], xmm14
+	movdqu	XMMWORD PTR [rsp + 240], xmm15
+	mov	QWORD PTR [rbp - 128], rax
+	lea	rcx, [rbp + 16]
+	mov	QWORD PTR [rbp - 136], rcx
+	lea	rcx, [rax + 64]
+	movq	rdx, xmm9
+	mov	QWORD PTR [rbp - 120], rdx
+	add	rcx, rdx
+	mov	QWORD PTR [rbp - 152], rcx
+	jmp	Lstv_common
+	.globl	silica_rt_stack_adopt_room
+	.p2align	4
+silica_rt_stack_adopt_room:
+# The slow path of L_adopt on stack chunks: rax = the bytes of the caller's transient area
+# [pre-call rsp ([rbp - 16]), floor ([rbp - 8])), which did not fit under the callee's rsp (the running
+# rsp) in the context's chunk. ZF set: it fits where rsp is after all, nothing was done. ZF clear: the
+# transient area was copied to the top of the next chunk, rsp is its bottom and the floor is that chunk's
+# stack top; the callee's frames stay where they are, adopted. Registers as silica_rt_stack_dyn_room.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 448
+	and	rsp, -16
+	mov	QWORD PTR [rbp - 8], rax
+	mov	QWORD PTR [rbp - 16], rcx
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rbx
+	mov	QWORD PTR [rbp - 40], rsi
+	mov	QWORD PTR [rbp - 48], rdi
+	mov	QWORD PTR [rbp - 56], r8
+	mov	QWORD PTR [rbp - 64], r9
+	mov	QWORD PTR [rbp - 72], r10
+	mov	QWORD PTR [rbp - 80], r11
+	mov	QWORD PTR [rbp - 88], r12
+	mov	QWORD PTR [rbp - 96], r13
+	mov	QWORD PTR [rbp - 104], r14
+	mov	QWORD PTR [rbp - 112], r15
+	movdqu	XMMWORD PTR [rsp + 0], xmm0
+	movdqu	XMMWORD PTR [rsp + 16], xmm1
+	movdqu	XMMWORD PTR [rsp + 32], xmm2
+	movdqu	XMMWORD PTR [rsp + 48], xmm3
+	movdqu	XMMWORD PTR [rsp + 64], xmm4
+	movdqu	XMMWORD PTR [rsp + 80], xmm5
+	movdqu	XMMWORD PTR [rsp + 96], xmm6
+	movdqu	XMMWORD PTR [rsp + 112], xmm7
+	movdqu	XMMWORD PTR [rsp + 128], xmm8
+	movdqu	XMMWORD PTR [rsp + 144], xmm9
+	movdqu	XMMWORD PTR [rsp + 160], xmm10
+	movdqu	XMMWORD PTR [rsp + 176], xmm11
+	movdqu	XMMWORD PTR [rsp + 192], xmm12
+	movdqu	XMMWORD PTR [rsp + 208], xmm13
+	movdqu	XMMWORD PTR [rsp + 224], xmm14
+	movdqu	XMMWORD PTR [rsp + 240], xmm15
+	mov	QWORD PTR [rbp - 128], 0
+	mov	rcx, QWORD PTR [rbp]
+	mov	rcx, QWORD PTR [rcx - 16]
+	mov	QWORD PTR [rbp - 136], rcx
+	lea	rcx, [rax + 64]
+	movq	rdx, xmm9
+	mov	QWORD PTR [rbp - 120], rdx
+	add	rcx, rdx
+	mov	QWORD PTR [rbp - 152], rcx
+Lstv_common:
+	mov	rcx, QWORD PTR [rbp]
+	mov	rdx, QWORD PTR [rcx - 8]
+	sub	rdx, QWORD PTR [rbp - 136]
+	mov	QWORD PTR [rbp - 144], rdx
+	mov	r8, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	test	r8, r8
+	jz	Lstv_stay
+	mov	QWORD PTR [rbp - 160], r8
+	lea	rax, [rbp + 16]
+	call	silica_rt_stack_chunk_of
+	test	rax, rax
+	jz	Lstv_stay
+	mov	QWORD PTR [rbp - 168], rax
+	mov	r8, QWORD PTR [rbp - 160]
+	mov	rcx, QWORD PTR [rax + 32]
+	mov	rdx, QWORD PTR [rax + 40]
+	mov	r9, rcx
+	sub	r9, rdx
+	mov	QWORD PTR [r8], rcx
+	mov	QWORD PTR [r8 + 8], r9
+	mov	QWORD PTR [r8 + 16], rax
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, r9
+	lea	rcx, [rbp + 16]
+	sub	rcx, rdx
+	jb	Lstv_move
+	cmp	rcx, QWORD PTR [rbp - 152]
+	jae	Lstv_stay
+Lstv_move:
+	mov	rdi, QWORD PTR [rbp - 160]
+	mov	rsi, QWORD PTR [rbp - 168]
+	mov	rdx, QWORD PTR [rbp - 128]
+	add	rdx, QWORD PTR [rbp - 144]
+	add	rdx, 64
+	add	rdx, QWORD PTR [rbp - 120]
+	call	silica_rt_stack_next_chunk
+	mov	rax, QWORD PTR [rdi + 32]
+	sub	rax, QWORD PTR [rbp - 128]
+	mov	rcx, QWORD PTR [rbp]
+	mov	QWORD PTR [rcx - 8], rax
+	sub	rax, QWORD PTR [rbp - 144]
+	mov	QWORD PTR [rbp - 176], rax
+	mov	rsi, QWORD PTR [rbp - 136]
+	mov	rdx, rsi
+	add	rdx, QWORD PTR [rbp - 144]
+	mov	rdi, rax
+Lstv_copy:
+	cmp	rsi, rdx
+	jae	Lstv_copied
+	mov	rcx, QWORD PTR [rsi]
+	mov	QWORD PTR [rdi], rcx
+	add	rsi, 8
+	add	rdi, 8
+	jmp	Lstv_copy
+Lstv_copied:
+	mov	rax, QWORD PTR [rbp - 176]
+	mov	rcx, QWORD PTR [rbp + 8]
+	mov	QWORD PTR [rax - 8], rcx
+	movdqu	xmm0, XMMWORD PTR [rsp + 0]
+	movdqu	xmm1, XMMWORD PTR [rsp + 16]
+	movdqu	xmm2, XMMWORD PTR [rsp + 32]
+	movdqu	xmm3, XMMWORD PTR [rsp + 48]
+	movdqu	xmm4, XMMWORD PTR [rsp + 64]
+	movdqu	xmm5, XMMWORD PTR [rsp + 80]
+	movdqu	xmm6, XMMWORD PTR [rsp + 96]
+	movdqu	xmm7, XMMWORD PTR [rsp + 112]
+	movdqu	xmm8, XMMWORD PTR [rsp + 128]
+	movdqu	xmm9, XMMWORD PTR [rsp + 144]
+	movdqu	xmm10, XMMWORD PTR [rsp + 160]
+	movdqu	xmm11, XMMWORD PTR [rsp + 176]
+	movdqu	xmm12, XMMWORD PTR [rsp + 192]
+	movdqu	xmm13, XMMWORD PTR [rsp + 208]
+	movdqu	xmm14, XMMWORD PTR [rsp + 224]
+	movdqu	xmm15, XMMWORD PTR [rsp + 240]
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rbx, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	mov	rdi, QWORD PTR [rbp - 48]
+	mov	r8, QWORD PTR [rbp - 56]
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	r10, QWORD PTR [rbp - 72]
+	mov	r11, QWORD PTR [rbp - 80]
+	mov	r12, QWORD PTR [rbp - 88]
+	mov	r13, QWORD PTR [rbp - 96]
+	mov	r14, QWORD PTR [rbp - 104]
+	mov	r15, QWORD PTR [rbp - 112]
+	mov	rax, QWORD PTR [rbp - 176]
+	mov	rbp, QWORD PTR [rbp]
+	lea	rsp, [rax - 8]
+	mov	rax, QWORD PTR [rbp - 8]
+	test	rsp, rsp
+	ret
+Lstv_stay:
+	movdqu	xmm0, XMMWORD PTR [rsp + 0]
+	movdqu	xmm1, XMMWORD PTR [rsp + 16]
+	movdqu	xmm2, XMMWORD PTR [rsp + 32]
+	movdqu	xmm3, XMMWORD PTR [rsp + 48]
+	movdqu	xmm4, XMMWORD PTR [rsp + 64]
+	movdqu	xmm5, XMMWORD PTR [rsp + 80]
+	movdqu	xmm6, XMMWORD PTR [rsp + 96]
+	movdqu	xmm7, XMMWORD PTR [rsp + 112]
+	movdqu	xmm8, XMMWORD PTR [rsp + 128]
+	movdqu	xmm9, XMMWORD PTR [rsp + 144]
+	movdqu	xmm10, XMMWORD PTR [rsp + 160]
+	movdqu	xmm11, XMMWORD PTR [rsp + 176]
+	movdqu	xmm12, XMMWORD PTR [rsp + 192]
+	movdqu	xmm13, XMMWORD PTR [rsp + 208]
+	movdqu	xmm14, XMMWORD PTR [rsp + 224]
+	movdqu	xmm15, XMMWORD PTR [rsp + 240]
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 24]
+	mov	rbx, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	mov	rdi, QWORD PTR [rbp - 48]
+	mov	r8, QWORD PTR [rbp - 56]
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	r10, QWORD PTR [rbp - 72]
+	mov	r11, QWORD PTR [rbp - 80]
+	mov	r12, QWORD PTR [rbp - 88]
+	mov	r13, QWORD PTR [rbp - 96]
+	mov	r14, QWORD PTR [rbp - 104]
+	mov	r15, QWORD PTR [rbp - 112]
+	leave
+	cmp	rax, rax
+	ret
+	.globl	silica_rt_stack_grow
+	.p2align	4
+silica_rt_stack_grow:
+# rax = the bytes a function entry needs below rsp: the out-of-line path of the entry check (emitter_core
+# stack_entry_check_asm), entered after `push rbp; mov rbp, rsp; sub rsp, SVR_AREA` with nothing stored
+# in the frame yet. The check failed either because the context named another chunk than the one rsp is
+# in (an rsp restore went back into an older chunk; hosted_chained_stack_chunks.md §5) or because the
+# chunk has no room. The chunk that holds rbp is found and the context made to name it; when the need
+# fits above its limit the function goes on where it is. Otherwise the next chunk is taken
+# (silica_rt_stack_next_chunk: the need, the slot area and the record), the frame record [rbp, rbp + 16)
+# (the caller's rbp and the return address) is copied to that chunk's stack top, rbp is the copy and rsp
+# is rbp less the slot area, and the prologue continues there; the old record lies in the caller's dead
+# transient area. No frame that already exists moves. Every register but rax is kept (the arguments, the
+# result buffer in rbx and xmm0-xmm7 are live at a function entry). A thread that is not on chunks, or
+# whose rbp is in no chunk of its context, is left as it is.
+# The save area is addressed through r12 (kept by everything called here), rsp is aligned for libc:
+# +0 rdi rsi rdx rcx r8 r9 r10 r11 rbx r14 r15, +88 the need, +96 r12, +104 r13, +112 xmm0-xmm7,
+# +240 the slot area's bytes, +248 the new rsp; the return address is at +280.
+	sub	rsp, 280
+	mov	QWORD PTR [rsp + 96], r12
+	mov	r12, rsp
+	and	rsp, -16
+	mov	QWORD PTR [r12], rdi
+	mov	QWORD PTR [r12 + 8], rsi
+	mov	QWORD PTR [r12 + 16], rdx
+	mov	QWORD PTR [r12 + 24], rcx
+	mov	QWORD PTR [r12 + 32], r8
+	mov	QWORD PTR [r12 + 40], r9
+	mov	QWORD PTR [r12 + 48], r10
+	mov	QWORD PTR [r12 + 56], r11
+	mov	QWORD PTR [r12 + 64], rbx
+	mov	QWORD PTR [r12 + 72], r14
+	mov	QWORD PTR [r12 + 80], r15
+	mov	QWORD PTR [r12 + 88], rax
+	mov	QWORD PTR [r12 + 104], r13
+	movdqu	XMMWORD PTR [r12 + 112], xmm0
+	movdqu	XMMWORD PTR [r12 + 128], xmm1
+	movdqu	XMMWORD PTR [r12 + 144], xmm2
+	movdqu	XMMWORD PTR [r12 + 160], xmm3
+	movdqu	XMMWORD PTR [r12 + 176], xmm4
+	movdqu	XMMWORD PTR [r12 + 192], xmm5
+	movdqu	XMMWORD PTR [r12 + 208], xmm6
+	movdqu	XMMWORD PTR [r12 + 224], xmm7
+	mov	r13, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	test	r13, r13
+	jz	Lsgr_back
+	mov	rax, rbp
+	call	silica_rt_stack_chunk_of
+	test	rax, rax
+	jz	Lsgr_back
+	mov	rbx, rax
+	mov	rcx, QWORD PTR [rbx + 32]
+	mov	rdx, QWORD PTR [rbx + 40]
+	mov	r8, rcx
+	sub	r8, rdx
+	mov	QWORD PTR [r13], rcx
+	mov	QWORD PTR [r13 + 8], r8
+	mov	QWORD PTR [r13 + 16], rbx
+	mov	QWORD PTR fs:silica_rt_stack_top@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, r8
+	lea	r9, [r12 + 288]
+	sub	r9, rdx
+	jb	Lsgr_next
+	cmp	r9, QWORD PTR [r12 + 88]
+	jae	Lsgr_back
+Lsgr_next:
+	mov	rdx, rbp
+	lea	rcx, [r12 + 288]
+	sub	rdx, rcx
+	mov	QWORD PTR [r12 + 240], rdx
+	add	rdx, QWORD PTR [r12 + 88]
+	add	rdx, 16
+	mov	rdi, r13
+	mov	rsi, rbx
+	call	silica_rt_stack_next_chunk
+	mov	rcx, QWORD PTR [rdi + 32]
+	sub	rcx, 16
+	mov	rax, QWORD PTR [rbp]
+	mov	QWORD PTR [rcx], rax
+	mov	rax, QWORD PTR [rbp + 8]
+	mov	QWORD PTR [rcx + 8], rax
+	mov	rbp, rcx
+	sub	rcx, QWORD PTR [r12 + 240]
+	mov	QWORD PTR [r12 + 248], rcx
+	call	Lsgr_restore
+	mov	rax, r12
+	mov	r12, QWORD PTR [rax + 96]
+	mov	rsp, QWORD PTR [rax + 248]
+	jmp	QWORD PTR [rax + 280]
+Lsgr_back:
+	call	Lsgr_restore
+	mov	rax, r12
+	mov	r12, QWORD PTR [rax + 96]
+	lea	rsp, [rax + 280]
+	ret
+Lsgr_restore:
+	mov	rdi, QWORD PTR [r12]
+	mov	rsi, QWORD PTR [r12 + 8]
+	mov	rdx, QWORD PTR [r12 + 16]
+	mov	rcx, QWORD PTR [r12 + 24]
+	mov	r8, QWORD PTR [r12 + 32]
+	mov	r9, QWORD PTR [r12 + 40]
+	mov	r10, QWORD PTR [r12 + 48]
+	mov	r11, QWORD PTR [r12 + 56]
+	mov	rbx, QWORD PTR [r12 + 64]
+	mov	r14, QWORD PTR [r12 + 72]
+	mov	r15, QWORD PTR [r12 + 80]
+	mov	r13, QWORD PTR [r12 + 104]
+	movdqu	xmm0, XMMWORD PTR [r12 + 112]
+	movdqu	xmm1, XMMWORD PTR [r12 + 128]
+	movdqu	xmm2, XMMWORD PTR [r12 + 144]
+	movdqu	xmm3, XMMWORD PTR [r12 + 160]
+	movdqu	xmm4, XMMWORD PTR [r12 + 176]
+	movdqu	xmm5, XMMWORD PTR [r12 + 192]
+	movdqu	xmm6, XMMWORD PTR [r12 + 208]
+	movdqu	xmm7, XMMWORD PTR [r12 + 224]
+	ret
+"
 }
 
 fn emit_actor_stack_runtime_asm(table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
@@ -1597,5 +3446,5 @@ fn emit_actor_stack_runtime_asm(table: { is_empty: boolean, index_map: { root: r
     bounds_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_bounds"));
     invalid_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_invalid"));
     list_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":list_index"));
-    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx))
+    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), concat(stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx), stack_asm_chunks()))
 }

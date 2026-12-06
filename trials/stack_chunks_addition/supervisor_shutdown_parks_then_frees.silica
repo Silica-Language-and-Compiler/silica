@@ -1,0 +1,157 @@
+// A supervisor that ends while its children are deep inside their chunked stacks parks while it stops
+// them, one at a time, last row first, and frees its own stack afterwards. The root supervisor below
+// allows no restarts (allowed_restart_count 0) and starts four workers: :adder runs `breaker`, which
+// divides 42 by its message, and :area, :deep_two and :deep_three run `deep_slow_divider`, which
+// recurses 5,000 frames in Silica (well past the first chunk of its stack) and then spins through
+// 2^24 calls (about 0.1 s) before dividing by its state, 0. main casts the three deep workers 24, so
+// each starts, and casts :adder 0: the breaker dies, the restart limit is exceeded and the supervisor
+// ends. It stops its children, still running, last row first (the supervisor parks each time until
+// the child's dispatch has finished), and only then does its own exit complete and its stack go back.
+// Each child ends with exactly one report (shut down, or badarith when it finished its dispatch
+// first), so the FailureReporter receives four reports before the root supervisor's, whatever the
+// interleaving, and the program ends with status 0; a hang here is a supervisor that parked and was
+// never resumed. Casts only: a call to :adder would raise actor_not_found in main when the breaker
+// dies before replying (spec 16.1.1).
+// Derived from child_shut_down_with_supervisor. New atoms (:deep_two, :deep_three,
+// :deep_shutdown_supervisor) renumber the atom tables of the suite that receives this trial.
+// Expected output:
+//   [silica] root actor exited (no supervisor)
+//   4 reports before the root supervisor's
+//   done
+//   0
+
+use Supervisor;
+
+impl DeepShutdownSup for Supervisor;
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:no_reply, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 0, restarts_time_frame: 3600 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:no_reply, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- [
+            { id: :adder, agent_type: :worker, initial_state: 0, behavior: breaker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :area, agent_type: :worker, initial_state: 0, behavior: deep_slow_divider, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :deep_two, agent_type: :worker, initial_state: 0, behavior: deep_slow_divider, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :deep_three, agent_type: :worker, initial_state: 0, behavior: deep_slow_divider, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces
+        pure (flags, children)
+    end
+}
+
+fn breaker(msg: int64, state: int64) -> (:no_reply, int64) {
+    (:no_reply, 42 / msg + state)
+}
+
+fn spin(depth: int64) -> int64 {
+    case depth == 0 of {
+        true -> 1;
+        false -> spin(depth - 1) + spin(depth - 1)
+    }
+}
+
+fn dive(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- dive(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn deep_slow_divider(msg: int64, state: int64) -> (:no_reply, int64) {
+    d: int64 <- dive(5000);
+    s: int64 <- spin(msg);
+    (:no_reply, d + s / state)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(DeepShutdownSup, 0, :deep_shutdown_supervisor, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast_registered(:area, 24 impl ActorMessage {});
+        _: boolean <- cast_registered(:deep_two, 24 impl ActorMessage {});
+        _: boolean <- cast_registered(:deep_three, 24 impl ActorMessage {});
+        _: boolean <- cast_registered(:adder, 0 impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236).
+// region_dump_limit is called once at registration; 0 disables region dumps.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report: no supervisor (a null pointer prints as 0x0 on
+// Darwin, (nil) on glibc, 0x00000000 on the ESP32-S3 board) and frame #0 `<unknown behavior>`,
+// the runtime-owned supervisor behaviour. A worker's report always names its behaviour.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn report_done(seen: int64) -> boolean {
+    sequence proc[concurrency, device_io]
+        _: atom <- print_int64(seen);
+        _: atom <- println(" reports before the root supervisor's");
+        _: atom <- println("done");
+        ended: boolean <- cast_exit(0)
+    produces
+        pure ended
+    end
+}
+
+// state: reports seen before the root supervisor's
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    _: boolean <- case report_is_from_root_supervisor(report) of {
+        true -> report_done(state);
+        false -> true
+    };
+    (:no_reply, state + 1)
+}
+
+// Spawns the FailureReporter and registers it.
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

@@ -187,7 +187,9 @@ fn emit_module_with_atom_and_debug(sir_module: { module_name: string, used_modul
         ctx: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }, debug: boolean, module_name: string, foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], trait_layouts: string } <- { table: table, int64_table: int64_table, int32_table: int32_table, int16_table: int16_table, int8_table: int8_table, literal_table: literal_table, float64_literal_table: float64_literal_table, float32_literal_table: float32_literal_table, string_literal_table: string_literal_table, debug: emitter_debug, module_name: sir_module.module_name, foreign_bindings: sir_module.foreign_bindings, trait_layouts: sir_module.trait_layouts };
         // Scope release (mark/release_to over a frame's allocations) was unsound here and is gone
         // (chunk 15 phase 2): a frame's allocations die with the frame itself.
-        funcs: string <- emit_functions(sir_module.functions, sir_module.functions, ctx);
+        // Lstb_cur is the largest transient bound of the functions assembled so far (stack_unit_bound_asm);
+        // the frame helpers after them read its final value as Lstb_unit (prims_memory@emit_frame_helpers).
+        funcs: string <- concat("    .set Lstb_cur, 0\n", emit_functions(sir_module.functions, sir_module.functions, ctx));
         // Copy on send is the runtime copier's since chunk 15 phase 4 (the mailbox buffer, the reply into the
         // caller's stack, the state into the child's base); the emitted L_mc_root and its arena helpers went
         // with the implicit heap in stage 4e. The region helpers serve the atomic and device region blocks.
@@ -1658,11 +1660,141 @@ fn tco_params_frame_free(param_types: string, n: int64, i: int64) -> boolean {
     }
 }
 
-fn tco_restart_stub(entry_label: string, prologue_text: string, below_fp: int64, keep_dynamic: boolean) -> string {
+// --- flat aggregate parameters of a self tail call have a home in the frame --------------------
+//
+// A loop whose parameters can carry pointers keeps its dynamic part across the restart (below), so every
+// iteration's allocations stay until the function returns: the stack grows with the iteration count.
+// When the only non-scalar parameters are FLAT records or tuples (every field a scalar word,
+// term_message_copy@ev_type_flat_aggregate) and the result is a scalar, nothing but those parameter nodes
+// can outlive an iteration, and each is one node of a known size. Such a function reserves a home for each
+// of them at the deep end of its slot area ([X29 - spill - home bytes, X29 - spill), below every frame
+// region and register spill slot), and its restart copies each argument node into its home, points the
+// argument register at the home, and then drops the dynamic part like a loop over scalars: the loop runs
+// in constant stack. The nodes are first copied to a block under SP and from there into the homes, because
+// an argument may be another parameter's home (two parameters swapped) or its own; the block is zeroed as
+// it is read (nothing is left under SP). It is at most 1,024 bytes and no call is made while it is in use,
+// so it needs no entry-check room of its own.
+// Any other pointer-carrying parameter type (a string, a list, a ref, a buffer, a sum, a nested record)
+// keeps the dynamic part as before.
+// See trials/stack_chunks_addition/keep_dynamic_tail_loop_many_args.
+
+// The home bytes of parameter i: 0 for a scalar word (both predicates: is_frame_free_scalar_type alone
+// also answers true for a sum such as `:none | string`), the node's bytes rounded to 16 for a flat record
+// or tuple that arrives as a pointer in an X register, -1 for anything else.
+fn tco_home_param_bytes(param_types: string, i: int64) -> int64 {
+    t: string <- param_type_at_index(param_types, i);
+    case reg_conventions@is_frame_free_scalar_type(t) and term_message_copy@ev_type_scalar_word(t) of {
+        true -> 0;
+        false -> case term_message_copy@ev_type_flat_aggregate(t) and (reg_conventions@is_tuple_type(t) == false or reg_conventions@is_sret_tuple_type(t)) of {
+            false -> 0 - 1;
+            true -> {
+                b: int64 <- prims_tuple@sret_aggregate_copy_bytes(t);
+                r: string <- param_reg_for_index(param_types, i, t);
+                case b > 0 and b % 8 == 0 and length_bytes(r) >= 2 and substring(r, 0, 1) == "X" of {
+                    true -> (b + 15) / 16 * 16;
+                    false -> 0 - 1
+                }
+            }
+        }
+    }
+}
+
+fn tco_home_sum(param_types: string, n: int64, i: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- tco_home_param_bytes(param_types, i);
+            case b < 0 of {
+                true -> 0 - 1;
+                false -> tco_home_sum(param_types, n, i + 1, acc + b)
+            }
+        }
+    }
+}
+
+// The bytes of parameter homes a function reserves, 0 when it has none: it has a self tail call, a scalar
+// result, at least one flat aggregate parameter and no other pointer-carrying one. `spill` is its slot
+// area without the homes; the home base must stay within one SUB immediate of X29.
+fn tco_home_bytes(return_type: string, param_types: string, nparams: int64, tco_on: boolean, spill: int64) -> int64 {
+    case tco_on and reg_conventions@is_frame_free_scalar_type(return_type) and term_message_copy@ev_type_scalar_word(return_type) of {
+        false -> 0;
+        true -> {
+            h: int64 <- tco_home_sum(param_types, nparams, 0, 0);
+            case h > 0 and h <= 1024 and spill + h <= 4080 of {
+                true -> h;
+                false -> 0
+            }
+        }
+    }
+}
+
+// One homed parameter's words. Phase 1: from the node its register names to the block at [SP, #off].
+// Phase 2: from the block to the home (X15 = the home base), zeroing the block's word.
+fn tco_home_words(reg: string, node_bytes: int64, k: int64, off: int64, phase: int64, home_base: int64, acc: string) -> string {
+    case k >= node_bytes of {
+        true -> acc;
+        false -> {
+            o: string <- atom_table@int64_to_decimal_string(off + k);
+            line: string <- case phase == 1 of {
+                true -> concat(concat(concat("    LDR X9, [", reg), concat(", #", atom_table@int64_to_decimal_string(k))), concat("]\n    STR X9, [SP, #", concat(o, "]\n")));
+                false -> concat(concat("    LDR X9, [SP, #", o), concat(concat("]\n    STR X9, [X15, #", o), concat(concat("]\n    STR XZR, [SP, #", o), "]\n")))
+            };
+            tco_home_words(reg, node_bytes, k + 8, off, phase, home_base, concat(acc, line))
+        }
+    }
+}
+
+fn tco_home_point(reg: string, off: int64, home_base: int64) -> string {
+    concat(concat(concat("    ADD ", reg), ", X15, #"), concat(atom_table@int64_to_decimal_string(off), "\n"))
+}
+
+fn tco_home_base_asm(home_base: int64) -> string {
+    concat("    SUB X15, X29, #", concat(atom_table@int64_to_decimal_string(home_base), "\n"))
+}
+
+// The homed parameters in order, `off` the running offset of each one's home from the home base.
+// Phase 1 and 2: tco_home_words; phase 3: the argument register is pointed at the home.
+fn tco_home_walk(param_types: string, n: int64, i: int64, off: int64, phase: int64, home_base: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- tco_home_param_bytes(param_types, i);
+            case b > 0 of {
+                false -> tco_home_walk(param_types, n, i + 1, off, phase, home_base, acc);
+                true -> {
+                    t: string <- param_type_at_index(param_types, i);
+                    reg: string <- param_reg_for_index(param_types, i, t);
+                    next_acc: string <- case phase == 3 of {
+                        true -> concat(acc, tco_home_point(reg, off, home_base));
+                        false -> tco_home_words(reg, prims_tuple@sret_aggregate_copy_bytes(t), 0, off, phase, home_base, acc)
+                    };
+                    tco_home_walk(param_types, n, i + 1, off + b, phase, home_base, next_acc)
+                }
+            }
+        }
+    }
+}
+
+// The restart's home sequence: the block under SP, the argument nodes into it, from it into the homes,
+// the argument registers at the homes. SP is put back by the restart that follows.
+fn tco_home_asm(param_types: string, n: int64, home_bytes: int64, home_base: int64) -> string {
+    p1: string <- tco_home_walk(param_types, n, 0, 0, 1, home_base, "");
+    p2: string <- tco_home_walk(param_types, n, 0, 0, 2, home_base, "");
+    p3: string <- tco_home_walk(param_types, n, 0, 0, 3, home_base, "");
+    concat(concat(emit_sp_add_sub_imm("SUB", home_bytes), p1), concat(concat(tco_home_base_asm(home_base), p2), p3))
+}
+
+fn tco_restart_stub(entry_label: string, prologue_text: string, below_fp: int64, keeps_pointers: boolean, home_bytes: int64, home_base: int64, param_types: string, nparams: int64) -> string {
     n: int64 <- length_bytes(prologue_text);
     start: int64 <- fpb_after_fp_set(prologue_text, 0, n);
     moves: string <- tco_prologue_moves_from(prologue_text, start, n, "");
-    head0: string <- concat(concat("L_tco_", entry_label), ":\n");
+    // With parameter homes the argument nodes are copied home first and the dynamic part is dropped.
+    keep_dynamic: boolean <- keeps_pointers and home_bytes == 0;
+    homes: string <- case home_bytes > 0 of {
+        true -> tco_home_asm(param_types, nparams, home_bytes, home_base);
+        false -> ""
+    };
+    head0: string <- concat(concat(concat("L_tco_", entry_label), ":\n"), homes);
     head: string <- case keep_dynamic of {
         true -> concat(head0, "    LDR X16, [X29, #16]\n    MOV SP, X16\n");
         false -> concat(head0, "    MOV SP, X29\n")
@@ -1696,12 +1828,14 @@ fn epi_line_is_push(line: string) -> boolean {
 }
 
 // "    STP X19, X20, [SP, #-16]!" -> "    LDP X19, X20, <addr>" (STR -> LDR), staged through X16 when the
-// offset is outside the signed LDP range.
+// offset is outside the instruction's signed range: LDP reaches X29 - 512, a single LDR below X29 is the
+// unscaled form and reaches only X29 - 256.
 fn epi_restore_for_push(line: string, off: int64) -> string {
     n: int64 <- length_bytes(line);
     op: string <- case substring(line, 4, 7) == "STP" of { true -> "LDP"; false -> "LDR" };
     regs: string <- substring(line, 8, n - 13);
-    case off <= 504 of {
+    reach: int64 <- case op == "LDP" of { true -> 504; false -> 256 };
+    case off <= reach of {
         true -> concat("    ", concat(op, concat(" ", concat(regs, concat(", [X29, #-", concat(atom_table@int64_to_decimal_string(off), "]\n"))))));
         false -> concat(rgn_addr_x16(off), concat("    ", concat(op, concat(" ", concat(regs, ", [X16]\n")))))
     }
@@ -1741,6 +1875,29 @@ fn body_may_hold_frame_nodes(nodes: List[{ kind: int64, type_name: string, value
                 false -> body_may_hold_frame_nodes(nodes.tail, root, i - 1)
             }
         }
+    }
+}
+
+// Frames are cleared when they are released. A function that returns a frame-free scalar and may hold
+// nodes in its frame (body_may_hold_frame_nodes: an allocating primitive's result, alloc_buf's buffer
+// among them, or a user call's result that the frame adopted) clears everything between SP and its frame
+// record before it returns: its caller drops [SP, its pre-call SP) at once (call@call_post_sp_asm), so
+// the dynamic part (buffers, blocks, adopted callee frames) and the fixed part are cleared as they are
+// released. The callee-saved registers are already restored; X16 and X17 are free; the result is in
+// X0 / D0. Both bounds are 16-aligned (SP always is; X29 is SP after the frame record's push), so the
+// size n = X29 - SP (X17) is a multiple of 16: one STP when n & 16, two when n & 32, then 64 bytes a
+// turn (four STPs) up to X29, the shape of alloc_buf's zero loop; n = 0 stores nothing.
+// With n >= 256 and a 64-byte DC ZVA block (the runtime's zva_block_bytes, 0 when DC ZVA is prohibited
+// or not yet read) X16 is first brought to a 64-byte boundary with up to three STPs, DC ZVA clears each
+// whole block below X29 & ~63, and the rest (X17 = X29 - X16, under 64) goes through the shape above.
+// No block reaches X29: the frame record is never written.
+// A thread on stack chunks (the context's first-chunk word, [X28, #32], is not 0) leaves the clear to
+// silica_rt_frame_clear_span: the frame may run through several chunks there. Main never clears.
+fn frame_clear_on_return_asm(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> string {
+    clears: boolean <- fs_is_program_main_name(fn_val.name) == false and reg_conventions@is_frame_free_scalar_type(fn_val.return_type) and body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1);
+    case clears of {
+        true -> concat(concat("    LDR X16, [X28, #32]\n    CBZ X16, 5f\n    BL silica_rt_frame_clear_span\n    B 4f\n5:\n    MOV X16, SP\n    SUB X17, X29, X16\n    CMP X17, #256\n    B.LO 2f\n    ADRP X17, silica_rt_zva_block_bytes\n    LDR X17, [X17, :lo12:silica_rt_zva_block_bytes]\n    CMP X17, #64\n    B.NE 1f\n    TBZ X16, #4, 3f\n    STP XZR, XZR, [X16], #16\n3:\n    TBZ X16, #5, 3f\n    STP XZR, XZR, [X16], #16\n    STP XZR, XZR, [X16], #16\n3:\n    AND X17, X29, #0xffffffffffffffc0\n3:\n    DC ZVA, X16\n    ADD X16, X16, #64\n    CMP X16, X17\n    B.LO 3b\n1:\n    SUB X17, X29, X16\n2:\n", concat("    TBZ X17, #4, 1f\n    STP XZR, XZR, [X16], #16\n1:\n    TBZ X17, #5, 2f\n    STP XZR, XZR, [X16], #16\n    STP XZR, XZR, [X16], #16\n2:\n", "    CMP X16, X29\n    B.HS 4f\n3:\n")), "    STP XZR, XZR, [X16]\n    STP XZR, XZR, [X16, #16]\n    STP XZR, XZR, [X16, #32]\n    STP XZR, XZR, [X16, #48]\n    ADD X16, X16, #64\n    CMP X16, X29\n    B.LO 3b\n4:\n");
+        false -> ""
     }
 }
 
@@ -1856,7 +2013,7 @@ fn ra_intervals(term: { nodes: List[{ kind: int64, type_name: string, value: str
 // start" is a valid colouring: of any two overlapping ranges, the later one
 // counts the earlier one and so cannot receive the same colour.
 //
-// Ten callee-saved registers X19..X28 are available; a colour beyond that must
+// Nine callee-saved registers X19..X27 are available (X28 is the stack-context pointer); a colour beyond that must
 // spill to a frame slot.
 fn ra_count_live_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, at: int64, base: int64) -> int64 {
     case term.root < 0 of {
@@ -1934,8 +2091,8 @@ fn ra_colour_at(body: { nodes: List[{ kind: int64, type_name: string, value: str
 }
 
 fn ra_reg_for_colour(c: int64) -> string {
-    case c > 9 of {
-        true -> concat("[X29, #-", concat(atom_table@int64_to_decimal_string((c - 9) * 16), "]"));
+    case c > 8 of {
+        true -> concat("[X29, #-", concat(atom_table@int64_to_decimal_string((c - 8) * 16), "]"));
         false -> concat("X", atom_table@int64_to_decimal_string(19 + c))
     }
 }
@@ -1963,6 +2120,163 @@ fn ra_alloc_report(body: { nodes: List[{ kind: int64, type_name: string, value: 
     }
 }
 
+// --- Chained stack chunks: the function-entry check (hosted_chained_stack_chunks.md §4.2, §4.3) ---
+//
+// X28 always points at the running thread's stack context { top, span } (span = top - limit, the limit
+// already holding the reserve R below it). After the frame record is pushed, a function that may need more
+// than an unchecked leaf compares top - (SP - NEED) with span, unsigned: SP - NEED below the limit and SP
+// above top (a context left naming another chunk after an SP restore) both fail it, and the out-of-line
+// path asks silica_rt_stack_grow for room (X16 = NEED). NEED = the fixed part below X29 (the prologue's
+// spill area and pushes) + the transient bound: every SP decrement the body's text contains, summed (a pop
+// never subtracts, so the sum bounds the deepest transient push without a depth analysis). L_dyn_alloc,
+// L_adopt and L_ev_frame move SP themselves and check for themselves. A function with no BL / BLR and a NEED
+// of at most stack_leaf_need_max() bytes has no check: its caller's check left R below its own need.
+//
+// The rule the check and the helpers keep together: in a checked function the frame's FLOOR ([X29, #16])
+// always has the function's transient bound above the limit of the chunk it is in. The entry check
+// establishes it for the first floor (X29 - the fixed part). Whatever lowers the floor afterwards
+// (L_dyn_alloc, L_adopt, L_ev_frame) asks for what it takes plus the transient bound, so every later
+// push, and a keep-dynamic self tail call's restart at the floor, stays above the limit without a check
+// of its own. The helpers are one text per unit and cannot know which function called them, so they use
+// the largest bound of the unit: each function ends with stack_unit_bound_asm, which raises the
+// assembler symbol Lstb_cur to its bound, and the helpers load Lstb_unit, a word that holds Lstb_cur's
+// final value.
+// Main is not an actor and runs on the process stack: it has no check, it saves the caller's X28 and points
+// X28 at silica_rt_stack_ctx_unbounded (top = span = ~0, which no SP fails).
+fn stack_leaf_need_max() -> int64 {
+    512
+}
+
+fn sk_digit(c: string) -> int64 {
+    case c of {
+        "0" -> 0;
+        "1" -> 1;
+        "2" -> 2;
+        "3" -> 3;
+        "4" -> 4;
+        "5" -> 5;
+        "6" -> 6;
+        "7" -> 7;
+        "8" -> 8;
+        "9" -> 9;
+        _: string -> -1
+    }
+}
+
+fn sk_number_end(s: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case sk_digit(substring(s, i, i + 1)) < 0 of {
+            true -> i;
+            false -> sk_number_end(s, i + 1, n)
+        }
+    }
+}
+
+fn sk_number_from(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            d: int64 <- sk_digit(substring(s, i, i + 1));
+            case d < 0 of {
+                true -> acc;
+                false -> sk_number_from(s, i + 1, n, acc * 10 + d)
+            }
+        }
+    }
+}
+
+// The bytes below SP that the '#' at j stands for: "[SP, #-N" (a push, or a store below SP) -> N;
+// "SUB SP, SP, #N" -> N, times 4096 with ", LSL #12"; anything else 0.
+fn sk_hash_bytes(s: string, j: int64, n: int64) -> int64 {
+    case j >= 5 and j + 2 < n and (substring(s, j - 5, j) == "[SP, " or substring(s, j - 5, j) == "[sp, ") and substring(s, j + 1, j + 2) == "-" of {
+        true -> sk_number_from(s, j + 2, n, 0);
+        false -> case j >= 12 and (substring(s, j - 12, j) == "SUB SP, SP, " or substring(s, j - 12, j) == "sub sp, sp, ") of {
+            true -> {
+                v: int64 <- sk_number_from(s, j + 1, n, 0);
+                e: int64 <- sk_number_end(s, j + 1, n);
+                case e + 9 <= n and substring(s, e, e + 9) == ", LSL #12" of {
+                    true -> v * 4096;
+                    false -> v
+                }
+            };
+            false -> 0
+        }
+    }
+}
+
+fn stack_transient_bound_from(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            piece: string <- substring_until_char(s, i, '#');
+            j: int64 <- i + length_bytes(piece);
+            case j >= n of {
+                true -> acc;
+                false -> stack_transient_bound_from(s, j + 1, n, acc + sk_hash_bytes(s, j, n))
+            }
+        }
+    }
+}
+
+fn stack_transient_bound(s: string) -> int64 {
+    stack_transient_bound_from(s, 0, length_bytes(s), 0)
+}
+
+// X16 += need with ADDS, so the carry is set when top - SP wrapped (SP above top: a context naming another
+// chunk) and the sum came back below 2^64; X17 is free until the span is loaded.
+fn stack_check_add_need(need: int64) -> string {
+    case need <= 4095 of {
+        true -> concat("    ADDS X16, X16, #", concat(atom_table@int64_to_decimal_string(need), "\n"));
+        false -> concat(concat(concat("    MOVZ X17, #", concat(atom_table@int64_to_decimal_string(need % 65536), "\n")), concat("    MOVK X17, #", concat(atom_table@int64_to_decimal_string((need / 65536) % 65536), ", LSL #16\n"))), "    ADDS X16, X16, X17\n")
+    }
+}
+
+// The check: X16 = top - SP (SP cannot be the second operand of SUB, so it goes through X17 first), plus
+// NEED with the carry kept; CCMP compares with the span only when there was no carry, and otherwise sets
+// C and clears Z, so a wrap fails the check (HI) like a too-small chunk.
+// The block follows the function's last text (the restart stub, else the epilogue, else the body, which
+// ends its own line): an epilogue ends with its return and no newline, so the block starts a line of its
+// own when that text does not end one, and always ends with a newline.
+fn stack_unit_bound_lead(epilogue: string, tco_stub: string) -> string {
+    last: string <- case length_bytes(tco_stub) > 0 of {
+        true -> tco_stub;
+        false -> epilogue
+    };
+    n: int64 <- length_bytes(last);
+    case n == 0 of {
+        true -> "";
+        false -> case substring(last, n - 1, n) == "\n" of {
+            true -> "";
+            false -> "\n"
+        }
+    }
+}
+
+fn stack_unit_bound_asm(fn_name: string, bound: int64, epilogue: string, tco_stub: string) -> string {
+    case fs_is_program_main_name(fn_name) or bound == 0 of {
+        true -> "";
+        false -> {
+            b: string <- atom_table@int64_to_decimal_string(bound);
+            concat(concat(concat(stack_unit_bound_lead(epilogue, tco_stub), "    .if "), b), concat(concat(" > Lstb_cur\n    .set Lstb_cur, ", b), "\n    .endif\n"))
+        }
+    }
+}
+
+fn stack_entry_check_asm(fn_name: string, below_fp: int64, bound: int64, body_text: string) -> string {
+    need: int64 <- below_fp + bound;
+    calls: boolean <- contains(body_text, "BL ") or contains(body_text, "BLR ");
+    case fs_is_program_main_name(fn_name) or (calls == false and need <= stack_leaf_need_max()) of {
+        true -> "";
+        false -> {
+            head: string <- concat("    MOV X17, SP\n    LDR X16, [X28]\n    SUB X16, X16, X17\n", stack_check_add_need(need));
+            cmp: string <- "    LDR X17, [X28, #8]\n    CCMP X16, X17, #2, CC\n    B.LS 1f\n";
+            arg: string <- concat(concat("    MOVZ X16, #", concat(atom_table@int64_to_decimal_string(need % 65536), "\n")), concat("    MOVK X16, #", concat(atom_table@int64_to_decimal_string((need / 65536) % 65536), ", LSL #16\n")));
+            concat(concat(head, cmp), concat(arg, "    BL silica_rt_stack_grow\n1:\n"))
+        }
+    }
+}
+
 fn fs_is_program_main_name(name: string) -> boolean {
     name == "main" or name == "main.main" or name == "main.m"
 }
@@ -1981,6 +2295,94 @@ fn fs_is_program_main_name(name: string) -> boolean {
 // callee-saved parameter shadows; excluding them leaves parameters vulnerable while a
 // helper call constructs the aggregate result.
 // See trials/codegen_regressions/kind5_arg_clobber.silica.
+// A whole-body call (kind 5) with float parameters: do its arguments need the parameters out of their
+// ABI homes? Float operations take their operands in D1/D2 and nest through D0, the homes of the first
+// float parameters, so ANY computed argument can overwrite a parameter a later argument reads:
+// `fn t(p: float64, q: float64) -> float64 { three(p + 1.0, q + 2.0, p + q) }` computed p + 1.0 with
+// `FMOV D1, D0`, which is q. A tuple-typed argument cannot be staged (simple_gpr_arg_tree_can_stage), so
+// its call builds the arguments in place and a permutation `g(b, a, t)` reads an overwritten home.
+// Only a call whose arguments are all constants and names (staged as a parallel move) keeps the
+// parameters in D0-D7 and its tail BR.
+fn fs_k5_arg_needs_shadow(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> sir_term_root_node(t).kind > 1 or reg_conventions@is_tuple_type(sir_term_root_node(t).type_name)
+    }
+}
+
+fn fs_k5_rest_needs_shadow(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case rest.root < 0 of {
+        true -> false;
+        false -> case sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case fs_k5_arg_needs_shadow(sir_term_at(rest, sir_term_root_node(rest).inner)) of {
+                true -> true;
+                false -> fs_k5_rest_needs_shadow(sir_term_at(rest, sir_term_root_node(rest).right_expr))
+            };
+            false -> fs_k5_arg_needs_shadow(rest)
+        }
+    }
+}
+
+fn fs_k5_float_args_need_shadow(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case fs_k5_arg_needs_shadow(sir_term_at(body, sir_term_root_node(body).inner)) of {
+        true -> true;
+        false -> fs_k5_rest_needs_shadow(sir_term_at(body, sir_term_root_node(body).right_expr))
+    }
+}
+
+// A whole-body call (kind 5) whose arguments cannot be staged. The staged path (term_emit_kind_call_tail
+// emit_simple_gpr_parallel_args) evaluates every argument into a temporary, pushes it, and loads the
+// argument registers only when all are pushed: a parallel move, right for any permutation of the
+// caller's own parameter registers. A call with a tuple-typed node anywhere in an argument is refused
+// by term_user_call_helpers@simple_gpr_arg_tree_can_stage and builds its arguments in place, one
+// register after another. In place is right only when no argument reads an argument register, which
+// holds exactly when the parameters are shadowed (X19.., D8..). Every other body is shadowed by its
+// own call, case, binding or helper prim; a kind-5 body of names, constants and inline arithmetic
+// was not, so `fn swi(a: int64, b: int64, t: (int64, int64)) -> int64 { sw3(b, a, t) }` emitted
+// `MOV X0, X1` / `MOV X1, X0` and passed b twice; `tt3((b, a), (a, b), k)` stored the first tuple's
+// pointer (X0) as an element of the second. The walk mirrors simple_gpr_arg_tree_can_stage: the
+// node's own type, then both children of anything that is not a constant or a name. (The other
+// refusal there, a name with no binding that is not a function, cannot occur in an unshadowed kind-5
+// body: with no binding, no case and no nested call every name is a parameter or a function.)
+fn fs_tree_holds_tuple_typed_node(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> case reg_conventions@is_tuple_type(sir_term_root_node(t).type_name) of {
+            true -> true;
+            false -> case sir_term_root_node(t).kind <= 1 of {
+                true -> false;
+                false -> case fs_tree_holds_tuple_typed_node(sir_term_at(t, sir_term_root_node(t).inner)) of {
+                    true -> true;
+                    false -> fs_tree_holds_tuple_typed_node(sir_term_at(t, sir_term_root_node(t).right_expr))
+                }
+            }
+        }
+    }
+}
+
+fn fs_rest_holds_tuple_typed_node(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case rest.root < 0 of {
+        true -> false;
+        false -> case sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case fs_tree_holds_tuple_typed_node(sir_term_at(rest, sir_term_root_node(rest).inner)) of {
+                true -> true;
+                false -> fs_rest_holds_tuple_typed_node(sir_term_at(rest, sir_term_root_node(rest).right_expr))
+            };
+            false -> fs_tree_holds_tuple_typed_node(rest)
+        }
+    }
+}
+
+fn fs_k5_args_built_in_place(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case sir_term_root_node(body).kind == 5 of {
+        false -> false;
+        true -> case fs_tree_holds_tuple_typed_node(sir_term_at(body, sir_term_root_node(body).inner)) of {
+            true -> true;
+            false -> fs_rest_holds_tuple_typed_node(sir_term_at(body, sir_term_root_node(body).right_expr))
+        }
+    }
+}
+
 fn use_full_param_shadow(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case fs_is_program_main_name(fn_val.name) of {
         true -> false;
@@ -2002,7 +2404,7 @@ fn use_full_param_shadow(fn_val: { name: string, return_type: string, effects: s
                             false -> false;
                             // A float param joins the shadow (D8-D15) except in a tail-call body: the D-pair saves are
                             // not emitted there (needs_callee_d8_d9_frame), so those keep their ABI homes as before.
-                            true -> case fs_all_params_shadowable(fn_val.param_types) and (fs_float_param_count(fn_val.param_types, n) == 0 or sir_term_root_node(fn_val.body).kind != 5) of {
+                            true -> case fs_all_params_shadowable(fn_val.param_types) and (fs_float_param_count(fn_val.param_types, n) == 0 or sir_term_root_node(fn_val.body).kind != 5 or fs_k5_float_args_need_shadow(fn_val.body)) of {
                                 false -> false;
                                 // A memory prim is a call too: alloc_rec/alloc_buf branch to
                             // L_region_grow, which clobbers X0-X18. Gating only on user calls
@@ -2020,7 +2422,9 @@ fn use_full_param_shadow(fn_val: { name: string, return_type: string, effects: s
                             // only int64/uint64/handle and string first parameters out first, so an atom first
                             // parameter died under an atom let and a narrow second parameter under a narrow let.
                             // See trials/functions_addition/emitter_defect_param_in_let_staging_register.
-                            true -> fs_subtree_has_user_call(fn_val.body) or fs_term_has_case(fn_val.body) or body_has_bl_producing_prim(fn_val.body) or fs_term_has_let(fn_val.body) or (n >= 2 and fs_term_has_string_helper_prim(fn_val.body)) or fs_float_param_count(fn_val.param_types, n) > 0
+                            // A whole-body call that builds its arguments in place reads the parameters while it
+                            // overwrites their ABI homes (fs_k5_args_built_in_place).
+                            true -> fs_subtree_has_user_call(fn_val.body) or fs_term_has_case(fn_val.body) or body_has_bl_producing_prim(fn_val.body) or fs_term_has_let(fn_val.body) or (n >= 2 and fs_term_has_string_helper_prim(fn_val.body)) or fs_float_param_count(fn_val.param_types, n) > 0 or fs_k5_args_built_in_place(fn_val.body)
                             }
                         }
                     }
@@ -2248,7 +2652,8 @@ fn needs_callee_x25_x26_frame(fn_val: { name: string, return_type: string, effec
     count_callee_saved_spill_pressure(fn_val.body) + full_shadow_pressure_bump(fn_val) >= 2
 }
 
-// STP/LDP X27,X28 when pressure reaches 8.
+// X27 alone (a 16-byte slot) when pressure reaches 8: X28 is the stack-context pointer, never a home, and a
+// function other than main must not write it, so it is neither saved nor reloaded here.
 fn needs_callee_x27_x28_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     count_callee_saved_spill_pressure(fn_val.body) + full_shadow_pressure_bump(fn_val) >= 4
 }
@@ -2322,6 +2727,20 @@ fn case_bind_slots(term: { nodes: List[{ kind: int64, type_name: string, value: 
     }
 }
 
+// Frame slots for the float bindings that find D8-D15 taken (term_reg_spill@fp_binding_home_from_outer;
+// the invariant is stated above term_reg_spill@fp_spill_reg_chain_from_outer). Eight homes are
+// registers; the float parameters take theirs first when they are shadowed (fs_callee_reg_for_param),
+// so every float binding past eight less the float parameters needs a slot. Float parameters are
+// counted whether or not this function shadows them, and bindings in separate scopes are all counted:
+// both only overcount. Before this the ninth float binding had no home at all and stayed in D0.
+fn fs_float_overflow_slots(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> int64 {
+    wanted: int64 <- term_reg_spill@float_binding_lets_in_term(fn_val.body) + fs_float_param_count(fn_val.param_types, fs_count_params(fn_val.param_names));
+    case wanted > 8 of {
+        true -> wanted - 8;
+        false -> 0
+    }
+}
+
 fn frame_spill_slot_count(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> int64 {
     pressure: int64 <- count_callee_saved_spill_pressure(fn_val.body) + full_shadow_pressure_bump(fn_val);
     lets: int64 <- count_spill_eligible_lets_in_term(fn_val.body);
@@ -2345,7 +2764,7 @@ fn frame_spill_slot_count(fn_val: { name: string, return_type: string, effects: 
     };
     // +1 slot holds the caller's result buffer (X8) of an sret tuple function from entry to the epilogue.
     sret_slot: int64 <- case fn_returns_sret_tuple(fn_val) of { true -> 1; false -> 0 };
-    reg_backed + sc_depth(fn_val.body) + (agg_region_bytes(fn_val.body) + 15) / 16 + sret_slot + case_bind_slots(fn_val.body)
+    reg_backed + sc_depth(fn_val.body) + (agg_region_bytes(fn_val.body) + 15) / 16 + sret_slot + case_bind_slots(fn_val.body) + fs_float_overflow_slots(fn_val)
 }
 fn agg_region_bytes(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
     term_reg_spill@agg_subtree_bytes(term, term.root)
@@ -2428,28 +2847,28 @@ fn fs_shadowed_float_param_count(fn_val: { name: string, return_type: string, ef
 
 fn needs_callee_d8_d9_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 1;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 1
     }
 }
 
 fn needs_callee_d10_d11_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 3;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 3
     }
 }
 
 fn needs_callee_d12_d13_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 5;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 5
     }
 }
 
 fn needs_callee_d14_d15_frame(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     case sir_term_root_node(fn_val.body).kind == 5 of {
-        true -> false;
+        true -> fs_shadowed_float_param_count(fn_val) >= 7;
         false -> count_float_spill_eligible_lets_in_term(fn_val.body) + fs_shadowed_float_param_count(fn_val) >= 7
     }
 }
@@ -2522,7 +2941,7 @@ fn sret_slot_offset(fn_val: { name: string, return_type: string, effects: string
 fn sret_x16_fp_sub(off: int64) -> string {
     case off <= 4095 of {
         true -> concat("    SUB X16, X29, #", concat(atom_table@int64_to_decimal_string(off), "\n"));
-        false -> concat("    MOV X16, #", concat(atom_table@int64_to_decimal_string(off), "\n    SUB X16, X29, X16\n"))
+        false -> concat(var@mov_imm_wide("X16", off), "    SUB X16, X29, X16\n")
     }
 }
 
@@ -2675,6 +3094,12 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         state_release_proven: boolean <- behavior_return_uses_actor_sret_tuple(fn_val.return_type) and length_bytes(sir_state_release@behaviour_release_reason(fn_val)) == 0;
         eff_comment: string <- emitter_effects@fn_effect_annotation(fn_val.effects);
         prologue: string <- control@function_prologue_with_effects(entry_label, fn_val.effects);
+        // X28 is the stack-context pointer (stack_entry_check_asm): main saves its caller's X28 as the last push
+        // of its prologue (so the epilogue restores it off X29) and points it at the unbounded context.
+        main_x28_push: string <- case fs_is_program_main_name(fn_val.name) of {
+            true -> "    STR X28, [SP, #-16]!\n";
+            false -> ""
+        };
         dest_reg: string <- case fn_val.return_type == "float32" of {
             true -> "S0";
             false -> case fn_val.return_type == "float64" of {
@@ -2755,7 +3180,15 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // the sends, spawns and reply that transfer instead of copying.
         copy_markers: string <- concat(concat(term_message_copy@md_fn_label_marker(entry_label), term_message_copy@fn_copy_markers(fn_val)), term_message_copy@md_fn_trait_marker(ctx.trait_layouts, fn_val));
         param_outer_emit_fnret: string <- concat(concat(concat(concat(param_outer_emit_ffi, concat("|_fnret=", fn_val.return_type)), sret_outer_markers(fn_val)), reply_buffer_outer_markers(fn_val)), copy_markers);
-        frame_spill_nbytes: int64 <- frame_spill_bytes(fn_val);
+        tco_nodes: string <- case tco_eligible(fn_val) of {
+            true -> tco_tail_self_calls(fn_val.body, fn_val.name);
+            false -> ""
+        };
+        // The homes of a self tail call's flat aggregate parameters are the deep end of the slot area
+        // (tco_home_bytes): below every frame region and spill slot, above the saved registers.
+        frame_spill_base: int64 <- frame_spill_bytes(fn_val);
+        tco_home_nbytes: int64 <- tco_home_bytes(fn_val.return_type, fn_val.param_types, fs_count_params(fn_val.param_names), length_bytes(tco_nodes) > 0, frame_spill_base);
+        frame_spill_nbytes: int64 <- frame_spill_base + tco_home_nbytes;
         frame_spill_alloc: string <- concat(frame_spill_room_asm(frame_spill_nbytes), concat(emit_sp_add_sub_imm("SUB", frame_spill_nbytes), frame_spill_probe_asm(frame_spill_nbytes)));
         shadow_prologue: string <- case string_shadow of {
             true -> case second_param_shadow of {
@@ -2781,7 +3214,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
             false -> ""
         };
         callee_x27_x28_frame: string <- case needs_callee_x27_x28_frame(fn_val) of {
-            true -> "    STP X27, X28, [SP, #-16]!\n";
+            true -> "    STR X27, [SP, #-16]!\n";
             false -> ""
         };
         callee_x29_frame: string <- case needs_callee_x29_frame(fn_val) of {
@@ -2804,7 +3237,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
             true -> "    STP D14, D15, [SP, #-16]!\n";
             false -> ""
         };
-        prologue_full: string <- concat(prologue, concat(concat(frame_spill_alloc, behaviour_entry_moves(fn_val)), concat(shadow_prologue, concat(callee_saved_frame, concat(actor_x21_x22_frame, concat(callee_x23_x24_frame, concat(callee_x25_x26_frame, concat(callee_x27_x28_frame, concat(callee_x29_frame, concat(callee_d8_d9_frame, concat(callee_d10_d11_frame, concat(callee_d12_d13_frame, concat(callee_d14_d15_frame, concat(int64_abi_shadow_asm, concat(aggregate_x11_mov, actor_sret_mov)))))))))))))));
+        prologue_full: string <- concat(prologue, concat(concat(frame_spill_alloc, behaviour_entry_moves(fn_val)), concat(shadow_prologue, concat(callee_saved_frame, concat(actor_x21_x22_frame, concat(callee_x23_x24_frame, concat(callee_x25_x26_frame, concat(callee_x27_x28_frame, concat(callee_x29_frame, concat(callee_d8_d9_frame, concat(callee_d10_d11_frame, concat(callee_d12_d13_frame, concat(callee_d14_d15_frame, concat(int64_abi_shadow_asm, concat(aggregate_x11_mov, concat(actor_sret_mov, main_x28_push))))))))))))))));
         fpb_verify: int64 <- prologue_bytes_below_fp(prologue_full, frame_spill_nbytes);
         fpb_comment: string <- "";
         // RA1/RA2 analysis is diagnostic only and is O(n^2) or worse per function
@@ -2839,7 +3272,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // A tail BR releases the frame before the jump, so it is also blocked when an argument may name a
         // node this frame allocated or adopted (chunk 15 phase 2: body_may_hold_frame_nodes), and in main:
         // the callee would return straight to crt with its own (adopting) epilogue, SP left at its floor.
-        kind5_frame_blocks_tail: boolean <- sir_term_root_node(fn_val.body).kind == 5 and (fs_is_program_main_name(fn_val.name) or body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1) or function_needs_callee_saved_x19_x20_frame(fn_val) or needs_actor_ref_x21_x22_frame(fn_val) or needs_callee_x23_x24_frame(fn_val) or needs_callee_x25_x26_frame(fn_val) or needs_callee_x27_x28_frame(fn_val) or frame_spill_bytes(fn_val) > 0);
+        kind5_frame_blocks_tail: boolean <- sir_term_root_node(fn_val.body).kind == 5 and (fs_is_program_main_name(fn_val.name) or needs_callee_d8_d9_frame(fn_val) or body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1) or function_needs_callee_saved_x19_x20_frame(fn_val) or needs_actor_ref_x21_x22_frame(fn_val) or needs_callee_x23_x24_frame(fn_val) or needs_callee_x25_x26_frame(fn_val) or needs_callee_x27_x28_frame(fn_val) or frame_spill_bytes(fn_val) > 0);
         kind5_no_tail: boolean <- main_kind5_no_tail or kind5_frame_blocks_tail;
         kind5_tail_returns_directly: boolean <- sir_term_root_node(fn_val.body).kind == 5 and kind5_no_tail == false;
         // Inject silica_pid_registry_init at the start of every program entry-point. The routine
@@ -2847,7 +3280,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // stores the actor_ref in silica_pid_registry_ref.
         is_program_main: boolean <- fn_val.name == "main" or fn_val.name == "main.main" or fn_val.name == "main.m";
         registry_init_inject: string <- case is_program_main of {
-            true -> "    BL silica_pid_registry_init\n    BL silica_dangerous_pid_registry_init\n    BL silica_device_pid_registry_init\n";
+            true -> "    ADRP X28, silica_rt_stack_ctx_unbounded\n    ADD X28, X28, :lo12:silica_rt_stack_ctx_unbounded\n    BL silica_pid_registry_init\n    BL silica_dangerous_pid_registry_init\n    BL silica_device_pid_registry_init\n";
             false -> ""
         };
         // A function whose body IS a tuple literal used to get |_tuple_sret=X8, making the make store its
@@ -2869,10 +3302,6 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // _aggb: size of the aggregate REGION area, the shallow end of the frame
         // spill allocation. Regions are indexed by SIR node within [0, _aggb);
         // register spill slots start below it, so the two never overlap.
-        tco_nodes: string <- case tco_eligible(fn_val) of {
-            true -> tco_tail_self_calls(fn_val.body, fn_val.name);
-            false -> ""
-        };
         tco_on: boolean <- length_bytes(tco_nodes) > 0;
         tco_outer: string <- case tco_on of {
             true -> concat("|_tco=L_tco_", concat(entry_label, concat("|_tcon=", tco_nodes)));
@@ -2914,7 +3343,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
             false -> ""
         };
         tco_stub: string <- case tco_on of {
-            true -> concat("\n", tco_restart_stub(entry_label, prologue_full, fpb_verify, tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0) == false));
+            true -> concat("\n", tco_restart_stub(entry_label, prologue_full, fpb_verify, tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0) == false, tco_home_nbytes, frame_spill_nbytes, fn_val.param_types, fs_count_params(fn_val.param_names)));
             false -> ""
         };
         float_to_exit: string <- case kind5_tail_returns_directly of {
@@ -2960,9 +3389,12 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         epi_restores: string <- epilogue_restores_off_fp(prologue_full, frame_spill_nbytes);
         epilogue: string <- case kind5_tail_returns_directly of {
             true -> "";
-            false -> concat(concat(sret_copy, behaviour_move), concat(epi_restores, control@function_epilogue_tail_with_effects(fn_val.effects, fn_epilogue_adopts(fn_val))))
+            false -> concat(concat(sret_copy, behaviour_move), concat(concat(epi_restores, frame_clear_on_return_asm(fn_val)), control@function_epilogue_tail_with_effects(fn_val.effects, fn_epilogue_adopts(fn_val))))
         };
-        concat(concat(concat(eff_comment, "\n"), concat(concat(concat(concat(concat(fpb_comment, ra_comment), prims_actors@behaviour_convention_prefix(fn_val.return_type, state_release_proven)), concat(prologue_full, frame_floor_init_asm())), sret_save), "\n")), concat(registry_init_inject, concat(concat(concat(concat(tco_body_label, body), "\n"), float_to_exit), concat(epilogue, tco_stub))))
+        stack_tb: int64 <- stack_transient_bound(concat(body, epilogue));
+        stack_check: string <- stack_entry_check_asm(fn_val.name, fpb_verify, stack_tb, concat(body, epilogue));
+        prologue_checked: string <- concat(concat(prologue, stack_check), substring(prologue_full, length_bytes(prologue), length_bytes(prologue_full)));
+        concat(concat(concat(eff_comment, "\n"), concat(concat(concat(concat(concat(fpb_comment, ra_comment), prims_actors@behaviour_convention_prefix(fn_val.return_type, state_release_proven)), concat(prologue_checked, frame_floor_init_asm())), sret_save), "\n")), concat(registry_init_inject, concat(concat(concat(concat(tco_body_label, body), "\n"), float_to_exit), concat(epilogue, concat(tco_stub, stack_unit_bound_asm(fn_val.name, stack_tb, epilogue, tco_stub))))))
 }
 
 // True when main returns float64: emit FCVTZS W0, D0 so process exit code reflects computed value.

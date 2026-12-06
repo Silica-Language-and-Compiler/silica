@@ -1,0 +1,130 @@
+// which_children at depth with few children. As which_children_many_children_at_depth, with 5
+// children (:wf0 .. :wf4) and a caller recursed 2,000 levels deep. Only the length is printed (the
+// order of the returned list is not specified).
+// Line 1: children added = 5. Line 2: (length + 2000) - 2000 = 5.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 5, 5, then done, then the status line (2).
+
+use Supervisor;
+use trial_support_atom;
+
+impl WcFewSup for Supervisor;
+
+fn child(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg + state, state)
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 3600 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- empty[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]()
+    produces
+        pure (flags, children)
+    end
+}
+
+fn id_of(i: int64) -> atom {
+    case i of {
+        0 -> :wf0;
+        1 -> :wf1;
+        2 -> :wf2;
+        3 -> :wf3;
+        4 -> :wf4;
+        _: int64 -> :wf_overflow
+    }
+}
+
+fn add_one(sup: supervisor_ref, i: int64) -> int64 {
+    sequence
+        cid: atom <- id_of(i);
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)],
+            count: int64,
+            child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: cid,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: child,
+                restart: :temporary,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {});
+        started: int64 <- case added.tag of {
+            :child_started -> 1;
+            _: atom -> 0
+        }
+    produces
+        pure started
+    end
+}
+
+fn add_loop(sup: supervisor_ref, i: int64, n: int64, acc: int64) -> int64 {
+    case i == n of {
+        true -> acc;
+        false -> {
+            r: int64 <- add_one(sup, i);
+            add_loop(sup, i + 1, n, acc + r)
+        }
+    }
+}
+
+fn which_len(sup: supervisor_ref) -> int64 {
+    sequence proc[mem(normal)]
+        reply: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)],
+            count: int64,
+            child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient },
+            error: atom
+        } <- call_supervisor(sup, { op: :which_children } impl SupervisorMessage {});
+        n: int64 <- length[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)](reply.children)
+    produces
+        pure n
+    end
+}
+
+fn descend(sup: supervisor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> which_len(sup);
+        false -> {
+            below: int64 <- descend(sup, n - 1);
+            below + 1
+        }
+    }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                sup: supervisor_ref <- spawn_registered_supervisor(WcFewSup, 0, :wc_few_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                added: int64 <- add_loop(sup, 0, 5, 0);
+                print_int64(added);
+                println("");
+                r1: int64 <- descend(sup, 2000);
+                print_int64(r1 - 2000);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

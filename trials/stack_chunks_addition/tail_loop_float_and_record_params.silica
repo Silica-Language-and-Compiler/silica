@@ -1,0 +1,77 @@
+// Parameter homes: a float64 parameter f mixed with a record parameter r = { x: float64, y: int64 } and a float
+// accumulator. Two loops take the same parameters: loop_f returns a float64 (acc + r.x at the end) and loop_i
+// returns an int64 (r.y at the end), so the float field and the int field of the record are both checked.
+// Both results are scalars, so each loop is compiled as a tail loop (a function whose result is a record or tuple
+// is not, see self_call_record_result_is_recursion). All values are multiples of 0.25, so the float sums are exact.
+// The parameters of a self tail call that are flat records or tuples (every field a scalar, at most 1,024
+// bytes in all) live in fixed parameter homes, so the loop replaces its frame and runs in constant stack.
+// The actor (:keep_high_water, which never gives stack back) answers 1,000 iterations and then 100,000
+// iterations. After each answer the driver reads get_actor_memory_usage; the high water after the
+// 100,000-iteration message must equal the one after the 1,000-iteration message (a loop that grew a
+// frame or chunk per iteration would raise it by megabytes).
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Sums (computed by simulating the loops): 1000 iterations float 250750.0 int 500500,
+// 100000 iterations float 2500075000.0 int 5000050000.
+// Expected: 250750.0, 500500, 2500075000.0, 5000050000, true, then done, then the status line.
+
+use trial_support_atom;
+
+fn loop_f(i: int64, n: int64, f: float64, r: { x: float64, y: int64 }, acc: float64) -> float64 {
+    case i > n of {
+        true -> acc + r.x;
+        false -> loop_f(i + 1, n, f + 0.25, { x: r.x + f, y: r.y + i }, acc + f)
+    }
+}
+
+fn loop_i(i: int64, n: int64, f: float64, r: { x: float64, y: int64 }, acc: float64) -> int64 {
+    case i > n of {
+        true -> r.y;
+        false -> loop_i(i + 1, n, f + 0.25, { x: r.x + f, y: r.y + i }, acc + f)
+    }
+}
+
+fn beh_f(msg: int64, state: int64) -> (:reply, float64, int64) {
+    r: float64 <- loop_f(1, msg, 0.5, { x: 0.0, y: 0 }, 0.0);
+    (:reply, r, state)
+}
+
+fn beh_i(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- loop_i(1, msg, 0.5, { x: 0.0, y: 0 }, 0.0);
+    (:reply, r, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                wf: actor_ref <- spawn(0, beh_f, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                wi: actor_ref <- spawn(0, beh_i, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                f1: float64 <- call(wf, 1000 impl ActorMessage {});
+                i1: int64 <- call(wi, 1000 impl ActorMessage {});
+                uf1: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(wf);
+                ui1: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(wi);
+                f2: float64 <- call(wf, 100000 impl ActorMessage {});
+                i2: int64 <- call(wi, 100000 impl ActorMessage {});
+                uf2: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(wf);
+                ui2: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(wi);
+                print_float64(f1);
+                println("");
+                print_int64(i1);
+                println("");
+                print_float64(f2);
+                println("");
+                print_int64(i2);
+                println("");
+                print_boolean(uf2.high_water == uf1.high_water and ui2.high_water == ui1.high_water);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

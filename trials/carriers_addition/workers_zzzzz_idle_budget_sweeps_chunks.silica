@@ -1,0 +1,139 @@
+// Carriers, the idle-stack budget sweeps big stacks (growable stack chunks): eight :release_when_idle
+// actors, each with no lowered reserve, each recurse 200,000 non-tail frames deep once, so each holds
+// more than 1 MiB of committed stack when its message returns. The suite runs this trial with
+// SILICA_IDLE_STACK_BUDGET=1048576 and SILICA_IDLE_RELEASE_MS=600000 (the .env file beside it): the
+// idle period is ten minutes, so only the budget can release anything within the bounded poll. All
+// eight actors are spawned for core 1, so they share one carrier whatever the carrier count; that
+// carrier's share of the process budget is at most 1 MiB (the budget split over the carriers, at least
+// 16 platform pages), so the sum of their committed stack must fall to a small fraction of the
+// eight times more than 1 MiB they held. The bound checked is 2 MiB, which holds at every carrier
+// count (no carrier-count builtin is needed) and which the unswept sum, more than 8 MiB, exceeds.
+// The bounded poll uses ticks as workers_zzzzz_idle_release_budget_bounds_burst describes (a deep
+// message to a :release_on_return actor; 2,000 of them); a runtime that never sweeps ends, printing
+// false.
+//
+// Expected output: true (every actor ran and held more than 1 MiB when called), true (the sum falls
+// to 2 MiB or less within the poll), 0. The same at every carrier count.
+
+use trial_support_int64;
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- depth(msg);
+    (:reply, r, state)
+}
+
+fn depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn tick(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- depth(msg);
+    (:reply, r, state)
+}
+
+// Spawns n :release_when_idle actors for core 1, calls each once with a 200,000-deep recursion, and
+// returns them (newest first).
+fn spawn_all(n: int64, acc: List[actor_ref, mem(normal)]) -> List[actor_ref, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[concurrency, mem(normal)]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :release_when_idle), state_policy(:keep_state_area), 1);
+                _: int64 <- call(w, 200000 impl ActorMessage {});
+                next: List[actor_ref, mem(normal)] <- prepend[actor_ref, mem(normal)](w, acc);
+                rest: List[actor_ref, mem(normal)] <- spawn_all(n - 1, next)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+// The sum of the committed stack over the actors.
+fn sum_committed(refs: List[actor_ref, mem(normal)], acc: int64) -> int64 {
+    case refs.is_nil of {
+        true -> acc;
+        false -> {
+            sequence proc[concurrency]
+                u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(refs.head);
+                r: int64 <- sum_committed(refs.tail, acc + u.committed)
+            produces
+                pure r
+            end
+        }
+    }
+}
+
+// How many of the actors have a high-water mark of at most 1 MiB (never ran deep).
+fn count_shallow(refs: List[actor_ref, mem(normal)], acc: int64) -> int64 {
+    case refs.is_nil of {
+        true -> acc;
+        false -> {
+            sequence proc[concurrency]
+                u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(refs.head);
+                more: int64 <- case u.high_water > 1048576 of {
+                    true -> 0;
+                    false -> 1
+                };
+                r: int64 <- count_shallow(refs.tail, acc + more)
+            produces
+                pure r
+            end
+        }
+    }
+}
+
+// Up to n ticks until the sum of the committed stack over the actors is at most 2 MiB.
+fn poll_swept(refs: List[actor_ref, mem(normal)], t: actor_ref, n: int64) -> boolean {
+    total: int64 <- sum_committed(refs, 0);
+    case total <= 2097152 of {
+        true -> true;
+        false -> tick_then_poll(refs, t, n)
+    }
+}
+
+fn tick_then_poll(refs: List[actor_ref, mem(normal)], t: actor_ref, n: int64) -> boolean {
+    case n == 0 of {
+        true -> false;
+        false -> {
+            sequence proc[concurrency]
+                _: int64 <- call(t, 200000 impl ActorMessage {});
+                r: boolean <- poll_swept(refs, t, n - 1)
+            produces
+                pure r
+            end
+        }
+    }
+}
+
+fn drive() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        t: actor_ref <- spawn(0, tick, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        none: List[actor_ref, mem(normal)] <- [];
+        refs: List[actor_ref, mem(normal)] <- spawn_all(8, none);
+        shallow: int64 <- count_shallow(refs, 0);
+        print_boolean(shallow == 0);
+        println("");
+        swept: boolean <- poll_swept(refs, t, 2000);
+        print_boolean(swept);
+        println("")
+    produces
+        pure 0
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 { drive() });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

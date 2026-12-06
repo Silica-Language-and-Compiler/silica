@@ -1,0 +1,251 @@
+// Refusal while evacuating a frame names no unmapped chunk (hosted targets only).
+// A cap sweep: the driver spawns one worker per lowered reservation, from 512 KiB to 2 MiB in 32 KiB
+// steps (49 workers, one after another, each monitored), and casts it :go. The worker runs f; f binds x
+// to g(...), sums it and sends the sum to the driver. g builds a list of list_len() int64 (6,000 here, which a
+// frame holds in about 1 MiB on Apple silicon macOS; the length is calibrated per target) in its frame, casts (:built, i) to the driver, calls h inside the message (:h_done, i, depth) it casts to
+// the driver, and returns the list itself. h is a non-tail recursion about 400 levels deep, so its entry
+// takes a stack chunk after the one the list ends in. When g returns the list to f the runtime moves it
+// into f's frame: it unlinks h's chunk (unmaps it) and asks for the list's bytes plus the reserve, 64 and
+// one page; for some reservations in the sweep the cap refuses right after that unmap. The window is
+// wide, so several steps of 32 KiB land in it on every target (pages are 16 KiB on
+// Apple silicon macOS and the Pi, 4 KiB on x86-64 Linux). The worker then ends with
+// (:explicit, :reservation_exceeded) and must not end the process with status 70 (a fault on a chunk
+// the failed step had already unmapped) or with any other reason.
+// Every worker either replies (the sum) or ends with (:explicit, :reservation_exceeded). A worker that
+// replies stays alive and is not waited for; the driver goes on at the reply or at the DOWN.
+//   other endings: workers that ended with another reason, or replied with a wrong sum (expected 0)
+//   completed: yes when at least one worker replied
+//   refused after callee returned: yes when at least one worker sent :h_done and then ended with
+//     :reservation_exceeded without replying (so the refusal came after h's chunk was unmapped)
+// The result does not depend on page size, so no count is printed.
+// No outcome waits for ever: a worker that replies advances the driver at the reply, a worker that ends (any
+// reason) advances it at the DOWN, and a worker that does neither cannot occur (f always replies or is ended by
+// the runtime); a fault that reaches the root supervisor ends the program with status 70 through the reporter.
+// list_len() is calibrated per target: it must make g's frame (the list in its frame) larger than the
+// reservations at the low end of the sweep and smaller than at the high end, so that some workers reply and
+// some are refused after h's chunk is unmapped; 6,000 is the Apple silicon macOS value (about 1 MiB of frame).
+// A target with a different frame cost per element re-sizes it (the golden then still holds only if both the
+// "completed" and the "refused after callee returned" lines come out yes).
+// Tuning (calibrate per target; the sweep is the constants below): list_len(), h_depth(), res_base(),
+// res_step(), workers().
+//
+// Expected output:
+//   other endings: 0
+//   completed: yes
+//   refused after callee returned: yes
+//   done
+//   0
+
+fn list_len() -> int64 {
+    6000
+}
+
+fn h_depth() -> int64 {
+    400
+}
+
+fn res_base() -> int64 {
+    524288
+}
+
+fn res_step() -> int64 {
+    32768
+}
+
+fn workers() -> int64 {
+    49
+}
+
+fn nil() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn push(x: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- prepend[int64, mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+// Tail loop: the elements are n, n - 1, ..., 1 pushed in turn, the list is 1, 2, ..., n from the head.
+fn build_list(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build_list(n - 1, push(n, acc))
+    }
+}
+
+fn sum_list(items: List[int64, mem(normal)], s: int64) -> int64 {
+    case items.is_nil of {
+        true -> s;
+        false -> sum_list(items.tail, s + items.head)
+    }
+}
+
+// Non-tail recursion: its frames need a chunk beyond the one the list ends in.
+fn h(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- h(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn g_after_built(d: actor_ref, i: int64, l: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[concurrency]
+        _: boolean <- cast(d, (:h_done, i, h(h_depth())) impl ActorMessage {})
+    produces
+        pure l
+    end
+}
+
+fn g(d: actor_ref, i: int64) -> List[int64, mem(normal)] {
+    sequence proc[concurrency]
+        l: List[int64, mem(normal)] <- build_list(list_len(), nil());
+        _: boolean <- cast(d, (:built, i) impl ActorMessage {})
+    produces
+        pure g_after_built(d, i, l)
+    end
+}
+
+fn reply(d: actor_ref, i: int64, s: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(d, (:sum, i, s) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn f(d: actor_ref, i: int64) -> boolean {
+    x: List[int64, mem(normal)] <- g(d, i);
+    reply(d, i, sum_list(x, 0))
+}
+
+fn worker(msg: :go, state: { d: actor_ref, i: int64 }) -> (:no_reply, { d: actor_ref, i: int64 }) {
+    case f(state.d, state.i) of {
+        _: boolean -> (:no_reply, state)
+    }
+}
+
+// Driver state: workers started, whether the current one sent :h_done, completed, refused after the
+// callee returned, other endings.
+fn launch(state: { n: int64, hd: int64, done: int64, after: int64, other: int64 }) -> (:no_reply, { n: int64, hd: int64, done: int64, after: int64, other: int64 }) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: actor_ref <- spawn({ d: me, i: state.n }, worker, stack_policy(res_base() + state.n * res_step(), :keep_last_message), state_policy(:keep_state_area));
+        _: monitor_ref <- monitor(w);
+        _: boolean <- cast(w, :go impl ActorMessage {})
+    produces
+        pure (:no_reply, { n: state.n + 1, hd: 0, done: state.done, after: state.after, other: state.other })
+    end
+}
+
+fn yes_no(b: boolean) -> string {
+    case b of {
+        true -> "yes";
+        false -> "no"
+    }
+}
+
+fn finish(state: { n: int64, hd: int64, done: int64, after: int64, other: int64 }) -> (:no_reply, { n: int64, hd: int64, done: int64, after: int64, other: int64 }) {
+    sequence proc[concurrency, device_io]
+        print("other endings: ");
+        print_int64(state.other);
+        println("");
+        println(concat("completed: ", yes_no(state.done > 0)));
+        println(concat("refused after callee returned: ", yes_no(state.after > 0)));
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn next(state: { n: int64, hd: int64, done: int64, after: int64, other: int64 }) -> (:no_reply, { n: int64, hd: int64, done: int64, after: int64, other: int64 }) {
+    case state.n == workers() of {
+        true -> finish(state);
+        false -> launch(state)
+    }
+}
+
+fn reply_seen(s: int64, state: { n: int64, hd: int64, done: int64, after: int64, other: int64 }) -> (:no_reply, { n: int64, hd: int64, done: int64, after: int64, other: int64 }) {
+    case s == list_len() * (list_len() + 1) / 2 of {
+        true -> next({ n: state.n, hd: state.hd, done: state.done + 1, after: state.after, other: state.other });
+        false -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 })
+    }
+}
+
+fn down_seen(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown, state: { n: int64, hd: int64, done: int64, after: int64, other: int64 }) -> (:no_reply, { n: int64, hd: int64, done: int64, after: int64, other: int64 }) {
+    case fr of {
+        (:explicit, a: atom) -> case a == :reservation_exceeded of {
+            true -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after + state.hd, other: state.other });
+            false -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 })
+        };
+        :normal -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 });
+        :language_error -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 });
+        :memory_fault -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 });
+        :noproc -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 });
+        :foreign_fault -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 });
+        :unknown -> next({ n: state.n, hd: state.hd, done: state.done, after: state.after, other: state.other + 1 })
+    }
+}
+
+fn driver(msg: :start | (:built, int64) | (:h_done, int64, int64) | (:sum, int64, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: { n: int64, hd: int64, done: int64, after: int64, other: int64 }) -> (:no_reply, { n: int64, hd: int64, done: int64, after: int64, other: int64 }) {
+    case msg of {
+        :start -> launch(state);
+        (:built, _: int64) -> (:no_reply, state);
+        (:h_done, _: int64, _: int64) -> (:no_reply, { n: state.n, hd: 1, done: state.done, after: state.after, other: state.other });
+        (:sum, _: int64, s: int64) -> reply_seen(s, state);
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> down_seen(fr, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn({ n: 0, hd: 0, done: 0, after: 0, other: 0 }, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report: no supervisor and frame #0 `<unknown behavior>`.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+// A registered reporter receives every report; a failure that reaches the root supervisor ends the
+// program with status 70, so a broken run never hangs and a fault is never taken for a refusal.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

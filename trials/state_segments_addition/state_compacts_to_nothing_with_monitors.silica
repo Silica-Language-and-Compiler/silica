@@ -1,0 +1,160 @@
+// An unproven behaviour whose described state becomes a scalar and then a list again, while the actor
+// holds 100 monitors. The watcher's state is (:count, int64) | (:list, List[int64, mem(normal)]); it is
+// spawned holding a 20,000-element list (several state segments). Message :start REPLACES the state by
+// (:count, 0), so the list is dropped and the state compacts to a scalar (the behaviour is unproven:
+// W2300, the new state is built from the message alone). The watcher then spawns 100 victims, one per
+// self-sent (:spawn, k) message (monitor may only be called directly in a behaviour), monitors each and
+// casts each one message, on which it ends with fail_self(:boom). Each DOWN adds one to the count; the
+// 50th DOWN turns the state into a list of 50 elements again (a fresh list, so the state is again a
+// described pointer-carrying value), and from then on every DOWN prepends one element; the count is the
+// list's length. The DOWN that makes it 100 prints 100 and ends the program with cast_exit(0). Output:
+// 100: every monitor delivered its DOWN across both state changes.
+// The victims fail, so the runtime writes no "root actor exited" note; the registered FailureReporter
+// keeps every report to itself.
+// Forms borrowed from: state_halves_many_monitors (watcher, victims, reporter) and
+// state_halves_many_monitors_after_growth.
+// Expected: 100, then the status line (main returns 0).
+
+fn victim(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:boom)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn cons_to(h: int64, rest: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, rest)
+    produces
+        pure ys
+    end
+}
+
+fn build(i: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build(i - 1, cons_to(i, acc))
+    }
+}
+
+fn rebuild(n: int64) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        empty: List[int64, mem(normal)] <- [];
+        fresh: List[int64, mem(normal)] <- build(n, empty)
+    produces
+        pure fresh
+    end
+}
+
+fn count_of(xs: List[int64, mem(normal)]) -> int64 {
+    sequence proc[mem(normal)]
+        n: int64 <- length[int64, mem(normal)](xs)
+    produces
+        pure n
+    end
+}
+
+fn next_spawn(me: actor_ref, k: int64) -> boolean {
+    case k == 0 of {
+        true -> true;
+        false -> cast_spawn(me, k)
+    }
+}
+
+fn cast_spawn(me: actor_ref, k: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(me, (:spawn, k) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn finish(state: (:count, int64) | (:list, List[int64, mem(normal)])) -> (:no_reply, (:count, int64) | (:list, List[int64, mem(normal)])) {
+    sequence proc[concurrency, device_io]
+        print_int64(100);
+        println("");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn count_down(n: int64) -> (:no_reply, (:count, int64) | (:list, List[int64, mem(normal)])) {
+    case n == 50 of {
+        true -> (:no_reply, (:list, rebuild(50)));
+        false -> (:no_reply, (:count, n))
+    }
+}
+
+fn list_down(xs: List[int64, mem(normal)], state: (:count, int64) | (:list, List[int64, mem(normal)])) -> (:no_reply, (:count, int64) | (:list, List[int64, mem(normal)])) {
+    case count_of(xs) + 1 == 100 of {
+        true -> finish(state);
+        false -> (:no_reply, (:list, cons_to(1, xs)))
+    }
+}
+
+fn on_down(state: (:count, int64) | (:list, List[int64, mem(normal)])) -> (:no_reply, (:count, int64) | (:list, List[int64, mem(normal)])) {
+    case state of {
+        (:count, n: int64) -> count_down(n + 1);
+        (:list, xs: List[int64, mem(normal)]) -> list_down(xs, state)
+    }
+}
+
+fn begin(state: (:count, int64) | (:list, List[int64, mem(normal)])) -> (:no_reply, (:count, int64) | (:list, List[int64, mem(normal)])) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(me, (:spawn, 100) impl ActorMessage {})
+    produces
+        pure (:no_reply, (:count, 0))
+    end
+}
+
+fn watcher(msg: :start | (:spawn, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: (:count, int64) | (:list, List[int64, mem(normal)])) -> (:no_reply, (:count, int64) | (:list, List[int64, mem(normal)])) {
+    case msg of {
+        :start -> begin(state);
+        (:spawn, k: int64) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                v: actor_ref <- spawn(0, victim, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                _: monitor_ref <- monitor(v);
+                _: boolean <- cast(v, 0 impl ActorMessage {});
+                _: boolean <- next_spawn(me, k - 1)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, _: actor_ref, _: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> on_down(state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        big: List[int64, mem(normal)] <- rebuild(20000);
+        w: actor_ref <- spawn((:list, big), watcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec 15.4.13.4), registered before anything is started (E2236); it keeps every
+// report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

@@ -1,0 +1,53 @@
+use trial_wait_int64;
+
+module dangerous_ffi_stack_within_limit;
+
+// A foreign call that stays within the limit of its chunk succeeds. SILICA_FFI_STACK_BYTES
+// (dangerous_ffi_stack_within_limit.env) is 1 MiB. silica_ffi_stack_burn recurses msg frames of at least 1,024
+// bytes each, so 600 frames take about 630 KB: more than the 256 KiB default (the limit really was
+// raised) and less than the 1 MiB set here. The second message (300 frames) uses the chunk again.
+// Each message replies the depth C reached, which the sink prints.
+// Expected: 600, done, 300, done, status 0.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_stack_burn"
+fn burn_raw(depth: int64) -> int64;
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency]
+        c: int64 <- burn_raw(msg);
+        _: boolean <- cast(reply_to, c impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                sink_ref: actor_ref <- spawn(0, result_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(sink_ref, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 600 impl ActorMessage {});
+                _: boolean <- cast(worker_ref, 300 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

@@ -1,0 +1,178 @@
+// An idle actor with a composite state under :release_on_return: the stack goes back at every return,
+// the state does not. The keeper's state is a List of records { a: i, b: i }; it is built up by five
+// (:fill, k) messages (1,000 more records each, so several state segments), all with
+// stack_policy(0, :release_on_return). A driver then casts (:probe, driver); the keeper answers with a
+// cast of :probed and the driver reads get_actor_memory_usage(keeper). Three booleans are printed:
+//   committed > 0                      (the state segments are held although the stack is released),
+//   committed % 4096 == 0              (a whole multiple of the page size: segments are whole pages; the
+//                                       page is 16 KiB on the Mac and 4 KiB on Linux, and 4,096 divides
+//                                       both, so one test serves every host),
+//   high_water >= committed.
+// The driver then casts :stop; the keeper ends with stop_self(:normal), the driver (which monitors it)
+// gets the DOWN and polls the usage until all four fields are zero (the DOWN is sent before the ended
+// actor's memory is unmapped, so one read right after it is a race). The poll re-reads through a
+// self-cast (:again, tries), at most 1,000,000 times, and prints true when every field read zero, false
+// if the bound was reached. Then "done" is printed and the driver ends the program with cast_exit(0). The stack part of the probe reading may or may not still
+// be held while the probe dispatch returns; the three tests hold either way because the state alone
+// makes committed positive.
+// Forms borrowed from: state_halves_many_monitors (driver with :start and :down, silent reporter),
+// state_unproven_stays_flat_keep_state_area (usage record, print_boolean).
+// The keeper is a root actor (spawned by main, no supervisor), so its normal end writes the note
+// "[silica] root actor exited (no supervisor)" before the DOWN is sent: it comes after the third boolean.
+// Expected: true, true, true, the root note, true, done, then the status line (main returns 0).
+
+fn build(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> build_step(i, acc)
+    }
+}
+
+fn build_step(i: int64, acc: List[{ a: int64, b: int64 }, mem(normal)]) -> List[{ a: int64, b: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        item: { a: int64, b: int64 } <- { a: i, b: i };
+        ys: List[{ a: int64, b: int64 }, mem(normal)] <- prepend[{ a: int64, b: int64 }, mem(normal)](item, acc)
+    produces
+        pure build(i - 1, ys)
+    end
+}
+
+fn answer_probe(who: actor_ref, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    sequence proc[concurrency]
+        _: boolean <- cast(who, :probed impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn stop_now(state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    sequence proc[concurrency]
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn keeper(msg: (:fill, int64) | (:probe, actor_ref) | :stop, state: List[{ a: int64, b: int64 }, mem(normal)]) -> (:no_reply, List[{ a: int64, b: int64 }, mem(normal)]) {
+    case msg of {
+        (:fill, _: int64) -> (:no_reply, build(1000, state));
+        (:probe, who: actor_ref) -> answer_probe(who, state);
+        :stop -> stop_now(state)
+    }
+}
+
+fn blast(w: actor_ref, i: int64) -> boolean {
+    case i == 0 of {
+        true -> true;
+        false -> blast_one(w, i)
+    }
+}
+
+fn blast_one(w: actor_ref, i: int64) -> boolean {
+    sequence proc[concurrency]
+        _: boolean <- cast(w, (:fill, i) impl ActorMessage {})
+    produces
+        pure blast(w, i - 1)
+    end
+}
+
+fn begin(state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: monitor_ref <- monitor(state);
+        _: boolean <- blast(state, 5);
+        _: boolean <- cast(state, (:probe, me) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn report_idle(state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state);
+        print_boolean(u.committed > 0);
+        println("");
+        print_boolean(u.committed % 4096 == 0);
+        println("");
+        print_boolean(u.high_water >= u.committed);
+        println("");
+        _: boolean <- cast(state, :stop impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn finish(ok: boolean, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print_boolean(ok);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn retry(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(me, (:again, tries) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn decide(zero: boolean, tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    case zero or tries <= 0 of {
+        true -> finish(zero, state);
+        false -> retry(tries - 1, state)
+    }
+}
+
+fn poll(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state)
+    produces
+        pure decide(u.reserved == 0 and u.committed == 0 and u.retained == 0 and u.high_water == 0, tries, state)
+    end
+}
+
+fn driver(msg: :start | :probed | (:again, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> begin(state);
+        :probed -> report_idle(state);
+        (:again, n: int64) -> poll(n, state);
+        (:down, _: monitor_ref, _: actor_ref, _: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> poll(1000000, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        empty: List[{ a: int64, b: int64 }, mem(normal)] <- [];
+        k: actor_ref <- spawn(empty, keeper, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(k, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: registered before anything is started (E2236); it keeps every report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

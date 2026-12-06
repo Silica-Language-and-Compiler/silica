@@ -1,0 +1,56 @@
+use trial_wait_int64;
+
+module dangerous_ffi_guarded_fault_at_depth;
+
+// A fault deep inside foreign frames, called from a deep Silica stack, is recovered by the guarded
+// handler and ends the actor with :foreign_fault. The worker first recurses 20,000 frames in Silica
+// (its chain holds many chunks), then calls silica_ffi_fault_at_depth(50): 50 foreign frames of
+// 1,024 bytes (about 51 KB, inside the 256 KiB default chunk) and then a write through a null
+// pointer. The siglongjmp lands on the guarded frame on the Silica chunk, the actor ends, and its
+// chain, including the foreign chunk, is released (a leak or a double release would show as a
+// later fault or a hang). The worker is unsupervised: the root supervisor reports it and the
+// harness ends the run at the report's last line.
+// Expected: the failure report (reason :foreign_fault, reason_tag 5), status 0 after the marker.
+// The report text matches a real run on the Mac in all three SILICA_STACK_CHUNKS modes (same form as
+// app_guarded_fault_trials/dangerous_guarded_null_deref_fault.scout).
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_fault_at_depth"
+fn fault_raw(depth: int64) -> int64;
+
+fn silica_depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- silica_depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn ffi_worker(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[external_danger]
+        d: int64 <- silica_depth(msg);
+        _: int64 <- fault_raw(d - msg + 50)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(0, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 20000 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

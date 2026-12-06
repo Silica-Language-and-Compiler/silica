@@ -1,0 +1,76 @@
+// Many calls at depth. Actor A recurses 5,000 levels deep (non-tail: each level adds 1 to what the
+// level below returned and A subtracts 5000 at the end). At the bottom it calls actor B m times in a
+// loop, binding each reply, a record { p: i, q: 2i } for the message i, and adds p + q = 3i to a
+// running sum. A message m to A replies the running sum after m calls: 3 * m * (m + 1) / 2.
+// m = 250: 3 * 250 * 251 / 2 = 94125; m = 500: 3 * 500 * 501 / 2 = 375750;
+// m = 750: 3 * 750 * 751 / 2 = 844875; m = 1000: 3 * 1000 * 1001 / 2 = 1501500.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 94125, 375750, 844875, 1501500, then done, then the status line (2).
+
+use trial_support_atom;
+
+fn b_beh(msg: int64, state: int64) -> (:reply, { p: int64, q: int64 }, int64) {
+    (:reply, { p: msg, q: 2 * msg }, state)
+}
+
+fn fetch(peer: actor_ref, k: int64) -> { p: int64, q: int64 } {
+    sequence proc[concurrency]
+        r: { p: int64, q: int64 } <- call(peer, k impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn calls(peer: actor_ref, i: int64, m: int64, acc: int64) -> int64 {
+    case i > m of {
+        true -> acc;
+        false -> {
+            r: { p: int64, q: int64 } <- fetch(peer, i);
+            calls(peer, i + 1, m, acc + r.p + r.q)
+        }
+    }
+}
+
+fn descend(n: int64, peer: actor_ref, m: int64) -> int64 {
+    case n == 0 of {
+        true -> calls(peer, 1, m, 0);
+        false -> {
+            below: int64 <- descend(n - 1, peer, m);
+            below + 1
+        }
+    }
+}
+
+fn a_beh(msg: int64, state: { peer: actor_ref }) -> (:reply, int64, { peer: actor_ref }) {
+    (:reply, descend(5000, state.peer, msg) - 5000, state)
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                b: actor_ref <- spawn(0, b_beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                a: actor_ref <- spawn({ peer: b }, a_beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+                r1: int64 <- call(a, 250 impl ActorMessage {});
+                print_int64(r1);
+                println("");
+                r2: int64 <- call(a, 500 impl ActorMessage {});
+                print_int64(r2);
+                println("");
+                r3: int64 <- call(a, 750 impl ActorMessage {});
+                print_int64(r3);
+                println("");
+                r4: int64 <- call(a, 1000 impl ActorMessage {});
+                print_int64(r4);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

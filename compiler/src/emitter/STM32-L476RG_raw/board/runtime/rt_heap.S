@@ -35,8 +35,9 @@
 // address-sorted free list, splitting a block whose remainder can hold another header and 16 bytes,
 // and falls back to bumping the top of the arena. Freeing finds the arena by address, puts the block
 // back in address order and merges it with free neighbours; a block that ends at the top lowers the
-// bump pointer instead. The payload is zeroed on every allocation: reused memory is dirty and the
-// emitted code reads the high words of fresh slots as zero (SRAM2 is therefore never zeroed at boot).
+// bump pointer instead. The payload is zeroed on every allocation, because the emitted code reads the
+// high words of fresh slots as zero (SRAM2 is therefore never zeroed at boot), and it is cleared again
+// when the block is released (silica_rt_free).
 //
 // Since chunk 15 emitted code never allocates here: a frame's values live in its dynamic part
 // (rt_frame.S) and an actor's state in its state chain (rt_state.S). Exhaustion is a runtime abort
@@ -47,8 +48,9 @@
 //   silica_rt_alloc(r0 = size)     -> r0: arena 0, 16-byte aligned, zeroed; aborts when exhausted
 //   silica_rt_alloc_or_null(r0)    the same, returning 0 instead of aborting
 //   silica_rt_alloc_chunk_or_null(r0)  a stack chunk: arena 1, else arena 0; 0 when neither has room
-//   silica_rt_free(r0 = ptr)       return a block to its arena; 0, a pointer outside both arenas and
-//                                  a block that is not allocated (a double free) are ignored
+//   silica_rt_free(r0 = ptr)       return a block to its arena, its payload cleared; 0, a pointer
+//                                  outside both arenas and a block that is not allocated (a double
+//                                  free) are ignored
 //   silica_rt_zero_block(r0 = ptr, r1 = bytes)   zero a block (word granularity)
 //   silica_rt_heap_summary()       print " heap: in use U free F sram2: in use U2 free F2" (the exit
 //                                  diagnostic)
@@ -99,16 +101,30 @@ silica_rt_arenas:
     bx      lr
     .size   silica_rt_heap_init, . - silica_rt_heap_init
 
-// silica_rt_zero_block(r0 = ptr, r1 = bytes). Clobbers r1, r2, r3.
+// silica_rt_zero_block(r0 = ptr, r1 = bytes). Clobbers r1, r2, r3. 32 bytes a turn (eight
+// stores) while that many remain, then a word at a time.
     FUNC silica_rt_zero_block
     movw    r2, #0
-    add     r1, r0, r1
     mov     r3, r0
-1:  cmp     r3, r1
-    bhs.w   2f
-    str     r2, [r3], #4
-    b.w     1b
-2:  bx      lr
+    subs    r1, r1, #32
+    blo.w   2f
+1:  str     r2, [r3]
+    str     r2, [r3, #4]
+    str     r2, [r3, #8]
+    str     r2, [r3, #12]
+    str     r2, [r3, #16]
+    str     r2, [r3, #20]
+    str     r2, [r3, #24]
+    str     r2, [r3, #28]
+    add     r3, r3, #32
+    subs    r1, r1, #32
+    bhs.w   1b
+2:  adds    r1, r1, #32                     // the bytes left, 0..31
+    beq.w   4f
+3:  str     r2, [r3], #4
+    subs    r1, r1, #4
+    bhi.w   3b
+4:  bx      lr
     .size   silica_rt_zero_block, . - silica_rt_zero_block
 
 // rt_arena_alloc(r0 = payload bytes, r1 = arena) -> r0 = payload or 0.
@@ -289,6 +305,9 @@ silica_rt_arenas:
     cmp     r1, r2
     bne.w   9f                              // not an allocated block
     ldr     r5, [r4, #0]                    // r5 = size
+    add     r0, r4, #HDR                    // the payload is cleared when the block is released
+    sub     r1, r5, #HDR
+    bl      silica_rt_zero_block
     ldr     r1, [r8, #AR_INUSE]
     sub     r1, r1, r5
     str     r1, [r8, #AR_INUSE]

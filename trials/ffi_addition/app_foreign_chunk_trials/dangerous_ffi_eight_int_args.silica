@@ -1,0 +1,56 @@
+use trial_wait_int64;
+
+module dangerous_ffi_eight_int_args;
+
+// A foreign function taking eight int64 arguments. On AArch64 they are X0-X7; on x86-64 the first six
+// are registers and the last two are stack words, which the foreign-call trampoline has to copy onto
+// the foreign chunk. silica_ffi_sum8 puts each argument in its own decimal digit
+// (a + 10 b + 100 c + ... + 10^7 h), so a wrong or swapped argument changes the printed number.
+// Message 0 passes 1..8, any other message passes 8..1.
+// Expected: 87654321, done, 12345678, done, status 0.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_sum8"
+fn sum8_raw(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, h: int64) -> int64;
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency]
+        r: int64 <- case msg == 0 of {
+            true -> sum8_raw(1, 2, 3, 4, 5, 6, 7, 8);
+            false -> sum8_raw(8, 7, 6, 5, 4, 3, 2, 1)
+        };
+        _: boolean <- cast(reply_to, r impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                sink_ref: actor_ref <- spawn(0, result_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(sink_ref, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 0 impl ActorMessage {});
+                _: boolean <- cast(worker_ref, 1 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

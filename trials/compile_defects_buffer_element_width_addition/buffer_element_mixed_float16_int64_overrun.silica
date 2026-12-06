@@ -1,0 +1,237 @@
+// Defect family: buffer element size, scale and width. A float16 buffer (count 3) and an int64 buffer (count 5) from one region.
+// One region holds buffer a: float16[3] and buffer b: int64[5] (adjacent bump allocations). The VICTIM buffer is filled with a
+// sentinel at every index, then EVERY index of the other (the writer) is written with a distinct value, then the
+// victim is read back (all indices must still hold the sentinel) and so is the writer (all must hold what was written);
+// each comparison becomes 0 or 1 at once and the function returns whether the sum is 0.
+// The elements are visited in ascending index order by recursive helpers (the index is a run-time value, as the
+// parameters of the earlier unrolled form were). Four functions cover both directions and both allocation orders:
+//   a_then_b_fill_b: allocate a then b, victim b, writer a      a_then_b_fill_a: allocate a then b, victim a, writer b
+//   b_then_a_fill_b: allocate b then a, victim b, writer a      b_then_a_fill_a: allocate b then a, victim a, writer b
+// A writer that stores a different number of bytes per element than the allocation reserves (the defect: 8 bytes
+// stored and scaled for a 4- or 2-byte element) overruns into its neighbour or leaves a hole, and a count of 3 or 5
+// makes the byte count odd for the narrow types (3 x 4 = 12, 5 x 4 = 20, 3 x 2 = 6, 5 x 2 = 10 bytes).
+// Expected: four lines of true, then done, then the status line (atom index 2).
+// Today (2026-12-04): fails to ASSEMBLE (the float read emits 'LDR S0/H0, [X1, X2, LSL #3]', which is rejected).
+
+use trial_support_atom;
+
+fn wval_float16(k: int64) -> float16 {
+    case k of {
+        0 -> 1.25;
+        1 -> 2.25;
+        2 -> 3.25;
+        3 -> 4.25;
+        _: int64 -> 5.25
+    }
+}
+
+fn wval_int64(k: int64) -> int64 {
+    case k of {
+        0 -> 1000;
+        1 -> 1001;
+        2 -> 1002;
+        3 -> 1003;
+        _: int64 -> 1004
+    }
+}
+
+
+// The program has to fit the Nucleo image (about 16 KiB of heap must stay free): every buffer operation costs about
+// 300 bytes of code there, so the fills and checks are one recursive helper per buffer and phase (fs_ fills the
+// sentinel, fv_ writes wval(i) at index i, cs_ / cv_ return the number of elements that no longer hold the sentinel /
+// wval(i)) instead of 16 or more unrolled operations in each of the four functions.
+fn fs_a(r: region(L, normal), b: buf(L, normal, float16, 3), i: int64, sv: float16) -> atom {
+    case i == 3 of {
+        true -> :ok;
+        false -> {
+            sequence proc[mem(normal)]
+                _: atom <- write_buf(b, i, sv);
+                rest: atom <- fs_a(r, b, i + 1, sv)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn fv_a(r: region(L, normal), b: buf(L, normal, float16, 3), i: int64) -> atom {
+    case i == 3 of {
+        true -> :ok;
+        false -> {
+            sequence proc[mem(normal)]
+                _: atom <- write_buf(b, i, wval_float16(i));
+                rest: atom <- fv_a(r, b, i + 1)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn cs_a(r: region(L, normal), b: buf(L, normal, float16, 3), i: int64, sv: float16, bad: int64) -> int64 {
+    case i == 3 of {
+        true -> bad;
+        false -> {
+            sequence proc[mem(normal)]
+                d: int64 <- case read_buf(b, i) == sv of { true -> 0; false -> 1 };
+                rest: int64 <- cs_a(r, b, i + 1, sv, bad + d)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn cv_a(r: region(L, normal), b: buf(L, normal, float16, 3), i: int64, bad: int64) -> int64 {
+    case i == 3 of {
+        true -> bad;
+        false -> {
+            sequence proc[mem(normal)]
+                d: int64 <- case read_buf(b, i) == wval_float16(i) of { true -> 0; false -> 1 };
+                rest: int64 <- cv_a(r, b, i + 1, bad + d)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn fs_b(r: region(L, normal), b: buf(L, normal, int64, 5), i: int64, sv: int64) -> atom {
+    case i == 5 of {
+        true -> :ok;
+        false -> {
+            sequence proc[mem(normal)]
+                _: atom <- write_buf(b, i, sv);
+                rest: atom <- fs_b(r, b, i + 1, sv)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn fv_b(r: region(L, normal), b: buf(L, normal, int64, 5), i: int64) -> atom {
+    case i == 5 of {
+        true -> :ok;
+        false -> {
+            sequence proc[mem(normal)]
+                _: atom <- write_buf(b, i, wval_int64(i));
+                rest: atom <- fv_b(r, b, i + 1)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn cs_b(r: region(L, normal), b: buf(L, normal, int64, 5), i: int64, sv: int64, bad: int64) -> int64 {
+    case i == 5 of {
+        true -> bad;
+        false -> {
+            sequence proc[mem(normal)]
+                d: int64 <- case read_buf(b, i) == sv of { true -> 0; false -> 1 };
+                rest: int64 <- cs_b(r, b, i + 1, sv, bad + d)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn cv_b(r: region(L, normal), b: buf(L, normal, int64, 5), i: int64, bad: int64) -> int64 {
+    case i == 5 of {
+        true -> bad;
+        false -> {
+            sequence proc[mem(normal)]
+                d: int64 <- case read_buf(b, i) == wval_int64(i) of { true -> 0; false -> 1 };
+                rest: int64 <- cv_b(r, b, i + 1, bad + d)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn run_a_then_b_fill_b(sv: int64) -> boolean {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        a: buf(L1, normal, float16, 3) <- alloc_buf(r, 3);
+        b: buf(L1, normal, int64, 5) <- alloc_buf(r, 5);
+        _: atom <- fs_b(r, b, 0, sv);
+        _: atom <- fv_a(r, a, 0);
+        c: int64 <- cs_b(r, b, 0, sv, 0);
+        e: int64 <- cv_a(r, a, 0, 0)
+    produces
+        pure (c + e) == 0
+    end
+}
+
+fn run_a_then_b_fill_a(sv: float16) -> boolean {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        a: buf(L1, normal, float16, 3) <- alloc_buf(r, 3);
+        b: buf(L1, normal, int64, 5) <- alloc_buf(r, 5);
+        _: atom <- fs_a(r, a, 0, sv);
+        _: atom <- fv_b(r, b, 0);
+        c: int64 <- cs_a(r, a, 0, sv, 0);
+        e: int64 <- cv_b(r, b, 0, 0)
+    produces
+        pure (c + e) == 0
+    end
+}
+
+fn run_b_then_a_fill_b(sv: int64) -> boolean {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 5) <- alloc_buf(r, 5);
+        a: buf(L1, normal, float16, 3) <- alloc_buf(r, 3);
+        _: atom <- fs_b(r, b, 0, sv);
+        _: atom <- fv_a(r, a, 0);
+        c: int64 <- cs_b(r, b, 0, sv, 0);
+        e: int64 <- cv_a(r, a, 0, 0)
+    produces
+        pure (c + e) == 0
+    end
+}
+
+fn run_b_then_a_fill_a(sv: float16) -> boolean {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 5) <- alloc_buf(r, 5);
+        a: buf(L1, normal, float16, 3) <- alloc_buf(r, 3);
+        _: atom <- fs_a(r, a, 0, sv);
+        _: atom <- fv_b(r, b, 0);
+        c: int64 <- cs_a(r, a, 0, sv, 0);
+        e: int64 <- cv_b(r, b, 0, 0)
+    produces
+        pure (c + e) == 0
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[device_io]
+                print_boolean(run_a_then_b_fill_b(-6148914691236517206));
+                println("");
+                print_boolean(run_a_then_b_fill_a(7.5));
+                println("");
+                print_boolean(run_b_then_a_fill_b(-6148914691236517206));
+                println("");
+                print_boolean(run_b_then_a_fill_a(7.5));
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

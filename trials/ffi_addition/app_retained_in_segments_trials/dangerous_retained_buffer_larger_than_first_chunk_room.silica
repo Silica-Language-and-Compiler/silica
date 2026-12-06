@@ -1,0 +1,115 @@
+use trial_wait_int64;
+
+module dangerous_retained_buffer_larger_than_first_chunk_room;
+
+// A retained buffer larger than the room left in the first stack chunk (SILICA_STACK_CHUNKS=8192 in
+// dangerous_retained_buffer_larger_than_first_chunk_room.env: the first chunk of an actor's stack is 8,192
+// bytes) is taken in the state area, not on the actor's stack: its 300,000 bytes cannot fit in the first
+// chunk, and a block that landed on a mapped stack chunk would be released when the dispatch ends
+// (the F4 case). It must survive the dispatch and the later fills of the state: C reads the first and
+// last byte back on the last message.
+// Message 300000 allocates the retained buffer (size taken from the message), writes 7 at the first
+// byte and 9 at the last, and hands it to C (silica_retain_slot_add). Messages 1 .. 50 each fill the
+// state with a fresh buffer. Message 0 asks C to check the slot (silica_retain_slot_check_ends: 0
+// when the first byte is 7 and the last is 9, 1 when not). The sink prints the reply and "done".
+// The state is the tuple (region, :none | one 256 KiB buffer). Each fill message builds a fresh 256 KiB
+// buffer and names it in the new state; under the buffer shape (design 4.2, sir_state_release) that is
+// a PROVEN state release, because the epilogue retires the old buffer the new state does not carry.
+// The pin rule E4037 demands exactly that of a behaviour that allocates a retained buffer. A List state
+// cannot take this role: a list update is "not a logging updater" (no logging updater exists yet), so
+// a growing List state is unproven and E4037 rejects the trial. What this form cannot express: a
+// state that keeps growing without bound. Under the buffer shape the live state is one buffer, and a
+// fill needs the old and the new buffer placed together for the dispatch, so the state area holds at
+// most two 256 KiB nodes at a time (each larger than the segment cap's room, so each takes its own
+// segment) and the freed one is reused by a later fill.
+// Expected: 0, done, status 0.
+// Needs the FFI fixtures (the silica_retain_slot_* wrappers), so it runs from an ffi_addition app
+// directory.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_retain_slot_add"
+fn add_raw(data_ptr: uint8, data_len: uint64) -> int64;
+
+foreign c_wrapper "silica_retain_slot_check_ends"
+fn check_raw(slot: int64) -> int64;
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn send_range(w: dangerous_actor_ref, i: int64, last: int64) -> int64 {
+    case i > last of {
+        true -> 0;
+        false -> send_one(w, i, last)
+    }
+}
+
+fn send_one(w: dangerous_actor_ref, i: int64, last: int64) -> int64 {
+    sequence proc[concurrency]
+        _: boolean <- cast(w, i impl ActorMessage {})
+    produces
+        pure send_range(w, i + 1, last)
+    end
+}
+
+fn ffi_worker(msg: int64, state: (region(L1, normal), :none | buf(L1, normal, uint8, 262144))) -> (:no_reply, (region(L1, normal), :none | buf(L1, normal, uint8, 262144))) {
+    sequence proc[external_danger, concurrency, mem(normal)]
+        (r, held): (region(L1, normal), :none | buf(L1, normal, uint8, 262144)) <- state;
+        _: int64 <- case msg == 300000 of {
+            true -> {
+                bf: buf(L1, normal, uint8, msg) <- alloc_buf_retained(msg);
+                _: atom <- write_buf(bf, 0, 7);
+                _: atom <- write_buf(bf, msg - 1, 9);
+                add_raw(bf)
+            };
+            false -> 0
+        };
+        next: (region(L1, normal), :none | buf(L1, normal, uint8, 262144)) <- case msg >= 1 and msg < 1000 of {
+            true -> {
+                fresh: buf(L1, normal, uint8, 262144) <- alloc_buf(r, 262144);
+                _: atom <- write_buf(fresh, 0, 5);
+                _: atom <- write_buf(fresh, 262143, 6);
+                (r, fresh)
+            };
+            false -> (r, held)
+        };
+        _: boolean <- case msg == 0 of {
+            true -> {
+                bad: int64 <- check_raw(0);
+                cast_registered(:sink, bad impl ActorMessage {})
+            };
+            false -> true
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency, mem(normal)]
+                L1: lifetime <- fresh_lifetime();
+                r: region(L1, normal) <- alloc_region(normal);
+                _: actor_ref <- spawn_registered(0, result_sink, :sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                w: dangerous_actor_ref <- spawn_dangerous((r, :none), ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(w, 300000 impl ActorMessage {});
+                _: int64 <- send_range(w, 1, 50);
+                _: boolean <- cast(w, 0 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

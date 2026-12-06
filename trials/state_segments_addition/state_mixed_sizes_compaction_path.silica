@@ -1,0 +1,109 @@
+// A state of mixed node sizes: { s: string, xs: List[int64, mem(normal)] } with a 100,000-byte string
+// next to many small list cells. Messages (all calls, state_policy(:keep_state_area), :keep_high_water
+// stack):
+//   1  prepend 600 cells to xs (values 1 .. 600), so the current state segment has less room left than
+//      the string needs;
+//   2  s := a 100,000-byte string (a node that does not fit the room left: the state grows a segment, or
+//      takes a segment of its own);
+//   3  prepend 10,000 more cells (values 1 .. 10,000, many small nodes after the large one);
+//   4  s := another 100,000-byte string (the first is dropped and one of the same length is taken);
+//   0  reply the sum of xs;  -1 reply the byte length of s.
+// The driver reads get_actor_memory_usage(w).committed after message 3 (the first string is in the
+// state, `first`), after message 4 (`second`) and after message 4 once more (`third`), and prints
+// whether third <= second: committed is flat once the kept spare has reached the state's size (one
+// compaction after the growth of message 3). Under :keep_state_area the spare, the cleared first segment
+// of the old chain, is what the next compaction copies into, so it trails the state by one compaction:
+// `second` may legitimately exceed `first` (the spare catching up), `third` may not exceed `second`. The
+// dropped string is reclaimed (it is not copied), not stacked on top. Then it prints the sum (600 * 601
+// / 2 + 10000 * 10001 / 2 = 180300 + 50005000 = 50185300) and the string length (100000).
+// Path: the compiler gives this behaviour no proven state release (W2300: 'prepend' via a user helper
+// and the fresh string are not logging updates, and no logging updater exists for a List or a string
+// today), so the trial runs on the fallback compaction path; the proven path (large-hole reuse) cannot
+// be reached by any source today. The source is the natural one; it is not rewritten to dodge that.
+// Forms borrowed from: state_grows_on_proven_path (cons helper, sum loop), state_hole_reuse_flat
+// (usage record, flat check).
+// Expected: true, 50185300, 100000, then done, then the status line (atom index 2).
+
+use trial_support_atom;
+
+fn cons_to(h: int64, rest: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, rest)
+    produces
+        pure ys
+    end
+}
+
+fn grow(i: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> grow(i - 1, cons_to(i, acc))
+    }
+}
+
+fn pad(s: string, n: int64) -> string {
+    case length_bytes(s) >= n of {
+        true -> substring(s, 0, n);
+        false -> pad(concat(s, s), n)
+    }
+}
+
+fn sum_of(xs: List[int64, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> sum_of(xs.tail, acc + xs.head)
+    }
+}
+
+fn keeper(msg: int64, state: { s: string, xs: List[int64, mem(normal)] }) -> (:reply, int64, { s: string, xs: List[int64, mem(normal)] }) {
+    case msg of {
+        1 -> (:reply, 0, { s: state.s, xs: grow(600, state.xs) });
+        2 -> (:reply, 0, { s: pad("a", 100000), xs: state.xs });
+        3 -> (:reply, 0, { s: state.s, xs: grow(10000, state.xs) });
+        4 -> (:reply, 0, { s: pad("b", 100000), xs: state.xs });
+        0 -> (:reply, sum_of(state.xs, 0), state);
+        _: int64 -> (:reply, length_bytes(state.s), state)
+    }
+}
+
+fn new_keeper() -> actor_ref {
+    sequence proc[concurrency, mem(normal)]
+        empty: List[int64, mem(normal)] <- [];
+        w: actor_ref <- spawn({ s: "", xs: empty }, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area))
+    produces
+        pure w
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- new_keeper();
+                _: int64 <- call(w, 1 impl ActorMessage {});
+                _: int64 <- call(w, 2 impl ActorMessage {});
+                _: int64 <- call(w, 3 impl ActorMessage {});
+                first: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- call(w, 4 impl ActorMessage {});
+                second: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                _: int64 <- call(w, 4 impl ActorMessage {});
+                third: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                s: int64 <- call(w, 0 impl ActorMessage {});
+                n: int64 <- call(w, 0 - 1 impl ActorMessage {});
+                print_boolean(third.committed <= second.committed);
+                println("");
+                print_int64(s);
+                println("");
+                print_int64(n);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

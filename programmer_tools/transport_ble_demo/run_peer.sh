@@ -101,7 +101,8 @@ if [ "$OS" = Darwin ]; then
     $CLANG $objs dangerous_exposure_source/lib/libsilica_ble.a -framework CoreBluetooth -framework Foundation -Wl,-sectcreate,__TEXT,__info_plist,Info.plist -o $P -Wl,-e,main -Wl,-macos_version_min,26.0 || exit 1
 else
     for s in *.sams; do $CLANG -c -x assembler "$s" -o "${s%.sams}.o" || exit 1; objs="$objs ${s%.sams}.o"; done
-    $CLANG $objs dangerous_exposure_source/lib/libsilica_ble.a -o $P -no-pie -rdynamic -lpthread || exit 1
+    # -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+    $CLANG $objs dangerous_exposure_source/lib/libsilica_ble.a -o $P -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread || exit 1
 fi
 [ "$BUILD_ONLY" = 1 ] && { echo "run_peer: built $WORK/$P"; exit 0; }
 echo "run_peer: $ROLE, waiting up to $TIMEOUT s for the peer"

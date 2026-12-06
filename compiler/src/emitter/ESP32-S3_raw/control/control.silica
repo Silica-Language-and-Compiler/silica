@@ -27,6 +27,8 @@ use xt_frame;
 export function_prologue/1;
 export function_epilogue_with_frame/0;
 export function_prologue_with_effects/2;
+export function_prologue_sized_with_effects/3;
+export frame_entry_is_long/1;
 export function_epilogue_with_effects/1;
 export function_tail_frame_release/1;
 export function_epilogue_tail_with_effects/2;
@@ -50,6 +52,17 @@ export function_epilogue_tail_with_effects/2;
 // In main, whose stacks are fixed, the runtime raises the fatal overflow instead. a8-a11 are scratch
 // here; a2-a7, the incoming arguments, survive the call.
 //
+// A frame that may be over 32,760 bytes (function_prologue_long, chosen by frame_entry_is_long). ENTRY
+// encodes its frame in 12 bits of 8-byte units, so such a frame is entered with a 32-byte ENTRY and
+// moved down to its full size with MOVSP (the windowed ABI's way of changing a1 after ENTRY: when the
+// caller's window has been spilled, the alloca exception reloads it before a1 changes). The limit
+// check runs on the full frame's would-be a1 (a9) before a1 moves: at or above the limit the frame
+// takes its place under the caller, where one ENTRY would have left it; below it the 32-byte frame
+// parks and grows exactly as the short form does, and the runtime answers the full frame's a1 at the
+// top of a chunk sized for it (silica_rt_stack_grow sizes the chunk from the frame bytes it is given;
+// a9 does not survive the CALL8, so it is set again from the answer). RETW needs nothing more: the
+// caller's a1 comes back with its window.
+//
 // The frame record (chunk15_stack_memory_design.md §3.1, phase 2; the board form in shared/xt_frame):
 // after the argument moves the prologue keeps SP at [X29, #0] and the caller's floor at [X29, #4], and
 // starts this frame's floor at SP (its dynamic part, on the auxiliary stack, is empty). [X29, #8]
@@ -57,24 +70,59 @@ export function_epilogue_tail_with_effects/2;
 fn function_prologue(name: string) -> string {
     head: string <- concat("    .section .text.", concat(name, concat(",\"ax\",@progbits\n    .align 4\n", concat(name, ":\n    entry a1, SFRAME\n"))));
     check: string <- "    rur a8, threadptr\n    l32i a8, a8, 116\n    bgeu a1, a8, 1f\n    addi a8, a8, -32\n    movsp a1, a8\n    movi a10, SFRAME\n    mov a11, a0\n    call8 silica_rt_stack_grow\n    mov a0, a11\n    movsp a1, a10\n1:\n";
-    concat(head, concat(check, concat("    mov a10, a2\n    mov a11, a3\n    mov a12, a4\n    mov a13, a5\n    mov a14, a6\n    mov a15, a7\n", xt_frame@xt_frame_prologue_init())))
+    concat(head, concat(check, prologue_argument_moves()))
 }
 
-// Integer result: X0 (a10:a11) goes back in a2:a3, which the caller sees as its a10:a11. The caller's
-// floor comes back and SP goes back to its entry value: the non-adopting form (function_epilogue_tail_with_effects
-// chooses between the two).
+// The long form (see "A frame that may be over 32,760 bytes" above): correct for every frame size.
+fn function_prologue_long(name: string) -> string {
+    head: string <- concat("    .section .text.", concat(name, concat(",\"ax\",@progbits\n    .align 4\n", concat(name, ":\n    entry a1, 32\n"))));
+    check: string <- "    rur a8, threadptr\n    l32i a8, a8, 116\n    movi a9, SFRAME-32\n    sub a9, a1, a9\n    bgeu a9, a8, 1f\n    addi a8, a8, -32\n    movsp a1, a8\n    movi a10, SFRAME\n    mov a11, a0\n    call8 silica_rt_stack_grow\n    mov a0, a11\n    mov a9, a10\n1:\n    movsp a1, a9\n";
+    concat(head, concat(check, prologue_argument_moves()))
+}
+
+fn prologue_argument_moves() -> string {
+    concat("    mov a10, a2\n    mov a11, a3\n    mov a12, a4\n    mov a13, a5\n    mov a14, a6\n    mov a15, a7\n", xt_frame@xt_frame_prologue_init())
+}
+
+// Whether a function whose [X29, #-N] slot area is `spill_nbytes` takes the long form. The prologue is
+// written before the body, so before the frame's final size is known: the homes the body turns out to
+// use add at most 368 bytes to the slot area (X11-X28 144, D8-D31 192, SVR_LC 32), the frame record
+// and the window reserve 48, and two roundings to 16 at most 30. A slot area of at most 32,256 bytes
+// therefore always gives a frame ENTRY can encode (emitter_core xt_frame_header lays the frame out).
+fn frame_entry_is_long(spill_nbytes: int64) -> boolean {
+    spill_nbytes > 32256
+}
+
+// Integer result: X0 (a10:a11) goes back in a2:a3, which the caller sees as its a10:a11.
+fn epilogue_return() -> string {
+    "    mov a2, a10\n    mov a3, a11\n    retw\n"
+}
+
+// The a1 frame is cleared as the function returns (the XFRCLR macro of xt_vr xt_prelude_macros: the
+// homes, the slots and the frame record; nothing when the slot area is empty). It comes after the last
+// read of the frame record and before the result moves: it uses a8 and a9, and the result is in
+// a10:a11. RETW reads nothing of what it clears.
+fn frame_clear_line() -> string {
+    "    XFRCLR\n"
+}
+
+// The caller's floor comes back and SP goes back to its entry value, then the a1 frame is cleared: the
+// non-adopting form of a function that is not main (the supervisor trampolines of module_linkage, whose
+// callers are the runtime).
 fn function_epilogue_with_frame() -> string {
-    concat(xt_frame@epilogue_sp_restore(), "    mov a2, a10\n    mov a3, a11\n    retw\n")
+    concat(xt_frame@epilogue_sp_restore(), concat(frame_clear_line(), epilogue_return()))
 }
 
 // The end of an epilogue. `adopt` leaves SP where the body left it (at this frame's floor: its dynamic
 // part, with every node a result can still name, stays for the caller, which adopts or evacuates
-// [SP, its pre-call SP) after the call) and only puts the caller's floor back; otherwise SP goes back
-// to the entry value too (behaviours and main, whose callers are the runtime and the start code).
+// [SP, its pre-call SP) after the call), puts the caller's floor back and clears the a1 frame;
+// otherwise SP goes back to the entry value too and the a1 frame is left as it is: main, whose caller
+// is the start code and whose frame is given up only when the program ends (emitter_core
+// fn_epilogue_adopts: every other function adopts).
 fn function_epilogue_tail_with_effects(fn_effects: string, adopt: boolean) -> string {
     base: string <- case adopt of {
-        true -> concat(xt_frame@epilogue_floor_restore(), "    mov a2, a10\n    mov a3, a11\n    retw\n");
-        false -> function_epilogue_with_frame()
+        true -> concat(xt_frame@epilogue_floor_restore(), concat(frame_clear_line(), epilogue_return()));
+        false -> concat(xt_frame@epilogue_sp_restore(), epilogue_return())
     };
     case has_atomic_effect(fn_effects) of {
         true -> concat("    memw\n", base);
@@ -91,6 +139,18 @@ fn has_atomic_effect(fn_effects: string) -> boolean {
 
 fn function_prologue_with_effects(name: string, fn_effects: string) -> string {
     base: string <- function_prologue(name);
+    case has_atomic_effect(fn_effects) of {
+        true -> concat(base, "    memw\n");
+        false -> base
+    }
+}
+
+// The prologue of a function whose frame may not fit ENTRY (long_entry: frame_entry_is_long).
+fn function_prologue_sized_with_effects(name: string, fn_effects: string, long_entry: boolean) -> string {
+    base: string <- case long_entry of {
+        true -> function_prologue_long(name);
+        false -> function_prologue(name)
+    };
     case has_atomic_effect(fn_effects) of {
         true -> concat(base, "    memw\n");
         false -> base

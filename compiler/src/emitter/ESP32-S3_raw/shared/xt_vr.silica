@@ -492,5 +492,27 @@ fn xt_prelude_macros() -> string {
     m6: string <- ".macro XS16 r, off, t\n.if ((\\off) >= 0) && ((\\off) <= 510)\ns16i \\r, a1, \\off\n.else\nmovi \\t, \\off\nadd \\t, \\t, a1\ns16i \\r, \\t, 0\n.endif\n.endm\n";
     m7: string <- ".macro XL8U r, off\n.if ((\\off) >= 0) && ((\\off) <= 255)\nl8ui \\r, a1, \\off\n.else\nmovi \\r, \\off\nadd \\r, \\r, a1\nl8ui \\r, \\r, 0\n.endif\n.endm\n";
     m8: string <- ".macro XS8 r, off, t\n.if ((\\off) >= 0) && ((\\off) <= 255)\ns8i \\r, a1, \\off\n.else\nmovi \\t, \\off\nadd \\t, \\t, a1\ns8i \\r, \\t, 0\n.endif\n.endm\n";
-    concat(concat(concat(m1, m2), concat(m3, m4)), concat(concat(m5, m6), concat(m7, m8)))
+    concat(concat(concat(m1, m2), concat(m3, m4)), concat(concat(m5, m6), concat(concat(m7, m8), xt_frame_clear_macro())))
+}
+
+// XFRCLR: the a1 frame is cleared as its function returns (memory is cleared when it is released;
+// control.silica's epilogues place it after the last read of the frame record). It clears
+// [a1, a1 + SFP + 16): the homes, the SVR_LC block, the [X29, #-N] slots with the regions of record
+// and tuple literals, and the frame record. The 32 bytes above them, [SFRAME - 32, SFRAME), and the 16
+// bytes under a1 are the windowed ABI's register save areas, which the window overflow, underflow
+// and alloca handlers write and read (rt_vectors.S); they are left as they are. A frame whose slot
+// area is empty (SFP = 0) expands to nothing.
+// The stores are the PIE's 128-bit ones (board/runtime/rt_start.S, the PIE rule: q0 is zeroed before
+// the first store and only ever holds zero): a1 is 16-byte aligned (the windowed ABI; a chunk's top
+// and every frame size are multiples of 16) and so is the count. Up to 128 bytes the stores are
+// written out, one per 16 bytes; above that a loop stores 64 bytes a turn and the 16-byte stores left
+// over (at most three) follow it. No zero-overhead loop: a plain branch keeps LBEG/LEND/LCOUNT out
+// of it. a8 and a9 only, no call and no frame of its own; X0-X2 in a10-a15 survive. Local label 77
+// is used nowhere else.
+fn xt_frame_clear_macro() -> string {
+    head: string <- ".macro XFRCLR\n.if SFP > 0\nmov a8, a1\nee.zero.q q0\n";
+    unrolled: string <- ".if (SFP + 16) <= 128\n.rept ((SFP + 16) >> 4)\nee.vst.128.ip q0, a8, 16\n.endr\n";
+    turns: string <- ".else\nmovi a9, ((SFP + 16) >> 6)\n77:\nee.vst.128.ip q0, a8, 16\nee.vst.128.ip q0, a8, 16\nee.vst.128.ip q0, a8, 16\nee.vst.128.ip q0, a8, 16\naddi a9, a9, -1\nbnez a9, 77b\n";
+    left_over: string <- ".rept (((SFP + 16) >> 4) & 3)\nee.vst.128.ip q0, a8, 16\n.endr\n.endif\n.endif\n.endm\n";
+    concat(concat(head, unrolled), concat(turns, left_over))
 }

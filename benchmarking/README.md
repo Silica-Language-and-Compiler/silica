@@ -37,18 +37,29 @@ Requirements: the Silica compiler at `/Volumes/2T/silica/binaries/silica-compile
 
 Expected output: `1000 actors x 1000 messages, total 250501250000`.
 
-## claim_free_app/ (Silica, NUCLEO-L476RG): memory claim speed
+## claim_free_app/ (Silica): memory claim speed
 
-Claims one block of memory, frees it, and repeats: 10,000 cycles of the same 8 KiB claim, on the ST NUCLEO-L476RG board (emit target `STM32-L476RG_raw`). A claim is `alloc_buf` into a `normal` region; the compiled code zeroes every element of the buffer before the program sees it, and the buffer is freed when the function that claimed it returns. The app has no zeroing loop of its own, so the time it reports is the cost of the claim's zeroing plus the fixed cost of one claim and free. **Not yet compiled or run.**
+Claims one block of memory, frees it, and repeats: 10,000 cycles of the same 8 KiB claim. It builds and runs on all five targets: `apple_silicon_mac`, `linux_aarch64`, `linux_x86_64` (each natively on its own host), `ESP32-S3_raw` and `STM32-L476RG_raw` (the ST NUCLEO-L476RG). A claim is `alloc_buf` into a `normal` region; the compiled code zeroes every element of the buffer before the program sees it, and the buffer is freed when the function that claimed it returns. The app has no zeroing loop of its own, so the time it reports is the cost of the claim's zeroing plus the fixed cost of one claim and free. The same `main.silica` is built for every target.
 
-The claim size is the one constant `claim_bytes()` at the top of `main.silica` (a multiple of 8); `cycle_count()` is the number of timed cycles. 8 KiB fits the chip's 96 KiB + 32 KiB of SRAM with room to spare: the buffer takes one stack chunk of about 9.1 KiB out of the 29,696-byte SRAM2 chunk arena. Sixteen untimed warm-up cycles run first, so the timed cycles do not include the runtime taking that chunk from the heap. Time comes from `monotonic_time()`, which on this board resolves 12.5 ns (SysTick at 80 MHz).
+The claim size is the one constant `claim_bytes()` at the top of `main.silica` (a multiple of 8); `cycle_count()` is the number of timed cycles. On the Nucleo, 8 KiB fits the chip's 96 KiB + 32 KiB of SRAM with room to spare: the buffer takes one stack chunk of about 9.1 KiB out of the 29,696-byte SRAM2 chunk arena. Sixteen untimed warm-up cycles run first, so the timed cycles do not include the runtime taking that chunk from the heap. Time comes from `monotonic_time()`, which on the Nucleo resolves 12.5 ns (SysTick at 80 MHz).
+
+Measurements on the Nucleo (data in `claim_free_app/data/`):
+
+| Zero loop | Time per claim | Bytes per second |
+| --- | --- | --- |
+| before the faster zero loop | 480.6 us | 17,045,317 |
+| after it (commit 275d6b4173) | 61.2 us | 133,885,086 |
 
 ```sh
-./claim_free_app/build.sh   # compile and link build/image/claim_free.elf (touches no board)
-./claim_free_app/run.sh     # build if needed, load into the board's RAM, run, print the console
+cd claim_free_app
+./build.sh [target]            # compile and link into build/<target>/ (touches no board)
+./run.sh [target]              # build if needed, run, print the console
+./record.sh <target> [note]    # build if needed, run, write data/<UTC>_<target>_claim_free.txt
 ```
 
-Requirements: the cross compiler at `/Volumes/2T/silica/binaries/silica-compiler-STM32-L476RG_raw` (override with `SILICA_COMPILER`, keeping that file name), Homebrew's `arm-none-eabi-gcc` and `openocd`, a Python with pyserial (`BOARD_PYTHON`, default the ESP-IDF environment), and the board attached with nothing else using it. The image is loaded into RAM by `board/tools/run_on_board.py`; nothing is written to flash. `BOARD_PORT` chooses the serial port and `BOARD_TIMEOUT` the wait in seconds (default 120).
+`target` is one of `apple_silicon_mac`, `linux_aarch64`, `linux_x86_64`, `ESP32-S3_raw`, `STM32-L476RG_raw`; with no argument it is `STM32-L476RG_raw`, so the earlier commands still work. Each target builds in its own `build/<target>/`, so builds do not overwrite each other. `record.sh` writes a header (date, git commit and branch plus the note, compiler and its md5, run exit status) followed by the console output. A second run in the same UTC second gets `_2`, `_3`, ... before `.txt` instead of overwriting the first. The header's git line comes from the tree's git checkout; on pix and nix the tree is an rsync copy or a stale checkout whose HEAD does not match the synced files, so pass `SILICA_GIT_REV="<sha> on <branch>"` of the Mac tree that was synced (it is used verbatim; without it and without a git checkout the line reads `unknown (not a git checkout)`).
+
+Requirements: the compiler is `binaries/silica-compiler` for the three hosted targets (build and run on the matching host with `clang` on the Mac, `cc` on Linux), `binaries/silica-compiler-ESP32-S3_raw` or `binaries/silica-compiler-STM32-L476RG_raw` for the boards; `SILICA_COMPILER` overrides it (a board compiler must keep its file name, which sets the emit target). Boards also need their toolchain (Espressif's `xtensa-esp-elf` GCC for the ESP32-S3; Homebrew's `arm-none-eabi-gcc` and `openocd` for the Nucleo), a Python with pyserial and esptool (`BOARD_PYTHON`, default the ESP-IDF environment), and the board attached with nothing else using it. Images are loaded into RAM by `board/tools/run_on_board.py`; nothing is written to flash. `BOARD_PORT` chooses the serial port (default `/dev/cu.usbserial-120` for the ESP32-S3) and `BOARD_TIMEOUT` the wait in seconds (default 120).
 
 Expected output shape (the times and speeds are whatever the board measures; the other numbers are fixed):
 
@@ -65,6 +76,36 @@ checksum: 50005000 expected 50005000
 ```
 
 `bytes per second` is the benchmark speed: bytes claimed (and so zeroed) per second. Each cycle stores its number in the buffer's first and last element and reads the last element before storing; a claim that was not zeroed would make the checksum larger than expected. Exit status 0 means the checksum matched, 1 that it did not.
+
+## claim_free_cold_app/ (Silica): memory claim speed with cold memory
+
+`claim_free_app` claims its 8 KiB buffer at the same stack address every time, so the buffer is always in L1: a best case. `claim_free_cold_app` times the same claim and free (8 KiB `alloc_buf`, zeroed on claim, cleared on release) when the buffer's memory is in no cache level, on `apple_silicon_mac` (M4) and `linux_aarch64` (Pi 5); `linux_x86_64` also builds. No boards: the Nucleo has no cache.
+
+The program spawns 8,192 workers (`worker_count()`, the footprint is that times 8 KiB = 64 MiB) and passes one token through them in a chain. Each worker claims 8 KiB on its own stack chunk (workers spawn with an explicit 64 KiB stack reservation, `worker_reservation()`: the default reservation is machine-sized per actor and 8,192 of them exhaust the address space), so between two claims of one worker the others have claimed 64 MiB, far above the last-level caches. Claim passes alternate with control passes: the same chain, messages and claim function, with a 1-element claim. Clock reads are around whole passes (monotonic_time resolves about 1 us on the Mac). It prints WARM (same address, 10,000 cycles, minus the same loop with a 1-element claim), COLD and the raw totals:
+
+```
+COLD ns per 8 KiB claim+free = (cold claim passes total ns - cold control passes total ns) / timed claims
+```
+
+Each claim reads its buffer's last element before storing and the passes check the sums (`bad passes: 0`; exit status 0 when all are right). Caveats: the workers are visited in allocation order, so a hardware prefetcher may help the cold zeroing; and the token may hop between cores, which the control shares.
+
+```sh
+cd claim_free_cold_app
+./build.sh <target>
+./run.sh <target>
+./record.sh <target> [note]    # writes data/<UTC>_<target>_claim_free_cold.txt, same header as claim_free
+```
+
+## x86_zeroing_methods/ (C): x86-64 zeroing methods
+
+A standalone C program with GNU assembler routines (Linux x86-64 only, no Silica compiler) that times eight ways to zero a buffer: the runtime's claim clear (`rep stosq`) and release clear (8 x `MOVNTI` + `SFENCE`) as baselines, against AVX2, SSE2, `rep stosb` and AMD `CLZERO` variants, at 256 B to 16 MiB, warm and cold, alone and as a claim, write, release sequence. It prints a TSV table (median, min, max, GB/s over repeats, pinned to one core) and a summary of the fastest method per size against the baseline. Results from one CPU model do not transfer; see its README.md.
+
+```sh
+cd x86_zeroing_methods
+./build.sh
+./run.sh
+./record.sh [note]    # writes data/<UTC>_linux_x86_64_zeroing_methods.txt
+```
 
 ## measure.sh: time and RAM
 

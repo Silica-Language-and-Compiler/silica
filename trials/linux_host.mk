@@ -14,6 +14,7 @@ ifeq ($(shell uname -s),Linux)
   # crt1.o calls main, so no -e main. -no-pie because emitted data tables hold absolute addresses.
   # -rdynamic: the actor failure banner resolves the running behavior's name with dladdr,
   # and glibc's dladdr only sees .dynsym. Without it every banner says <unknown behavior>.
-  override LDFLAGS_clang := -no-pie -rdynamic -lpthread
+  # -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+  override LDFLAGS_clang := -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now -lpthread
   override LDFLAGS_rust-lld :=
 endif

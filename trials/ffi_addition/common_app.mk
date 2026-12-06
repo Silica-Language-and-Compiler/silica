@@ -3,6 +3,10 @@
 #   APP_TRIAL_DIR   - absolute or Make-relative path to the app trial directory
 #   APP_LABEL       - short label for log messages (e.g. app_cast_worker_legacy_add)
 #   APP_LINK_OBJECTS - optional extra .o files to link with each executable (e.g. stub modules)
+# Per-trial environment: a trial that needs a runtime knob keeps it in <trial>.env beside its source,
+# one NAME=value per line, added to the environment of that run only (a trial without the file runs
+# with the caller's environment unchanged). dangerous_foreign_call_from_deep_stack:
+# SILICA_FFI_STACK_BYTES=<bytes>, the per-actor foreign stack chunk (default 256 KiB).
 APP_LINK_OBJECTS ?=
 
 # The suite directory that holds the fixtures and the run helpers: ffi_addition for the apps that
@@ -128,7 +132,7 @@ define APP_INTEGRATE_BODY
 		if [ -f "$$trial.wait_for_exit" ]; then \
 			marker=$$(awk 'NF { if ($$NF ~ /^[0-9]+$$/) { m=$$0; sub(/[ \t]+[0-9]+$$/, "", m); print m } else print $$0; exit } END { if (!NR) print "done" }' "$$trial.wait_for_exit"); \
 			marker_count=$$(awk 'NF { if ($$NF ~ /^[0-9]+$$/) print $$NF; else print 1; exit } END { if (!NR) print 1 }' "$$trial.wait_for_exit"); \
-			$(call INTEGRATE_EXEC_TRIAL,$(APP_LABEL)/$$trial,python3 "$(FFI_TRIAL_DIR)/run_integration_exit_after_marker.py" "$(APP_TRIAL_DIR)" "$$trial" "$$trial$(SOUT_EXT)" "$$marker" "$$marker_count"); \
+			$(call INTEGRATE_EXEC_TRIAL,$(APP_LABEL)/$$trial,env $$(cat "$$trial.env" 2>/dev/null) python3 "$(FFI_TRIAL_DIR)/run_integration_exit_after_marker.py" "$(APP_TRIAL_DIR)" "$$trial" "$$trial$(SOUT_EXT)" "$$marker" "$$marker_count"); \
 			if [ "$$integrate_killed" = 1 ]; then \
 				echo "❌❌ $(APP_LABEL)/$$trial $(INTEGRATE_KILLED_MSG)"; \
 				$(INTEGRATE_DOT_FAIL); \
@@ -139,7 +143,7 @@ define APP_INTEGRATE_BODY
 			ko=$$((ko + 1)); failed=1; ran=0; \
 		fi; \
 		else \
-			$(call INTEGRATE_RUN_TRIAL,$(APP_LABEL)/$$trial,$$trial$(SOUT_EXT),./$$trial); \
+			$(call INTEGRATE_RUN_TRIAL,$(APP_LABEL)/$$trial,$$trial$(SOUT_EXT),env $$(cat "$$trial.env" 2>/dev/null) ./$$trial); \
 			if [ "$$integrate_killed" = 1 ]; then \
 				echo "❌❌ $(APP_LABEL)/$$trial $(INTEGRATE_KILLED_MSG)"; \
 				$(INTEGRATE_DOT_FAIL); \

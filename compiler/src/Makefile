@@ -111,7 +111,8 @@ INSTALL_SELFHOST ?= 1
 # Host toolchain (where this build runs; HOST_UNAME_S comes from emit_target.mk).
 # macOS: clang + Apple ld; main_entry_alias.s supplies _main.
 # Linux (Debian-family AArch64 or x86-64): cc + GNU ld from build-essential. No entry
-# alias (crt1 calls `main`), -no-pie (emitted data tables hold absolute pointers).
+# alias (crt1 calls `main`), -no-pie (emitted data tables hold absolute pointers), -z relro -z now
+# (libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker).
 # Neither host raises the main-thread stack any more: `main` is not an actor and stays on the
 # platform's ordinary stack (spec §15.1.2.2); the compiler's pipeline runs in an actor whose
 # runtime-managed stack grows on demand (main.silica), so no link flag and no `ulimit -s` is needed.
@@ -126,7 +127,8 @@ else
 ASSEMBLER := cc
 ASFLAGS_host :=
 LINKER_CLANG := cc
-LDFLAGS_STACK := -no-pie -rdynamic
+# -z relro -z now: libc is bound at load, so no call from an actor's stack chunk runs the dynamic linker.
+LDFLAGS_STACK := -no-pie -rdynamic -Wl,-z,relro -Wl,-z,now
 # The hand-written runtime of the host's own emit target (runtime_asm/<target>/, one per Linux target).
 HOST_RT_ASM := runtime_asm/$(HOST_DEFAULT_TARGET)/deviceio_link_thunks.s runtime_asm/$(HOST_DEFAULT_TARGET)/silica_rt_shim.s
 endif

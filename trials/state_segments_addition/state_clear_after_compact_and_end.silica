@@ -1,0 +1,228 @@
+// Memory released by a state that was compacted away and by an actor that ended reads zero when claimed
+// again. The filler actor (state List[int64, mem(normal)]) is driven by main with casts (one sender, so the mailbox keeps this order; the filler is cast-only):
+//   0: state = 50,000 elements, all -1, built in one dispatch;
+//   1: state = the empty list (the old 50,000 cells are released);
+//   2: state = 50,000 elements of -1 again;
+// then the coordinator (state: the filler) monitors the filler and casts it message 3, on which the
+// filler ends with fail_self(:done) (its stack, state and block go back to the runtime). On the filler's
+// DOWN the coordinator spawns a fresh checker actor, which claims fresh buffers of 512, 4096 and 37500
+// int64 (4,096; 32,768 and 300,000 bytes) in its frame, adds up every element of each and casts the
+// three sums back; the coordinator prints them, one per line, and ends the program. Each sum must be 0 (an
+// element that kept -1 would make it negative).
+// The filler fails rather than stopping normally, so the runtime writes no "root actor exited" note and
+// the output needs no multiset golden (compare actor_end_memory_addition/
+// state_growth_past_reservation_returns_memory); the FailureReporter keeps the report to itself.
+// Forms borrowed from: release_clear_addition/release_clear_zero_after_actor_end (sum_step/sum_loop/
+// check_buf helpers per literal size, monitor + DOWN, the (:down, ...) message type),
+// links_addition/link_survives_compaction_compact_on_request (fail_self target, silent reporter).
+// Expected: 0, 0, 0, then the status line (main returns 0).
+
+fn sum_step_512(r: region(L, normal), b: buf(L, normal, int64, 512), i: int64, acc: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int64 <- read_buf(b, i)
+    produces
+        pure sum_loop_512(r, b, i + 1, acc + v)
+    end
+}
+
+fn sum_loop_512(r: region(L, normal), b: buf(L, normal, int64, 512), i: int64, acc: int64) -> int64 {
+    case i >= 512 of {
+        true -> acc;
+        false -> sum_step_512(r, b, i, acc)
+    }
+}
+
+fn check_buf_512() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 512) <- alloc_buf(r, 512);
+        sum: int64 <- sum_loop_512(r, b, 0, 0)
+    produces
+        pure sum
+    end
+}
+
+fn sum_step_4096(r: region(L, normal), b: buf(L, normal, int64, 4096), i: int64, acc: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int64 <- read_buf(b, i)
+    produces
+        pure sum_loop_4096(r, b, i + 1, acc + v)
+    end
+}
+
+fn sum_loop_4096(r: region(L, normal), b: buf(L, normal, int64, 4096), i: int64, acc: int64) -> int64 {
+    case i >= 4096 of {
+        true -> acc;
+        false -> sum_step_4096(r, b, i, acc)
+    }
+}
+
+fn check_buf_4096() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 4096) <- alloc_buf(r, 4096);
+        sum: int64 <- sum_loop_4096(r, b, 0, 0)
+    produces
+        pure sum
+    end
+}
+
+fn sum_step_37500(r: region(L, normal), b: buf(L, normal, int64, 37500), i: int64, acc: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: int64 <- read_buf(b, i)
+    produces
+        pure sum_loop_37500(r, b, i + 1, acc + v)
+    end
+}
+
+fn sum_loop_37500(r: region(L, normal), b: buf(L, normal, int64, 37500), i: int64, acc: int64) -> int64 {
+    case i >= 37500 of {
+        true -> acc;
+        false -> sum_step_37500(r, b, i, acc)
+    }
+}
+
+fn check_buf_37500() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 37500) <- alloc_buf(r, 37500);
+        sum: int64 <- sum_loop_37500(r, b, 0, 0)
+    produces
+        pure sum
+    end
+}
+
+fn fill(i: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case i == 0 of {
+        true -> acc;
+        false -> fill_step(i, acc)
+    }
+}
+
+fn fill_step(i: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)](0 - 1, acc)
+    produces
+        pure fill(i - 1, ys)
+    end
+}
+
+fn emptied() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        empty: List[int64, mem(normal)] <- []
+    produces
+        pure empty
+    end
+}
+
+fn filled() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        empty: List[int64, mem(normal)] <- [];
+        full: List[int64, mem(normal)] <- fill(50000, empty)
+    produces
+        pure full
+    end
+}
+
+fn end_filler(state: List[int64, mem(normal)]) -> (:no_reply, List[int64, mem(normal)]) {
+    sequence proc[concurrency]
+        _: atom <- fail_self(:done)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn filler(msg: int64, state: List[int64, mem(normal)]) -> (:no_reply, List[int64, mem(normal)]) {
+    case msg of {
+        0 -> (:no_reply, filled());
+        1 -> (:no_reply, emptied());
+        2 -> (:no_reply, filled());
+        _: int64 -> end_filler(state)
+    }
+}
+
+fn checker(msg: actor_ref, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        s1: int64 <- check_buf_512();
+        s2: int64 <- check_buf_4096();
+        s3: int64 <- check_buf_37500();
+        _: boolean <- cast(msg, (:sums, s1, s2, s3) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn print_sums(s1: int64, s2: int64, s3: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print_int64(s1);
+        println("");
+        print_int64(s2);
+        println("");
+        print_int64(s3);
+        println("");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn coordinator(msg: :start | (:sums, int64, int64, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                _: monitor_ref <- monitor(state);
+                _: boolean <- cast(state, 3 impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:down, _: monitor_ref, _: actor_ref, _: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> {
+            sequence proc[concurrency]
+                me: actor_ref <- self();
+                k: actor_ref <- spawn(0, checker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(k, me impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:sums, s1: int64, s2: int64, s3: int64) -> print_sums(s1, s2, s3, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        empty: List[int64, mem(normal)] <- [];
+        f: actor_ref <- spawn(empty, filler, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(f, 0 impl ActorMessage {});
+        _: boolean <- cast(f, 1 impl ActorMessage {});
+        _: boolean <- cast(f, 2 impl ActorMessage {});
+        c: actor_ref <- spawn(f, coordinator, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(c, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec 15.4.13.4), registered before anything is started (E2236); it keeps every
+// report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

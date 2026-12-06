@@ -103,7 +103,7 @@ silica_rt_abort_with_pc:
 	call	silica_rt_fault_puthex
 	mov	rdi, r13
 	lea	rsi, [rip + silica_rt_fault_dlinfo]
-	call	dladdr
+	call	silica_rt_nc_dladdr
 	test	eax, eax
 	jz	Lrta_eol
 	lea	rax, [rip + silica_rt_fault_dlinfo]
@@ -128,7 +128,7 @@ Lrta_eol:
 	lea	rdi, [rip + Lpfs_eol]
 	call	silica_rt_fault_puts
 	mov	edi, 71
-	call	_exit
+	call	silica_rt_nc__exit
 Lrta_park:
 	pause
 	jmp	Lrta_park
@@ -248,6 +248,11 @@ silica_rt_install_sync_fault_handlers:
 	jnz	L_ifh_done
 	mov	DWORD PTR [rax], 1
 	sub	rsp, 192
+# The main thread's alternate stack is part of the image (.bss) and lives for the process: it is zeroed
+# for the claim here, once, before the kernel is told of it (spec 12.4.4), and is never released.
+	lea	rdi, [rip + silica_rt_ffi_altstack_mem]
+	mov	esi, 65536
+	call	silica_rt_clear_claim
 # Linux stack_t at [rsp]: ss_sp @0, ss_flags (int) @8, ss_size @16.
 	lea	r10, [rip + silica_rt_ffi_altstack_mem]
 	mov	QWORD PTR [rsp], r10
@@ -255,7 +260,7 @@ silica_rt_install_sync_fault_handlers:
 	mov	QWORD PTR [rsp + 16], 65536
 	mov	rdi, rsp
 	xor	esi, esi
-	call	sigaltstack
+	call	silica_rt_nc_sigaltstack
 	lea	r10, [rip + silica_rt_ffi_altstack_active]
 	mov	DWORD PTR [r10], 1
 # Linux/glibc x86-64 struct sigaction (152 B at rsp+32): sa_handler @0, sa_mask @8 (128 B),
@@ -276,19 +281,19 @@ L_ifh_zero:
 	mov	edi, 11
 	lea	rsi, [rsp + 32]
 	xor	edx, edx
-	call	sigaction
+	call	silica_rt_nc_sigaction
 	mov	edi, 7
 	lea	rsi, [rsp + 32]
 	xor	edx, edx
-	call	sigaction
+	call	silica_rt_nc_sigaction
 	mov	edi, 4
 	lea	rsi, [rsp + 32]
 	xor	edx, edx
-	call	sigaction
+	call	silica_rt_nc_sigaction
 	mov	edi, 8
 	lea	rsi, [rsp + 32]
 	xor	edx, edx
-	call	sigaction
+	call	silica_rt_nc_sigaction
 	add	rsp, 192
 L_ifh_done:
 	pop	rbp
@@ -320,12 +325,15 @@ silica_rt_ffi_trial_arena_base:
 	call	silica_rt_ffi_arena_ensure
 	test	rdi, rdi
 	jz	L_tab_zero
+# Called from C: the base is answered in rax (the C result register) and in rdi (the runtime's own).
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	rdi, QWORD PTR [rax + 248]
+	mov	rax, rdi
 	leave
 	ret
 L_tab_zero:
 	xor	edi, edi
+	xor	eax, eax
 	leave
 	ret
 	.globl	silica_rt_sync_fault_handler
@@ -351,45 +359,9 @@ silica_rt_sync_fault_handler:
 	call	silica_rt_fault_in_handler
 	test	eax, eax
 	jnz	L_sfh_last_resort
-# Stack growth is established first (spec §15.1.2.2): a fault at an address inside the current
-# actor's reservation is growth, and only afterwards is a guarded foreign fault considered.
-# Linux siginfo_t: si_addr @16.
-	call	silica_rt_tls_current_actor_get
-	mov	QWORD PTR [rbp - 16], rdi
-	test	rdi, rdi
-	jz	Lsfh_not_stack
-	mov	r10, QWORD PTR [rdi + 272]
-	mov	QWORD PTR [rbp - 24], r10
-	test	r10, r10
-	jz	Lsfh_not_stack
-	mov	rax, QWORD PTR [rbp - 40]
-	mov	r11, QWORD PTR [rax + 16]
-	mov	QWORD PTR [rbp - 8], r11
-	cmp	r11, r10
-	jb	Lsfh_not_stack
-	mov	rax, QWORD PTR [rdi + 280]
-	add	rax, r10
-	cmp	r11, rax
-	jae	Lsfh_not_stack
-	mov	rsi, r11
-	call	silica_rt_stack_grow_to
-	test	rdi, rdi
-	jz	L_sfh_done
-	cmp	rdi, 1
-	je	L_sfh_exhausted
-	cmp	rdi, 2
-	je	L_sfh_unrecoverable
-# 3: the address is committed now. Another thread committed it after this fault (a replier growing
-# this actor's reservation for a reply: silica_rt_reply_place), so the access is retried. Only an
-# instruction fetch (si_addr = RIP: the stack is never executable) faults at a committed address.
-	cmp	rdi, 3
-	jne	Lsfh_not_stack
-	mov	rax, QWORD PTR [rbp - 48]
-	test	rax, rax
-	jz	Lsfh_not_stack
-	mov	r10, QWORD PTR [rax + 168]
-	cmp	r10, QWORD PTR [rbp - 8]
-	jne	L_sfh_done
+# There is no fault-driven stack growth: an actor's stack is chunks it maps itself
+# (hosted_chained_stack_chunks.md §9), so a fault at any address is a fault. A guarded foreign fault
+# (a foreign call's guard page included) is recovered below; anything else is fatal.
 Lsfh_not_stack:
 # The report fields are process-wide, so they are recorded only once the fault is known not to be
 # stack growth: an actor taking growth faults on another thread must not overwrite them while a fatal
@@ -423,7 +395,7 @@ Lsfh_not_stack:
 Lsfh_no_actor:
 	lea	rdi, [rip + silica_rt_sync_fault_handler]
 	lea	rsi, [rip + silica_rt_fault_dlinfo]
-	call	dladdr
+	call	silica_rt_nc_dladdr
 	lea	rsi, [rip + silica_rt_fault_dlinfo]
 	mov	rdx, QWORD PTR [rsi + 8]
 	lea	rcx, [rip + silica_rt_own_image_base]
@@ -438,58 +410,12 @@ Lsfh_pc_done:
 	test	edi, edi
 	jnz	L_sfh_done
 	jmp	L_sfh_crash
-L_sfh_exhausted:
-# The end of the reservation, for this actor only (decision 39, chunk15_stack_memory_design.md §10):
-# (:explicit, :reservation_exceeded) when the program lowered it (#376 = 1), (:explicit, :out_of_memory)
-# when the default reservation, the machine's memory plus swap, is used up. r8 = the reason atom.
-	mov	rdi, QWORD PTR [rbp - 16]
-	cmp	QWORD PTR [rdi + 376], 0
-	je	L_sfh_exhausted_default
-	mov	r8, QWORD PTR [rip + silica_rt_reservation_exceeded_atom]
-	jmp	L_sfh_exhausted_reason
-L_sfh_exhausted_default:
-	mov	r8, QWORD PTR [rip + silica_rt_out_of_memory_atom]
-L_sfh_exhausted_reason:
-	mov	r10, QWORD PTR [rdi + 440]
-	test	r10, r10
-	jz	L_sfh_exhausted_thread
-# A carrier actor (item N): the exit runs on the carrier's stack, reached by returning from this
-# handler into silica_rt_actor_fail_current(ACB, atom) with the signal frame unwound by the
-# kernel, so the carrier thread's alternate-stack state and signal mask are those of a thread
-# outside a handler when the next actor on it faults. Linux x86-64 ucontext_t gregs: RDI +104,
-# RSI +112, RSP +160, RIP +168 (the handler reads RIP from +168 above). RSP is the carrier's base
-# less 8, the state of a function just called, so fail_current's frame is aligned as any other.
-	mov	rdx, QWORD PTR [rbp - 48]
-	mov	QWORD PTR [rdx + 104], rdi
-	mov	QWORD PTR [rdx + 112], r8
-	mov	r11, QWORD PTR [r10 + 48]
-	sub	r11, 8
-	mov	QWORD PTR [rdx + 160], r11
-	lea	rax, [rip + silica_rt_actor_fail_current]
-	mov	QWORD PTR [rdx + 168], rax
-	jmp	L_sfh_done
-L_sfh_exhausted_thread:
-	mov	rdi, QWORD PTR [rbp - 16]
-	mov	rsi, r8
-	call	silica_rt_actor_fail_current
-	jmp	L_sfh_crash
-L_sfh_unrecoverable:
-# The host refused to commit memory for a growing actor stack. That is a runtime abort, not a
-# fault (spec 15.4.10.2, 15.4.5.5): status 71, reported at the instruction that touched the stack.
-	lea	rdi, [rip + Lrta_r_stack_commit]
-	xor	esi, esi
-	mov	rdx, QWORD PTR [rbp - 48]
-	test	rdx, rdx
-	jz	Lsfh_unrec_pc
-	mov	rsi, QWORD PTR [rdx + 168]
-Lsfh_unrec_pc:
-	jmp	silica_rt_abort_with_pc
 L_sfh_crash:
 # Process-fatal: the report line, then C _exit, never exit(), which would run atexit handlers and
 # flush stdio from inside the signal handler (spec 15.4.5.5).
 	call	silica_rt_print_fault_site
 	mov	edi, 70
-	call	_exit
+	call	silica_rt_nc__exit
 L_sfh_last_resort:
 	mov	rdi, QWORD PTR [rbp - 40]
 	mov	rsi, QWORD PTR [rbp - 48]
@@ -557,7 +483,7 @@ L_gft_store_arena:
 	test	rdi, rdi
 	jz	Lgft_do_jmp
 	lea	rsi, [rip + silica_rt_fault_dlinfo]
-	call	dladdr
+	call	silica_rt_nc_dladdr
 	test	eax, eax
 	jz	Lgft_do_jmp
 	lea	rsi, [rip + silica_rt_fault_dlinfo]
@@ -679,6 +605,7 @@ L_gff_started_set:
 	mov	rbp, rsp
 	sub	rsp, 80
 	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rdi + 368], 0
 	mov	QWORD PTR [rbp - 32], r11
 	xor	esi, esi
 	call	silica_rt_actor_stack_free
@@ -720,7 +647,7 @@ L_gff_process:
 # (spec 15.4.5.5), reported from the fields the handler recorded before it jumped back here.
 	call	silica_rt_print_fault_site
 	mov	edi, 70
-	call	_exit
+	call	silica_rt_nc__exit
 	jmp	L_gff_process
 	.section .rodata
 	.p2align	2
@@ -767,7 +694,7 @@ Lfp_w:
 	mov	rdx, rsi
 	mov	rsi, rdi
 	mov	edi, 2
-	call	write
+	call	silica_rt_nc_write
 Lfp_out:
 	leave
 	ret
@@ -798,7 +725,7 @@ Lph_w:
 	mov	edi, 2
 	mov	rsi, r10
 	mov	edx, 16
-	call	write
+	call	silica_rt_nc_write
 	leave
 	ret
 	.globl	silica_rt_print_fault_site
@@ -811,15 +738,15 @@ silica_rt_print_fault_site:
 	lea	rax, [rip + silica_rt_fault_pc]
 	mov	r10, QWORD PTR [rax]
 	mov	QWORD PTR [rbp - 16], r10
-	test	r10, r10
-	jz	Lpfs_done
 	lea	rdi, [rip + Lpfs_pre]
 	call	silica_rt_fault_puts
 	mov	rdi, QWORD PTR [rbp - 16]
 	call	silica_rt_fault_puthex
+	cmp	QWORD PTR [rbp - 16], 0
+	je	Lpfs_nl
 	mov	rdi, QWORD PTR [rbp - 16]
 	lea	rsi, [rip + silica_rt_fault_dlinfo]
-	call	dladdr
+	call	silica_rt_nc_dladdr
 	test	eax, eax
 	jz	Lpfs_nl
 	lea	rax, [rip + silica_rt_fault_dlinfo]
@@ -891,7 +818,7 @@ silica_rt_fault_in_handler:
 	mov	QWORD PTR [rbp - 8], rax
 	xor	edi, edi
 	lea	rsi, [rbp - 32]
-	call	sigaltstack
+	call	silica_rt_nc_sigaltstack
 	test	eax, eax
 	jnz	Lfih_no
 	test	DWORD PTR [rbp - 24], 2
@@ -941,7 +868,7 @@ Llr_write:
 	lea	rdi, [rip + Lpfs_eol]
 	call	silica_rt_fault_puts
 	mov	edi, 70
-	call	_exit
+	call	silica_rt_nc__exit
 Llr_hang:
 	jmp	Llr_hang
 	.p2align	4
@@ -1018,7 +945,7 @@ silica_rt_fault_site_snprint:
 	mov	QWORD PTR [rbp - 40], rdi
 	mov	rdi, QWORD PTR [rbp - 32]
 	lea	rsi, [rip + silica_rt_fault_dlinfo]
-	call	dladdr
+	call	silica_rt_nc_dladdr
 	test	eax, eax
 	jz	Lfss_eol
 	lea	rax, [rip + silica_rt_fault_dlinfo]

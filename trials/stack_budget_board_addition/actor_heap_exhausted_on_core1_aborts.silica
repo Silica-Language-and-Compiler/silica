@@ -1,28 +1,114 @@
 // A runtime abort raised by an actor on core 1 ends the whole program (spec §15.4.5.5), while main
-// keeps core 0 busy writing to the console. The worker is spawned on core 1 and cast 40: it doubles
-// an 8-byte string 40 times, and the heap (about 150 KB on the board) is exhausted after some 14
-// doublings, so the runtime writes the abort line and the program ends with status 71, the abort
-// status. main meanwhile writes 100,000 empty lines (println("") through a tail-recursive helper);
-// they carry no text, so they are ignored by the comparison (blank lines do not count), and how many
-// were written before the abort does not matter.
+// keeps core 0 busy writing to the console. Since chunk 15 a heap exhaustion inside an actor ends
+// only that actor (:explicit, :out_of_memory); what stays a program-wide abort is an allocation in
+// an exit path. So the worker is made a supervised child (add_child(p, w)) and then drives the heap
+// to its end. It casts, round after round (each round ends with a cast to itself), to a stuck actor
+// on core 1: the stuck actor's first message makes it call a black hole on core 0, which never runs
+// (main never yields), so it stays suspended in that call and its mailbox is never drained. A cast
+// to a suspended actor is not held back by the cast back-pressure (a queue of 16 makes a cast wait
+// only for a receiver that is ready or running; rt_actors.S silica_rt_cast_backpressure), so every
+// round leaves one 72-byte mailbox node in the stuck actor's mailbox for good, until no free block
+// of 72 bytes is left. The next cast then ends the worker with (:explicit, :out_of_memory), the
+// heap having no block of 72 bytes. The worker's own mailbox is empty then and its stack chunks stay
+// until the recycle, so nothing goes back to the heap before its exit path delivers the exit notice
+// to its supervisor p (silica_rt_actor_deliver_exit): a 56-byte block, then a 72-byte message node
+// from the allocator that aborts. No block of 72 bytes exists, so the runtime writes the abort line
+// and the program ends with status 71. main meanwhile writes 100,000 empty lines (println("")
+// through a recursive helper); they carry no text, so they are ignored by the comparison (blank
+// lines do not count), and how many were written before the abort does not matter.
 // Expected, by hand (golden in the folded form: the abort site's address differs between builds):
 //   [silica] abort: heap exhausted at <PTR>
 //   71
-// Before the fix the abort on core 1 did not end the program while main ran on core 0.
-// Atoms: :keep_last_message only, already numbered in this suite.
-fn grow(s: string, n: int64) -> string {
-    case n of {
-        0 -> s;
-        _: int64 -> grow(concat(s, s), n - 1)
-    }
+// The Supervisor implementation below exists because add_child accepts only a parent spawned from a
+// state type that implements Supervisor (E2091); the program never starts it as a supervisor.
+use Supervisor;
+
+impl HeapExhaustSup for Supervisor;
+
+fn unused_child_worker(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg + state, state)
 }
 
-fn worker(msg: int64, state: int64) -> (:no_reply, int64) {
-    sequence proc[device_io]
-        println(grow("abcdefgh", msg))
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 5 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ]()
+    produces
+        pure (flags, children)
+    end
+}
+
+// The black hole: call-only, on core 0, which main keeps busy: it never runs, so it never replies.
+fn blackhole(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, msg, state)
+}
+
+// The stuck actor: its first message calls the black hole and suspends there for good.
+fn stuck(msg: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: int64 <- call(state, msg impl ActorMessage {})
     produces
         pure (:no_reply, state)
     end
+}
+
+// The worker: one node into the stuck actor's mailbox, then a message to itself for the next round.
+fn worker(msg: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: boolean <- cast(state, msg impl ActorMessage {});
+        _: boolean <- cast(self(), msg impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// The supervisor of the worker (call-only, never called); its state is the worker's reference.
+fn parent(msg: int64, state: actor_ref) -> (:reply, int64, actor_ref) {
+    (:reply, 0, state)
 }
 
 fn blank_lines(n: int64) -> int64 {
@@ -40,8 +126,12 @@ fn blank_lines(n: int64) -> int64 {
 fn main() -> int64 {
     sequence proc[concurrency]
         _: atom <- start_reporter();
-        w: actor_ref <- spawn(0, worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 1);
-        _: boolean <- cast(w, 40 impl ActorMessage {});
+        h: actor_ref <- spawn(0, blackhole, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 0);
+        k: actor_ref <- spawn(h, stuck, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 1);
+        w: actor_ref <- spawn(k, worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area), 1);
+        p: actor_ref <- spawn(w, parent, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- add_child(p, w);
+        _: boolean <- cast(w, 0 impl ActorMessage {});
         _: int64 <- blank_lines(100000)
     produces
         pure 0

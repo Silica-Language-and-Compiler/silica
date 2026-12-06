@@ -1615,6 +1615,49 @@ fn has_unbraced_multiline_case_arm(slots: List[{ token: { kind: int64, lexeme: s
     has_unbraced_multiline_case_arm_walk(slots, false, 0)
 }
 
+// E1073 (spec §3.3.3: case_expression ::= "case" expression "of" "{" ...): from just after a `case`
+// keyword, true when the scrutinee ends before an `of` at its own depth: a `;` at depth 0, a closer
+// that leaves the scrutinee, or end of input. Without this check the case extractor took every token
+// up to the next `of` in the file (often in a later function) as the scrutinee, and the arms of that
+// later case were type-checked in the wrong function (E2002 "undefined identifier" far away).
+fn case_scrutinee_lacks_of(slots: List[{ token: { kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, possible_roles: List[int64, mem(normal)] }, mem(normal)], depth: int64) -> boolean {
+    case slots.is_nil of {
+        true -> true;
+        false -> {
+            lx: string <- slots.head.token.lexeme;
+            case depth == 0 and (slots.head.token.kind == lexer_token_kind@token_kind_of_keyword() or lx == "of") of {
+                true -> false;
+                false -> case lx == "(" or lx == "[" or lx == "{" of {
+                    true -> case_scrutinee_lacks_of(slots.tail, depth + 1);
+                    false -> case lx == ")" or lx == "]" or lx == "}" of {
+                        true -> case depth == 0 of {
+                            true -> true;
+                            false -> case_scrutinee_lacks_of(slots.tail, depth - 1)
+                        };
+                        false -> case depth == 0 and lx == ";" of {
+                            true -> true;
+                            false -> case_scrutinee_lacks_of(slots.tail, depth)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has_case_missing_of(slots: List[{ token: { kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, possible_roles: List[int64, mem(normal)] }, mem(normal)]) -> (boolean, { file: string, line: int64, column: int64, offset: int64 }) {
+    case slots.is_nil of {
+        true -> (false, parser_ast@zero_location());
+        false -> case slots.head.token.kind == lexer_token_kind@token_kind_case_keyword() and slots.head.token.lexeme == "case" of {
+            true -> case case_scrutinee_lacks_of(slots.tail, 0) of {
+                true -> (true, slots.head.token.location);
+                false -> has_case_missing_of(slots.tail)
+            };
+            false -> has_case_missing_of(slots.tail)
+        }
+    }
+}
+
 // Case-arm / expression `-> sequence ... produces pure ... end` is not allowed; use `-> { ... }` for pure multi-step arms.
 fn has_arrow_sequence_case_rhs(slots: List[{ token: { kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, possible_roles: List[int64, mem(normal)] }, mem(normal)]) -> (boolean, { file: string, line: int64, column: int64, offset: int64 }) {
     trimmed: List[{ token: { kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, possible_roles: List[int64, mem(normal)] }, mem(normal)] <- skip_leading_whitespace_slots(slots);
@@ -1705,9 +1748,13 @@ fn parse_program(tokens: List[{ kind: int64, lexeme: string, location: { file: s
                                                                                                             case has_arrow_seq of {
                                                                                                                 true -> parser_core@parse_err("E1057", arrow_seq_loc, "sequence...produces pure...end cannot be the RHS of '->'; use a '{ ... }' block for pure multi-step case arms (spec §3.3.3 / §3.3.4)", "sect3.3.3");
                                                                                                                 false -> {
+                                                                                                                    (has_case_no_of: boolean, case_no_of_loc: { file: string, line: int64, column: int64, offset: int64 }) <- has_case_missing_of(slots);
                                                                                                                     (has_unbraced_multi: boolean, unbraced_multi_loc: { file: string, line: int64, column: int64, offset: int64 }) <- has_unbraced_multiline_case_arm(slots);
-                                                                                                                    case has_unbraced_multi of {
-                                                                                                                        true -> parser_core@parse_err("E1064", unbraced_multi_loc, "multi-statement case arm must be wrapped in '{ ... }'; use braces when the arm contains ';' between expressions", "sect3.3.3");
+                                                                                                                    case has_case_no_of or has_unbraced_multi of {
+                                                                                                                        true -> case has_case_no_of of {
+                                                                                                                            true -> parser_core@parse_err("E1073", case_no_of_loc, "case expression is missing 'of' after its scrutinee; write 'case <expression> of { <pattern> -> <expression>; ... }'", "sect3.3.3");
+                                                                                                                            false -> parser_core@parse_err("E1064", unbraced_multi_loc, "multi-statement case arm must be wrapped in '{ ... }'; use braces when the arm contains ';' between expressions", "sect3.3.3")
+                                                                                                                        };
                                                                                                                         false -> {
                                                                                                                     (has_sequence_err: boolean, sequence_err_loc: { file: string, line: int64, column: int64, offset: int64 }, sequence_err_code: string, sequence_err_msg: string) <- has_sequence_keyword_error(slots);
                                                                                                                     case has_sequence_err of {

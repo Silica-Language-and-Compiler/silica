@@ -1,0 +1,99 @@
+// Frame evacuation must keep sharing and must not copy values that are not the frame's own. The
+// behaviour (state = which field to report) builds old = { v: 7, w: 11 } in its own frame and calls
+// deep(5000, old, 5000). The bottom call mk builds one node { v: k, w: 2k + 1 } and returns a record
+// { p: node, q: node, o: old } that points twice at that node and once at the record passed in. Each of
+// the 5,000 levels above binds that result, builds a scratch record of its own, and returns the result
+// unchanged, so the result crosses several chunks. The behaviour then reads one field through p, q or
+// o, chosen by the state; six actors are asked, one per field.
+// With k = 5000: p.v = 5000, p.w = 10001, q.v = 5000, q.w = 10001 (same node as p), o.v = 7, o.w = 11.
+// The output must not depend on SILICA_STACK_CHUNKS.
+// Expected: 5000, 10001, 5000, 10001, 7, 11, then done, then the status line.
+
+use trial_support_atom;
+
+fn mk(old: { v: int64, w: int64 }, k: int64) -> { p: { v: int64, w: int64 }, q: { v: int64, w: int64 }, o: { v: int64, w: int64 } } {
+    node: { v: int64, w: int64 } <- { v: k, w: 2 * k + 1 };
+    { p: node, q: node, o: old }
+}
+
+fn deep(n: int64, old: { v: int64, w: int64 }, k: int64) -> { p: { v: int64, w: int64 }, q: { v: int64, w: int64 }, o: { v: int64, w: int64 } } {
+    case n == 0 of {
+        true -> mk(old, k);
+        false -> {
+            r: { p: { v: int64, w: int64 }, q: { v: int64, w: int64 }, o: { v: int64, w: int64 } } <- deep(n - 1, old, k);
+            g: { v: int64, w: int64 } <- { v: n, w: 3 * n };
+            case g.w == 3 * g.v of {
+                true -> r;
+                false -> mk(old, 0)
+            }
+        }
+    }
+}
+
+fn pick(r: { p: { v: int64, w: int64 }, q: { v: int64, w: int64 }, o: { v: int64, w: int64 } }, sel: int64) -> int64 {
+    case sel == 0 of {
+        true -> r.p.v;
+        false -> case sel == 1 of {
+            true -> r.p.w;
+            false -> case sel == 2 of {
+                true -> r.q.v;
+                false -> case sel == 3 of {
+                    true -> r.q.w;
+                    false -> case sel == 4 of {
+                        true -> r.o.v;
+                        false -> r.o.w
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    old: { v: int64, w: int64 } <- { v: 7, w: 11 };
+    r: { p: { v: int64, w: int64 }, q: { v: int64, w: int64 }, o: { v: int64, w: int64 } } <- deep(msg, old, msg);
+    (:reply, pick(r, state), state)
+}
+
+fn ask(sel: int64) -> int64 {
+    sequence proc[concurrency]
+        w: actor_ref <- spawn(sel, beh, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        r: int64 <- call(w, 5000 impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[device_io]
+                a0: int64 <- ask(0);
+                print_int64(a0);
+                println("");
+                a1: int64 <- ask(1);
+                print_int64(a1);
+                println("");
+                a2: int64 <- ask(2);
+                print_int64(a2);
+                println("");
+                a3: int64 <- ask(3);
+                print_int64(a3);
+                println("");
+                a4: int64 <- ask(4);
+                print_int64(a4);
+                println("");
+                a5: int64 <- ask(5);
+                print_int64(a5);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

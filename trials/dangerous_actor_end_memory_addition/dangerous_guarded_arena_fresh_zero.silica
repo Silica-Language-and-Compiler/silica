@@ -1,0 +1,147 @@
+// A dangerous actor that filled its FFI arena with a non-zero pattern and ended leaves nothing behind: a
+// NEW dangerous actor's fresh arena reads only zeros. The runtime clears the arena when it is mapped and again
+// when it is released (spec 12.4.4), and unmaps it whole with its guard page.
+//   worker A: silica_ffi_arena_fill fills its arena with 0xA5 and returns the count of non-zero bytes (262144),
+//             sends it to the driver as (:filled, n) and ends with stop_self(:normal);
+//   worker B: started only when A's end report has arrived; silica_ffi_arena_nonzero_count reads its fresh
+//             arena and returns the count of non-zero bytes, sent to the driver as (:read, n).
+// Expected output:
+//   worker A filled its arena: 262144 non-zero bytes
+//   worker B fresh arena: 0 non-zero bytes
+//   0
+
+module dangerous_guarded_arena_fresh_zero;
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_arena_fill"
+fn arena_fill_raw() -> int64;
+
+foreign c_wrapper "silica_ffi_arena_nonzero_count"
+fn arena_nonzero_raw() -> int64;
+
+fn worker_a(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency]
+        n: int64 <- arena_fill_raw();
+        _: boolean <- cast(reply_to, (:filled, n) impl ActorMessage {});
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn worker_b(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency]
+        n: int64 <- arena_nonzero_raw();
+        _: boolean <- cast(reply_to, (:read, n) impl ActorMessage {});
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn digit(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit(n);
+        false -> concat(number_text(n / 10), digit(n % 10))
+    }
+}
+
+fn start_a(ended: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, worker_a, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, ended)
+    end
+}
+
+fn start_b(ended: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        w: dangerous_actor_ref <- spawn_dangerous(me, worker_b, stack_policy(1048576, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(w, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, ended + 1)
+    end
+}
+
+fn say_filled(n: int64, ended: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        println(concat(concat("worker A filled its arena: ", number_text(n)), " non-zero bytes"))
+    produces
+        pure (:no_reply, ended)
+    end
+}
+
+fn say_read(n: int64, ended: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        println(concat(concat("worker B fresh arena: ", number_text(n)), " non-zero bytes"));
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, ended)
+    end
+}
+
+// state: how many end reports have arrived. The first one (worker A's) starts worker B.
+fn after_end(ended: int64) -> (:no_reply, int64) {
+    case ended of {
+        0 -> start_b(ended);
+        _: int64 -> (:no_reply, ended + 1)
+    }
+}
+
+fn driver(msg: :start | (:ended, int64) | (:filled, int64) | (:read, int64), ended: int64) -> (:no_reply, int64) {
+    case msg of {
+        :start -> start_a(ended);
+        (:ended, code: int64) -> after_end(ended);
+        (:filled, n: int64) -> say_filled(n, ended);
+        (:read, n: int64) -> say_read(n, ended)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        d: actor_ref <- spawn_registered(0, driver, :arena_fresh_zero_driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is started (E2236). It writes nothing: each
+// report becomes one (:ended, code) message to the driver (0 for :normal, 1 for anything else).
+fn code_of(report: string) -> int64 {
+    case contains(report, ":normal") of {
+        true -> 0;
+        false -> 1
+    }
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- cast_registered(:arena_fresh_zero_driver, (:ended, code_of(report)) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
