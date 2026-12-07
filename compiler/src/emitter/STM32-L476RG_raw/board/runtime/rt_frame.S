@@ -345,7 +345,8 @@
 
 // silica_rt_ev_frame: see the head of the file. Frame: ENTRY_SAVE (44 bytes: the caller's r0-r8, r12,
 // lr; X0 = [sp + 24], [sp + 28] once the locals are below) + 24 bytes of locals: [0] total, [4] len,
-// [8] dest chunk, [12] final low (main), [16] scratch low (main). r4 = p, r5 = s, r6 = the floor (then
+// [8] dest chunk, [12] final low, [16] scratch low (in place), [20] the low end of the callee's bytes
+// in C0. r4 = p, r5 = s, r6 = the floor (then
 // the new floor), r7 = C0, r8 = the ACB. The value's new part is measured and copied by rt_state.S
 // (silica_rt_frame_measure / silica_rt_frame_copy, the recursive copier: about 80 bytes of machine
 // stack per descriptor level, at most 13 levels, inside the depth reserve every machine chunk keeps).
@@ -369,7 +370,15 @@
     cmp     r7, #0
     bne.w   1b
     b.w     8f                              // p in no chunk of the chain: an invariant violation
-3:  // measure the new part of the value (frame rule: a node is new when it lies in [C0 limit, p) or in
+3:  // [20] the low end of what the callee leaves in C0 below p: its SP while it is still in C0, else
+    // C0's limit (it went on into further chunks). The chunk path clears [that, p) when SP leaves C0.
+    ldr     r0, [r9, #VRG_ACHUNK]
+    mov     r1, r5
+    cmp     r0, r7
+    beq.w   30f
+    ldr     r1, [r7, #CH_LIMIT]
+30: str     r1, [sp, #20]
+    // measure the new part of the value (frame rule: a node is new when it lies in [C0 limit, p) or in
     // a chunk above C0)
     ldr     r0, [sp, #24]                   // value lo
     ldr     r1, [sp, #32]                   // KIND
@@ -381,7 +390,12 @@
     str     r0, [sp, #0]                    // total (a multiple of 16), 0: nothing new
     cmp     r0, #0
     bne.w   4f
-    // nothing new: the callee's frames are dead, SP goes back to p and its chunks go back
+    // nothing new: the callee's frames are dead. They are cleared as a frame is at its release
+    // (memory is cleared when it is released: silica_rt_frame_clear, VRG_ARG = p, every byte of the
+    // auxiliary stack between SP and p, across chunks; main as an actor; r4-r8 are kept), then SP goes
+    // back to p
+    str     r4, [r9, #VRG_ARG]
+    bl      silica_rt_frame_clear
     str     r4, [r9, #VRG_VSP]
     bl      silica_rt_aux_release
     b.w     9f
@@ -460,6 +474,14 @@
     ldr     r1, [r0, #CH_TOP]
     ldr     r2, [sp, #0]
     sub     r6, r1, r2                      // dest low: the new floor
+    // SP leaves C0: what the callee left there below p is cleared (memory is cleared when it is
+    // released; the callee's other chunks were cleared by the heap as they went back). The transient
+    // part, moved at 7:, lies at [p, p + len).
+    ldr     r0, [sp, #20]
+    cmp     r0, r4
+    bhs.w   7f
+    sub     r1, r4, r0
+    bl      silica_rt_zero_block
     b.w     7f
 6:  // In place. Main: its auxiliary stack is one fixed chunk (C0; rt_start.S). An actor: the callee
     // stayed in p's chunk (above). The copy's final place is
@@ -469,9 +491,9 @@
     // (final - scratch) (silica_rt_frame_copy_delta), and the block then moves up as bytes. The
     // transient part follows under the final place as on the chunk path. No room in the chunk for the
     // scratch or for the transient part (62:): main has no chunk to append and aborts; an actor takes the
-    // fresh chunk (60:). An actor's chunk is then left with nothing of the callee under the new SP:
-    // [scratch low, SP) is cleared (memory is cleared when it is released; on the chunk path the frame
-    // clear and the heap do it).
+    // fresh chunk (60:). The chunk is then left with nothing of the callee under the new SP, in main as
+    // in an actor: [scratch low, SP) is cleared (memory is cleared when it is released; on the chunk
+    // path the clear at its end and the heap do it).
     ldr     r1, [sp, #0]                    // total
     sub     r0, r4, r1                      // final low (p and total are multiples of 16)
     str     r0, [sp, #12]
@@ -506,10 +528,7 @@
     ldr     r2, [sp, #0]
     bl      rt_move_up                      // scratch -> [final low, p)
     ldr     r6, [sp, #12]                   // final low: the new floor
-    ldrb    r0, [r8, #ACB_KIND]
-    cmp     r0, #0
-    bne.w   7f                              // main: as it was
-    ldr     r0, [sp, #16]                   // an actor: [scratch low, the new SP) is cleared; the
+    ldr     r0, [sp, #16]                   // [scratch low, the new SP) is cleared; the
     ldr     r1, [sp, #4]                    // transient part is not in it (its bytes are at [p, p + len)
     sub     r1, r6, r1                      // and go to [SP, the new floor) below)
     cmp     r0, r1

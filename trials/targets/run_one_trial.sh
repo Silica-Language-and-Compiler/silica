@@ -87,7 +87,13 @@ trap 'exit 130' INT TERM
 [ -x "$compiler" ] || die "missing $compiler (cd compiler/src && make TARGET=${TARGET_COMPILER:-$target})"
 [ -x "$py" ] || die "no Python at $py (set BOARD_PYTHON)"
 "$py" -c "import ${TARGET_PY_MODULES// /, }" 2>/dev/null || die "$py cannot import ${TARGET_PY_MODULES// /, }"
-for t in $TARGET_TOOLS; do command -v "$t" > /dev/null 2>&1 || die "$t not found on PATH"; done
+for t in $TARGET_TOOLS; do
+    case "$t" in    # an emulator may be given by variable instead of PATH (trial_target.sh tool_present)
+        qemu-system-arm)    [ -z "${SILICA_QEMU_ARM:-}" ] || { [ -x "$SILICA_QEMU_ARM" ] || die "SILICA_QEMU_ARM is not an executable ($SILICA_QEMU_ARM)"; continue; } ;;
+        qemu-system-xtensa) [ -z "${SILICA_QEMU:-}" ] || { [ -x "$SILICA_QEMU" ] || die "SILICA_QEMU is not an executable ($SILICA_QEMU)"; continue; } ;;
+    esac
+    command -v "$t" > /dev/null 2>&1 || die "$t not found on PATH"
+done
 [ -f "$tools/run_on_board.py" ] && [ -f "$tools/build_image.sh" ] || die "board tools missing under $tools"
 
 # Port, as trial_target.sh chooses it (without the interactive menu); the emulator's is "qemu". A target with a

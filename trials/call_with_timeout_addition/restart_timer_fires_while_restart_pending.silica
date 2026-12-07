@@ -1,0 +1,275 @@
+// Spec §22.14 and §15.4.8: a restart request is made with a plain call_supervisor from a helper actor; the
+// supervisor waits for the busy child (a one-second message, shutdown 5000 ms) to end before it answers.
+// While it waits, a timer set for 100 ms on an unrelated actor must fire on time: the observer reads the
+// clock when :tick arrives and reports whether it came within 90 to 400 ms of the start. The restart
+// answer reaches the observer afterwards (at least 700 ms after the start). A timed call to a supervisor
+// does not exist in the language (a supervisor_ref is not accepted by call_with_timeout), so the request is
+// a plain call from the helper.
+// Expected (by hand):
+//   tick on time: true
+//   restart answered after the tick: true
+//   done
+// exit status 0
+// Hosted only: the hosted runtime's call records and supervisor ingress (targets/*.skip).
+
+use Supervisor;
+
+impl TimerRestartSup for Supervisor;
+
+// The child's message is a busy-wait of one second (the language has no sleep): burn a batch, then read the
+// monotonic clock; the clock, not the batch count, sets the duration.
+fn burn(i: int64, acc: int64) -> int64 {
+    case i == 0 of {
+        true -> acc;
+        false -> burn(i - 1, acc + (i % 7))
+    }
+}
+
+fn spin_more(now: int64, deadline: int64) -> int64 {
+    case now >= deadline of {
+        true -> 0;
+        false -> case burn(2000, 0) >= 0 of {
+            true -> spin_until(deadline);
+            false -> spin_until(deadline)
+        }
+    }
+}
+
+fn spin_until(deadline: int64) -> int64 {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        rest: int64 <- spin_more(now, deadline)
+    produces
+        pure rest
+    end
+}
+
+fn spin_for(ns: int64) -> int64 {
+    sequence proc[concurrency]
+        t0: int64 <- monotonic_time();
+        rest: int64 <- spin_until(t0 + ns)
+    produces
+        pure rest
+    end
+}
+
+// The supervised child: the message 0 keeps it busy for one second.
+fn worker(msg: int64, state: int64) -> (:no_reply, int64) {
+    _: int64 <- spin_for(1000000000);
+    (:no_reply, state)
+}
+
+fn init(initial_state: int64) -> (
+    {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        },
+    List[
+        {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:no_reply, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:no_reply, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:no_reply, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ]()
+    produces
+        pure (flags, children)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: keeps every report to standard error; an abnormal one (reason_tag other than 0) ends
+// the program with status 70, so a failure can never pass as a timing miss. The one-second child is ended
+// by its supervisor with reason :normal-tagged reports only.
+fn abnormal(report: string) -> boolean {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        quit: boolean <- cast_exit(70)
+    produces
+        pure quit
+    end
+}
+
+// A report of an expected ending (reason_tag 0 or 4) is dropped; any other ends the program with status 70.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    _: boolean <- case contains(report, "reason_tag:      0") or contains(report, "reason_tag:      4") of {
+        true -> true;
+        false -> abnormal(report)
+    };
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
+
+fn add_busy_child(sup: supervisor_ref) -> actor_ref {
+    sequence proc[concurrency]
+        add_reply: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :slow_child,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: worker,
+                restart: :permanent,
+                shutdown: 5000,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {});
+        // The child starts its one-second message, and gets 30 ms to be inside it when the restart arrives.
+        _: boolean <- cast(add_reply.child, 0 impl ActorMessage {});
+        _: int64 <- spin_for(30000000)
+    produces
+        pure add_reply.child
+    end
+}
+
+fn requester(msg: atom, state: { sup: supervisor_ref, obs: actor_ref }) -> (:no_reply, { sup: supervisor_ref, obs: actor_ref }) {
+    sequence proc[concurrency]
+        restart_reply: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(state.sup, { op: :restart_child, id: :slow_child } impl SupervisorMessage {});
+        _: boolean <- cast(state.obs, :restarted impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn say_tick(on_time: boolean) -> boolean {
+    sequence proc[device_io]
+        print("tick on time: ");
+        print_boolean(on_time);
+        println("")
+    produces
+        pure true
+    end
+}
+
+fn say_restarted(after: boolean) -> boolean {
+    sequence proc[concurrency, device_io]
+        print("restart answered after the tick: ");
+        print_boolean(after);
+        println("");
+        println("done");
+        quit: boolean <- cast_exit(0)
+    produces
+        pure quit
+    end
+}
+
+// state: the start time and whether the tick has been seen.
+fn observer(msg: :tick | :restarted, state: { started: int64, ticked: boolean }) -> (:no_reply, { started: int64, ticked: boolean }) {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time();
+        seen: boolean <- case msg of {
+            :tick -> true;
+            :restarted -> state.ticked
+        };
+        _: boolean <- case msg of {
+            :tick -> say_tick(now - state.started >= 90000000 and now - state.started < 400000000);
+            :restarted -> say_restarted(state.ticked and now - state.started >= 700000000)
+        }
+    produces
+        pure (:no_reply, { started: state.started, ticked: seen })
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(TimerRestartSup, 0, :timer_restart_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: actor_ref <- add_busy_child(sup);
+        t0: int64 <- monotonic_time();
+        obs: actor_ref <- spawn({ started: t0, ticked: false }, observer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: timer_ref <- send_after(100, obs, :tick impl ActorMessage {});
+        req: actor_ref <- spawn({ sup: sup, obs: obs }, requester, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(req, :go impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

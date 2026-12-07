@@ -1365,8 +1365,41 @@ silica_rt_ccb_block:
     .size   rt_spine_again, . - rt_spine_again
 
 // ---- the two passes of an evacuation (rt_frame.S silica_rt_ev_frame) -------------------------------
+// rt_frame_root_desc(r0 = value lo, r1 = kind, r2 = aux) -> r0 = the descriptor of the root's words when
+// the root is an aggregate (AGG, or a SUM alternative the table knows) that is OLD under the frame rule,
+// 0 otherwise. Such a root is the caller's own result slot, which the callee filled: the node stays
+// where it is, but its words may name nodes in the callee's frames, so both passes follow them (the
+// copy stores each word back in place). Any other old root (an argument handed back, a constant, a
+// state node) has only old words: the measure adds nothing and no copy pass follows.
+    LFUNC rt_frame_root_desc
+    push    {r4-r6, lr}
+    mov     r4, r0
+    mov     r5, r1
+    mov     r6, r2
+    cmp     r4, #65536
+    blo.w   9f
+    cmp     r5, #4
+    beq.w   1f
+    cmp     r5, #5
+    bne.w   9f
+1:  mov     r0, r4
+    bl      rt_is_old
+    cmp     r0, #0
+    beq.w   9f
+    mov     r0, r6
+    cmp     r5, #4
+    beq.w   8f
+    mov     r0, r4
+    mov     r1, r6
+    bl      rt_sum_desc
+8:  pop     {r4-r6, pc}
+9:  movw    r0, #0
+    pop     {r4-r6, pc}
+    .size   rt_frame_root_desc, . - rt_frame_root_desc
+
 // silica_rt_frame_measure(r0 = value lo, r1 = kind, r2 = aux, r3 = p, [sp] = C0) -> r0 = the bytes of
 // the value's new part, rounded to 16 (0: nothing new). Frame mode, bump destination; the table dropped.
+// An old aggregate root is not a node to copy, but its words are followed (rt_frame_root_desc).
     FUNC silica_rt_frame_measure
     push    {r4-r8, lr}
     mov     r4, r0
@@ -1384,8 +1417,18 @@ silica_rt_ccb_block:
     mov     r0, r4
     mov     r1, r5
     mov     r2, r6
+    bl      rt_frame_root_desc
+    cmp     r0, #0
+    beq.w   1f
+    mov     r1, r0
+    mov     r0, r4
+    bl      rt_sm_fields                    // an old aggregate root: its words
+    b.w     2f
+1:  mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
     bl      rt_sm_val
-    bl      rt_tab_drop
+2:  bl      rt_tab_drop
     MOV32   r12, silica_rt_ccb_block
     ldr     r0, [r12, #CCB_TOTAL]
     add     r0, r0, #15
@@ -1422,13 +1465,24 @@ silica_rt_ccb_block:
     movw    r0, #0
     bl      rt_spine_again
     mov     r0, r4
+    mov     r1, r6
+    mov     r2, r7
+    bl      rt_frame_root_desc
+    cmp     r0, #0
+    beq.w   1f
+    mov     r2, r0                          // an old aggregate root: each word's copy is stored back
+    mov     r0, r4                          // in place and the root is answered as it came (r4:r5)
+    mov     r1, r4
+    bl      rt_sc_fields
+    b.w     2f
+1:  mov     r0, r4
     mov     r1, r5
     mov     r2, r6
     mov     r3, r7
     bl      rt_sc_val
     mov     r4, r0
     mov     r5, r1
-    bl      rt_tab_drop
+2:  bl      rt_tab_drop
     mov     r0, r4
     mov     r1, r5
     pop     {r4-r8, pc}

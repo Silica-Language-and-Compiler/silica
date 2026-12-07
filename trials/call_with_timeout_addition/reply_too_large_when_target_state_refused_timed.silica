@@ -1,0 +1,271 @@
+// Spec §16.1.1.2 and §15.1.2.2: the call_with_timeout form of reply_too_large_when_target_state_refused: a timed call (5,000 ms)
+// whose reply does not fit the caller, answered by a target that ends in the same dispatch. The sizes and their margins are those of the
+// plain form (see its header); the 10 priming calls are plain calls from the driver.
+// The target has a reserve of 1,700,000 bytes (stack_policy(1700000, :release_on_return), one cap over its stack chunks
+// and state segments) and keeps a List of 500-element int64 lists as its state. The caller has a reserve of 32,768 bytes.
+// Priming: the driver calls the target 10 times with :grow before the caller is spawned. Each :grow adds one fresh
+// 500-element chunk (about 8 KB of nodes) to the state and replies with an empty list, so every priming dispatch is
+// small (a chunk and one frame; committed memory grows by 16 KB a message, to about 160 KB after ten). The state is
+// then about 80 KB: the reply, which is the state itself, is more than twice the caller's 32,768 bytes.
+// The one message that matters is :big. It replies with the state (too large for the caller) and builds a new
+// state of 60 more chunks (480 KB of nodes) in front of it. The stack chunks the building holds are what the
+// dispatch needs; the new state's segments are what the copy at the end of the dispatch needs on top of them
+// (the chunks are still held at that point). Reading the numbers, measured on Apple Silicon (2026-12-06):
+//   the build needs about 1.45 MB (stack chunks plus the committed state): a reserve under that ends the target
+//   while it builds, before any reply, and the caller ends with (:explicit, :actor_not_found), code 4;
+//   the copy needs about 1.93 MB: a reserve at or over that lets the target live, and "target ended" prints false;
+//   between the two the reply is found too large for the caller and then the new state is refused: the caller ends
+//   with (:explicit, :reservation_exceeded) and the target ends too.
+// The reserve of 1,700,000 sits in the middle of that window, 250,000 bytes (15 percent) from each side. The stack
+// chunks double up to 262,144 bytes, so the window moves in chunk steps, but both of its edges move together with the
+// stack the build holds, and the state bytes, not an overlong recursion, decide the refusal: the whole build is 60 calls
+// of chunk() (a list literal, no recursion) plus 60 frames of more(). The other knob is final_chunks(): at the
+// reserve of 1,700,000 the trial gives the expected output for 50 to 70 chunks (40 leaves the target alive, 80 ends it
+// before the reply), so the chosen 60 is the middle of a range of plus or minus 17 percent.
+// The driver monitors the caller (monitor is only allowed in a behaviour), prints a code for how it ended,
+// then polls the target's memory usage until every field reads zero (the target has ended) through a
+// self-cast (:again, tries), at most 1,000,000 times, and ends the program.
+// Caller ending codes: 1 (:explicit, :reservation_exceeded), 2 (:explicit, :out_of_memory),
+// 3 (:explicit, :stack_exhausted), 4 any other (:explicit, _), 5 :normal, 6 any other ending,
+// 7 :state_too_large, 8 :stack_reserve_failed, 9 :killed, 10 :shutdown, 11 :max_restarts.
+// The design (chunk15_stack_memory_design.md section 10, decision 39) names :reservation_exceeded for a reply
+// that does not fit a lowered reservation, so 1 is the expected code; the point of the trial is that the
+// caller is woken and ends even though the target ends in the same dispatch.
+// Expected (by hand):
+//   caller ending: 1
+//   target ended: true
+//   done
+// exit status 0
+// Hosted only: a lowered reservation is enforced by the hosted stack chunks (targets/*.skip).
+
+fn prime_casts() -> int64 {
+    10
+}
+
+fn final_chunks() -> int64 {
+    60
+}
+
+// One fresh 500-element list per call: a literal builds its nodes in one frame, with no recursion.
+fn chunk() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+            21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+            41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+            61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+            81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+            101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+            121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+            141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160,
+            161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180,
+            181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200,
+            201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220,
+            221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240,
+            241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260,
+            261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280,
+            281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300,
+            301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320,
+            321, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340,
+            341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360,
+            361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380,
+            381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400,
+            401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420,
+            421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440,
+            441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460,
+            461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 478, 479, 480,
+            481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500
+        ]
+    produces
+        pure xs
+    end
+}
+
+fn no_chunks() -> List[List[int64, mem(normal)], mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[List[int64, mem(normal)], mem(normal)] <- empty[List[int64, mem(normal)], mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_chunk(x: List[int64, mem(normal)], acc: List[List[int64, mem(normal)], mem(normal)]) -> List[List[int64, mem(normal)], mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[List[int64, mem(normal)], mem(normal)] <- prepend[List[int64, mem(normal)], mem(normal)](x, acc)
+    produces
+        pure r
+    end
+}
+
+// k more chunks of chunk_elements() ints in front of the state, each chunk built fresh.
+fn more(k: int64, state: List[List[int64, mem(normal)], mem(normal)]) -> List[List[int64, mem(normal)], mem(normal)] {
+    case k == 0 of {
+        true -> state;
+        false -> more(k - 1, cons_chunk(chunk(), state))
+    }
+}
+
+fn keeper_grow(state: List[List[int64, mem(normal)], mem(normal)]) -> (:reply, List[List[int64, mem(normal)], mem(normal)], List[List[int64, mem(normal)], mem(normal)]) {
+    (:reply, no_chunks(), more(1, state))
+}
+
+fn keeper_big(state: List[List[int64, mem(normal)], mem(normal)]) -> (:reply, List[List[int64, mem(normal)], mem(normal)], List[List[int64, mem(normal)], mem(normal)]) {
+    (:reply, state, more(final_chunks(), state))
+}
+
+fn keeper(msg: :grow | :big, state: List[List[int64, mem(normal)], mem(normal)]) -> (:reply, List[List[int64, mem(normal)], mem(normal)], List[List[int64, mem(normal)], mem(normal)]) {
+    case msg of {
+        :grow -> keeper_grow(state);
+        :big -> keeper_big(state)
+    }
+}
+
+fn caller(msg: atom, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: (:reply, List[List[int64, mem(normal)], mem(normal)]) | :timeout <- call_with_timeout(state, :big impl ActorMessage {}, 5000);
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn finish(ok: boolean, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print("target ended: ");
+        print_boolean(ok);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn retry(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(me, (:again, tries) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn decide(zero: boolean, tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    case zero or tries <= 0 of {
+        true -> finish(zero, state);
+        false -> retry(tries - 1, state)
+    }
+}
+
+fn poll(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state)
+    produces
+        pure decide(u.reserved == 0 and u.committed == 0 and u.retained == 0 and u.high_water == 0, tries, state)
+    end
+}
+
+fn reason_seen(code: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[device_io]
+        print("caller ending: ");
+        print_int64(code);
+        println("")
+    produces
+        pure poll(1000000, state)
+    end
+}
+
+// Priming: the driver calls the target with :grow (a behaviour that replies is call-only) through (:prime, n) self-casts, one per message, and
+// spawns the caller when the count reaches zero, so the caller's call comes after every :grow in the target's mailbox.
+fn spawn_caller(state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        w: actor_ref <- spawn(state, caller, stack_policy(32768, :keep_last_message), state_policy(:keep_state_area));
+        _: monitor_ref <- monitor(w);
+        _: boolean <- cast(w, :go impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn prime_step(state: actor_ref, n: int64) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: List[List[int64, mem(normal)], mem(normal)] <- call(state, :grow impl ActorMessage {});
+        _: boolean <- cast(me, (:prime, n - 1) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn prime(n: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    case n == 0 of {
+        true -> spawn_caller(state);
+        false -> prime_step(state, n)
+    }
+}
+
+fn explicit_code(a: atom) -> int64 {
+    case a of {
+        :reservation_exceeded -> 1;
+        :out_of_memory -> 2;
+        :stack_exhausted -> 3;
+        :state_too_large -> 7;
+        :stack_reserve_failed -> 8;
+        :killed -> 9;
+        :shutdown -> 10;
+        :max_restarts -> 11;
+        _: atom -> 4
+    }
+}
+
+fn ending_code(fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> int64 {
+    case fr of {
+        :normal -> 5;
+        :language_error -> 6;
+        :memory_fault -> 6;
+        :noproc -> 6;
+        :foreign_fault -> 6;
+        :unknown -> 6;
+        (:explicit, a: atom) -> explicit_code(a)
+    }
+}
+
+fn driver(msg: :start | (:prime, int64) | (:again, int64) | (:down, monitor_ref, actor_ref, (:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> prime(prime_casts(), state);
+        (:prime, n: int64) -> prime(n, state);
+        (:again, n: int64) -> poll(n, state);
+        (:down, _: monitor_ref, _: actor_ref, fr: :normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :unknown) -> reason_seen(ending_code(fr), state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: atom <- start_reporter();
+        empty: List[List[int64, mem(normal)], mem(normal)] <- [];
+        t: actor_ref <- spawn(empty, keeper, stack_policy(1700000, :release_on_return), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(t, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: keeps the reports of the two expected endings to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

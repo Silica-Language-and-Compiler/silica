@@ -38,9 +38,12 @@ trial 3 314.6 MB (over the ceiling, no timeout, both old compilers; the figure t
 
 - Measured (Mac): new peaks 3.0 / 8.4 / 2.6 MB (trials 1 / 2 / 3); old compilers 205.5 / 154.0 / 314.6 MB (see
   above for timeouts). The second trial's 8.4 MB is the report text owed to the slow reader.
-- Ceilings stay at 24 / 32 / 24 MB.
-  Under heavy load of a full parallel run a correct runtime may hold a few hundred threads (about 100 KB
-  each); the ceiling absorbs about 400 of them beyond the baseline.
+- Measured (linux_x86_64, six runs each on an idle host): 25.3-31.8 / 26.8-28.9 / 24.4-27.7 MB (trials 1 / 2 / 3).
+  The peak is a short burst while the slow reader drains (threads stay at 23-68, steady RSS about 4.5 MB); 4 KiB
+  pages and glibc's per-thread arenas put it higher than on the Mac.
+- Ceilings are 48 / 48 / 48 MB: about 50% above the highest x86-64 peak, and still far below the 150-315 MB the
+  old compilers reach. Under heavy load of a full parallel run a correct runtime may hold a few hundred threads
+  (about 100 KB each) beyond the baseline.
 - A refused spawn or an early end changes the program's output (the `.scout` line is not printed, the
   count differs), so it fails the output comparison as well.
 - A correct run takes about 5 s: the exit drain waits for the throttled reader until the window ends.

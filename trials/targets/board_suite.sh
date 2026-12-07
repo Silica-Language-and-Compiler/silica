@@ -56,6 +56,15 @@
 # optional BOARD_IMAGE_EXT (image extension, default bin), BOARD_ONLY_STEM (run one trial only), BOARD_TRIAL_TIMEOUT (seconds a program may run on the board, default 300),
 # BOARD_ASCOMP_PLATFORM (the platform name of the assembly goldens, from the conf's TARGET_ASCOMP_PLATFORM;
 # unset = no assembly check), BOARD_FAIL_JOBS (parallel compile-failure trials, default 4), SILICA_COMPILE_TIMEOUT.
+#
+# Mixed board pools (trial_target.sh, SILICA_BOARD_POOLS=mixed; README.md "Mixed pools"):
+#   BOARD_SOUT_SUFFIX=qemu   the program output is copied to <stem>.<target>.qemu.sout instead of <stem>.<target>.sout, so
+#                            an emulator's output and a physical board's output of one trial are different files.
+#   <work-dir>/.only_trials  stems (one per line): the whole suite is still compiled, but only these programs run
+#                            (a suite split between pools, and the rerun of emulator failures on the board).
+#   <work-dir>/.except_trials  stems that this run leaves out (they run in the other pool).
+#   <work-dir>/.trial_results  written here: status, suite, stem, kind, message (TAB separated) per program trial; the
+#                            mixed report reads it (kind: ok | output | hang | runner | image | notrun | golden).
 
 set -u
 
@@ -74,6 +83,8 @@ COMPILE_TIMEOUT="${SILICA_COMPILE_TIMEOUT:-300}"
 IMG_EXT="${BOARD_IMAGE_EXT:-bin}"
 # BOARD_ONLY_STEM=<stem> (tools/run_one_trial.sh): stage and run only that program or compile-failure trial.
 ONLY="${BOARD_ONLY_STEM:-}"
+# Mixed pools: the suffix of the program output file ("" = <stem>.<target>.sout as ever).
+SOUT_SFX="${BOARD_SOUT_SUFFIX:+.$BOARD_SOUT_SUFFIX}"
 
 mark_ok()   { { printf P >> "$MARK_ROOT/.integrate_pass_marks"; } 2>/dev/null || true; }
 mark_fail() { { printf F >> "$MARK_ROOT/.integrate_fail_marks"; } 2>/dev/null || true; }
@@ -208,8 +219,34 @@ prefix="[$target] $suite/"
 ok=0 ko=0 skipped=0
 
 cd "$work" || exit 1
-rm -rf src build apps .integrate_counts .fail_results .skipped_count
+rm -rf src build apps runtmp .integrate_counts .fail_results .skipped_count .trial_results
 mkdir -p src build
+: > .trial_results
+# Pool filters (see the header): which programs of the suite this run runs. Everything is compiled either way,
+# so the numbering of atoms and the assembly are those of the whole suite.
+ONLY_LIST=$(cat .only_trials 2>/dev/null | sed '/^[[:space:]]*$/d')
+EXCEPT_LIST=$(cat .except_trials 2>/dev/null | sed '/^[[:space:]]*$/d')
+FILTERED=0; [ -z "$ONLY_LIST$EXCEPT_LIST" ] || FILTERED=1
+# want_stem <stem>: 0 when this run runs the program.
+want_stem() {
+    [ "$FILTERED" = 1 ] || return 0
+    if [ -n "$ONLY_LIST" ]; then printf '%s\n' "$ONLY_LIST" | grep -qxF -- "$1"; return $?; fi
+    ! printf '%s\n' "$EXCEPT_LIST" | grep -qxF -- "$1"
+}
+# record_result <PASS|FAIL> <stem> <kind> <message>: one line of .trial_results (read by the mixed report).
+record_result() {
+    local msg=${4:-}
+    msg=$(printf '%s' "$msg" | tr '\t\n' '  ' | cut -c1-400)
+    printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$suite" "$2" "$3" "$msg" >> "$work/.trial_results"
+}
+# record_unrun <stem>...: programs of a loop that ended early (board or emulator lost) were never run.
+record_unrun() {
+    local st
+    for st in "$@"; do
+        grep -q "^[A-Z]*	$suite	$st	" "$work/.trial_results" 2>/dev/null \
+            || record_result FAIL "$st" notrun "not run: the board or emulator became unavailable"
+    done
+}
 ASCOMP_PLATFORM="${BOARD_ASCOMP_PLATFORM:-}"
 # Generator mode (gen_board_ascomp.sh): BOARD_ASCOMP_GEN=dry|write compiles only and, instead of checking
 # the assembly or running the board, lists (dry) or writes (write) the goldens of the trials whose last
@@ -512,7 +549,7 @@ run_program() {
     check_ascomp "$stem"
     [ -z "$GEN" ] || return 0
     if [ ! -f "$cdir/$stem.sams" ]; then
-        mark_fail; printf '❌❌ %s%s: no %s.sams was emitted\n' "$prefix" "$stem" "$stem"; ko=$((ko + 1)); return 0
+        mark_fail; printf '❌❌ %s%s: no %s.sams was emitted\n' "$prefix" "$stem" "$stem"; ko=$((ko + 1)); record_result FAIL "$stem" golden "no .sams was emitted"; return 0
     fi
     img="build/$stem/$stem"
     while IFS= read -r m; do [ -n "$m" ] && extra+=("$m"); done < <(link_closure "$stem")
@@ -525,6 +562,7 @@ run_program() {
         mark_fail
         printf '❌❌ %s%s: image build failed (assembler or linker)\n' "$prefix" "$stem"
         grep -m 12 -i 'error\|undefined' "build/$stem.image.log" || head -n 12 "build/$stem.image.log"
+        record_result FAIL "$stem" image "image build failed (assembler or linker): $(grep -m 1 -i 'error\|undefined' "build/$stem.image.log" | cut -c1-200)"
         ko=$((ko + 1)); return 0
     fi
     # The board runs one trial at a time for the whole run (flock on .board.lock). An emulated target
@@ -573,7 +611,7 @@ run_program() {
     [ -f "$reg.killed" ] && integrate_killed=1
     rm -f "$reg" "$reg.killed" 2>/dev/null
     if [ "$integrate_killed" = 1 ]; then
-        mark_fail; printf '❌❌ %s%s killed by the watchdog after %s minutes of silence; trial incomplete\n' "$prefix" "$stem" "${SILICA_INTEGRATE_WATCHDOG_MINUTES:-15}"; ko=$((ko + 1)); return 0
+        mark_fail; printf '❌❌ %s%s killed by the watchdog after %s minutes of silence; trial incomplete\n' "$prefix" "$stem" "${SILICA_INTEGRATE_WATCHDOG_MINUTES:-15}"; ko=$((ko + 1)); record_result FAIL "$stem" hang "killed by the watchdog"; return 0
     fi
     if [ "$rc" -eq 4 ]; then
         sed -n 's/^run_on_board: //p' "build/$stem.run.err" | head -1 > "$BOARD_LOST"
@@ -581,31 +619,97 @@ run_program() {
         mark_fail
         printf '❌❌ %s%d trials not run: the board became unavailable (%s)\n' "$prefix" "$((left + 1))" "$(cat "$BOARD_LOST")"
         ko=$((ko + 1))
+        record_result FAIL "$stem" notrun "the board or emulator became unavailable: $(cat "$BOARD_LOST")"
         return 9
     fi
     if [ "$rc" -eq 3 ]; then
         mark_fail
         printf '❌❌ %s%s: no exit marker within %ss (the program hung, or died before reporting)\n' "$prefix" "$stem" "$TRIAL_TIMEOUT"
         head -c 600 "build/$stem.run.err"; echo
+        record_result FAIL "$stem" hang "no exit marker within ${TRIAL_TIMEOUT}s (the program hung, or died before reporting)"
         ko=$((ko + 1)); return 0
     fi
     if [ "$rc" -ne 0 ] || [ ! -f "build/$stem.sout" ]; then
-        mark_fail; printf '❌❌ %s%s: the board runner failed (exit %s)\n' "$prefix" "$stem" "$rc"; head -n 5 "build/$stem.run.err"; ko=$((ko + 1)); return 0
+        mark_fail; printf '❌❌ %s%s: the board runner failed (exit %s)\n' "$prefix" "$stem" "$rc"; head -n 5 "build/$stem.run.err"; record_result FAIL "$stem" runner "the runner failed (exit $rc): $(head -n 1 "build/$stem.run.err")"; ko=$((ko + 1)); return 0
     fi
-    cp "build/$stem.sout" "$gdir/$stem.$target.sout"
+    cp "build/$stem.sout" "$gdir/$stem.$target$SOUT_SFX.sout"
     golden="$gdir/$stem.scout"
     tg=$(target_golden "$gdir" "$stem" scout); [ -n "$tg" ] && golden="$tg"
     if [ ! -f "$golden" ]; then
-        mark_fail; printf '❌❌ %s%s has no .scout file\n' "$prefix" "$stem"; ko=$((ko + 1))
+        mark_fail; printf '❌❌ %s%s has no .scout file\n' "$prefix" "$stem"; ko=$((ko + 1)); record_result FAIL "$stem" golden "has no .scout file"
     elif scout_matches "build/$stem.sout" "$golden" "$stem"; then
-        mark_ok; printf '✅✅ %s%s output matches %s\n' "$prefix" "$stem" "$(basename "$golden")"; ok=$((ok + 1))
+        mark_ok; printf '✅✅ %s%s output matches %s\n' "$prefix" "$stem" "$(basename "$golden")"; ok=$((ok + 1)); record_result PASS "$stem" ok ""
         rm -rf "build/$stem" "build/$stem".*        # keep the artefacts of failures only
     else
         mark_fail
         printf '❌❌ %s%s .sout differs from %s\n' "$prefix" "$stem" "$(basename "$golden")"
         scout_diff "build/$stem.sout" "$golden" "$stem" || true
         if [ -s "build/$stem.run.err" ]; then printf '   (board diagnostic: %s)\n' "$(head -n 1 "build/$stem.run.err")"; fi
+        record_result FAIL "$stem" output ".sout differs from $(basename "$golden")"
         ko=$((ko + 1))
+    fi
+    return 0
+}
+
+# Several programs at a time (an emulator pool of a mixed run: BOARD_PARALLEL_PROGRAMS=1 with BOARD_RUN_SLOTS > 1). A suite's programs
+# used to go one after the other (image build, then the run), so a pool of N emulator slots was never fuller than the number of
+# suites in flight. Here a window of BOARD_RUN_SLOTS programs of the suite is in flight, each one in a subshell that first takes
+# one of BOARD_RUN_SLOTS work slots shared by every suite of the run (a directory per slot, mkdir is atomic), so the image builds
+# and the emulators together stay at the slot count. A program's output is kept and printed in program order when it is reaped.
+# The hardware boards keep the sequential loop.
+slot_acquire() {
+    local i d
+    while :; do
+        i=1
+        while [ "$i" -le "${BOARD_RUN_SLOTS:-1}" ]; do
+            d="$BOARD_LOCK.work.$i"
+            if mkdir "$d" 2>/dev/null; then WORK_SLOT_HELD=$d; return 0; fi
+            i=$((i + 1))
+        done
+        sleep 0.1
+    done
+}
+slot_release() { [ -z "${WORK_SLOT_HELD:-}" ] || rmdir "$WORK_SLOT_HELD" 2>/dev/null; WORK_SLOT_HELD=""; }
+WORK_SLOT_HELD=""
+_inflight=""; _lost=0
+reap_oldest() {
+    local first=${_inflight%% *} pid stem a b rc
+    pid=${first%%:*}; stem=${first#*:}
+    case "$_inflight" in *" "*) _inflight=${_inflight#* } ;; *) _inflight="" ;; esac
+    wait "$pid" 2>/dev/null
+    cat "runtmp/$stem.out" 2>/dev/null
+    a=0; b=1; rc=0
+    read -r a b rc 2>/dev/null < "runtmp/$stem.cnt" || { mark_fail; printf '❌❌ %s%s: the run was lost (no result)\n' "$prefix" "$stem"; record_result FAIL "$stem" runner "the run was lost"; }
+    ok=$((ok + a)); ko=$((ko + b))
+    [ "$rc" -ne 9 ] || _lost=1
+    rm -f "runtmp/$stem.out" "runtmp/$stem.cnt"
+}
+# run_programs <stem>...: the programs of the current compile (cdir, gdir, closure_programs set by the caller).
+run_programs() {
+    local stem total=$# launched=0 n=${BOARD_RUN_SLOTS:-1} inflight_n=0
+    if [ "${BOARD_PARALLEL_PROGRAMS:-0}" != 1 ] || [ "$n" -le 1 ]; then
+        for stem in "$@"; do run_program "$stem" || break; done
+        return 0
+    fi
+    mkdir -p runtmp; _inflight=""; _lost=0
+    for stem in "$@"; do
+        [ ! -f "$BOARD_LOST" ] && [ "$_lost" = 0 ] || break
+        if [ "$inflight_n" -ge "$n" ]; then reap_oldest; inflight_n=$((inflight_n - 1)); fi
+        (
+            slot_acquire
+            trap slot_release EXIT
+            ok=0; ko=0; left=$((total - launched))
+            run_program "$stem" > "runtmp/$stem.out" 2>&1
+            rc=$?
+            printf '%s %s %s\n' "$ok" "$ko" "$rc" > "runtmp/$stem.cnt"
+        ) &
+        _inflight="${_inflight:+$_inflight }$!:$stem"
+        inflight_n=$((inflight_n + 1)); launched=$((launched + 1))
+    done
+    while [ -n "$_inflight" ]; do reap_oldest; done
+    if [ "$launched" -lt "$total" ]; then
+        mark_fail; ko=$((ko + 1))
+        printf '❌❌ %s%d trials not run: the board became unavailable (%s)\n' "$prefix" "$((total - launched))" "$(cat "$BOARD_LOST" 2>/dev/null || echo "an earlier program lost it")"
     fi
     return 0
 }
@@ -630,7 +734,9 @@ if [ "${#programs[@]}" -gt 0 ] && grep -qs '^wrapper_meta "dangerous_exposure_so
     fi
 fi
 
-if [ "${#programs[@]}" -gt 0 ]; then
+wanted_programs=0
+for stem in ${programs[@]+"${programs[@]}"}; do want_stem "$stem" && wanted_programs=$((wanted_programs + 1)); done
+if [ "${#programs[@]}" -gt 0 ] && [ "$wanted_programs" -gt 0 ]; then
     ( cd src && find . -name '*.silica' -not -path './.*' | sed 's|^\./||' | LC_ALL=C sort > silica.config )
     echo "Compiling ${#programs[@]} programs with $(basename "$BOARD_SILICA_COMPILER")..."
     if ! ( cd src && run_compiler ) > build/compile.log 2>&1; then
@@ -639,16 +745,16 @@ if [ "${#programs[@]}" -gt 0 ]; then
         tail -n 40 build/compile.log
         ko=$((ko + 1))
     else
-        cdir=src gdir=$src closure_programs=" ${programs[*]} " left=${#programs[@]}
+        cdir=src gdir=$src closure_programs=" ${programs[*]} " left=0
+        for stem in "${programs[@]}"; do want_stem "$stem" && left=$((left + 1)); done
         link_archives=() app_link_sams=()
         if [ "$suite_ffi" = 1 ] && [ -f src/silica.link ]; then
             while IFS= read -r m; do [ -n "$m" ] && link_archives+=("src/$m"); done < <(awk -F'"' '/^archive:/ { print $2 }' src/silica.link)
         fi
         gen_elig=0
-        for stem in "${programs[@]}"; do
-            run_program "$stem" || break
-        done
-        for stem in ${own_modules[@]+"${own_modules[@]}"}; do check_ascomp "$stem" module; done
+        run_programs $(for stem in "${programs[@]}"; do want_stem "$stem" && printf '%s\n' "$stem"; done)
+        record_unrun $(for stem in "${programs[@]}"; do want_stem "$stem" && printf '%s\n' "$stem"; done)
+        [ "$FILTERED" = 1 ] || for stem in ${own_modules[@]+"${own_modules[@]}"}; do check_ascomp "$stem" module; done
     fi
 fi
 
@@ -697,6 +803,7 @@ if [ "${#appdirs[@]}" -gt 0 ]; then
             if [ -f "$adir/$stem.scout" ] || [ -n "$(target_golden "$adir" "$stem" scout)" ]; then
                 # BOARD_ONLY_STEM: only that program runs (the app's other sources are still compiled)
                 if [ -n "$ONLY" ] && [ "$ONLY" != "$stem" ]; then app_modules+=("$stem"); continue; fi
+                if ! want_stem "$stem"; then app_modules+=("$stem"); continue; fi
                 app_programs+=("$stem")
             else
                 app_modules+=("$stem")
@@ -704,6 +811,7 @@ if [ "${#appdirs[@]}" -gt 0 ]; then
         done
         if [ "${#app_programs[@]}" -eq 0 ]; then
             [ -n "$ONLY" ] && continue
+            [ "$FILTERED" = 1 ] && continue
             [ "$app_skipped" -eq 0 ] && { printf 'SKIP: %s%s/ (no program with a golden)\n' "$prefix" "$app"; skipped=$((skipped + 1)); }
             continue
         fi
@@ -769,16 +877,20 @@ if [ "${#appdirs[@]}" -gt 0 ]; then
         gdir=$adir closure_programs=" ${app_programs[*]} "
         gen_elig=0
         left=${#app_programs[@]}
-        for stem in "${app_programs[@]}"; do
-            run_program "$stem" || break
-        done
-        for stem in ${app_modules[@]+"${app_modules[@]}"}; do check_ascomp "$stem" module; done
+        run_programs "${app_programs[@]}"
+        record_unrun "${app_programs[@]}"
+        [ "$FILTERED" = 1 ] || for stem in ${app_modules[@]+"${app_modules[@]}"}; do check_ascomp "$stem" module; done
         [ -f "$BOARD_LOST" ] && break
     done
     cdir=src gdir=$src link_archives=() app_link_sams=()
 fi
 
 # --- compile-failure trials: each compiled alone, in parallel ------------------------------------
+if [ "$FILTERED" = 1 ]; then
+    _kept=()
+    for stem in ${failtrials[@]+"${failtrials[@]}"}; do want_stem "$stem" && _kept+=("$stem"); done
+    failtrials=(${_kept[@]+"${_kept[@]}"})
+fi
 if [ "${#failtrials[@]}" -gt 0 ] && [ -z "$GEN" ]; then
     : > .fail_results
     echo "Compile-failure trials: ${#failtrials[@]} (compiled alone, ${BOARD_FAIL_JOBS:-4} at a time)..."
@@ -787,7 +899,7 @@ if [ "${#failtrials[@]}" -gt 0 ] && [ -z "$GEN" ]; then
     ko=$((ko + $(grep -c '^FAIL' .fail_results)))
 fi
 
-if [ "${#programs[@]}" -eq 0 ] && [ "${#failtrials[@]}" -eq 0 ] && [ "${#appdirs[@]}" -eq 0 ] && [ "$skipped" -eq 0 ]; then
+if [ "${#programs[@]}" -eq 0 ] && [ "${#failtrials[@]}" -eq 0 ] && [ "${#appdirs[@]}" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$FILTERED" = 0 ]; then
     echo "SKIP: ${prefix} no trials found"
 fi
 finish
