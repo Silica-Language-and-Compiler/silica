@@ -30,12 +30,14 @@ of the same shape):
   font_row_bits() -> uint32         bits per stored row (a multiple of 8, at most 24)
   font_rows_per_word() -> uint32    rows in one stored word (32 // row_bits)
   font_default_advance() -> uint32  the width of the box drawn for a code point without a glyph
-  glyph_advance(cp) -> uint32       the glyph's advance in pixels, 0 when the font has no glyph for cp
-  glyph_word(key) -> uint32         key = cp * 32 + word index; row r of a glyph is word r // rows_per_word,
+  glyph_advance(cp) -> uint32       (cp: int64, the type byte_at works in) the glyph's advance in pixels, 0 when the font has no glyph for cp
+  glyph_word(key) -> uint32         (key: int64) key = cp * 32 + word index; row r of a glyph is word r // rows_per_word,
                                     slot r % rows_per_word, at bit shift slot * row_bits; the leftmost
                                     pixel of a row is its most significant of row_bits bits. A word
                                     that is zero has no arm (the default arm answers 0).
 Each glyph is a flat `case` with one arm per value; nothing nests.
+glyph_word is split into chunk functions because a `case` of 512 or more arms fails with E1069 in the
+compiler; the split can be removed once that is fixed (see MAX_ARMS).
 """
 import argparse, os, re, sys
 
@@ -43,7 +45,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BOARD = os.path.normpath(os.path.join(HERE, ".."))
 DEFAULT_BDF = os.path.join(BOARD, "fonts", "spleen-8x16.bdf")
 DEFAULT_OUT = os.path.join(BOARD, "apps", "device_lib")
-MAX_ARMS = 400   # arms per case; the compiler rejects 512 arms plus a default (compiler limit, see generate)
+# The compiler does not parse a `case` of 512 or more arms (error E1069), so glyph_word is split into chunk functions of at most
+# MAX_ARMS arms each. This split is a workaround for that compiler limit (approved by Lee, 2026-12-06): remove the chunking
+# (MAX_ARMS and the chunk code in generate) once a case of that size compiles.
+MAX_ARMS = 400
 
 # Drawn by this script, not taken from the font: U+FFFD as a solid diamond, rows 0..15 of the 8x16 cell.
 REPLACEMENT_ROWS_8x16 = [0x00, 0x00, 0x00, 0x00, 0x18, 0x3C, 0x7E, 0xFF, 0xFF, 0x7E, 0x3C, 0x18, 0x00, 0x00, 0x00, 0x00]
@@ -149,10 +154,10 @@ def generate(bdf, module, size_label):
     o.append("fn font_rows_per_word() -> uint32 { %d }\n" % rpw)
     o.append("fn font_default_advance() -> uint32 { %d }\n\n" % fb_w)
     o.append("// The advance of each covered code point; a code point without an arm has no glyph.\n")
-    o.append("fn glyph_advance(cp: uint32) -> uint32 {\n    case cp of {\n")
+    o.append("fn glyph_advance(cp: int64) -> uint32 {\n    case cp of {\n")
     for cp in sorted(adv):
         o.append("        %d -> %d;\n" % (cp, adv[cp]))
-    o.append("        _: uint32 -> 0\n    }\n}\n\n")
+    o.append("        _: int64 -> 0\n    }\n}\n\n")
     arms = []   # (key, word, cp, word index)
     for cp in sorted(cells):
         rows = cells[cp]
@@ -164,7 +169,7 @@ def generate(bdf, module, size_label):
                     word |= rows[r] << (sl * row_bits)
             if word:
                 arms.append((cp * 32 + wi, word, cp, wi))
-    # The compiler does not parse a `case` of more than 511 arms plus its default arm (E1069), so the words are split into chunk functions of at most
+    # A case of 512 or more arms fails with E1069 (compiler limit), so the words are split into chunk functions of at most
     # MAX_ARMS arms, chosen by key shr (5 + shift) in one flat case: the largest shift (fewest chunks) that fits.
     shift = 12
     while True:
@@ -175,16 +180,17 @@ def generate(bdf, module, size_label):
             break
         shift -= 1
     o.append("// The stored words of each glyph, key = code point * 32 + word index, in chunks of at most %d arms.\n" % MAX_ARMS)
-    o.append("// A word that is zero has no arm. glyph_word picks the chunk by key shr %d.\n" % (5 + shift))
+    o.append("// A word that is zero has no arm. glyph_word picks the chunk by key / %d (the shift operators work on unsigned types only, the key is int64).\n" % (1 << (5 + shift)))
+    o.append("// The split exists only because a case with 512 or more arms fails with E1069 in the compiler; it can be removed once that is fixed.\n")
     for cid in sorted(chunks):
-        o.append("fn glyph_word_chunk_%d(key: uint32) -> uint32 {\n    case key of {\n" % cid)
+        o.append("fn glyph_word_chunk_%d(key: int64) -> uint32 {\n    case key of {\n" % cid)
         for key, word, cp, wi in chunks[cid]:
             o.append("        %d -> %d; // U+%04X word %d\n" % (key, word, cp, wi))
-        o.append("        _: uint32 -> 0\n    }\n}\n\n")
-    o.append("fn glyph_word(key: uint32) -> uint32 {\n    case key shr %d of {\n" % (5 + shift))
+        o.append("        _: int64 -> 0\n    }\n}\n\n")
+    o.append("fn glyph_word(key: int64) -> uint32 {\n    case key / %d of {\n" % (1 << (5 + shift)))
     for cid in sorted(chunks):
         o.append("        %d -> glyph_word_chunk_%d(key);\n" % (cid, cid))
-    o.append("        _: uint32 -> 0\n    }\n}\n")
+    o.append("        _: int64 -> 0\n    }\n}\n")
     return "".join(o)
 
 

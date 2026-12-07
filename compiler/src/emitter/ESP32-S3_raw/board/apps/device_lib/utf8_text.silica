@@ -16,12 +16,11 @@
 -}
 
 // UTF-8 decoding for the text drivers. A string is read byte by byte (byte_at) and turned into code
-// points; every code point and every byte value is a uint32 from the single byte_at conversion on
-// (byte_at answers int64: byte_value below is the one place it is narrowed), and string positions
-// stay int64 because length_bytes and byte_at take them.
+// points. Every code point, byte value and string position is an int64, the type byte_at and
+// length_bytes work in, so nothing in this module converts between data types.
 //
 // decode(text, i) reads the sequence that starts at byte i (the caller guarantees 0 <= i <
-// length_bytes(text)) and answers one uint32 packing both results: code point * 8 + bytes consumed
+// length_bytes(text)) and answers one int64 packing both results: code point * 8 + bytes consumed
 // (1 to 4). code_point and consumed take it apart. Malformed input never fails: a lone continuation
 // byte, a lead byte that cannot start a sequence (0xF8-0xFF), a truncated sequence, a continuation
 // byte that is not 10xxxxxx, an overlong form, a surrogate (U+D800-U+DFFF) and a value above
@@ -33,20 +32,20 @@ export code_point/1;
 export consumed/1;
 export replacement/0;
 
-fn replacement() -> uint32 { 65533 }
+fn replacement() -> int64 { 65533 }
 
-fn byte_value(text: string, i: int64) -> uint32 {
+fn byte_value(text: string, i: int64) -> int64 {
     sequence proc[transport]
         b: int64 <- byte_at(text, i)
     produces
-        pure to_uint32(b)
+        pure b
     end
 }
 
-// The sequence length a lead byte starts, from lead shr 3 (32 classes): 0x00-0x7F one byte,
+// The sequence length a lead byte starts, from lead / 8 (32 classes): 0x00-0x7F one byte,
 // 0x80-0xBF a continuation byte (no sequence starts there: 0), 0xC0-0xDF two, 0xE0-0xEF three,
 // 0xF0-0xF7 four, 0xF8-0xFF none.
-fn lead_length(class: uint32) -> uint32 {
+fn lead_length(class: int64) -> int64 {
     case class of {
         0 -> 1;
         1 -> 1;
@@ -71,38 +70,41 @@ fn lead_length(class: uint32) -> uint32 {
         28 -> 3;
         29 -> 3;
         30 -> 4;
-        _: uint32 -> 0
+        _: int64 -> 0
     }
 }
 
 // The payload bits of the lead byte of a sequence of `need` bytes.
-fn lead_payload(lead: uint32, need: uint32) -> uint32 {
+// A two-byte lead is 0xC0-0xDF, a three-byte one 0xE0-0xEF, a four-byte one 0xF0-0xF7; the payload is
+// what is left after the lead's marker bits (192, 224, 240), taken by subtraction because the bit
+// operators work on unsigned types and these are int64 (no data type conversion).
+fn lead_payload(lead: int64, need: int64) -> int64 {
     case need of {
-        2 -> lead band 31;
-        3 -> lead band 15;
-        _: uint32 -> lead band 7
+        2 -> lead - 192;
+        3 -> lead - 224;
+        _: int64 -> lead - 240
     }
 }
 
 // The smallest code point a sequence of `need` bytes may encode (shorter forms are overlong).
-fn smallest_code_point(need: uint32) -> uint32 {
+fn smallest_code_point(need: int64) -> int64 {
     case need of {
         2 -> 128;
         3 -> 2048;
-        _: uint32 -> 65536
+        _: int64 -> 65536
     }
 }
 
-fn is_scalar_value(cp: uint32, need: uint32) -> boolean {
+fn is_scalar_value(cp: int64, need: int64) -> boolean {
     in_range: boolean <- (cp >= smallest_code_point(need)) and (cp <= 1114111);
     in_range and ((cp < 55296) or (cp > 57343))
 }
 
-fn packed(cp: uint32, count: uint32) -> uint32 {
+fn packed(cp: int64, count: int64) -> int64 {
     cp * 8 + count
 }
 
-fn finish(acc: uint32, need: uint32) -> uint32 {
+fn finish(acc: int64, need: int64) -> int64 {
     case is_scalar_value(acc, need) of {
         true -> packed(acc, need);
         false -> packed(65533, need)
@@ -110,15 +112,15 @@ fn finish(acc: uint32, need: uint32) -> uint32 {
 }
 
 // p is the index of the next byte, taken the bytes consumed so far (the lead byte included).
-fn continuation(text: string, p: int64, n: int64, taken: uint32, need: uint32, acc: uint32) -> uint32 {
+fn continuation(text: string, p: int64, n: int64, taken: int64, need: int64, acc: int64) -> int64 {
     case taken == need of {
         true -> finish(acc, need);
         false -> case p >= n of {
             true -> packed(65533, taken);
             false -> {
-                b: uint32 <- byte_value(text, p);
-                case (b band 192) == 128 of {
-                    true -> continuation(text, p + 1, n, taken + 1, need, acc * 64 + (b band 63));
+                b: int64 <- byte_value(text, p);
+                case (b >= 128) and (b < 192) of {
+                    true -> continuation(text, p + 1, n, taken + 1, need, acc * 64 + (b - 128));
                     false -> packed(65533, taken)
                 }
             }
@@ -126,16 +128,16 @@ fn continuation(text: string, p: int64, n: int64, taken: uint32, need: uint32, a
     }
 }
 
-fn decode(text: string, i: int64) -> uint32 {
-    lead: uint32 <- byte_value(text, i);
-    need: uint32 <- lead_length(lead shr 3);
+fn decode(text: string, i: int64) -> int64 {
+    lead: int64 <- byte_value(text, i);
+    need: int64 <- lead_length(lead / 8);
     case need of {
         0 -> packed(65533, 1);
         1 -> packed(lead, 1);
-        _: uint32 -> continuation(text, i + 1, length_bytes(text), 1, need, lead_payload(lead, need))
+        _: int64 -> continuation(text, i + 1, length_bytes(text), 1, need, lead_payload(lead, need))
     }
 }
 
-fn code_point(p: uint32) -> uint32 { p shr 3 }
+fn code_point(p: int64) -> int64 { p / 8 }
 
-fn consumed(p: uint32) -> uint32 { p band 7 }
+fn consumed(p: int64) -> int64 { p - (p / 8) * 8 }
