@@ -1,0 +1,485 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// Styled text on the port test board's ST7789 panel, a second device worker beside device_st7789
+// (which stays as it is: trials compile it, and its message has no styling). Same hardware, same
+// windows, same init: 4-wire SPI mode 0 on SPI2, CS GPIO0, D/C GPIO45, RST GPIO1, SCL GPIO46,
+// SDA GPIO3, landscape 320 x 240, RGB565. The helpers up to panel_init, configure_pins, notify and
+// the wait loops are copies of device_st7789's (it exports only its worker); the text layer is new.
+//
+// Message: { op: :init | :fill | :styled_text | :hold | :notify, x: uint32, y: uint32, fg: uint32,
+// bg: uint32, size: uint32, weight: :regular | :bold, text: string, reply_to: actor_ref }.
+//   :init         maps the windows, sets SPI2 up and runs the panel init (the frame is black); first.
+//   :fill         the whole panel in colour `bg`.
+//   :styled_text  draws `text` (UTF-8) with its top left at (x, y), glyph pixels in `fg`, every
+//                 other pixel of each glyph cell in `bg` (so new text can be drawn over old text),
+//                 in the font of pixel height `size` (16 now: font_spleen_16; another size is one
+//                 more module of the same shape and one arm in each f_* function below; an unknown
+//                 size uses 16), `weight` :bold draws each glyph again one pixel to the right (the
+//                 cell is one pixel wider). Text is not wrapped: drawing stops before the first
+//                 glyph that would not fit inside 320 x 240.
+//   :hold         busy-waits `x` milliseconds in mailbox order.
+//   :notify       casts `x` to reply_to once everything before it has been drawn.
+// Colours are RGB565 (not byte swapped; the panel init sets the order).
+//
+// Text: the string is decoded with utf8_text@decode (one to four byte sequences; malformed or
+// truncated input gives U+FFFD), each code point is looked up in the font (font_spleen_16@
+// glyph_advance, 0 when the font has no glyph) and a code point without a glyph is drawn as an empty
+// box of the default cell size (the font's U+FFFD is a diamond, a different thing: that one means
+// "the input was broken"). Code points, bytes, rows and colours are all uint32; only the string
+// positions (int64, what byte_at and length_bytes take) are not.
+
+use DeviceDescription;
+use device_esp32s3_gpio;
+use device_esp32s3_spi2;
+use device_esp32s3_gpio_registers;
+use device_esp32s3_io_mux_registers;
+use device_esp32s3_spi2_registers;
+use device_esp32s3_system_registers;
+use board_pack;
+use utf8_text;
+use font_spleen_16;
+
+export st7789_text_worker/2;
+
+fn spin1(n: int64) -> int64 {
+    case n == 0 of { true -> 0; false -> spin1(n - 1) }
+}
+
+fn spin2(n: int64) -> int64 {
+    case n == 0 of { true -> 0; false -> spin2(n - 1) + spin1(n) }
+}
+
+fn settle(n: int64) -> int64 {
+    case n == 0 of { true -> 0; false -> settle(n - 1) + spin2(n) }
+}
+
+fn mask_cs() -> uint32 { one: uint32 <- 1; pin: uint32 <- board_pack@pin_display_cs(); one shl (pin band 31) }
+fn mask_rst() -> uint32 { one: uint32 <- 1; pin: uint32 <- board_pack@pin_display_reset(); one shl (pin band 31) }
+fn mask_dc() -> uint32 { one: uint32 <- 1; pin: uint32 <- board_pack@pin_display_dc(); one shl (pin band 31) }
+
+fn cs(g: device_window(L, (:esp32s3_gpio)), high: boolean) -> device_window(L, (:esp32s3_gpio)) {
+    sequence proc[register_rwr]
+        _: atom <- case high of {
+            true -> poke(g, :out_w1ts, mask_cs() impl Register32 {});
+            false -> poke(g, :out_w1tc, mask_cs() impl Register32 {})
+        }
+    produces
+        pure g
+    end
+}
+
+fn dc(g: device_window(L, (:esp32s3_gpio)), high: boolean) -> device_window(L, (:esp32s3_gpio)) {
+    sequence proc[register_rwr]
+        _: atom <- case high of {
+            true -> poke(g, :out1_w1ts, mask_dc() impl Register32 {});
+            false -> poke(g, :out1_w1tc, mask_dc() impl Register32 {})
+        }
+    produces
+        pure g
+    end
+}
+
+// Two pixels of one colour as a buffer word, each pixel's high byte first.
+fn pixel_pair(colour: uint32) -> uint32 {
+    hi: uint32 <- (colour shr 8) band 255;
+    lo: uint32 <- colour band 255;
+    p: uint32 <- hi bor (lo shl 8);
+    p bor (p shl 16)
+}
+
+// Two 16-bit parameters as four bytes, high byte first: the CASET and RASET parameter shape.
+fn param_pair(a: uint32, b: uint32) -> uint32 {
+    a_hi: uint32 <- (a shr 8) band 255;
+    a_lo: uint32 <- (a band 255) shl 8;
+    b_hi: uint32 <- ((b shr 8) band 255) shl 16;
+    b_lo: uint32 <- (b band 255) shl 24;
+    ((a_hi bor a_lo) bor b_hi) bor b_lo
+}
+
+// A command starts its own chip-select transaction (board_pack display_cs_per_command); D/C is low
+// for the byte and high afterwards, so the parameters and pixels that follow are data.
+fn cmd(g: device_window(L, (:esp32s3_gpio)), w: device_window(L, (:esp32s3_spi2)), c: uint32) -> (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) {
+    sequence proc[register_rwr]
+        one: uint32 <- 1;
+        g1: device_window(L, (:esp32s3_gpio)) <- cs(g, true);
+        _: int64 <- settle(4);
+        g2: device_window(L, (:esp32s3_gpio)) <- cs(g1, false);
+        g3: device_window(L, (:esp32s3_gpio)) <- dc(g2, false);
+        w1: device_window(L, (:esp32s3_spi2)) <- device_esp32s3_spi2@spi2_send_bytes(w, c, one);
+        g4: device_window(L, (:esp32s3_gpio)) <- dc(g3, true)
+    produces
+        pure (g4, w1)
+    end
+}
+
+fn dat(w: device_window(L, (:esp32s3_spi2)), d: uint32) -> device_window(L, (:esp32s3_spi2)) {
+    sequence proc[register_rwr]
+        one: uint32 <- 1;
+        r: device_window(L, (:esp32s3_spi2)) <- device_esp32s3_spi2@spi2_send_bytes(w, d, one)
+    produces
+        pure r
+    end
+}
+
+fn dat4(w: device_window(L, (:esp32s3_spi2)), word: uint32) -> device_window(L, (:esp32s3_spi2)) {
+    sequence proc[register_rwr]
+        four: uint32 <- 4;
+        r: device_window(L, (:esp32s3_spi2)) <- device_esp32s3_spi2@spi2_send_bytes(w, word, four)
+    produces
+        pure r
+    end
+}
+
+// Up to 32 pixels of one colour in one transfer.
+fn pixels(w: device_window(L, (:esp32s3_spi2)), colour: uint32, n: uint32) -> device_window(L, (:esp32s3_spi2)) {
+    sequence proc[register_rwr]
+        one: uint32 <- 1;
+        r: device_window(L, (:esp32s3_spi2)) <- device_esp32s3_spi2@spi2_send_bytes(w, pixel_pair(colour), n shl one)
+    produces
+        pure r
+    end
+}
+
+// n pixels of one colour: runs of 32 from the buffer loaded once, then the remainder.
+fn fill_pixels(w: device_window(L, (:esp32s3_spi2)), colour: uint32, n: uint32) -> device_window(L, (:esp32s3_spi2)) {
+    sequence proc[register_rwr]
+        one: uint32 <- 1;
+        five: uint32 <- 5;
+        pair: uint32 <- pixel_pair(colour);
+        rest: uint32 <- n band 31;
+        w1: device_window(L, (:esp32s3_spi2)) <- device_esp32s3_spi2@spi2_load_run(w, pair);
+        w2: device_window(L, (:esp32s3_spi2)) <- device_esp32s3_spi2@spi2_start_runs(w1, n shr five);
+        r: device_window(L, (:esp32s3_spi2)) <- case rest == 0 of {
+            true -> w2;
+            false -> device_esp32s3_spi2@spi2_send_bytes(w2, pair, rest shl one)
+        }
+    produces
+        pure r
+    end
+}
+
+fn set_window(g: device_window(L, (:esp32s3_gpio)), w: device_window(L, (:esp32s3_spi2)), x0: uint32, y0: uint32, x1: uint32, y1: uint32) -> (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) {
+    sequence proc[register_rwr]
+        (g1, w1) <- cmd(g, w, 0x2A);
+        w2: device_window(L, (:esp32s3_spi2)) <- dat4(w1, param_pair(x0, x1));
+        (g2, w3) <- cmd(g1, w2, 0x2B);
+        w4: device_window(L, (:esp32s3_spi2)) <- dat4(w3, param_pair(y0, y1));
+        (g3, w5) <- cmd(g2, w4, 0x2C)
+    produces
+        pure (g3, w5)
+    end
+}
+
+// Reset pulse, then the DCS init asm_13 uses, with one change of order: the whole frame is written
+// black before DISPON, so the first frame the panel shows is black instead of the leftover frame
+// memory asm_13 lets through (stripes sweeping to black). Delays are generous multiples of the
+// panel's minima.
+fn panel_init(g: device_window(L, (:esp32s3_gpio)), w: device_window(L, (:esp32s3_spi2))) -> (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) {
+    sequence proc[register_rwr]
+        _: atom <- poke(g, :out_w1ts, mask_cs() impl Register32 {});
+        _: atom <- poke(g, :out_w1ts, mask_rst() impl Register32 {});
+        _: int64 <- settle(30);
+        _: atom <- poke(g, :out_w1tc, mask_rst() impl Register32 {});
+        _: int64 <- settle(30);
+        _: atom <- poke(g, :out_w1ts, mask_rst() impl Register32 {});
+        _: int64 <- settle(80);
+        (g1, w1) <- cmd(g, w, 0x01);
+        _: int64 <- settle(80);
+        (g2, w2) <- cmd(g1, w1, 0x11);
+        _: int64 <- settle(80);
+        (g3, w3) <- cmd(g2, w2, 0x3A);
+        w4: device_window(L, (:esp32s3_spi2)) <- dat(w3, 0x55);
+        (g4, w5) <- cmd(g3, w4, 0x36);
+        w6: device_window(L, (:esp32s3_spi2)) <- dat(w5, 0xA0);
+        (g5, w7) <- cmd(g4, w6, 0x13);
+        (g6, w8) <- cmd(g5, w7, 0x21);
+        (g7, w9) <- set_window(g6, w8, 0, 0, 319, 239);
+        w10: device_window(L, (:esp32s3_spi2)) <- fill_pixels(w9, 0, 76800);
+        (g8, w11) <- cmd(g7, w10, 0x29);
+        _: int64 <- settle(30)
+    produces
+        pure (g8, w11)
+    end
+}
+
+// Five pads as outputs; then SCL and SDA hand their pads to SPI2's clock and data signals.
+fn configure_pins(g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux))) -> (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux))) {
+    sequence proc[register_rwr]
+        cs: uint32 <- board_pack@pin_display_cs();
+        rst: uint32 <- board_pack@pin_display_reset();
+        sda: uint32 <- board_pack@pin_display_mosi();
+        dc: uint32 <- board_pack@pin_display_dc();
+        scl: uint32 <- board_pack@pin_display_clk();
+        fspiclk_out: uint32 <- 101;
+        fspid_out: uint32 <- 103;
+        (g1, m1) <- device_esp32s3_gpio@make_output(g, m, cs);
+        (g2, m2) <- device_esp32s3_gpio@make_output(g1, m1, rst);
+        (g3, m3) <- device_esp32s3_gpio@make_output(g2, m2, sda);
+        (g4, m4) <- device_esp32s3_gpio@make_output(g3, m3, dc);
+        (g5, m5) <- device_esp32s3_gpio@make_output(g4, m4, scl);
+        g6: device_window(L, (:esp32s3_gpio)) <- device_esp32s3_gpio@route_signal(g5, sda, fspid_out);
+        g7: device_window(L, (:esp32s3_gpio)) <- device_esp32s3_gpio@route_signal(g6, scl, fspiclk_out)
+    produces
+        pure (g7, m5)
+    end
+}
+
+// Casts `value` to `reply_to` (:notify).
+fn notify(w: device_window(L, (:esp32s3_spi2)), reply_to: actor_ref, value: uint32) -> device_window(L, (:esp32s3_spi2)) {
+    sequence proc[concurrency]
+        _: boolean <- cast(reply_to, value impl ActorMessage {})
+    produces
+        pure w
+    end
+}
+
+fn wait_spin(n: int64) -> int64 {
+    case n == 0 of { true -> 0; false -> wait_spin(n - 1) }
+}
+
+fn wait_ms(n: uint32) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            _: int64 <- wait_spin(400);
+            wait_ms(n - 1)
+        }
+    }
+}
+
+
+// ---- the font, by size: one arm per size in each of these ------------------------------------
+
+fn f_height(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_height();
+        _: uint32 -> font_spleen_16@font_height()
+    }
+}
+
+fn f_row_bits(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_row_bits();
+        _: uint32 -> font_spleen_16@font_row_bits()
+    }
+}
+
+fn f_rows_per_word(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_rows_per_word();
+        _: uint32 -> font_spleen_16@font_rows_per_word()
+    }
+}
+
+fn f_default_advance(size: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@font_default_advance();
+        _: uint32 -> font_spleen_16@font_default_advance()
+    }
+}
+
+fn f_advance(size: uint32, cp: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@glyph_advance(cp);
+        _: uint32 -> font_spleen_16@glyph_advance(cp)
+    }
+}
+
+fn f_word(size: uint32, key: uint32) -> uint32 {
+    case size of {
+        16 -> font_spleen_16@glyph_word(key);
+        _: uint32 -> font_spleen_16@glyph_word(key)
+    }
+}
+
+// ---- cells ----------------------------------------------------------------------------------------
+
+fn is_bold(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }) -> boolean {
+    case msg.weight of {
+        :bold -> true;
+        _: atom -> false
+    }
+}
+
+// The advance of the glyph for cp, or the default width for a code point without one.
+fn glyph_width(size: uint32, cp: uint32) -> uint32 {
+    adv: uint32 <- f_advance(size, cp);
+    case adv == 0 of {
+        true -> f_default_advance(size);
+        false -> adv
+    }
+}
+
+// The width of the cell drawn for cp: the glyph's width, one more when bold.
+fn cell_width(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, cp: uint32) -> uint32 {
+    case is_bold(msg) of {
+        true -> glyph_width(msg.size, cp) + 1;
+        false -> glyph_width(msg.size, cp)
+    }
+}
+
+// Row r of the glyph for cp: row_bits bits, leftmost pixel in the top bit.
+fn glyph_row(size: uint32, cp: uint32, r: uint32) -> uint32 {
+    per: uint32 <- f_rows_per_word(size);
+    bits: uint32 <- f_row_bits(size);
+    index: uint32 <- r / per;
+    word: uint32 <- f_word(size, cp * 32 + index);
+    (word shr ((r - index * per) * bits)) band ((1 shl bits) - 1)
+}
+
+// The empty box for a code point without a glyph: a frame one pixel inside the cell, rows 2 to
+// h - 3 and columns 1 to w - 2.
+fn tofu_row(size: uint32, r: uint32) -> uint32 {
+    h: uint32 <- f_height(size);
+    w: uint32 <- f_default_advance(size);
+    bits: uint32 <- f_row_bits(size);
+    top_and_bottom: uint32 <- ((1 shl (w - 2)) - 1) shl (bits - (w - 1));
+    sides: uint32 <- (1 shl (bits - 2)) bor (1 shl (bits - w + 1));
+    inside: boolean <- (r >= 2) and (r + 3 <= h);
+    case inside of {
+        false -> 0;
+        true -> case (r == 2) or (r + 3 == h) of {
+            true -> top_and_bottom;
+            false -> sides
+        }
+    }
+}
+
+// Row r of the cell as a pixel pattern, leftmost pixel in bit row_bits, one wider than the stored
+// row: a regular glyph is the row shifted up one, a bold one adds the row itself, which is the same
+// row drawn one pixel to the right.
+fn cell_row(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, cp: uint32, r: uint32) -> uint32 {
+    base: uint32 <- case f_advance(msg.size, cp) == 0 of {
+        true -> tofu_row(msg.size, r);
+        false -> glyph_row(msg.size, cp, r)
+    };
+    case is_bold(msg) of {
+        true -> (base shl 1) bor base;
+        false -> base shl 1
+    }
+}
+
+fn pixel_colour(pattern: uint32, shift: uint32, fg: uint32, bg: uint32) -> uint32 {
+    case ((pattern shr shift) band 1) == 1 of {
+        true -> fg;
+        false -> bg
+    }
+}
+
+fn cell_columns(w: device_window(L, (:esp32s3_spi2)), msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, pattern: uint32, c: uint32, cell_w: uint32) -> device_window(L, (:esp32s3_spi2)) {
+    sequence proc[register_rwr]
+        result: device_window(L, (:esp32s3_spi2)) <- case c == cell_w of {
+            true -> w;
+            false -> cell_columns(pixels(w, pixel_colour(pattern, f_row_bits(msg.size) - c, msg.fg, msg.bg), 1), msg, pattern, c + 1, cell_w)
+        }
+    produces
+        pure result
+    end
+}
+
+fn cell_rows(w: device_window(L, (:esp32s3_spi2)), msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, cp: uint32, r: uint32, cell_w: uint32) -> device_window(L, (:esp32s3_spi2)) {
+    sequence proc[register_rwr]
+        result: device_window(L, (:esp32s3_spi2)) <- case r == f_height(msg.size) of {
+            true -> w;
+            false -> cell_rows(cell_columns(w, msg, cell_row(msg, cp, r), 0, cell_w), msg, cp, r + 1, cell_w)
+        }
+    produces
+        pure result
+    end
+}
+
+fn draw_cell(g: device_window(L, (:esp32s3_gpio)), w: device_window(L, (:esp32s3_spi2)), msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, x: uint32, cp: uint32) -> (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) {
+    sequence proc[register_rwr]
+        cell_w: uint32 <- cell_width(msg, cp);
+        (g1, w1) <- set_window(g, w, x, msg.y, x + cell_w - 1, msg.y + f_height(msg.size) - 1);
+        w2: device_window(L, (:esp32s3_spi2)) <- cell_rows(w1, msg, cp, 0, cell_w)
+    produces
+        pure (g1, w2)
+    end
+}
+
+// Draws the glyphs of msg.text from byte i on, the first at column x.
+fn draw_text(g: device_window(L, (:esp32s3_gpio)), w: device_window(L, (:esp32s3_spi2)), msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, x: uint32, i: int64) -> (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) {
+    sequence proc[register_rwr]
+        packed: uint32 <- case i >= length_bytes(msg.text) of {
+            true -> 0;
+            false -> utf8_text@decode(msg.text, i)
+        };
+        cp: uint32 <- utf8_text@code_point(packed);
+        fits: boolean <- (i < length_bytes(msg.text)) and (x + cell_width(msg, cp) <= 320);
+        result: (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) <- case fits of {
+            false -> (g, w);
+            true -> {
+                (g1, w1) <- draw_cell(g, w, msg, x, cp);
+                draw_text(g1, w1, msg, x + cell_width(msg, cp), i + to_int64(utf8_text@consumed(packed)))
+            }
+        }
+    produces
+        pure result
+    end
+}
+
+fn draw_styled(g: device_window(L, (:esp32s3_gpio)), w: device_window(L, (:esp32s3_spi2)), msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }) -> (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) {
+    sequence proc[register_rwr]
+        result: (device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_spi2))) <- case msg.y + f_height(msg.size) <= 240 of {
+            true -> draw_text(g, w, msg, msg.x, 0);
+            false -> (g, w)
+        }
+    produces
+        pure result
+    end
+}
+
+fn st7789_text_worker(msg: { op: atom, x: uint32, y: uint32, fg: uint32, bg: uint32, size: uint32, weight: atom, text: string, reply_to: actor_ref }, state: :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_spi2)), device_window(L, (:esp32s3_system)))) -> (:no_reply, :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_spi2)), device_window(L, (:esp32s3_system)))) {
+    sequence proc[register_rwr]
+        next: :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_spi2)), device_window(L, (:esp32s3_system))) <- case state of {
+            :unmapped -> case msg.op of {
+                :init -> {
+                    g: device_window(L, (:esp32s3_gpio)) <- map_device((:esp32s3_gpio), 0x60004000); // board_pack window 1
+                    m: device_window(L, (:esp32s3_io_mux)) <- map_device((:esp32s3_io_mux), 0x60009000); // board_pack window 3
+                    s: device_window(L, (:esp32s3_system)) <- map_device((:esp32s3_system), 0x600C0000); // board_pack window 8
+                    w: device_window(L, (:esp32s3_spi2)) <- map_device((:esp32s3_spi2), 0x60024000); // board_pack window 9
+                    s1: device_window(L, (:esp32s3_system)) <- device_esp32s3_spi2@spi2_enable(s);
+                    w1: device_window(L, (:esp32s3_spi2)) <- device_esp32s3_spi2@spi2_init(w);
+                    (g1, m1) <- configure_pins(g, m);
+                    (g2, w2) <- panel_init(g1, w1);
+                    (:mapped, g2, m1, w2, s1)
+                };
+                _: atom -> :unmapped
+            };
+            (:mapped, g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), w: device_window(L, (:esp32s3_spi2)), s: device_window(L, (:esp32s3_system))) -> case msg.op of {
+                :fill -> {
+                    (g1, w1) <- set_window(g, w, 0, 0, 319, 239);
+                    (:mapped, g1, m, fill_pixels(w1, msg.bg, 76800), s)
+                };
+                :styled_text -> {
+                    (g1, w1) <- draw_styled(g, w, msg);
+                    (:mapped, g1, m, w1, s)
+                };
+                :hold -> {
+                    _: int64 <- wait_ms(msg.x);
+                    (:mapped, g, m, w, s)
+                };
+                :notify -> (:mapped, g, m, notify(w, msg.reply_to, msg.x), s);
+                _: atom -> (:mapped, g, m, w, s)
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
