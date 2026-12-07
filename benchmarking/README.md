@@ -43,13 +43,13 @@ Claims one block of memory, frees it, and repeats: 10,000 cycles of the same 8 K
 
 The claim size is the one constant `claim_bytes()` at the top of `main.silica` (a multiple of 8); `cycle_count()` is the number of timed cycles. On the Nucleo, 8 KiB fits the chip's 96 KiB + 32 KiB of SRAM with room to spare: the buffer takes one stack chunk of about 9.1 KiB out of the 29,696-byte SRAM2 chunk arena. Sixteen untimed warm-up cycles run first, so the timed cycles do not include the runtime taking that chunk from the heap. Time comes from `monotonic_time()`, which on the Nucleo resolves 12.5 ns (SysTick at 80 MHz).
 
-Memory is zeroed on claim and again on release on every target (specification section 12.4.4), so each cycle's buffer is cleared twice. Warm claim and free of 8 KiB, 2026-12-06 (commit 2c30640a41; data in `claim_free_app/data/`):
+Memory is zeroed on claim and again on release on every target (specification section 12.4.4), so each cycle's buffer is cleared twice. Warm claim and free of 8 KiB, 2026-12-06 (commit 2c30640a41) except linux_x86_64, rerun 2026-12-07 (compiler built from 0c4735e0cf, governor performance; data in `claim_free_app/data/`):
 
 | Target | Time per claim (ns) |
 | --- | --- |
 | apple_silicon_mac (M4) | 93-143 |
 | linux_aarch64 (Pi 5) | 284-341 |
-| linux_x86_64 (Ryzen 5 PRO 3400G) | two clusters: 766-804 and 1,734-1,815 (cause not established) |
+| linux_x86_64 (Ryzen 5 PRO 3400G) | 605-747: two clusters, 605 (two runs) and 737-747 (three runs), about 1.22x apart; 2026-12-06 on an older compiler was 766-804 and 1,734-1,815 (cause not established) |
 | ESP32-S3_raw | 97,056 |
 | STM32-L476RG_raw (Nucleo) | 116,718 |
 
@@ -97,13 +97,13 @@ COLD minus WARM ns, 8 KiB: <ns>
 
 Each claim reads its buffer's last element before storing and the passes check the sums (`bad passes: 0`; exit status 0 when all are right). Caveats: the workers are visited in allocation order, so a hardware prefetcher may help the cold zeroing; the token may hop between cores; on `linux_x86_64` the first stack chunk is 4,032 bytes, so the 8 KiB claim moves to a second chunk inside the timed interval and the 2 KiB figure is the one to compare across hosts. Its own README has the details.
 
-Results on 2026-12-06 (commit 2c30640a41, three runs per host; data in `claim_free_cold_app/data/`):
+Results on 2026-12-06 (commit 2c30640a41, three runs per host; the Ryzen row is the 2026-12-07 rerun at 0c4735e0cf with governor performance, the 2026-12-06 Ryzen figures were about 3,190 / 2,380 / 800 and 920 / 510 / 410; data in `claim_free_cold_app/data/`):
 
 | Host | 8 KiB cold / warm / difference (ns) | 2 KiB cold / warm / difference (ns) |
 | --- | --- | --- |
 | Apple M4 | 172-176 / about 154 / about 19 | about 112 / 86 / about 25 |
 | Raspberry Pi 5 | about 1,110 / about 400 / about 700 | about 480 / 88-112 / about 385 |
-| Ryzen 5 PRO 3400G | about 3,190 / about 2,380 / about 800 | about 920 / about 510 / about 410 |
+| Ryzen 5 PRO 3400G | about 1,650 / about 855 / about 800 | about 495 / 176 / about 318 |
 
 ```sh
 cd claim_free_cold_app

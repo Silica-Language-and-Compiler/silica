@@ -9,30 +9,30 @@ Exported from the Claude Docs white paper. The Claude Docs copy and this file ho
 
 Silica zeroes memory when it is claimed and again when it is released, on every target, and a warm claim and free of 8 KiB takes from about 0.1 microseconds on the Apple M4 to about 0.1 milliseconds on the two microcontroller boards.
 
-This is the language's design (specification section 12.4.4): neither zeroing is ever skipped, on any platform. Memory that its owner keeps, such as a state hole that is reused, is cleared when it is freed only. The measurements below are of that design, on one compiler commit (2c30640a41), on 2026-12-06.
+This is the language's design (specification section 12.4.4): neither zeroing is ever skipped, on any platform. Memory that its owner keeps, such as a state hole that is reused, is cleared when it is freed only. The measurements below are of that design, on 2026-12-06 at one compiler commit (2c30640a41) for the Mac, the Pi 5 and the two boards, and on 2026-12-07 for the Ryzen (commit 0c4735e0cf, after the release-path changes).
 
 | Target | Hardware | Warm claim and free of 8 KiB (ns) | Runs |
 | --- | --- | --- | --- |
 | apple_silicon_mac | Apple M4 | 93-143 (four of five runs 93-103) | 5 |
 | linux_aarch64 | Raspberry Pi 5 | 284-341 | 5 |
-| linux_x86_64 | AMD Ryzen 5 PRO 3400G | two clusters: 766-804 and 1,734-1,815 | 3 and 2 |
+| linux_x86_64 | AMD Ryzen 5 PRO 3400G | 605-747 (two clusters: 605 and 737-747; 2026-12-07 rerun) | 5 |
 | ESP32-S3_raw | ESP32-S3 | 97,056 | 3, identical |
 | STM32-L476RG_raw | NUCLEO-L476RG | 116,718 | 3, identical |
 
-Source: benchmarking/claim_free_app/data/20261206T*.txt. Each time is the mean of 10,000 cycles within one run.
+Source: benchmarking/claim_free_app/data/20261206T*.txt, except the Ryzen row: 20261207T111121Z_linux_x86_64_claim_free*.txt. Each time is the mean of 10,000 cycles within one run.
 
 - The two boards repeat to the nanosecond. The three hosted targets vary from run to run.
-- On Linux x86-64 the runs fall into two clusters about 2.2 times apart. Earlier runs on the same machine showed the same split. The cause is not established, so the two clusters are reported separately and are not averaged.
-- With cold memory (not in any cache level) the same claim and free costs about 20 ns more on the Apple M4, about 700 ns more on the Raspberry Pi 5 and about 800 ns more on the Ryzen, for 8 KiB.
+- On Linux x86-64 the five runs of 2026-12-07 fall into two clusters (605 ns twice, 737-747 ns three times) about 1.22 times apart. The 2026-12-06 runs on the older compiler split about 2.3 times apart (766-804 and 1,734-1,815 ns). The cause is not established; the clusters are reported separately and are not averaged.
+- With cold memory (not in any cache level) the same claim and free costs about 20 ns more on the Apple M4, about 700 ns more on the Raspberry Pi 5 and about 800 ns more on the Ryzen, for 8 KiB (Ryzen: 2026-12-07 rerun).
 - The rewritten zero loops, and DC ZVA and PIE stores where a chip has them, are what keep the cost of the second zeroing small. The sections below give the earlier measurements that led to them.
 
 | Target | Cold minus warm, 8 KiB (ns) | Cold minus warm, 2 KiB (ns) |
 | --- | --- | --- |
 | Apple M4 | about 19 (19-20) | about 25 (24-27) |
 | Raspberry Pi 5 | about 700 (669-753) | about 385 (368-404) |
-| Ryzen 5 PRO 3400G | about 800 (763-844) | about 410 (408-411) |
+| Ryzen 5 PRO 3400G | about 800 (791-809) | about 318 (317-320) |
 
-Source: benchmarking/claim_free_cold_app/data/20261206T*.txt, three runs per target; the Cold memory section gives the method.
+Source: benchmarking/claim_free_cold_app/data/20261206T*.txt, three runs per target (the Ryzen row: 20261207T1111*_linux_x86_64_claim_free_cold.txt, three runs); the Cold memory section gives the method.
 
 ## Targets and chips
 
@@ -61,24 +61,28 @@ The program lives in benchmarking/claim_free_app. Each target is run with build.
 - Compilers: each target's normal build at each commit on branch clear-on-release. The first Nucleo run used published compiler 999965.
 - Repeats: three runs per configuration where noted.
 - Board runs are exactly repeatable, identical to the nanosecond across runs.
-- Hosted runs vary from run to run. On Linux x86-64 the runs form two clusters (see Warm claim and free, 2026-12-06).
+- Hosted runs vary from run to run. On Linux x86-64 the runs form two clusters (see Warm claim and free, 2026-12-06 and the Ryzen rerun below).
 
 ## Warm claim and free, 2026-12-06
 
-Every target was run on the same commit, 2c30640a41, with that target's normal compiler; the git line and the compiler md5 are in each data file's header.
+Every target except the Ryzen was run on the same commit, 2c30640a41, with that target's normal compiler; the git line and the compiler md5 are in each data file's header. The Ryzen was rerun on 2026-12-07 (see below).
 
 | Target | Runs (ns per 8 KiB claim and free) | Range (ns) |
 | --- | --- | --- |
 | Apple M4 | 143, 103, 101, 102, 93 | 93-143 |
 | Raspberry Pi 5 | 284, 295, 300, 310, 341 | 284-341 |
-| Ryzen 5 PRO 3400G, low cluster | 766, 798, 804 | 766-804 |
-| Ryzen 5 PRO 3400G, high cluster | 1,734, 1,815 | 1,734-1,815 |
+| Ryzen 5 PRO 3400G, 2026-12-07, low cluster | 605, 605 | 605 |
+| Ryzen 5 PRO 3400G, 2026-12-07, high cluster | 739, 747, 737 | 737-747 |
 | ESP32-S3 | 97,056, 97,056, 97,056 | 97,056 |
 | NUCLEO-L476RG | 116,718, 116,718, 116,718 | 116,718 |
 
 The Apple M4's first run (143 ns) is the slowest of its five; the other four are 93-103 ns. The cause was not investigated.
 
-**Linux x86-64 is bimodal.** Five runs on 2026-12-06 gave 766, 798 and 804 ns in one cluster and 1,734 and 1,815 ns in the other, about 2.2 times higher. The runs in both clusters used the same binary on the same machine, and both clusters occurred within the same minute. Runs on 2026-12-03 and 2026-12-05 split the same way: for example 579, 643, 688, 693, 695, 712, 749, 759, 777, 783 and 795 ns in the low cluster, and 1,326, 1,372, 1,592, 1,593, 1,662 and 1,868 ns in the high one. We have not established the cause. Until the cause is known, a single x86-64 figure would mislead, so both clusters are given.
+**Linux x86-64, rerun on 2026-12-07.** The Ryzen was measured again with the same procedure and run counts as on 2026-12-06 (five claim_free runs, three claim_free_cold runs). Conditions: AMD Ryzen 5 PRO 3400G (Zen+, 4 cores, 8 threads, 4 KiB pages) on nix, idle (load 0.00), unpinned, frequency governor performance (set for this run; the 2026-12-06 runs used the default schedutil), boost on. The compiler was md5 701e2d13, built from 0c4735e0cf; the data headers' git line reads "84b6e087a0 on memory-followups" because the remote copy was not a checkout, and the x86 compiler code is identical between the two. The 2026-12-06 Ryzen data used md5 619ce33d at 2c30640a41, which is older and predates the release-path changes, so the two sets differ in compiler as well as in governor.
+
+The five runs gave 605, 739, 747, 737 and 605 ns per claim and free. They form two clusters, 605 ns (two runs) and 737-747 ns (three runs), about 1.22 times apart. On 2026-12-06 the same machine gave 766, 798 and 804 ns in one cluster and 1,734 and 1,815 ns in the other, about 2.3 times apart; runs on 2026-12-03 and 2026-12-05 also split, for example 579 to 795 ns in the low cluster and 1,326 to 1,868 ns in the high one. The split has therefore narrowed from about 2.3 times to about 1.22 times between the two compiler builds, and the low cluster is faster than before (605 against 766-804 ns). Whether the compiler change caused either is not established, because the governor changed at the same time.
+
+A frequency test on the same day ran claim_free 80 times, in series of 20: governor schedutil and governor performance, each pinned to CPU 2 and unpinned. No series showed clusters. The medians were 606-610 ns, with one unpinned outlier of about 780-790 ns per series. So the governor setting alone is not the cause of the clusters, and the clusters of the five-run set did not reappear in the 80-run test with the same binary. During those runs cpu2's scaling_cur_freq kept switching between about 2.59 and 3.11 GHz even under performance. That ratio, about 1.2, matches the 1.22 gap between the new clusters. This is a hypothesis and has not been tested; we have not established the cause of the clusters, and a single x86-64 figure would still mislead, so both clusters are given.
 
 ## Zero on claim: original loop vs fast loop
 
@@ -232,7 +236,7 @@ In claim_free, each claim's 8 KiB buffer is therefore cleared twice: on claim an
 | Raspberry Pi 5 | 268 | 480 | 1.79x |
 | Ryzen 5 PRO 3400G | 386 (median of 21 interleaved runs) | 734 (median of 21, unpinned, cores warmed) | 1.90x |
 
-These are the 2026-12-03 and earlier runs. The Apple M4 is left out: its single claim-only run (244 ns) was slower than its claim-and-release runs (about 176 ns), which cannot be right, since claim and release does all the claim-only work and more; the run, about 2.4 ms in all, was probably slowed by clock ramp-up. Two zeroings cost about 1.8 to 2 times one on every target that has a usable pair. The Ryzen figures are before the two-cluster behaviour above was recognised, and the medians of 21 runs sit in the low cluster. Pinning the process to one core is not used, because the runtime's scheduler threads then share that core (about 1,590 ns either way).
+These are the 2026-12-03 and earlier runs. The Apple M4 is left out: its single claim-only run (244 ns) was slower than its claim-and-release runs (about 176 ns), which cannot be right, since claim and release does all the claim-only work and more; the run, about 2.4 ms in all, was probably slowed by clock ramp-up. Two zeroings cost about 1.8 to 2 times one on every target that has a usable pair. The Ryzen figures are before the two-cluster behaviour above was recognised, and the medians of 21 runs sit in the low cluster. They were taken with an older compiler than the 2026-12-07 rerun, whose low cluster (605 ns) is faster than that 734 ns median, so the 1.90x ratio is not restated for the newer compiler. Pinning the process to one core is not used, because the runtime's scheduler threads then share that core (about 1,590 ns either way).
 
 ## Chip-level zeroing
 
@@ -257,7 +261,7 @@ The x86-64 target uses no chip-level feature in its runtime. CLZERO exists on th
 
 ## Cold memory
 
-With 8 KiB of memory that is in no cache level, a claim and free costs about 20 ns more than warm on the Apple M4, about 700 ns more on the Raspberry Pi 5 and about 800 ns more on the Ryzen 5 PRO 3400G.
+With 8 KiB of memory that is in no cache level, a claim and free costs about 20 ns more than warm on the Apple M4, about 700 ns more on the Raspberry Pi 5 and about 800 ns more on the Ryzen 5 PRO 3400G (rerun of 2026-12-07).
 
 claim_free claims every buffer at the same address, so its buffer never leaves L1: a best case. A second program, benchmarking/claim_free_cold_app, measures the same claim and free (8 KiB alloc_buf, zeroed on claim, cleared on release) when the memory is cold, next to the same claim when it is warm, on the three hosted targets. There is no board version: the Nucleo has no cache.
 
@@ -273,16 +277,16 @@ A 2 KiB claim is measured as well. On Linux x86-64 the first stack chunk has 4,0
 | Apple M4 | 2 KiB | 111-113 | 86 | 24-27 |
 | Raspberry Pi 5 | 8 KiB | 1,091-1,128 | 375-442 | 669-753 |
 | Raspberry Pi 5 | 2 KiB | 473-493 | 88-112 | 368-404 |
-| Ryzen 5 PRO 3400G | 8 KiB | 3,155-3,222 | 2,377-2,391 | 763-844 |
-| Ryzen 5 PRO 3400G | 2 KiB | 918-930 | 509-519 | 408-411 |
+| Ryzen 5 PRO 3400G, 2026-12-07 | 8 KiB | 1,648-1,661 | 852-858 | 791-809 |
+| Ryzen 5 PRO 3400G, 2026-12-07 | 2 KiB | 494-496 | 176 | 317-320 |
 
-Source: benchmarking/claim_free_cold_app/data/20261206T*.txt, three runs per target, commit 2c30640a41. Times are per claim and free, with the clock overhead subtracted.
+Source: benchmarking/claim_free_cold_app/data/20261206T*.txt, three runs per target, commit 2c30640a41, except the Ryzen rows: 20261207T1111*_linux_x86_64_claim_free_cold.txt, three runs, commit 0c4735e0cf, governor performance, clock overhead about 47 ns. The Ryzen's 2026-12-06 figures (older compiler, default governor) were 8 KiB cold 3,155-3,222, warm 2,377-2,391, difference 763-844 ns and 2 KiB cold 918-930, warm 509-519, difference 408-411 ns. Times are per claim and free, with the clock overhead subtracted.
 
-These warm figures are higher than the claim_free figures above. The two programs time different things: claim_free averages 10,000 back-to-back cycles, while claim_free_cold times one claim and free per worker visit, including the call and the second warm claim, so the two sets of figures are not interchangeable. The Ryzen's warm 8 KiB figure (about 2.4 microseconds) also includes the move to a second chunk. Known limits: the Mac's clock resolves about 1 microsecond, so single intervals are 0 or 1,000 ns and only their sum of 65,536 is meaningful (standard error about 2 ns or less per claim); the token hops between cores, so a worker's lines may sit in another core's cache; and the workers are visited in allocation order, which may help a hardware prefetcher. The Ryzen runs were not checked for the two-cluster behaviour of claim_free; its three cold-app runs agree within about 3%.
+These warm figures are higher than the claim_free figures above. The two programs time different things: claim_free averages 10,000 back-to-back cycles, while claim_free_cold times one claim and free per worker visit, including the call and the second warm claim, so the two sets of figures are not interchangeable. The Ryzen's warm 8 KiB figure (about 0.86 microseconds) also includes the move to a second chunk. It was about 2.4 microseconds on 2026-12-06 and fell by about 2.8 times with the newer compiler and the performance governor; we have not separated the two effects. Known limits: the Mac's clock resolves about 1 microsecond, so single intervals are 0 or 1,000 ns and only their sum of 65,536 is meaningful (standard error about 2 ns or less per claim); the token hops between cores, so a worker's lines may sit in another core's cache; and the workers are visited in allocation order, which may help a hardware prefetcher. The three Ryzen cold-app runs of 2026-12-07 agree within about 1%; the cold app was not checked for the two-cluster behaviour of claim_free.
 
 ## Appendix: data and commits
 
-Seven commits on branch clear-on-release produced the measurements up to 2026-12-05, newest first. The 2026-12-06 runs, warm and cold, were made at commit 2c30640a41.
+Seven commits on branch clear-on-release produced the measurements up to 2026-12-05, newest first. The 2026-12-06 runs, warm and cold, were made at commit 2c30640a41; the 2026-12-07 Ryzen rerun used a compiler built from 0c4735e0cf.
 
 | Commit | Change |
 | --- | --- |
@@ -295,4 +299,4 @@ Seven commits on branch clear-on-release produced the measurements up to 2026-12
 | 6afc91bc49 | Fast zeroing on every target |
 | 275d6b4173 | Nucleo fast zero loop |
 
-The 107 warm-run data files are in benchmarking/claim_free_app/data/, named \<UTC time\>\_\<target\>\_claim_free.txt; the 9 cold-run files are in benchmarking/claim_free_cold_app/data/, named \<UTC time\>\_\<target\>\_claim_free_cold.txt. Each holds the git commit, the compiler file and its md5, and the run's console output. The original-loop runs used the published compilers 999895 (Mac), 999921 (Pi 5), 999929 (Ryzen), 999934 (ESP32-S3) and 999965 (Nucleo).
+The 112 warm-run data files are in benchmarking/claim_free_app/data/, named \<UTC time\>\_\<target\>\_claim_free.txt; the 12 cold-run files are in benchmarking/claim_free_cold_app/data/, named \<UTC time\>\_\<target\>\_claim_free_cold.txt. Each holds the git commit, the compiler file and its md5, and the run's console output. The original-loop runs used the published compilers 999895 (Mac), 999921 (Pi 5), 999929 (Ryzen), 999934 (ESP32-S3) and 999965 (Nucleo).
