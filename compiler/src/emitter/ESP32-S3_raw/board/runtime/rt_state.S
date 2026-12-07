@@ -1781,7 +1781,37 @@ rt_move_down_bytes:
     .size   rt_move_down_bytes, . - rt_move_down_bytes
 
 // ---- the frame evacuation's two passes (rt_frame.S silica_rt_ev_frame) ----------------------------
+// rt_frame_root_desc(a2 = value lo, a3 = kind, a4 = aux) -> a2 = the descriptor of the root's words when
+// the root is an aggregate (AGG, or a SUM alternative the table knows) that is OLD under the frame rule,
+// 0 otherwise. Such a root is the caller's own result slot, which the callee filled: the node stays
+// where it is, but its words may name nodes in the callee's frames, so both passes follow them (the
+// copy stores each word back in place). Any other old root (an argument handed back, a constant, a
+// state node) has only old words: the measure adds nothing and no copy pass follows.
+    .align  4
+    .type   rt_frame_root_desc, @function
+rt_frame_root_desc:
+    entry   a1, 32
+    movi    a8, 65536
+    bltu    a2, a8, 9f
+    beqi    a3, 4, 1f
+    bnei    a3, 5, 9f
+1:  mov     a10, a2
+    call8   rt_is_old
+    beqz    a10, 9f
+    beqi    a3, 4, 2f
+    mov     a10, a2
+    mov     a11, a4
+    call8   rt_sum_desc
+    mov     a2, a10
+    retw
+2:  mov     a2, a4
+    retw
+9:  movi    a2, 0
+    retw
+    .size   rt_frame_root_desc, . - rt_frame_root_desc
+
 // silica_rt_frame_measure(a2 = value, a3 = kind, a4 = aux, a5 = p, a6 = C0) -> a2 = bytes rounded to 16.
+// An old aggregate root is not a node to copy, but its words are followed (rt_frame_root_desc).
     .align  4
     .global silica_rt_frame_measure
     .type   silica_rt_frame_measure, @function
@@ -1800,8 +1830,17 @@ silica_rt_frame_measure:
     l32i    a10, a1, 0
     l32i    a11, a1, 4
     l32i    a12, a1, 8
+    call8   rt_frame_root_desc
+    beqz    a10, 1f
+    mov     a11, a10
+    l32i    a10, a1, 0
+    call8   rt_sm_fields                // an old aggregate root: its words
+    j       2f
+1:  l32i    a10, a1, 0
+    l32i    a11, a1, 4
+    l32i    a12, a1, 8
     call8   rt_sm_val
-    call8   rt_tab_drop
+2:  call8   rt_tab_drop
     call8   rt_ccb
     l32i    a2, a10, CCB_TOTAL
     addi    a2, a2, 15
@@ -1846,13 +1885,25 @@ silica_rt_frame_copy:
     movi    a10, 0
     call8   rt_spine_again
     l32i    a10, a1, 0
+    l32i    a11, a1, 8
+    l32i    a12, a1, 12
+    call8   rt_frame_root_desc
+    beqz    a10, 1f
+    mov     a12, a10                    // an old aggregate root: each word's copy is stored back in
+    l32i    a10, a1, 0                  // place and the root is answered as it came
+    mov     a11, a10
+    call8   rt_sc_fields
+    l32i    a2, a1, 0
+    l32i    a3, a1, 4
+    j       2f
+1:  l32i    a10, a1, 0
     l32i    a11, a1, 4
     l32i    a12, a1, 8
     l32i    a13, a1, 12
     call8   rt_sc_val
     mov     a2, a10
     mov     a3, a11
-    call8   rt_tab_drop
+2:  call8   rt_tab_drop
     retw
     .size   silica_rt_frame_copy, . - silica_rt_frame_copy
 
