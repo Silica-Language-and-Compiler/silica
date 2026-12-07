@@ -231,6 +231,7 @@ int16      int32      int64      lifetime  mailbox  mem       module    network_
 of         performance_cores proc      produces  provided pub       pure      recv      ref       region    register_rwr required return
 sequence   spawn     spawn_dangerous spawn_device spawn_device_registered spawn_registered spawn_registered_supervisor string    struct    supervisor_ref trait     true      type
 uint8      uint16     uint32     uint64    underscore unit       use        where
+band       bnot       bor        bxor      shl        shr
 ```
 
 `region` is both a keyword and the name of the region type constructor, so it cannot be used as the name of a binding, parameter, or field (E1040); the samples in this specification name region handles `r`.
@@ -480,7 +481,7 @@ literal ::= integer_literal
           | atom_literal
 ```
 
-For Phase 1 integer operations, `binary_operator` includes arithmetic `+`, `-`, `*`, `/`, `%`, comparisons, logical `and`/`or`, and the keyword bitwise operators `bor`, `band`, `shl`, and `shr`. `unary_operator` includes logical `not` and keyword bitwise complement `bnot`. The bitwise keywords are operations, not atoms or identifiers.
+For Phase 1 integer operations, `binary_operator` includes arithmetic `+`, `-`, `*`, `/`, `%`, comparisons, logical `and`/`or`, and the keyword bitwise operators `bor`, `band`, `bxor`, `shl`, and `shr`. `unary_operator` includes logical `not` and keyword bitwise complement `bnot`. The bitwise keywords are operations, not atoms or identifiers.
 
 #### 3.3.2 Function Calls
 ```
@@ -2988,6 +2989,7 @@ From highest to lowest precedence:
    - `+`, `-` (left associative)
    - `shl`, `shr` (left associative)
    - `band` (left associative)
+   - `bxor` (left associative)
    - `bor` (left associative)
    - `<`, `<=`, `>`, `>=` (non-associative)
    - `==`, `!=` (non-associative)
@@ -4068,12 +4070,13 @@ Phase 1 bitwise expressions are available for `uint64` values:
 ```
 a bor b     // bitwise OR
 a band b    // bitwise AND
+a bxor b    // bitwise exclusive OR
 bnot a      // bitwise complement
 a shl n     // logical left shift by int64 amount n
 a shr n     // logical right shift by int64 amount n
 ```
 
-`bor`, `band`, `bnot`, `shl`, and `shr` are keyword operations. `bor` and `band` take two `uint64` operands and return `uint64`. `bnot` takes one `uint64` operand and returns `uint64`. `shl` and `shr` take a `uint64` left operand and an `int64` shift amount; literal shift amounts must be in the range `0..63`. These operations are pure and have effect `[]`.
+`bor`, `band`, `bxor`, `bnot`, `shl`, and `shr` are keyword operations. `bor`, `band`, and `bxor` take two `uint64` operands and return `uint64`. `bnot` takes one `uint64` operand and returns `uint64`. `shl` and `shr` take a `uint64` left operand and an `int64` shift amount; literal shift amounts must be in the range `0..63`. These operations are pure and have effect `[]`.
 
 ### 7.4 Comparison Expressions
 Comparison operators return boolean values:

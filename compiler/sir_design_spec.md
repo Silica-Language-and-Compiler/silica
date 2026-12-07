@@ -362,6 +362,7 @@ The guard term must have type `bool`. If the pattern matches, the guard is evalu
 |--------|---------|------|--------|
 | bor | uint64 | (a, b) | [] |
 | band | uint64 | (a, b) | [] |
+| bxor | uint64 | (a, b) | [] |
 | bnot | uint64 | (a) | [] |
 | shl | uint64 | (a, amount: int64) | [] |
 | shr | uint64 | (a, amount: int64) | [] |
