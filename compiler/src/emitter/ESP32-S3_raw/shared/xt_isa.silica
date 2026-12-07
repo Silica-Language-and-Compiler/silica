@@ -51,6 +51,7 @@ export xt_mvn/2;
 export xt_lsl/3;
 export xt_lsr/3;
 export xt_asr/3;
+export xt_rot/5;
 export xt_sdiv/3;
 export xt_udiv/3;
 export xt_srem/3;
@@ -585,6 +586,41 @@ fn xt_asr(dst: string, a: string, b: string) -> string {
         false -> case xt_is_imm(b) of {
             true -> lsr64_imm(dst, a, shift_amount(b, 64), true);
             false -> xt_libcall_shift("__ashrdi3", dst, a, b)
+        }
+    }
+}
+
+// Rotate a left (or right) by b within `bits` (8, 16, 32 or 64), the amount modulo `bits`. Xtensa has
+// no rotate, so this is the funnel shift: SSL n sets SAR = 32 - (n mod 32), and SRC r, s, t gives the
+// low word of (s:t) >> SAR, which for s = t is the word rotated left by n mod 32 (SAR = 32 when that
+// is 0: the word itself). A right rotate is a left rotate by the negated amount. An 8- or 16-bit
+// operand is first repeated across the word, so rotating the word by n rotates each copy by n modulo
+// its width; the low copy is the result. For 64 bits, bit 5 of the amount swaps the two words (a
+// rotate by 32) and the low five bits funnel each word with the other.
+fn xt_rot(left: boolean, bits: int64, dst: string, a: string, b: string) -> string {
+    negate: string <- case left of { true -> ""; false -> op2("neg", "a2", "a2") };
+    case bits == 64 of {
+        true -> {
+            load: string <- concat(opnd_load(a, "a8", "a9"), opnd_load_lo(b, "a2"));
+            stage: string <- concat(concat(mov_if_needed("a8", lo_of(a, "a8")), mov_if_needed("a9", hi_of(a, "a9"))), concat(mov_if_needed("a2", lo_of(b, "a2")), negate));
+            swap: string <- concat(xt_vr@xt_ins("bbci", "a2, 5, 90f"), concat(concat(op2("mov", "a3", "a8"), op2("mov", "a8", "a9")), concat(op2("mov", "a9", "a3"), "90:\n")));
+            funnel: string <- concat(concat(xt_vr@xt_ins("ssl", "a2"), op3("src", "a3", "a9", "a8")), concat(op3("src", "a8", "a8", "a9"), op2("mov", "a9", "a3")));
+            concat(concat(concat(load, stage), concat(swap, funnel)), put_result(dst, "a8", "a9"))
+        };
+        false -> {
+            load: string <- concat(opnd_load_lo(a, "a8"), opnd_load_lo(b, "a2"));
+            stage: string <- concat(concat(mov_if_needed("a8", lo_of(a, "a8")), mov_if_needed("a2", lo_of(b, "a2"))), negate);
+            spread: string <- case bits of {
+                8 -> concat(concat(xt_vr@xt_ins("extui", "a8, a8, 0, 8"), concat(op3("slli", "a3", "a8", "8"), op3("or", "a8", "a8", "a3"))), concat(op3("slli", "a3", "a8", "16"), op3("or", "a8", "a8", "a3")));
+                16 -> concat(xt_vr@xt_ins("extui", "a8, a8, 0, 16"), concat(op3("slli", "a3", "a8", "16"), op3("or", "a8", "a8", "a3")));
+                _: int64 -> ""
+            };
+            cut: string <- case bits of {
+                8 -> xt_vr@xt_ins("extui", "a8, a8, 0, 8");
+                16 -> xt_vr@xt_ins("extui", "a8, a8, 0, 16");
+                _: int64 -> ""
+            };
+            concat(concat(concat(load, stage), concat(spread, concat(xt_vr@xt_ins("ssl", "a2"), op3("src", "a8", "a8", "a8")))), concat(cut, put_result(dst, "a8", "a9")))
         }
     }
 }

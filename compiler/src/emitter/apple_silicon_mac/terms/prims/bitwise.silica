@@ -15,7 +15,7 @@
    limitations under the License.
 -}
 
-// uint64 bitwise prim emission: bor, band, bxor, bnot, shl, shr
+// uint64 bitwise prim emission: bor, band, bxor, bnot, shl, shr, sar, rotl, rotr
 // Operands use r9/r10 (X9/X10). bnot uses only r9.
 
 export emit_bor_op/2;
@@ -24,6 +24,9 @@ export emit_bxor_op/2;
 export emit_bnot_op/2;
 export emit_shl_op/2;
 export emit_shr_op/2;
+export emit_sar_op/2;
+export emit_narrow_sar_op/3;
+export emit_rot_op/4;
 
 fn op_reg(prefix: string, n: string) -> string {
     concat(prefix, n)
@@ -58,4 +61,48 @@ fn emit_shl_op(dest: string, reg_prefix: string) -> string {
 
 fn emit_shr_op(dest: string, reg_prefix: string) -> string {
     emit_binary_bitwise_op("LSR", dest, reg_prefix)
+}
+
+// sar: arithmetic shift right of a signed operand (ASR takes the amount modulo the register width).
+fn emit_sar_op(dest: string, reg_prefix: string) -> string {
+    emit_binary_bitwise_op("ASR", dest, reg_prefix)
+}
+
+// sar on int8 / int16 / int32 is a 32-bit ASR in W registers; an int8 or int16 operand is first
+// sign-extended from its own width, so the bits shifted in are copies of its sign bit.
+fn emit_narrow_sar_op(dest: string, reg_prefix: string, type_name: string) -> string {
+    r1: string <- op_reg(reg_prefix, "9");
+    extend: string <- case type_name of {
+        "int8" -> concat(concat(concat("    SXTB ", r1), ", "), concat(r1, "\n"));
+        "int16" -> concat(concat(concat("    SXTH ", r1), ", "), concat(r1, "\n"));
+        _: string -> ""
+    };
+    concat(extend, emit_sar_op(dest, reg_prefix))
+}
+
+// rotl / rotr rotate within the operand's width; the amount counts modulo that width (a negative
+// amount in two's complement included), so 0 and the width itself both leave the value unchanged.
+// ROR (RORV) takes its amount modulo the register width, and a left rotate is a right rotate by the
+// negated amount. A uint8 or uint16 operand is first repeated across the 32-bit register: rotating
+// that pattern by n is rotating each copy by n modulo 8 (or 16), and the low copy is the result.
+// r9 and r10 are the operand temporaries and are overwritten; dest is written last.
+fn emit_rot_op(op: string, dest: string, reg_prefix: string, type_name: string) -> string {
+    r1: string <- op_reg(reg_prefix, "9");
+    r2: string <- op_reg(reg_prefix, "10");
+    spread: string <- case type_name of {
+        "uint8" -> concat(concat(concat(concat("    UXTB ", r1), ", "), concat(r1, "\n")), concat(concat(concat(concat(concat("    ORR ", r1), ", "), concat(r1, ", ")), concat(r1, ", LSL #8\n")), concat(concat(concat("    ORR ", r1), ", "), concat(concat(r1, ", "), concat(r1, ", LSL #16\n")))));
+        "uint16" -> concat(concat(concat(concat("    UXTH ", r1), ", "), concat(r1, "\n")), concat(concat(concat("    ORR ", r1), ", "), concat(concat(r1, ", "), concat(r1, ", LSL #16\n"))));
+        _: string -> ""
+    };
+    negate: string <- case op == "rotl" of {
+        true -> concat(concat(concat("    NEG ", r2), ", "), concat(r2, "\n"));
+        false -> ""
+    };
+    rotate: string <- concat(concat(concat(concat("    ROR ", dest), ", "), r1), concat(", ", r2));
+    cut: string <- case type_name of {
+        "uint8" -> concat(concat(concat("\n    UXTB ", dest), ", "), dest);
+        "uint16" -> concat(concat(concat("\n    UXTH ", dest), ", "), dest);
+        _: string -> ""
+    };
+    concat(concat(spread, negate), concat(rotate, cut))
 }

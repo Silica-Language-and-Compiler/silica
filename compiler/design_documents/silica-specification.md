@@ -231,7 +231,7 @@ int16      int32      int64      lifetime  mailbox  mem       module    network_
 of         performance_cores proc      produces  provided pub       pure      recv      ref       region    register_rwr required return
 sequence   spawn     spawn_dangerous spawn_device spawn_device_registered spawn_registered spawn_registered_supervisor string    struct    supervisor_ref trait     true      type
 uint8      uint16     uint32     uint64    underscore unit       use        where
-band       bnot       bor        bxor      shl        shr
+band       bnot       bor        bxor      rotl       rotr       sar        shl        shr
 ```
 
 `region` is both a keyword and the name of the region type constructor, so it cannot be used as the name of a binding, parameter, or field (E1040); the samples in this specification name region handles `r`.
@@ -481,7 +481,7 @@ literal ::= integer_literal
           | atom_literal
 ```
 
-For Phase 1 integer operations, `binary_operator` includes arithmetic `+`, `-`, `*`, `/`, `%`, comparisons, logical `and`/`or`, and the keyword bitwise operators `bor`, `band`, `bxor`, `shl`, and `shr`. `unary_operator` includes logical `not` and keyword bitwise complement `bnot`. The bitwise keywords are operations, not atoms or identifiers.
+For Phase 1 integer operations, `binary_operator` includes arithmetic `+`, `-`, `*`, `/`, `%`, comparisons, logical `and`/`or`, and the keyword bitwise operators `bor`, `band`, `bxor`, `shl`, `shr`, `sar`, `rotl`, and `rotr`. `unary_operator` includes logical `not` and keyword bitwise complement `bnot`. The bitwise keywords are operations, not atoms or identifiers.
 
 #### 3.3.2 Function Calls
 ```
@@ -2987,7 +2987,7 @@ From highest to lowest precedence:
 4. Binary operators:
    - `*`, `/`, `%` (left associative)
    - `+`, `-` (left associative)
-   - `shl`, `shr` (left associative)
+   - `shl`, `shr`, `sar`, `rotl`, `rotr` (left associative)
    - `band` (left associative)
    - `bxor` (left associative)
    - `bor` (left associative)
@@ -4065,7 +4065,7 @@ r % s       // integer remainder
 ```
 
 ### 7.3.1 Bitwise Expressions
-Bitwise expressions are available on every unsigned integer width: `uint8`, `uint16`, `uint32` and `uint64`. The width is part of the language on every target and does not change by phase.
+Bitwise expressions are available on every unsigned integer width: `uint8`, `uint16`, `uint32` and `uint64`; the arithmetic shift `sar` is available on every signed width: `int8`, `int16`, `int32` and `int64`. The width is part of the language on every target and does not change by phase.
 
 ```
 a bor b     // bitwise OR
@@ -4073,14 +4073,19 @@ a band b    // bitwise AND
 a bxor b    // bitwise exclusive OR
 bnot a      // bitwise complement
 a shl n     // logical left shift by n bits
-a shr n     // logical right shift by n bits
+a shr n     // logical right shift by n bits (unsigned a)
+s sar n     // arithmetic right shift by n bits (signed s)
+a rotl n    // rotate left by n bits within the width of a
+a rotr n    // rotate right by n bits within the width of a
 ```
 
-`bor`, `band`, `bxor`, `bnot`, `shl`, and `shr` are keyword operations. These operations are pure and have effect `[]`.
+`bor`, `band`, `bxor`, `bnot`, `shl`, `shr`, `sar`, `rotl`, and `rotr` are keyword operations. These operations are pure and have effect `[]`.
 
 - `bor`, `band`, and `bxor` take two operands of the same unsigned type T and return T. An integer literal operand takes the type of the other operand, so `1023 band status` on a `uint32` is a `uint32`.
 - `bnot` takes one operand of unsigned type T and returns T. It complements the bits within the width of T: `bnot` of the `uint8` value 2 is 253, and `bnot` of the `uint16` value 0 is 65535.
 - `shl` and `shr` take a left operand of unsigned type T and a shift amount, and return T. The amount is an `int64`, or a value of type T (so `one shl (pin band 31)` on `uint32` values is allowed). A literal amount must be in the range `0..W-1`, where W is the bit width of T (`0..7`, `0..15`, `0..31` or `0..63`); a literal outside that range is `E2003`. `shl` shifts in zeros and discards the bits shifted out of the width of T, so `3 shl 7` on `uint8` values is 128 and `255 shl 8` on `uint16` values is 65280. `shr` is a logical shift: it shifts in zeros.
+- `sar` takes a left operand of signed type S (`int8`, `int16`, `int32` or `int64`) and a shift amount, and returns S. It is an arithmetic shift: the sign bit is copied into the vacated high bits (sign-extending, rounding toward negative infinity), so `sar` of the `int8` value -128 by 1 is -64, of -1 by 7 is -1, and of 127 by 6 is 1. The amount is an `int64` or a value of type S; a literal amount must be in `0..W-1` for the width W of S, and a literal outside that range is `E2003`. `sar` has the same precedence and associativity as `shl` and `shr`. An unsigned operand to `sar` is `E2003` (use `shr`), and a signed operand to `shr` is `E2003` (use `sar`).
+- `rotl` and `rotr` take a left operand of unsigned type T and a rotate amount, and return T. The bits rotated out of one end of the width of T re-enter at the other end, so `rotl` of the `uint8` value 129 (0x81) by 1 is 3 and `rotr` of 129 by 1 is 192 (0xC0). The amount is an `int64` or a value of type T, as for `shl` and `shr`, and counts modulo the width W of T: an amount of 0 or W returns the operand and W+1 rotates by 1. Unlike the shifts, a literal rotate amount is not range-checked. `rotl` and `rotr` have the same precedence and associativity as `shl` and `shr`. A signed operand is `E2003`.
 - Every result is truncated to the width of its operand type T; no operation widens its operands.
 - Both operands of `bor`, `band`, and `bxor`, and the operand of `bnot`, must have the same unsigned type. A signed operand (`int8`, `int16`, `int32`, `int64`) or a mix of widths is `E2003`; convert with `to_uint8`, `to_uint16`, `to_uint32` or `to_uint64` (§22.19) first.
 

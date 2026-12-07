@@ -52,6 +52,7 @@ export xt_mvn/2;
 export xt_lsl/3;
 export xt_lsr/3;
 export xt_asr/3;
+export xt_rot/5;
 export xt_sdiv/3;
 export xt_udiv/3;
 export xt_srem/3;
@@ -559,6 +560,43 @@ fn xt_asr(dst: string, a: string, b: string) -> string {
         false -> case xt_is_imm(b) of {
             true -> lsr64_imm(dst, a, shift_amount(b, 64), true);
             false -> xt_libcall_shift("__aeabi_lasr", dst, a, b)
+        }
+    }
+}
+
+// Rotate a left (or right) by b within `bits` (8, 16, 32 or 64), the amount modulo `bits`. ROR by a
+// register rotates by the amount modulo 32 (its low byte; 0 and 32 leave the word as it was), and a
+// left rotate is a right rotate by the negated amount. An 8- or 16-bit operand is first repeated
+// across the word, so rotating the word by n rotates each copy by n modulo its width; the low copy
+// is the result. For 64 bits the amount is first made a left amount; bit 5 swaps the two words (a
+// rotate by 32), then with r = amount mod 32 and s = 32 - r (1..32) each word is ROR by s (that is,
+// left by r) and the bits that crossed the word boundary are exchanged: t = (lo eor hi) lsr s is
+// zero when s = 32 and otherwise the difference between the two words' wrapped bits, so
+// lo' = ror(lo, s) eor t and hi' = ror(hi, s) eor t. Flags are not preserved (TST).
+fn xt_rot(left: boolean, bits: int64, dst: string, a: string, b: string) -> string {
+    case bits == 64 of {
+        true -> {
+            load: string <- concat(opnd_load(a, "r10", "r11"), opnd_load_lo(b, "r8"));
+            stage: string <- concat(concat(mov_if_needed("r10", lo_of(a, "r10")), mov_if_needed("r11", hi_of(a, "r11"))), concat(mov_if_needed("r8", lo_of(b, "r8")), case left of { true -> ""; false -> ins("rsb", "r8, r8, #0") }));
+            swap: string <- concat(concat(ins("tst", "r8, #32"), ins("beq.w", "90f")), concat(concat(op2("mov", "r12", "r10"), op2("mov", "r10", "r11")), concat(op2("mov", "r11", "r12"), "90:\n")));
+            amounts: string <- concat(ins("and", "r8, r8, #31"), ins("rsb", "r12, r8, #32"));
+            body: string <- concat(concat(op3("eor", "r8", "r10", "r11"), op3("lsr", "r8", "r8", "r12")), concat(concat(op3("ror", "r10", "r10", "r12"), op3("ror", "r11", "r11", "r12")), concat(op3("eor", "r10", "r10", "r8"), op3("eor", "r11", "r11", "r8"))));
+            concat(concat(concat(load, stage), concat(swap, concat(amounts, body))), put_result(dst, "r10", "r11"))
+        };
+        false -> {
+            load: string <- concat(opnd_load_lo(a, "r10"), opnd_load_lo(b, "r8"));
+            stage: string <- concat(concat(mov_if_needed("r10", lo_of(a, "r10")), mov_if_needed("r8", lo_of(b, "r8"))), case left of { true -> ins("rsb", "r8, r8, #0"); false -> "" });
+            spread: string <- case bits of {
+                8 -> concat(op2("uxtb", "r10", "r10"), concat(ins("orr", "r10, r10, r10, lsl #8"), ins("orr", "r10, r10, r10, lsl #16")));
+                16 -> concat(op2("uxth", "r10", "r10"), ins("orr", "r10, r10, r10, lsl #16"));
+                _: int64 -> ""
+            };
+            cut: string <- case bits of {
+                8 -> op2("uxtb", "r10", "r10");
+                16 -> op2("uxth", "r10", "r10");
+                _: int64 -> ""
+            };
+            concat(concat(concat(load, stage), concat(spread, op3("ror", "r10", "r10", "r8"))), concat(cut, put_result(dst, "r10", "r11")))
         }
     }
 }

@@ -358,7 +358,7 @@ The guard term must have type `bool`. If the pattern matches, the guard is evalu
 
 ### 7.3.1 Bitwise
 
-Each bitwise primop is defined on every unsigned width T in {uint8, uint16, uint32, uint64}. The SIRType is T, the type of the operand(s).
+Each bitwise primop is defined on every unsigned width T in {uint8, uint16, uint32, uint64}, except `sar`, which is defined on every signed width S in {int8, int16, int32, int64}. The SIRType is T (S for `sar`), the type of the operand(s).
 
 | PrimOp | SIRType | Args | Effect |
 |--------|---------|------|--------|
@@ -368,8 +368,11 @@ Each bitwise primop is defined on every unsigned width T in {uint8, uint16, uint
 | bnot | T | (a: T) | [] |
 | shl | T | (a: T, amount: int64 or T) | [] |
 | shr | T | (a: T, amount: int64 or T) | [] |
+| sar | S | (a: S, amount: int64 or S) | [] |
+| rotl | T | (a: T, amount: int64 or T) | [] |
+| rotr | T | (a: T, amount: int64 or T) | [] |
 
-Operands of `bor`, `band` and `bxor` have the same type T, and signed operands are rejected (`E2003`). Every result is truncated to the width of T: `bnot` complements within the width, and `shl` discards the bits shifted out of the width. `shr` is logical right shift. A literal shift amount must be in `0..W-1` for a type of W bits. See the language specification §7.3.1.
+Operands of `bor`, `band` and `bxor` have the same type T, and signed operands are rejected (`E2003`). Every result is truncated to the width of T: `bnot` complements within the width, and `shl` discards the bits shifted out of the width. `shr` is logical right shift (unsigned only; a signed operand is `E2003`). `sar` is arithmetic right shift on signed operands (sign-extending; an unsigned operand is `E2003`). `rotl` and `rotr` rotate within the width of T (signed operands are `E2003`); the amount counts modulo W, so 0, W and W+1 are legal. A literal shift amount of `shl`, `shr` or `sar` must be in `0..W-1` for a type of W bits; a literal rotate amount is not range-checked. See the language specification §7.3.1.
 
 ### 7.4 Memory
 
