@@ -358,16 +358,18 @@ The guard term must have type `bool`. If the pattern matches, the guard is evalu
 
 ### 7.3.1 Bitwise
 
+Each bitwise primop is defined on every unsigned width T in {uint8, uint16, uint32, uint64}. The SIRType is T, the type of the operand(s).
+
 | PrimOp | SIRType | Args | Effect |
 |--------|---------|------|--------|
-| bor | uint64 | (a, b) | [] |
-| band | uint64 | (a, b) | [] |
-| bxor | uint64 | (a, b) | [] |
-| bnot | uint64 | (a) | [] |
-| shl | uint64 | (a, amount: int64) | [] |
-| shr | uint64 | (a, amount: int64) | [] |
+| bor | T | (a: T, b: T) | [] |
+| band | T | (a: T, b: T) | [] |
+| bxor | T | (a: T, b: T) | [] |
+| bnot | T | (a: T) | [] |
+| shl | T | (a: T, amount: int64 or T) | [] |
+| shr | T | (a: T, amount: int64 or T) | [] |
 
-Phase 1 bitwise primitives are `uint64` only. `shr` is logical right shift.
+Operands of `bor`, `band` and `bxor` have the same type T, and signed operands are rejected (`E2003`). Every result is truncated to the width of T: `bnot` complements within the width, and `shl` discards the bits shifted out of the width. `shr` is logical right shift. A literal shift amount must be in `0..W-1` for a type of W bits. See the language specification §7.3.1.
 
 ### 7.4 Memory
 

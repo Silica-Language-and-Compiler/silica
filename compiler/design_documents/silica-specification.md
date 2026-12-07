@@ -4065,18 +4065,24 @@ r % s       // integer remainder
 ```
 
 ### 7.3.1 Bitwise Expressions
-Phase 1 bitwise expressions are available for `uint64` values:
+Bitwise expressions are available on every unsigned integer width: `uint8`, `uint16`, `uint32` and `uint64`. The width is part of the language on every target and does not change by phase.
 
 ```
 a bor b     // bitwise OR
 a band b    // bitwise AND
 a bxor b    // bitwise exclusive OR
 bnot a      // bitwise complement
-a shl n     // logical left shift by int64 amount n
-a shr n     // logical right shift by int64 amount n
+a shl n     // logical left shift by n bits
+a shr n     // logical right shift by n bits
 ```
 
-`bor`, `band`, `bxor`, `bnot`, `shl`, and `shr` are keyword operations. `bor`, `band`, and `bxor` take two `uint64` operands and return `uint64`. `bnot` takes one `uint64` operand and returns `uint64`. `shl` and `shr` take a `uint64` left operand and an `int64` shift amount; literal shift amounts must be in the range `0..63`. These operations are pure and have effect `[]`.
+`bor`, `band`, `bxor`, `bnot`, `shl`, and `shr` are keyword operations. These operations are pure and have effect `[]`.
+
+- `bor`, `band`, and `bxor` take two operands of the same unsigned type T and return T. An integer literal operand takes the type of the other operand, so `1023 band status` on a `uint32` is a `uint32`.
+- `bnot` takes one operand of unsigned type T and returns T. It complements the bits within the width of T: `bnot` of the `uint8` value 2 is 253, and `bnot` of the `uint16` value 0 is 65535.
+- `shl` and `shr` take a left operand of unsigned type T and a shift amount, and return T. The amount is an `int64`, or a value of type T (so `one shl (pin band 31)` on `uint32` values is allowed). A literal amount must be in the range `0..W-1`, where W is the bit width of T (`0..7`, `0..15`, `0..31` or `0..63`); a literal outside that range is `E2003`. `shl` shifts in zeros and discards the bits shifted out of the width of T, so `3 shl 7` on `uint8` values is 128 and `255 shl 8` on `uint16` values is 65280. `shr` is a logical shift: it shifts in zeros.
+- Every result is truncated to the width of its operand type T; no operation widens its operands.
+- Both operands of `bor`, `band`, and `bxor`, and the operand of `bnot`, must have the same unsigned type. A signed operand (`int8`, `int16`, `int32`, `int64`) or a mix of widths is `E2003`; convert with `to_uint8`, `to_uint16`, `to_uint32` or `to_uint64` (§22.19) first.
 
 ### 7.4 Comparison Expressions
 Comparison operators return boolean values:
