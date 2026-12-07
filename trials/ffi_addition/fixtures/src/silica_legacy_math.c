@@ -98,6 +98,45 @@ int64_t silica_ffi_sum8(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, i
     return a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * f + 1000000 * g + 10000000 * h;
 }
 
+/* Eight int64 arguments, answered as their exclusive or (app_foreign_chunk_trials/
+ * dangerous_ffi_call_frame_cleared passes eight marker values through it). */
+int64_t silica_ffi_xor8(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
+    return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h;
+}
+
+/* Counts the 8-byte words in the 2,048 bytes below `data` (a buffer in the caller's frame) that hold one
+ * of the marker values 7700000000000000001 .. 7700000000000000008. The words are read through a volatile
+ * pointer so the reads below the buffer are made as written. Hosted targets only: the range is the
+ * caller's stack chunk below its frame, inside the chunk's reserve. */
+int64_t silica_ffi_count_marks_below(const uint8_t *data, uint64_t len) {
+    const volatile int64_t *p = (const volatile int64_t *)((uintptr_t)data & ~(uintptr_t)7);
+    int64_t count = 0;
+    (void)len;
+    for (int i = 1; i <= 256; i++) {
+        int64_t v = p[-i];
+        if (v >= 7700000000000000001LL && v <= 7700000000000000008LL) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* silica_ffi_xor8, then every caller-saved argument register past the first two is zeroed before the
+ * return, so a marker passed in X2-X7 (AArch64; RDX, RCX, R8, R9 on x86-64) does not stay in a register
+ * for the next foreign call's runtime frame to save (the -O2 leaf above returns with them untouched).
+ * app_foreign_chunk_trials/dangerous_ffi_call_frame_cleared uses it as the marker call. */
+int64_t silica_ffi_xor8_scrub(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
+    int64_t r = a ^ b ^ c ^ d ^ e ^ f ^ g ^ h;
+#if defined(__aarch64__)
+    __asm__ volatile("mov x2, xzr\n\tmov x3, xzr\n\tmov x4, xzr\n\tmov x5, xzr\n\tmov x6, xzr\n\tmov x7, xzr"
+                     : "+r"(r) : : "x2", "x3", "x4", "x5", "x6", "x7");
+#elif defined(__x86_64__)
+    __asm__ volatile("xor %%edx, %%edx\n\txor %%ecx, %%ecx\n\txor %%r8d, %%r8d\n\txor %%r9d, %%r9d"
+                     : "+r"(r) : : "rdx", "rcx", "r8", "r9");
+#endif
+    return r;
+}
+
 /* Retained-buffer slots (state_segments_addition retained-buffer trials). silica_retain_slot_add keeps
  * the pointer past the call (its sidecar entry declares retains: [data_ptr]); the other functions read
  * what was kept on later dispatches. A forgotten slot reads as -1. */

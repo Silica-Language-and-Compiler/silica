@@ -219,6 +219,18 @@ fn sret_x8_tail_setup(term: { nodes: List[{ kind: int64, type_name: string, valu
     }
 }
 
+// The lowest index among the function's nodes whose type is `t` (the list holds the newest node first,
+// so `i` counts down from the last index and the last match met is the lowest); `best` when none is.
+fn ev_first_node_of_type(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], t: string, i: int64, best: int64) -> int64 {
+    case nodes.is_nil of {
+        true -> best;
+        false -> {
+            here: int64 <- case nodes.head.type_name == t of { true -> i; false -> best };
+            ev_first_node_of_type(nodes.tail, t, i - 1, here)
+        }
+    }
+}
+
 // After the call (chunk15_stack_memory_design.md §3.3; shared/xt_frame): a scalar result names nothing
 // in the callee's frame, so SP goes back to the pre-call value and the callee's frame (its auxiliary
 // chunks) is dropped. Any other result may point into the callee's frame or dynamic part, which lie
@@ -239,9 +251,19 @@ fn call_post_sp_asm(term: { nodes: List[{ kind: int64, type_name: string, value:
             case rp or reg_conventions@is_tuple_type(t) or term_message_copy@ev_type_described(t) == false of {
                 true -> arm_frame@adopt_asm();
                 false -> {
-                    label: string <- concat("L_ev_", concat(term_message_copy@md_fn_label_of(outer_reg), concat("_", atom_table@int64_to_decimal_string(term.root))));
+                    // One descriptor per result type per function: the label is numbered by the function's
+                    // first node of this type, so every site of the type names the same table, and the
+                    // assembler keeps the first one it meets (.ifndef on the table's root label). A function
+                    // with many calls returning one large record type otherwise carried one copy of that
+                    // type's table per call (34 copies of a 2 KB table did not fit this board's image).
+                    first: int64 <- ev_first_node_of_type(term.nodes, t, sir_term_nodes_len(term.nodes) - 1, term.root);
+                    label: string <- concat("L_ev_", concat(term_message_copy@md_fn_label_of(outer_reg), concat("_", atom_table@int64_to_decimal_string(first))));
                     rodata: string <- term_message_copy@md_rodata_block(term_message_copy@ev_site_descriptor_rodata(t, label, table));
-                    concat(rodata, arm_frame@ev_frame_asm(label))
+                    guarded: string <- case length_bytes(rodata) == 0 of {
+                        true -> "";
+                        false -> concat(concat("    .ifndef ", concat(label, "_0\n")), concat(rodata, "    .endif\n"))
+                    };
+                    concat(guarded, arm_frame@ev_frame_asm(label))
                 }
             }
         }

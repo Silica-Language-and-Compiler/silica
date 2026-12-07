@@ -519,11 +519,34 @@ silica_rt_actor_altstack_install:
 # X0 = ACB. A fault may be taken with rsp anywhere in an actor's chunk or on a foreign call's chunk, so the
 # handler needs an alternate stack of its own on this thread (#352). A carrier installs one for
 # its thread the same way (silica_rt_altstack_install_at, the word in its own block).
+# Called on the thread's own stack by actor_thread_main, before the actor's first dispatch. A thread
+# without its alternate stack would take a later fault on the stack it stands on, and an actor's chunk
+# has no room for that, so when the stack cannot be had the actor ends here with (:explicit,
+# :out_of_memory), as it does for a first chunk it cannot have (silica_rt_stack_dispatch_sp), and this
+# does not return (silica_rt_actor_fail_current sets the started word for the spawner).
+# Frame: [rbp - 8] the ACB.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
 	add	rdi, 352
+	call	silica_rt_altstack_install_at
+	test	rax, rax
+	jnz	Lsaa_failed
+	leave
+	ret
+Lsaa_failed:
+	call	silica_rt_chunk_map_failed_note
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rip + silica_rt_out_of_memory_atom]
+	call	silica_rt_actor_fail_current
+	jmp	silica_rt_abort_region_overflow
 	.globl	silica_rt_altstack_install_at
 	.p2align	2
 silica_rt_altstack_install_at:
-# X0 = the word that records the 64 KB mapping for this thread's signal alternate stack.
+# rdi = the word that records the 64 KB mapping for this thread's signal alternate stack.
+# -> rax = 0 when the thread has its alternate stack, 1 when the host refused the mapping or the
+# registration (a refused registration gives the mapping back, cleared, and leaves the word 0).
 # Frame: [rbp - 8] the word (x19); stack_t at [rsp]: ss_sp @0, ss_flags (int) @8, ss_size @16.
 	push	rbp
 	mov	rbp, rsp
@@ -538,7 +561,7 @@ silica_rt_altstack_install_at:
 	xor	r9d, r9d
 	call	silica_rt_nc_mmap
 	cmp	rax, -1
-	je	Lsai_ret
+	je	Lsai_refused
 	mov	rcx, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rcx], rax
 	mov	QWORD PTR [rsp], rax
@@ -552,7 +575,26 @@ silica_rt_altstack_install_at:
 	mov	rdi, rsp
 	xor	esi, esi
 	call	silica_rt_nc_sigaltstack
-Lsai_ret:
+	test	eax, eax
+	jnz	Lsai_unregistered
+	xor	eax, eax
+	leave
+	ret
+Lsai_unregistered:
+# The kernel did not take the stack: the mapping is released (cleared first, spec 12.4.4) and the word
+# says the thread has none.
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rcx]
+	mov	esi, 65536
+	call	silica_rt_clear_release
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rcx]
+	mov	esi, 65536
+	call	silica_rt_nc_munmap
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rcx], 0
+Lsai_refused:
+	mov	eax, 1
 	leave
 	ret
 	.globl	silica_rt_actor_stack_free
@@ -1408,6 +1450,16 @@ silica_rt_nc_probe:
 	mov	r9, QWORD PTR [rbp - 48]
 	mov	rax, QWORD PTR [rbp - 56]
 	mov	r10, QWORD PTR [rbp - 64]
+# This frame is released here, so it is zeroed first (spec 12.4.4: zero on release): the saved argument
+# words of the call would otherwise stay on the chunk below the caller's rsp until the chunk is next cleared.
+	mov	QWORD PTR [rbp - 8], 0
+	mov	QWORD PTR [rbp - 16], 0
+	mov	QWORD PTR [rbp - 24], 0
+	mov	QWORD PTR [rbp - 32], 0
+	mov	QWORD PTR [rbp - 40], 0
+	mov	QWORD PTR [rbp - 48], 0
+	mov	QWORD PTR [rbp - 56], 0
+	mov	QWORD PTR [rbp - 64], 0
 	leave
 	test	r11, r11
 	jz	Lncp_ret
@@ -1923,6 +1975,25 @@ Lffc_call:
 	push	QWORD PTR [rbp + 24]
 	push	QWORD PTR [rbp + 16]
 	call	QWORD PTR [rbp - 8]
+# This frame is released here, so its 240 bytes are zeroed first (spec 12.4.4: zero on release): the
+# saved argument words would otherwise stay on the Silica chunk below the caller's rsp until the chunk
+# is next cleared. The results are in rax, rdx, xmm0 and xmm1; xmm2 is caller-saved and is the zero.
+	pxor	xmm2, xmm2
+	movups	XMMWORD PTR [rbp - 16], xmm2
+	movups	XMMWORD PTR [rbp - 32], xmm2
+	movups	XMMWORD PTR [rbp - 48], xmm2
+	movups	XMMWORD PTR [rbp - 64], xmm2
+	movups	XMMWORD PTR [rbp - 80], xmm2
+	movups	XMMWORD PTR [rbp - 96], xmm2
+	movups	XMMWORD PTR [rbp - 112], xmm2
+	movups	XMMWORD PTR [rbp - 128], xmm2
+	movups	XMMWORD PTR [rbp - 144], xmm2
+	movups	XMMWORD PTR [rbp - 160], xmm2
+	movups	XMMWORD PTR [rbp - 176], xmm2
+	movups	XMMWORD PTR [rbp - 192], xmm2
+	movups	XMMWORD PTR [rbp - 208], xmm2
+	movups	XMMWORD PTR [rbp - 224], xmm2
+	movups	XMMWORD PTR [rbp - 240], xmm2
 	leave
 	ret
 	.globl	silica_rt_clear_claim

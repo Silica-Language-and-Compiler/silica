@@ -7144,7 +7144,7 @@ Memory is zeroed when it is claimed and again when it is released. This is a nor
 
 **Zero on claim.** Every claim of memory reads as zero in every byte before the program can see it. This covers the allocating primitives (`alloc_buf`, `alloc_ref`, `alloc_rec` and the others), frame allocations, region memory, actor stacks and stack chunks, actor state areas, message buffers, and runtime-internal blocks.
 
-**Zero on release.** Every release writes zero over the whole released memory before anything can use it again. This covers frame allocations at function return, region release, actor end, stack chunks that are returned or trimmed, state areas that are freed or vacated by evacuation and compaction, message buffers, and runtime-internal frees.
+**Zero on release.** Every release writes zero over the whole released memory before anything can use it again. This covers frame allocations at function return, region release, actor end, stack chunks that are returned or trimmed, state areas that are freed or vacated by evacuation and compaction, message buffers, runtime-internal frees, and the span a foreign function returns for a string result (FFI wrapper specification §11.1.1).
 
 **Scope.** The guarantee holds on every target, hosted and bare metal (apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw, and STM32-L476RG_raw), and in every build. A program cannot turn it off. An implementation may not skip either zeroing, not even when it could prove that the memory is already zero or unchanged.
 
@@ -15911,6 +15911,7 @@ Outbound calls to C-compatible wrapper libraries are specified in [silica_ffi_wr
 - Explicit `wrapper_meta` sidecar references and link-time symbol validation
 - Cast-mediated FFI worker actors, `spawn_dangerous`, `dangerous_actor_ref`, and the `external_danger` effect (install vs execute separation)
 - Two-layer string marshaling (Silica `string` in adapters; pointer-plus-length at the raw ABI boundary)
+- Ownership and clearing of foreign strings: a string argument is copied into the caller's frame and a string result is built there, the span a wrapper returns is released and cleared by the runtime, and both copies are zeroed on claim and on release (§12.4.4; FFI wrapper specification §11.1 and §11.1.1)
 - Prebuilt wrapper static libraries under `dangerous_exposure_source/`
 
 Compiler rollout status is recorded in [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md). Inbound interop (C or another language calling into Silica) is not part of the language and is not planned: Silica programs call out through Fifi, and nothing outside calls in.

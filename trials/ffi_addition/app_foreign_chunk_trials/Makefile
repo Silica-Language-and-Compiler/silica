@@ -12,7 +12,8 @@ APP_EXECUTABLES := \
 	dangerous_ffi_call_null_function_pointer \
 	dangerous_ffi_eight_int_args \
 	dangerous_ffi_text_echo_at_depth \
-	dangerous_ffi_chunk_memory_usage
+	dangerous_ffi_chunk_memory_usage \
+	dangerous_ffi_call_frame_cleared
 
 include $(abspath $(THIS_DIR)/../common_app.mk)
 

@@ -1,0 +1,65 @@
+use trial_wait_int64;
+
+module dangerous_ffi_call_frame_cleared;
+
+// Spec 12.4.4 (memory is zeroed when it is released) for the frame the runtime keeps a foreign call's
+// argument registers in while the call runs on its own chunk. The worker's first foreign call passes
+// eight marker arguments (7700000000000000001 .. 7700000000000000008) from its behaviour (a foreign call
+// is only valid there, spec 4.6); silica_ffi_xor8_scrub zeroes X2-X7 before it returns, so no marker is
+// left in a register for the next call's own frame to save. The call has returned, so everything it used
+// below the behaviour's frame has been released. The worker then passes a buffer of its own frame to
+// silica_ffi_count_marks_below, which counts the 8-byte words in the 2,048 bytes below the buffer that
+// still hold a marker value. Nothing released may still hold one. The observer's own runtime frame lands
+// where the marker call's frame was, so a frame the marker call left behind is seen only if the runtime
+// did not zero it.
+// Hosted targets only (the range read is the stack chunk's reserve below the behaviour's frame).
+// Expected: 0, done, status 0.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_xor8_scrub"
+fn xor8_raw(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, h: int64) -> int64;
+
+foreign c_wrapper "silica_ffi_count_marks_below"
+fn count_marks_raw(data_ptr: uint8, data_len: uint64) -> int64;
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency, mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        bf: buf(L1, normal, uint8, 8) <- alloc_buf(8);
+        _: atom <- write_buf(bf, 0, 0);
+        _: int64 <- xor8_raw(7700000000000000001, 7700000000000000002, 7700000000000000003, 7700000000000000004, 7700000000000000005, 7700000000000000006, 7700000000000000007, 7700000000000000008);
+        found: int64 <- count_marks_raw(bf);
+        _: boolean <- cast(reply_to, found impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                sink_ref: actor_ref <- spawn(0, result_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(sink_ref, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 0 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

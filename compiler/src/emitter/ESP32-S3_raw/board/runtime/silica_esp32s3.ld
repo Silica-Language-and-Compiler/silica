@@ -51,7 +51,8 @@ _silica_fault_stack_size = 0x800;
    defined when the statements below run). A `main` the walk cannot bound (recursion reachable from
    it, or a call through a function value) keeps these defaults: 128 KB of machine stack (~2000
    nested 48-byte frames) and 64 KB of auxiliary stack, the budget the port had before the per-image
-   bound (design_documents/actor_memory_budget_plan.md §4.1). _silica_rt_depth_reserve is the deepest
+   bound (design_documents/actor_memory_budget_plan.md §4.1). A `main` whose machine stack is bounded
+   and whose auxiliary stack alone is not gets 16 KB of auxiliary stack from build_image.sh. _silica_rt_depth_reserve is the deepest
    runtime chain emitted code can call in this image (the same tool, --defsym _silica_rt_depth_req);
    the emitted prologue keeps that much above the machine stack's guard band. */
 _silica_main_stack_size  = DEFINED(_silica_main_stack_req) ? _silica_main_stack_req : 0x20000;

@@ -1,0 +1,63 @@
+// Copy cost, time (chunk 15 design 4.4): the whole-state fallback copy of a 32 KiB state, with its clearing, costs
+// at most 8 ns per state byte plus 50 us per dispatch, round trip of the call included: 312,144 ns per call, so
+// 2,000 timed calls take at most 624,288,000 ns. The measured cost on the hosts is a small fraction of that
+// (white paper: an 8 KiB claim and free is 93 ns to 800 ns warm; a 32 KiB copy is two copies and two clears).
+// The bound is a regression guard, not a benchmark: 200 untimed calls warm the chunks first. UNCONFIRMED until run.
+
+use trial_support_int64;
+
+fn grow(s: string, n: int64) -> string {
+    case n == 0 of {
+        true -> s;
+        false -> grow(concat(s, s), n - 1)
+    }
+}
+
+// Unproven behaviour (W2300): the state text is replaced by a fresh copy each message, so every
+// dispatch end takes the whole-state fallback copy (chunk 15 design 4.4).
+fn keeper(msg: int64, state: { count: int64, text: string }) -> (:reply, int64, { count: int64, text: string }) {
+    n: int64 <- state.count;
+    text: string <- state.text;
+    fresh: string <- substring(text, 0, length_bytes(text));
+    (:reply, n + 1, { count: n + 1, text: fresh })
+}
+
+// Calls the actor n times (i = 0 .. n - 1) and answers the last reply.
+fn drive(w: actor_ref, i: int64, n: int64, last: int64) -> int64 {
+    case i == n of {
+        true -> last;
+        false -> {
+            sequence proc[concurrency]
+                r: int64 <- call(w, i impl ActorMessage {});
+                rest: int64 <- drive(w, i + 1, n, r)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                big: string <- grow("0123456789abcdef", 11);
+                w: actor_ref <- spawn({ count: 0, text: big }, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                a: int64 <- drive(w, 0, 200, 0);
+                started: int64 <- monotonic_time();
+                b: int64 <- drive(w, 0, 2000, 0);
+                finished: int64 <- monotonic_time();
+                print_int64(b);
+                println("");
+                print_boolean(finished - started <= 2000 * 312144);
+                println("")
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

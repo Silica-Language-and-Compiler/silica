@@ -128,7 +128,11 @@ silica_rt_ffi_call:
     s32i    a11, a2, 36
     s32i    a12, a2, 40
     s32i    a13, a2, 44
-6:  mov     a2, a10
+    // The two argument words this frame held are zeroed before it is released (spec 12.4.4).
+6:  movi    a8, 0
+    s32i    a8, a1, 0
+    s32i    a8, a1, 4
+    mov     a2, a10
     mov     a3, a11
     retw                                // to silica_rt_chunk_return in an actor: the chunk below returns
     .size   silica_rt_ffi_call, . - silica_rt_ffi_call

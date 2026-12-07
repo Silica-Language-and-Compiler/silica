@@ -1,0 +1,68 @@
+// Copy cost, memory (chunk 15 design 4.4, decisions 19 and 28): a 32 KiB state replaced by a fresh copy on every
+// message (unproven, so each dispatch end copies the whole state through scratch and clears what it vacates)
+// must not grow the actor's committed memory: after 20,200 dispatches it is within a stated multiple of the
+// state, and no larger than it was after 200. The .max_rss_mb ceiling (64 MB) catches a leak of the vacated areas
+// (the SD-41 ratchet was one 16 KiB chunk per message, 320 MB over this run).
+//
+// Bound 1: committed <= 8 * 32,768 + 1,048,576 (two copies of the state at peak, decision 28, plus a megabyte of
+// chunk and page granularity). Bound 2: committed after 20,200 <= committed after 200 + 65,536.
+
+use trial_support_int64;
+
+fn grow(s: string, n: int64) -> string {
+    case n == 0 of {
+        true -> s;
+        false -> grow(concat(s, s), n - 1)
+    }
+}
+
+// Unproven behaviour (W2300): the state text is replaced by a fresh copy each message, so every
+// dispatch end takes the whole-state fallback copy (chunk 15 design 4.4).
+fn keeper(msg: int64, state: { count: int64, text: string }) -> (:reply, int64, { count: int64, text: string }) {
+    n: int64 <- state.count;
+    text: string <- state.text;
+    fresh: string <- substring(text, 0, length_bytes(text));
+    (:reply, n + 1, { count: n + 1, text: fresh })
+}
+
+// Calls the actor n times (i = 0 .. n - 1) and answers the last reply.
+fn drive(w: actor_ref, i: int64, n: int64, last: int64) -> int64 {
+    case i == n of {
+        true -> last;
+        false -> {
+            sequence proc[concurrency]
+                r: int64 <- call(w, i impl ActorMessage {});
+                rest: int64 <- drive(w, i + 1, n, r)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                big: string <- grow("0123456789abcdef", 11);
+                w: actor_ref <- spawn({ count: 0, text: big }, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                a: int64 <- drive(w, 0, 200, 0);
+                u1: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                b: int64 <- drive(w, 0, 20000, 0);
+                u2: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_int64(b);
+                println("");
+                print_boolean(u2.committed <= 8 * 32768 + 1048576);
+                println("");
+                print_boolean(u2.committed <= u1.committed + 65536);
+                println("")
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

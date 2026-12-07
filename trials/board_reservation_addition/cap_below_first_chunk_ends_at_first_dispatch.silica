@@ -1,0 +1,134 @@
+// Board-sized variant of actor_stacks_addition/stack_cap_below_first_chunk_ends_at_first_dispatch
+// (§15.1.2.2): the first stack chunk is taken at the actor's first dispatch and counts against the cap. An actor
+// whose cap is smaller than the room of that first chunk ends at its first dispatch with
+// (:explicit, :reservation_exceeded), before any user code runs, even though the message asks for no depth at
+// all; the spawn itself succeeded and `reserved` read the cap before the message. The original's 4,096-byte cap
+// is above the ESP32-S3 board's first chunks (about 1.5 KB of room), so the board ran the actor; the cap here is
+// 256 bytes, below the first chunk's room on every target (the hosts' first chunk is 81,920 bytes). A cap is
+// rounded up to whole pages on the hosts (16 KiB on the Mac and linux_aarch64, 4 KiB on linux_x86_64) and
+// `reserved` reports the cap in force, so the first line tests a value between 256 and 16,384 that is a multiple
+// of 256, which holds on every target. w's behaviour prints "worker ran" before anything else, so that line
+// appearing means user code ran, which the cap must prevent. The driver monitors w, casts it one message and
+// reads the reason from the DOWN, then polls w's usage until every field reads zero (a self-cast (:again, tries),
+// at most 1,000,000 times); it prints true when every field read zero, false if the bound was reached, then
+// done, and ends the program with cast_exit(0).
+//
+// Expected output, one line each (no "worker ran" line):
+//   true   reserved is the 256 cap, rounded up to a page on the hosts (256 to 16,384, a multiple of 256)
+//   true   the DOWN reason is (:explicit, :reservation_exceeded)
+//   true   w's usage reads zero in every field afterwards
+//   done
+//   0      the status line
+
+fn depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn deep(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        println("worker ran");
+        r: int64 <- depth(msg)
+    produces
+        pure (:no_reply, state + r)
+    end
+}
+
+fn begin(state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state);
+        print_boolean(u.reserved >= 256 and u.reserved <= 16384 and u.reserved % 256 == 0);
+        println("");
+        _: monitor_ref <- monitor(state);
+        _: boolean <- cast(state, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn finish(ok: boolean, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print_boolean(ok);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn retry(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        me: actor_ref <- self();
+        _: boolean <- cast(me, (:again, tries) impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn decide(zero: boolean, tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    case zero or tries <= 0 of {
+        true -> finish(zero, state);
+        false -> retry(tries - 1, state)
+    }
+}
+
+fn poll(tries: int64, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(state)
+    produces
+        pure decide(u.reserved == 0 and u.committed == 0 and u.retained == 0 and u.high_water == 0, tries, state)
+    end
+}
+
+fn reason_seen(why: atom, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[device_io]
+        print_boolean(why == :reservation_exceeded);
+        println("")
+    produces
+        pure poll(1000000, state)
+    end
+}
+
+fn driver(msg: :start | (:again, int64) | (:down, monitor_ref, actor_ref, (:explicit, atom)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> begin(state);
+        (:again, n: int64) -> poll(n, state);
+        (:down, _: monitor_ref, _: actor_ref, (:explicit, why: atom)) -> reason_seen(why, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        w: actor_ref <- spawn(0, deep, stack_policy(256, :keep_high_water), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(w, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// FailureReporter: registered before anything is started (E2236); it keeps every report to itself.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

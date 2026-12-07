@@ -2073,6 +2073,10 @@ silica_rt_stack_grow:
     movi    a7, 0x3fffffff
     and     a4, a4, a7
     or      a3, a3, a4
+    // The two words this frame held are zeroed before it is released (spec 12.4.4: zero on release).
+    movi    a4, 0
+    s32i    a4, a1, 0
+    s32i    a4, a1, 4
     retw
 7:  // no heap for the chunk: the actor ends with (:explicit, :out_of_memory) (chunk 15 design
     // decision 39: :out_of_memory under the default reservation); its exit path runs on this core's
@@ -2381,7 +2385,15 @@ silica_rt_actor_stacks_prepare:
     mov     a4, a6
 14: s32i    a4, a1, 4
     s32i    a5, a1, 8
-    l32i    a3, a2, ACB_MCHAIN
+    // A lowered reservation smaller than the room these first chunks give (what silica_rt_chain_room
+    // counts: each chunk less its header and band, the machine chunk less the runtime reserve too) cannot
+    // hold them: the actor ends at this dispatch with (:explicit, :reservation_exceeded) (answer 2).
+    beqz    a3, 15f
+    add     a6, a4, a5
+    movi    a7, _silica_rt_depth_reserve + CH_USABLE_OFF + CH_USABLE_OFF
+    sub     a6, a6, a7
+    bltu    a3, a6, 8f
+15: l32i    a3, a2, ACB_MCHAIN
     bnez    a3, 2f
     l32i    a10, a1, 4
     movi    a11, 0
@@ -2427,6 +2439,8 @@ silica_rt_actor_stacks_prepare:
     movi    a2, 0
     retw
 7:  movi    a2, 1                       // no memory for a first chunk: the scheduler ends the actor
+    retw
+8:  movi    a2, 2                       // the lowered reservation cannot hold the first chunks
     retw
     .size   silica_rt_actor_stacks_prepare, . - silica_rt_actor_stacks_prepare
 
@@ -2935,8 +2949,13 @@ silica_rt_sched_loop:
     // (set here: it is not the running context). An actor that has never run comes here, and an idle
     // one whose algorithm released its first chunks. Its exit path follows as for one a runtime node's
     // routine ended (label 6, entered with the lock held)
+    // (answer 1), or with (:explicit, :reservation_exceeded) when its lowered reservation cannot hold
+    // them (answer 2)
     movi    a5, silica_registry_atom_out_of_memory
-    l32i    a5, a5, 0
+    movi    a6, 2
+    bne     a10, a6, 30f
+    movi    a5, silica_registry_atom_reservation_exceeded
+30: l32i    a5, a5, 0
     s16i    a5, a4, ACB_REASON_ATOM
     movi    a5, 4
     s8i     a5, a4, ACB_REASON_TAG

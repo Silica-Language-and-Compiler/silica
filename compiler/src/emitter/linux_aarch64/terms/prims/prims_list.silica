@@ -483,21 +483,24 @@ fn emit_list_cons(term: { nodes: List[{ kind: int64, type_name: string, value: s
         true -> "    MOV X5, #1\n";
         false -> "    MOV X5, #0\n"
     };
-    // Chunk 15 phase 2 (design §3.7): the handle (32 bytes) and a chunk (CDATA + 16) are one frame
-    // block allocated here and passed in X15; X14 says whether an element can be a pointer, which
-    // decides whether a free slot of an older chunk may take it (L_list_prepend_helper).
-    block: int64 <- (32 + cd + 16 + 15) / 16 * 16;
-    frame: string <- concat(var@mov_imm_wide("X16", block), "    BL L_dyn_alloc\n    MOV X15, X16\n");
+    // Chunk 15 phase 2 (design §3.7): the handle (32 bytes) and, only when the prepend needs one, a
+    // chunk (CDATA + 16) are one frame block allocated here and passed in X15. X14 bit 0 says whether
+    // an element can be a pointer, which decides whether a free slot of an older chunk may take it.
+    // L_list_prepend_bytes makes that decision before the allocation (X2 = the tail, X4 = CDATA):
+    // X16 = 32 and X14 bit 1 set when the element goes into the free slot in front of the tail, else
+    // X16 = 32 + the chunk. L_dyn_alloc keeps every register but X16, so the helper finds the
+    // decision in X14 and never tests again (after the allocation SP may be in another stack chunk).
     ptr_flag: string <- case reg_conventions@is_frame_free_scalar_type(et) of {
         true -> "    MOV X14, #0\n";
         false -> "    MOV X14, #1\n"
     };
+    frame: string <- "    BL L_list_prepend_bytes\n    BL L_dyn_alloc\n    MOV X15, X16\n";
     bl: string <- "    BL L_list_prepend_helper\n";
     mov_d: string <- case dest == "X0" of {
         true -> "";
         false -> concat(concat("    MOV ", dest), ", X0\n")
     };
-    concat(box_asm, concat(concat(concat(concat(concat(frame, ptr_flag), concat(mov_es, mov_cd)), agg_flag), bl), mov_d))
+    concat(box_asm, concat(concat(concat(concat(concat(concat(ptr_flag, mov_cd), frame), mov_es), agg_flag), bl), mov_d))
 }
 
 // X9 = list handle pointer.  Dereference handle → chunk → cursor → element.
@@ -638,6 +641,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
 // elements filled whole chunks; one-word boxed elements (prims_record header) share chunks like
 // int64 does. See trials/list_addition/prepend_twice_to_one_list.
 fn emit_list_prepend_helper() -> string {
+    concat(emit_list_prepend_bytes_helper(),
     concat(
     concat(
     concat(
@@ -654,7 +658,7 @@ fn emit_list_prepend_helper() -> string {
     ))))),
     concat(
     concat(
-    "    LDR X7, [X2, #8]\n    CBZ X14, L_lph_frame_ok\n    MOV X9, SP\n    CMP X7, X9\n    B.LO L_lph_cow\n    LDR X9, [X29]\n    CMP X7, X9\n    B.HS L_lph_cow\nL_lph_frame_ok:\n    ADD X12, X7, X4\n    LDR X9, [X12, #8]\n    CMP X9, X6\n    B.NE L_lph_cow\n    SUB X8, X6, X3\n    STR X8, [X12, #8]\n",
+    "    LDR X7, [X2, #8]\n    TBZ X14, #1, L_lph_cow\n    ADD X12, X7, X4\n    SUB X8, X6, X3\n    STR X8, [X12, #8]\n",
     concat(
     "    ADD X10, X7, X8\n",
     concat(
@@ -758,7 +762,21 @@ fn emit_list_prepend_helper() -> string {
     "L_lph_setlen:\n    STR X9, [X0]\n    STR X6, [X0, #8]\n    STR X8, [X0, #16]\n",
     "    LDP X29, X30, [SP], #16\n    RET\n"
     )))))))))))
-    ))))
+    )))))
+}
+
+// L_list_prepend_bytes: the frame bytes a prepend needs, decided before its block is allocated.
+// X2 = the tail handle (0 = nil), X4 = CDATA, X14 = 1 when an element can be a pointer (else 0), SP and
+// X29 the prepending frame's. The element goes into the free slot in front of the tail's first element
+// when the tail has one, owns that frontier (claim == its cursor) and, for a pointer element, its
+// chunk lies in the prepending frame ([SP, X29)): then X16 = 32 (the handle) and X14 bit 1 is set.
+// Otherwise X16 = 32 + (CDATA + 16 rounded up to 16): the handle and a new or copied chunk. Leaf;
+// X6, X7 and X9 change (the helper's temporaries).
+fn emit_list_prepend_bytes_helper() -> string {
+    concat(
+    "L_list_prepend_bytes:\n    MOV X16, #32\n    CBZ X2, L_lpb_chunk\n    LDR X6, [X2, #16]\n    CBZ X6, L_lpb_chunk\n    LDR X7, [X2, #8]\n    TBZ X14, #0, L_lpb_claim\n    MOV X9, SP\n    CMP X7, X9\n    B.LO L_lpb_chunk\n    CMP X7, X29\n    B.HS L_lpb_chunk\n",
+    "L_lpb_claim:\n    ADD X9, X7, X4\n    LDR X9, [X9, #8]\n    CMP X9, X6\n    B.NE L_lpb_chunk\n    ORR X14, X14, #2\n    RET\nL_lpb_chunk:\n    ADD X9, X4, #31\n    AND X9, X9, #0xFFFFFFFFFFFFFFF0\n    ADD X16, X16, X9\n    RET\n"
+    )
 }
 
 // Module-level helper: L_list_tail_helper

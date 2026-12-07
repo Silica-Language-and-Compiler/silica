@@ -914,8 +914,13 @@ rt_publish_context:
     // no memory for its first chunks: the actor ends with (:explicit, :out_of_memory) before it runs
     // (set here: it is not the running context); its exit path follows as for a trap. An actor that
     // has never run comes here, and an idle one whose algorithm released its first chunks.
-    MOV32   r0, silica_registry_atom_out_of_memory
-    ldr     r0, [r0]
+    // (answer 1), or with (:explicit, :reservation_exceeded) when its lowered reservation cannot hold
+    // them (answer 2).
+    MOV32   r1, silica_registry_atom_out_of_memory
+    cmp     r0, #2
+    bne.w   36f
+    MOV32   r1, silica_registry_atom_reservation_exceeded
+36: ldr     r0, [r1]
     strh    r0, [r5, #ACB_REASON_ATOM]
     movw    r0, #4
     strb    r0, [r5, #ACB_REASON_TAG]
@@ -1046,7 +1051,9 @@ rt_publish_context:
 // (silica_rt_actor_stacks_prepare), and when the heap cannot give them it is ended with
 // (:explicit, :out_of_memory) (silica_rt_sched_loop). Its state (the state word and the state chain)
 // is not stack memory: no release touches it.
-// The lowered reservation (the policy word's top bits) is not enforced (rt_actors.S silica_rt_chunk_next).
+// The lowered reservation (the policy word's top bits) bounds the room the two chains give frames and
+// slabs together: a chunk that would pass it is not taken and the actor ends with
+// (:explicit, :reservation_exceeded) (silica_rt_chunk_next, silica_rt_reservation_reached).
 
 // rt_chain_clear(r0 = chunk, r1 = n): the frames part [CH_USABLE_OFF, CH_SIZE) of chunk and the chunks
 // above it, n chunks at most, is cleared (the header stays live). AAPCS.
@@ -1299,12 +1306,21 @@ rt_publish_context:
 // silica_rt_chunk_next(r0 = acb, r1 = cur, r2 = need, r3 = kind) -> r0 = the chunk above cur that can
 // hold `need` bytes above its limit: the retained successor when it serves, else a fresh one (twice
 // the current up to the cap, or the need plus headroom when that is larger), linked after cur; 0 when
-// the heap is exhausted. (A lowered reservation, stack_policy(n, ...), is not enforced yet.)
+// the heap is exhausted; -1 when the actor's lowered reservation (stack_policy(n, ...): ACB_POLICY
+// without its low six bits, 0 = none) would be passed. The reservation is charged with room, not block
+// bytes: what lies above each chunk's limit (CH_TOP - CH_LIMIT) in both of the actor's chains, so a
+// chunk's header, its band and a machine chunk's runtime reserve are not counted, as on the ESP32-S3.
+// A fresh chunk under a lowered reservation is cut so that its room is what the reservation has left
+// (rounded up to 16), so the reservation is reached exactly; when not even the need is left the answer
+// is -1 and nothing is taken. A retained successor was charged when it was taken.
+// `acb` is an actor (the running one, or the parked caller a reply is placed for), never main. The
+// check is made in line, in r0-r3, r12 and lr (saved at entry), and the ACB shares r6 with the kind (an
+// ACB is word-aligned), so this frame and the chain under it are what they were without the check.
     FUNC silica_rt_chunk_next
     push    {r4-r7, lr}
     mov     r4, r1                          // cur
     mov     r5, r2                          // need
-    mov     r6, r3                          // kind
+    orr     r6, r0, r3                      // the ACB, with the kind in bit 0
     ldr     r0, [r4, #CH_NEXT]
     cmp     r0, #0
     beq.w   2f
@@ -1319,7 +1335,7 @@ rt_publish_context:
     str     r0, [r4, #CH_NEXT]
 2:  ldr     r0, [r4, #CH_SIZE]
     lsl     r0, r0, #1
-    cmp     r6, #0
+    tst     r6, #1
     bne.w   21f
     movw    r1, #MCHUNK_CAP
     b.w     22f
@@ -1328,7 +1344,7 @@ rt_publish_context:
     it      hi
     movhi   r0, r1
     add     r1, r5, #CH_USABLE_OFF
-    cmp     r6, #0
+    tst     r6, #1
     bne.w   3f
     MOV32   r2, _silica_rt_depth_reserve
     add     r1, r1, r2
@@ -1339,14 +1355,51 @@ rt_publish_context:
     it      lo
     movlo   r0, r1
     mov     r7, r1                          // r7 = the smallest chunk that serves
-    mov     r1, r6
+    // a lowered reservation caps the room both chains give frames and slabs together
+    bic     r12, r6, #1                     // the ACB
+    ldr     r1, [r12, #ACB_POLICY]
+    bics    r1, r1, #63                     // r1 = the lowered reservation
+    beq.w   45f                             // none
+    ldr     r2, [r12, #ACB_MCHAIN]
+    ldr     r12, [r12, #ACB_ACHAIN]
+    movw    lr, #0                          // lr = room held now
+41: cmp     r2, #0
+    bne.w   42f
+    cmp     r12, #0
+    beq.w   43f
+    mov     r2, r12                         // the machine chain is done: the auxiliary chain
+    movw    r12, #0
+42: ldr     r3, [r2, #CH_TOP]
+    add     lr, lr, r3
+    ldr     r3, [r2, #CH_LIMIT]
+    sub     lr, lr, r3
+    ldr     r2, [r2, #CH_NEXT]
+    b.w     41b
+43: cmp     r1, lr
+    blo.w   8f
+    sub     r1, r1, lr                      // r1 = room the reservation has left
+    cmp     r1, r5
+    blo.w   8f                              // not even the need: the reservation is reached
+    add     r1, r1, #(CH_USABLE_OFF + 15)   // the largest block it allows: that room plus the block's
+    tst     r6, #1                          // own part (header, band, a machine chunk's reserve), to 16
+    bne.w   44f
+    MOV32   r2, _silica_rt_depth_reserve
+    add     r1, r1, r2
+44: bic     r1, r1, #15
+    cmp     r0, r1
+    it      hi
+    movhi   r0, r1
+    cmp     r7, r1
+    it      hi
+    movhi   r7, r1
+45: and     r1, r6, #1
     bl      silica_rt_chunk_take
     cmp     r0, #0
     bne.w   5f
     // no block of the preferred size in either arena: the smallest that holds the need (with its
-    // headroom), so the remnants of the two arenas still serve a deep stack
+    // headroom, or cut to the reservation), so the remnants of the two arenas still serve a deep stack
     mov     r0, r7
-    mov     r1, r6
+    and     r1, r6, #1
     bl      silica_rt_chunk_take
     cmp     r0, #0
     beq.w   9f
@@ -1357,14 +1410,30 @@ rt_publish_context:
     add     r1, r1, #1
     str     r1, [r0, #CH_INDEX]
 9:  pop     {r4-r7, pc}
+8:  mvn     r0, #0
+    pop     {r4-r7, pc}
     .size   silica_rt_chunk_next, . - silica_rt_chunk_next
+
+// silica_rt_reservation_reached(): the running actor asked for stack memory past its lowered
+// reservation (silica_rt_chunk_next answered -1). It ends where it stands with
+// (:explicit, :reservation_exceeded); the scheduler runs its exit path on the scheduler's stack, as for
+// an allocation failure (rt_failure.S silica_rt_actor_trap_explicit). Called only with an actor current
+// (main has no reservation to lower). Its chain is that of silica_rt_region_alloc_failed without that
+// entry's own 8 bytes. Never returns.
+    FUNC silica_rt_reservation_reached
+    MOV32   r0, silica_registry_atom_reservation_exceeded
+    ldr     r0, [r0]
+    bl      silica_rt_actor_trap_explicit
+1:  b.w     1b
+    .size   silica_rt_reservation_reached, . - silica_rt_reservation_reached
 
 // silica_rt_stack_grow: called by an emitted prologue (FRAME_ENTER, shared/arm_vr.silica) whose
 // would-be sp is below VRG_MLIMIT, on the caller's chunk inside the runtime reserve: r10 = the frame
 // bytes, r11 = the frame's real return address, sp = the caller's sp. Answers sp = the frame's base in
 // the next chunk (its size under the chunk's top) and r11 = the address of silica_rt_chunk_return, the
 // return address the frame keeps; the real one and the caller's sp stay in the chunk header. Every
-// other register is kept. Does not return in main (the fatal overflow) or when the heap is exhausted.
+// other register is kept. Does not return in main (the fatal overflow), when the heap is exhausted
+// (the actor ends with :out_of_memory) or when a lowered reservation is reached (:reservation_exceeded).
     FUNC silica_rt_stack_grow
     ENTRY_SAVE
     add     r4, sp, #44                     // the caller's sp (11 words pushed)
@@ -1380,6 +1449,8 @@ rt_publish_context:
     bl      silica_rt_chunk_next
     cmp     r0, #0
     beq.w   7f
+    adds    r1, r0, #1
+    beq.w   6f                              // -1: the lowered reservation
     str     r11, [r0, #CH_RET]
     str     r4, [r0, #CH_SAVED_SP]
     str     r0, [r9, #VRG_MCHUNK]
@@ -1403,7 +1474,20 @@ rt_publish_context:
     cmp     r1, r0
     it      lo
     strlo   r0, [r5, #ACB_HW_M]
-    pop     {r0-r8, r12, lr}                // the caller's registers back, on the old chunk
+    ldm     sp, {r0-r8, r12, lr}            // the caller's registers back, on the old chunk
+    movw    r11, #0                         // the save area is zeroed before sp moves past it (spec
+    str     r11, [sp, #0]                   // 12.4.4: zero on release); r10 is still the bytes asked
+    str     r11, [sp, #4]
+    str     r11, [sp, #8]
+    str     r11, [sp, #12]
+    str     r11, [sp, #16]
+    str     r11, [sp, #20]
+    str     r11, [sp, #24]
+    str     r11, [sp, #28]
+    str     r11, [sp, #32]
+    str     r11, [sp, #36]
+    str     r11, [sp, #40]
+    add     sp, sp, #44
     ldr     r11, [r9, #VRG_MCHUNK]
     ldr     r11, [r11, #CH_TOP]
     sub     r11, r11, r10
@@ -1411,6 +1495,7 @@ rt_publish_context:
     MOV32   r11, silica_rt_chunk_return
     orr     r11, r11, #1
     bx      lr
+6:  bl      silica_rt_reservation_reached
 7:  bl      silica_rt_region_alloc_failed
 8:  mov     r0, r11                         // main: the fatal overflow, at the frame's return address
     bl      silica_rt_fatal_overflow
@@ -1426,10 +1511,17 @@ rt_publish_context:
 //     write), holding at least `bytes` above its limit: an actor whose sp lies in its current chunk,
 //     under the limit;
 //   0: the frame runs where it is -- at or above the limit, or on a fixed stack (main's machine stack,
-//     the scheduler's) that still has STACK_FIXED_ROOM bytes above its bottom, or on a stack this
-//     routine does not know;
+//     the scheduler's) that still has STACK_FIXED_ROOM bytes above its bottom;
 //   1: no room -- the heap is exhausted (an actor), or a fixed stack is within STACK_FIXED_ROOM bytes
-//     of its bottom. The asker ends the copy (rt_state.S rt_copier_room).
+//     of its bottom. The asker ends the copy (rt_state.S rt_copier_room);
+//   2: the actor's lowered reservation would be passed (silica_rt_chunk_next answered -1). The asker
+//     ends the copy and the actor, (:explicit, :reservation_exceeded) (rt_copier_room).
+// An sp on a stack this routine cannot place -- not the scheduler's, at or above the top of the
+// context's current machine chunk, under the bottom of main's stack or of the actor's chunk, or a
+// context that is neither an actor nor main -- has no bound to test the frame against, so the frame
+// does not run: the runtime abort (silica_rt_abort_runtime_stack, status 71), as on the ESP32-S3
+// (silica_rt_stack_can_grow's answer 2). It does not answer 1 for these: the end of the copy would
+// itself run on that stack.
 // STACK_FIXED_ROOM is what must lie between the asking sp (32 bytes under the frame's entry sp: the
 // check's own push) and the bottom of a stack that cannot grow for the frame to run where it is. The
 // larger of two chains, each with the two interrupts the runtime enables stacked one on the other (an
@@ -1463,18 +1555,18 @@ rt_publish_context:
     ldr     r2, [r9, #VRG_MCHUNK]
     ldr     r3, [r2, #CH_TOP]
     cmp     r4, r3
-    bhs.w   8f                              // not this context's machine stack
+    bhs.w   10f                             // not this context's machine stack
     ldrb    r0, [r5, #ACB_KIND]
     cmp     r0, #KIND_ACTOR
     beq.w   2f
     cmp     r0, #KIND_MAIN
-    bne.w   8f
+    bne.w   10f
     ldr     r1, [r2, #CH_BAND]              // main: its machine stack's bottom (_silica_heap_end)
     cmp     r4, r1
-    blo.w   8f
+    blo.w   10f
     b.w     6f
 2:  cmp     r4, r2                          // an actor: sp in its current chunk's block?
-    blo.w   8f
+    blo.w   10f
     ldr     r1, [r2, #CH_LIMIT]
     cmp     r4, r1
     bhs.w   8f                              // at or above the limit: room
@@ -1485,6 +1577,8 @@ rt_publish_context:
     bl      silica_rt_chunk_next
     cmp     r0, #0
     beq.w   7f
+    adds    r1, r0, #1
+    beq.w   5f                              // -1: the lowered reservation
     mov     r4, r0                          // r4 = the chunk entered
     str     r4, [r9, #VRG_MCHUNK]
     str     r4, [r5, #ACB_MCUR]
@@ -1516,6 +1610,10 @@ rt_publish_context:
     pop     {r4-r6, pc}
 7:  movw    r0, #1
     pop     {r4-r6, pc}
+5:  movw    r0, #2
+    pop     {r4-r6, pc}
+10: bl      silica_rt_abort_runtime_stack   // a stack this routine cannot place (never returns)
+11: b.w     11b
     .size   silica_rt_stack_extend, . - silica_rt_stack_extend
 
 // silica_rt_chunk_return: where a frame that entered a machine chunk returns to, with sp at the
@@ -1569,6 +1667,8 @@ rt_publish_context:
     bl      silica_rt_chunk_next
     cmp     r0, #0
     beq.w   7f
+    adds    r1, r0, #1
+    beq.w   6f                              // -1: the lowered reservation
     mov     r6, r0                          // r6 = the chunk SP moves to
     str     r4, [r6, #CH_RET]
     str     r8, [r6, #CH_MIRROR]
@@ -1608,6 +1708,7 @@ rt_publish_context:
     it      lo
     strlo   r0, [r5, #ACB_HW_A]
     ENTRY_RET
+6:  bl      silica_rt_reservation_reached
 7:  bl      silica_rt_region_alloc_failed
 8:  ldr     r0, [sp, #40]                   // main: the fatal overflow, at the reservation (the lr
     bl      silica_rt_fatal_overflow        // ENTRY_SAVE pushed: silica_rt_current's call replaced lr)
@@ -1669,7 +1770,21 @@ rt_publish_context:
     LFUNC silica_rt_actor_stacks_prepare
     push    {r4, r5, lr}
     mov     r4, r0
-    ldr     r0, [r4, #ACB_MCHAIN]
+    // A lowered reservation (ACB_POLICY without its low six bits, 0 = none) smaller than the room the
+    // first chunks give (what silica_rt_chunk_next charges: each chunk less its header and band, the
+    // machine chunk less the runtime reserve too) cannot hold them: the actor ends at this dispatch with
+    // (:explicit, :reservation_exceeded) (answer 2), before anything is taken.
+    ldr     r1, [r4, #ACB_POLICY]
+    bics    r1, r1, #63
+    beq.w   10f
+    movw    r0, #(MCHUNK_FIRST + ACHUNK_FIRST - CH_USABLE_OFF - CH_USABLE_OFF)
+    MOV32   r2, _silica_rt_depth_reserve
+    cmp     r0, r2
+    bls.w   10f
+    sub     r0, r0, r2                      // the first chunks' room
+    cmp     r1, r0
+    blo.w   7f
+10: ldr     r0, [r4, #ACB_MCHAIN]
     cmp     r0, #0
     bne.w   1f
     movw    r0, #MCHUNK_FIRST
@@ -1718,6 +1833,8 @@ rt_publish_context:
     movw    r0, #0
     pop     {r4, r5, pc}
 8:  movw    r0, #1                          // no memory for a first chunk: the scheduler ends the actor
+    pop     {r4, r5, pc}
+7:  movw    r0, #2                          // the lowered reservation cannot hold the first chunks
     pop     {r4, r5, pc}
     .size   silica_rt_actor_stacks_prepare, . - silica_rt_actor_stacks_prepare
 

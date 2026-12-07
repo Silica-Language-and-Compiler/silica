@@ -289,13 +289,15 @@
 .macro ENTRY_SAVE
     push    {r0-r8, r12, lr}
 .endm
+/* The return goes through silica_rt_entry_ret (rt_support.S), which zeroes the 44-byte save area before
+   sp moves past it (spec 12.4.4: zero on release); r10 is its zero register. */
 .macro ENTRY_RET
-    pop     {r0-r8, r12, pc}
+    b.w     silica_rt_entry_ret
 .endm
 .macro ENTRY_RET_X0
     str     r0, [sp, #0]
     str     r1, [sp, #4]
-    pop     {r0-r8, r12, pc}
+    b.w     silica_rt_entry_ret
 .endm
 /* A 32-bit constant or symbol address into a register. */
 .macro MOV32 r, v

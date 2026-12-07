@@ -47,8 +47,13 @@
 # emitted prologue checks against). A main the walk cannot bound keeps the script's defaults
 # (128 KB + 64 KB) and the .stack file says why; when only its auxiliary stack has no bound (a list,
 # a string or another value of run-time size built in main's frame) the machine stack keeps its
-# bound and the auxiliary stack alone takes its default (64 KB). The second link moves only the heap/stack boundary,
-# so the bound taken from the first image holds for the second.
+# bound and the auxiliary stack alone takes 16 KB (BOARD_MAIN_AUX_UNBOUNDED=N overrides, a multiple of
+# 64). No recursion and no call through a function value is reachable from such a main, so what its
+# auxiliary stack holds beyond the fixed reservations is a fixed number of values of run-time size (a
+# reply or another result moved into main's frame, a string a runtime call builds), not a structure
+# built level by level; 64 KB stays for the main that recurses, whose auxiliary use grows with its
+# depth. The second link moves only the heap/stack boundary, so the bound taken from the first image
+# holds for the second.
 #
 # Toolchain: Espressif's xtensa-esp-elf GCC (assembler, linker, libgcc) and esptool from the
 # ESP-IDF Python environment. No ESP-IDF component, header or library is linked.
@@ -188,9 +193,9 @@ case "$status $aux" in
         ;;
     "bounded unbounded"*)
         # only the auxiliary stack has no bound (a frame allocation or an evacuation of run-time
-        # size): the machine stack keeps its bound, the auxiliary stack takes the script's default
+        # size): the machine stack keeps its bound, the auxiliary stack takes 16 KB (see the header)
         stack=$(size_with_margin "$machine")
-        auxsz=$(( 0x10000 ))
+        auxsz=$(( ${BOARD_MAIN_AUX_UNBOUNDED:-0x4000} ))
         link -Wl,--defsym,_silica_main_stack_req=$stack -Wl,--defsym,_silica_main_aux_req=$auxsz \
              -Wl,--defsym,_silica_rt_depth_req=$rt_depth
         printf 'main_stack %d\nmain_aux %d\nbound_machine %d\nbound_aux %s\nrt_depth %d\nstatus %s\n' \

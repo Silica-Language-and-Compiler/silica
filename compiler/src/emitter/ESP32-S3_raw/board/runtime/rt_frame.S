@@ -204,6 +204,26 @@ silica_rt_aux_chunk_append:
     retw
     .size   silica_rt_aux_chunk_append, . - silica_rt_aux_chunk_append
 
+// silica_rt_aux_reservation_reached(): the running actor asked its auxiliary stack for a block its
+// lowered reservation does not allow (silica_rt_aux_chunk_append answered -1). What a copy under way
+// holds goes back (nothing when none is), and the actor ends with (:explicit, :reservation_exceeded) as
+// silica_rt_aux_grow ends it: a store into the guard band of its current auxiliary chunk, on purpose, so
+// the watchpoint raises the debug exception a real overflow would. Called only with an actor current
+// (every caller turns main away first). Never returns.
+    .align  4
+    .global silica_rt_aux_reservation_reached
+    .type   silica_rt_aux_reservation_reached, @function
+silica_rt_aux_reservation_reached:
+    entry   a1, 32
+    call8   silica_rt_copier_abandon
+    rur     a8, threadptr
+    l32i    a8, a8, VRG_ACHUNK
+    l32i    a8, a8, CH_BAND
+    movi    a9, 0
+    s32i    a9, a8, 0
+1:  j       1b
+    .size   silica_rt_aux_reservation_reached, . - silica_rt_aux_reservation_reached
+
 // rt_publish_chunk(a2 = chunk): the running context moves to this auxiliary chunk (VRG_ACHUNK, the
 // limit, the top a release pops at, the guard band's watchpoint). SP and the floor are the caller's.
 // Global as silica_rt_aux_publish_chunk: a woken caller moves into the chunk a reply was placed in
@@ -287,7 +307,7 @@ silica_rt_dyn_alloc:
     call8   silica_rt_aux_chunk_append
     beqz    a10, 8f
     movi    a8, -1
-    beq     a10, a8, 8f
+    beq     a10, a8, 80f                // the lowered reservation: (:explicit, :reservation_exceeded)
     mov     a5, a10
     call8   rt_publish_chunk
     l32i    a7, a5, CH_TOP
@@ -313,6 +333,8 @@ silica_rt_dyn_alloc:
     retw
 8:  call8   silica_rt_region_alloc_failed
 9:  j       9b
+80: call8   silica_rt_aux_reservation_reached
+81: j       81b
     .size   silica_rt_dyn_alloc, . - silica_rt_dyn_alloc
 
 // silica_rt_adopt: see the head of the file. [SP, p) is adopted: the transient part [p, FLOOR) (or the
@@ -395,7 +417,7 @@ silica_rt_adopt:
     call8   silica_rt_aux_chunk_append
     beqz    a10, 8f
     movi    a8, -1
-    beq     a10, a8, 8f
+    beq     a10, a8, 80f                // the lowered reservation: (:explicit, :reservation_exceeded)
     mov     a5, a10
     call8   rt_publish_chunk
     l32i    a9, a5, CH_TOP
@@ -419,6 +441,8 @@ silica_rt_adopt:
     retw
 8:  call8   silica_rt_region_alloc_failed
     j       8b
+80: call8   silica_rt_aux_reservation_reached
+81: j       81b
     .size   silica_rt_adopt, . - silica_rt_adopt
 
 // silica_rt_ev_frame: see the head of the file. Frame: [0] value lo, [4] value hi, [8] kind, [12] aux,
@@ -546,7 +570,7 @@ silica_rt_ev_frame:
     call8   silica_rt_aux_chunk_append
     beqz    a10, 8f
     movi    a8, -1
-    beq     a10, a8, 8f
+    beq     a10, a8, 80f                // the lowered reservation: (:explicit, :reservation_exceeded)
     s32i    a10, a1, 40
     // copy the new nodes into [top - total, top) of the destination chunk
     l32i    a3, a1, 40
@@ -681,6 +705,8 @@ silica_rt_ev_frame:
     beqz    a8, 7b                      // an actor: the fresh chunk
 8:  call8   silica_rt_region_alloc_failed
     j       8b
+80: call8   silica_rt_aux_reservation_reached
+81: j       81b
     .size   silica_rt_ev_frame, . - silica_rt_ev_frame
 
 // silica_rt_frame_alloc(a2 = bytes) -> a2 = a block in the dynamic part of the running frame (the

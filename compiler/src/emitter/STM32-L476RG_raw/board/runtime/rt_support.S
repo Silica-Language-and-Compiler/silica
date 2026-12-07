@@ -39,6 +39,29 @@
 
     .section .text.silica_rt_support, "ax", %progbits
 
+// ---- the return of every ENTRY_SAVE routine ------------------------------------------------------
+// ENTRY_RET / ENTRY_RET_X0 (rt_defs.h) branch here with sp at the 44-byte save area ENTRY_SAVE pushed:
+// the caller's registers come back and the area is zeroed before sp moves past it (spec 12.4.4: zero on
+// release). The stores are at or above sp and sp moves last, so an interrupt taken meanwhile stacks
+// below the area. r10 is the zero (the entry convention lets r10, r11 and lr change); the flags are kept.
+    FUNC silica_rt_entry_ret
+    ldm     sp, {r0-r8, r12, lr}
+    movw    r10, #0
+    str     r10, [sp, #0]
+    str     r10, [sp, #4]
+    str     r10, [sp, #8]
+    str     r10, [sp, #12]
+    str     r10, [sp, #16]
+    str     r10, [sp, #20]
+    str     r10, [sp, #24]
+    str     r10, [sp, #28]
+    str     r10, [sp, #32]
+    str     r10, [sp, #36]
+    str     r10, [sp, #40]
+    add     sp, sp, #44
+    bx      lr
+    .size   silica_rt_entry_ret, . - silica_rt_entry_ret
+
 // ---- checked int64 ---------------------------------------------------------------------------
 
 // checked_i64_add(X0, X1) -> X0 ok, X1 sum.

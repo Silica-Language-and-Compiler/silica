@@ -1,0 +1,76 @@
+// Copy cost, kept chunks (hosted chained chunks, spec 12.4.4): under :keep_high_water the chunks a deep message
+// claimed stay with the actor, and each message boundary clears only what that message touched. So a shallow
+// message costs the same whether the actor once went 40,000 frames deep or never did. One actor is driven deep once
+// (its high-water mark must pass 256 KiB, checked), then 5,000 shallow messages (depth 4) are timed on it and on
+// a fresh actor of the same policy: T_kept <= 8 * T_fresh + 5,000 * 50,000 ns. A boundary clear that walks the
+// kept high water (megabytes) instead of the touched part fails by a wide margin. UNCONFIRMED until run.
+
+use trial_support_int64;
+
+fn depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- depth(msg);
+    (:reply, r, state)
+}
+
+// Calls the actor n times with msg and adds up the replies.
+fn drive_sum(w: actor_ref, i: int64, n: int64, msg: int64, acc: int64) -> int64 {
+    case i == n of {
+        true -> acc;
+        false -> {
+            sequence proc[concurrency]
+                r: int64 <- call(w, msg impl ActorMessage {});
+                rest: int64 <- drive_sum(w, i + 1, n, msg, acc + r)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn timed(w: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        warm: int64 <- drive_sum(w, 0, 200, 4, 0);
+        started: int64 <- monotonic_time();
+        b: int64 <- drive_sum(w, 0, 5000, 4, 0);
+        finished: int64 <- monotonic_time()
+    produces
+        pure finished - started
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                kept: actor_ref <- spawn(0, beh, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                fresh: actor_ref <- spawn(0, beh, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                deep: int64 <- drive_sum(kept, 0, 1, 40000, 0);
+                u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(kept);
+                t_kept: int64 <- timed(kept);
+                t_fresh: int64 <- timed(fresh);
+                print_int64(deep);
+                println("");
+                print_boolean(u.high_water > 262144);
+                println("");
+                print_boolean(t_kept <= 8 * t_fresh + 5000 * 50000);
+                println("")
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
