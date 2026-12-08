@@ -59,6 +59,8 @@ export xt_srem/3;
 export xt_urem/3;
 export xt_cmp_flag/3;
 export xt_cmp_set/4;
+export xt_cmp_mask/4;
+export xt_zero_bytes/2;
 export xt_cmp_branch/4;
 export xt_branch_below_frame/2;
 export xt_cmp_select/6;
@@ -775,6 +777,50 @@ fn cmp_flag32(cond: string, a: string, b: string) -> string {
 // CMP a, b; CSET dst, cond
 fn xt_cmp_set(dst: string, cond: string, a: string, b: string) -> string {
     concat(xt_cmp_flag(cond, a, b), concat(movi_line("r11", 0), arm_vr@vr_put(dst, "r10", "r11")))
+}
+
+// con_time_eq / con_time_lt (specification §7.3.2): dst = all ones when `a cond b`, else 0, with no
+// branch and no IT block: the borrow of a subtraction is spread over the word by SBC (r10 - r10 - borrow).
+// EQ: the XOR of the operands (64-bit: of both word pairs, ORed) minus 1 borrows exactly when they are
+// equal. LO (unsigned a < b): the compare's own borrow, carried through the high words by SBCS. Width
+// from a's class, as xt_cmp_flag; a 64-bit mask is the word twice.
+fn xt_cmp_mask(dst: string, cond: string, a: string, b: string) -> string {
+    spread: string <- concat(ins("sbc", "r10, r10, r10"), op2("mov", "r11", "r10"));
+    case arm_vr@vr_class(a) == "W" of {
+        true -> {
+            load: string <- concat(opnd_load_lo(a, "r10"), opnd_load_lo(b, "r8"));
+            alo: string <- lo_of(a, "r10");
+            blo: string <- lo_of(b, "r8");
+            borrow: string <- case cond == "EQ" of {
+                true -> concat(op3("eor", "r10", alo, blo), ins("subs", "r10, r10, #1"));
+                false -> ins("cmp", concat(alo, concat(", ", blo)))
+            };
+            concat(concat(load, borrow), concat(spread, put_result(dst, "r10", "r11")))
+        };
+        false -> {
+            load: string <- concat(opnd_load(a, "r10", "r11"), opnd_load(b, "r8", "r12"));
+            alo: string <- lo_of(a, "r10");
+            ahi: string <- hi_of(a, "r11");
+            blo: string <- lo_of(b, "r8");
+            bhi: string <- hi_of(b, "r12");
+            borrow: string <- case cond == "EQ" of {
+                true -> concat(concat(op3("eor", "r10", alo, blo), op3("eor", "r11", ahi, bhi)), concat(ins("orr", "r10, r10, r11"), ins("subs", "r10, r10, #1")));
+                false -> concat(op3("subs", "r10", alo, blo), op3("sbcs", "r10", ahi, bhi))
+            };
+            concat(concat(load, borrow), concat(spread, put_result(dst, "r10", "r11")))
+        }
+    }
+}
+
+// zeroize: a zero byte stored at each of the n bytes from p (the low words of both), every byte, lowest
+// address first; n = 0 stores nothing. r10 = the next byte, r8 = the bytes left, r12 = 0; p and n are
+// read, not written.
+fn xt_zero_bytes(p: string, n: string) -> string {
+    load: string <- concat(opnd_load_lo(p, "r10"), opnd_load_lo(n, "r8"));
+    stage: string <- concat(mov_if_needed("r10", lo_of(p, "r10")), mov_if_needed("r8", lo_of(n, "r8")));
+    head: string <- concat(ins("cmp", "r8, #0"), ins("beq.w", "91f"));
+    body: string <- concat(concat(ins("mov", "r12, #0"), "90:\n"), concat(concat(ins("strb", "r12, [r10], #1"), ins("subs", "r8, r8, #1")), ins("bne.w", "90b")));
+    concat(concat(load, stage), concat(concat(head, body), "91:\n"))
 }
 
 // CMP a, b; B.cond label: the flags go straight to the branch (±1 MB with the .w form).

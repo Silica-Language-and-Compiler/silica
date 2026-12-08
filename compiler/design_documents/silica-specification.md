@@ -232,10 +232,12 @@ of         performance_cores proc      produces  provided pub       pure      re
 sequence   spawn     spawn_dangerous spawn_device spawn_device_registered spawn_registered spawn_registered_supervisor string    struct    supervisor_ref trait     true      type
 uint8      uint16     uint32     uint64    underscore unit       use        where
 band       bnot       bor        bxor      rotl       rotr       sar        shl        shr
-inline_fn
+inline_fn  con_time_fn
 ```
 
 `inline_fn` replaces `fn` at the start of a top-level function declaration (§3.4.1.2). It is not a type: written where a type is expected, or not followed by a function name, it is E1082.
+
+`con_time_fn` replaces `fn` at the start of a top-level function declaration (§3.4.1.3). It is not a type: written where a type is expected, or not followed by a function name, it is E1083.
 
 `region` is both a keyword and the name of the region type constructor, so it cannot be used as the name of a binding, parameter, or field (E1040); the samples in this specification name region handles `r`.
 
@@ -1714,6 +1716,50 @@ inline_fn twice(x: uint64, k: uint64) -> uint64 {
 | E4051 | A call names an `inline_fn` of another module whose `.iface` file carries no usable body for it (the `inline_fn=` record is missing or cannot be parsed). |
 | E1082 | `inline_fn` is not followed by a function name (for example, it is written where a function type is expected). |
 
+
+#### 3.4.1.3 Constant-Time Functions (`con_time_fn`)
+
+A function whose body must compile to code with no conditional branch is declared with the keyword `con_time_fn` in place of `fn`, at the top level:
+
+```silica
+con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
+    below: uint64 <- con_time_lt(a, b);
+    con_time_select(below, a, b)
+}
+```
+
+**Meaning.** A `con_time_fn` is an ordinary out-of-line function: it is called, takes a frame and returns like any `fn`, its name may be used as a function value, and it may be exported (`export ct_min/2;`) and called as `module@ct_min(...)`. The `.iface` file of the exporting module records that the function is a `con_time_fn` (a `con_time_fn=` line), so a `con_time_fn` of another module may be called from a `con_time_fn`. The keyword adds a check on the body and nothing else: the result of a call is the result the same body has as an `fn`. **Checked like effects: a violation is an error, never a silent fallback to an ordinary function.**
+
+**What a body may hold.** Integer and boolean values only (`uint8` to `uint64`, `int8` to `int64`, `boolean`), built from:
+
+- let bindings and names;
+- arithmetic `+`, `-`, `*` on signed and unsigned integers (no arithmetic operation traps on overflow, so none branches);
+- comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` and `not` (they compile to flag-setting instructions that produce a value, not to a branch);
+- the bitwise operators `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`, `sar`, `rotl`, `rotr` (§7.3.1);
+- the `to_<integer type>` conversions;
+- the `con_time_eq`, `con_time_lt` and `con_time_select` builtins (§7.3.2);
+- calls to other `con_time_fn` functions, in this module or another;
+- calls to `inline_fn` functions, whose bodies are expanded in place first and then checked as part of the `con_time_fn`.
+
+| Code | Rule |
+| --- | --- |
+| E1083 | `con_time_fn` is not followed by a function name (for example, it is written where a function type is expected). |
+| E4052 | The body holds a `case`, also one that comes in with the body of an `inline_fn` it calls. Use `con_time_select`. |
+| E4053 | The function is recursive, directly or through other `con_time_fn` functions; the message lists the functions in the cycle. |
+| E4054 | The body uses `/` or `%`, which take a data-dependent time on the M4, the Xtensa core and x86-64. |
+| E4055 | The body calls something that is not a `con_time_fn`, an `inline_fn`, an allowed operator or conversion, or a `con_time_*` builtin (for example an ordinary `fn`). |
+| E4056 | The body is not pure: it holds a `sequence proc[...]` block. |
+| E4057 | The body uses `and` or `or`, which are short-circuit operators and compile to a branch. Combine masks with `band` and `bor`. |
+| E4058 | Any other form: float values or operations, strings, tuples, records, function values, generic or overloaded `con_time_fn` functions. |
+
+**What the compiler emits.** For an accepted body the compiler emits no conditional branch that depends on a value of the body, on any of the five targets. This is a property of the checked body and of the code the compiler emits for it; the language has no secret or public types, so which parameters hold secrets is for the caller to decide, and the check is the same for all of them. Cryptographic code is written in libraries (BEES), not in the language.
+
+**Two facts that are public by design.**
+
+- *Stack-growth guard.* The prologue of a `con_time_fn` that is not a leaf (one that calls another function) holds the standard stack-growth check (§15.1.2). It branches on the stack pointer only, so its timing depends on the stack depth at the call and never on a value of the body.
+- *64-bit shifts on the 32-bit boards.* On the ESP32-S3 and the STM32-L476RG a `uint64` or `int64` shift or rotate (`shl`, `shr`, `sar`, `rotl`, `rotr`) is a helper whose time depends on the shift **amount**, never on the value shifted. A `con_time_fn` that applies these to a secret value must therefore use a public amount (a literal, or a value that is not secret). The compiler does not restrict amounts.
+
+`zeroize` (§22.3.4) needs a `sequence` and is not allowed in a `con_time_fn` (E4056); call it from the ordinary function that owns the buffer.
 
 #### 3.4.2 Types are inline only (no custom types)
 
@@ -4125,6 +4171,29 @@ a rotr n    // rotate right by n bits within the width of a
 - `rotl` and `rotr` take a left operand of unsigned type T and a rotate amount, and return T. The bits rotated out of one end of the width of T re-enter at the other end, so `rotl` of the `uint8` value 129 (0x81) by 1 is 3 and `rotr` of 129 by 1 is 192 (0xC0). The amount is an `int64` or a value of type T, as for `shl` and `shr`, and counts modulo the width W of T: an amount of 0 or W returns the operand and W+1 rotates by 1. Unlike the shifts, a literal rotate amount is not range-checked. `rotl` and `rotr` have the same precedence and associativity as `shl` and `shr`. A signed operand is `E2003`.
 - Every result is truncated to the width of its operand type T; no operation widens its operands.
 - Both operands of `bor`, `band`, and `bxor`, and the operand of `bnot`, must have the same unsigned type. A signed operand (`int8`, `int16`, `int32`, `int64`) or a mix of widths is `E2003`; convert with `to_uint8`, `to_uint16`, `to_uint32` or `to_uint64` (§22.19) first.
+
+### 7.3.2 Constant-Time Builtins
+
+Three builtin functions work on `uint8`, `uint16`, `uint32` and `uint64`. All operands and the result have the same one type T, and they may be used anywhere (in an ordinary function, in an `inline_fn`, in a `con_time_fn`, §3.4.1.3). They are pure and have effect `[]`.
+
+```
+con_time_eq(a, b)         // all ones if a == b, otherwise 0
+con_time_lt(a, b)         // all ones if a < b (unsigned), otherwise 0
+con_time_select(m, a, b)  // (a band m) bor (b band bnot m)
+```
+
+- "All ones" is the largest value of T (255, 65535, 4294967295 or 18446744073709551615), so the result of `con_time_eq` and `con_time_lt` is a mask that `band` and `con_time_select` use directly.
+- `con_time_select(m, a, b)` is exactly `(a band m) bor (b band bnot m)`: with an all-ones mask it returns `a`, with a zero mask it returns `b`, and with any other mask it mixes the bits of `a` and `b`.
+- `con_time_lt` compares as unsigned numbers, also on `uint64` values whose high bit is set.
+- On all five targets each builtin compiles to straight-line code with no conditional branch.
+- A signed operand, a mix of types, or a non-integer operand is `E2003`; a wrong number of arguments is `E2005`.
+
+```silica
+con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
+    below: uint64 <- con_time_lt(a, b);
+    con_time_select(below, a, b)
+}
+```
 
 ### 7.4 Comparison Expressions
 Comparison operators return boolean values:
@@ -15009,9 +15078,10 @@ write_buf(buffer, index, value) -> atom proc[mem(space)]
 buffer_length(buffer) -> int
 buffer_capacity(buffer) -> int
 random_bytes(region, buffer, n) -> atom proc[mem(space), entropy]
+zeroize(region, buffer) -> atom proc[mem(space)]
 ```
 
-`random_bytes` is described in §22.3.3.
+`random_bytes` is described in §22.3.3 and `zeroize` in §22.3.4.
 
 #### 22.3.3 Random Bytes
 
@@ -15039,6 +15109,32 @@ fn fresh_key() -> int64 {
 - **Source failure.** When the entropy source fails, the actor whose code made the call ends with `(:explicit, :entropy_unavailable)`, which its supervisor sees like any other failure; in `main` the process aborts with the message "the random source is unavailable". No weak or partial bytes are ever returned.
 - **Sources** are listed in §9.1.1. On ESP32-S3_raw the source cannot report failure and is not a true random generator unless the RF subsystem or the SAR ADC entropy source is enabled (§9.1.1, known limitation).
 
+
+#### 22.3.4 Zeroize
+
+```
+zeroize(r: region(R, Space), b: buf(R, Space, T, N)) -> atom proc[mem(Space)]
+```
+
+`zeroize(r, b)` sets every element of the buffer `b` to zero, for a buffer of any element type `T` and any capacity `N`. It always clears the whole buffer; there is no count. The result is an atom that signals completion and carries no information; bind it as `_: atom`.
+
+```silica
+fn wipe_key() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        key: buf(L1, normal, uint8, 32) <- alloc_buf(r, 32);
+        _: atom <- zeroize(r, key)
+    produces
+        pure 0
+    end
+}
+```
+
+- **Effects.** The sequence declares the `mem(Space)` of the buffer, as `write_buf` does; a missing `mem` is E3002. There is no other effect.
+- **Argument types.** The second argument must be a buffer; any other type is E2010. The region argument types as `region(R, Space)` for the region and space of the buffer.
+- **Never removed.** The compiler never removes, merges, reorders away or shortens a `zeroize` call, including a call whose buffer is not read afterwards (the purpose of the call is to leave no secret behind in memory). The compiler's work-avoidance rules never apply to it: a call is not a redundant store, a dead write or a repeated computation of the same value (the rules of `silica-specification-additional.md` 3.2 to 3.8, none of which is implemented yet, are to treat `zeroize` as exempt when they are).
+- `zeroize` clears the buffer's elements only. It does not clear copies the program has already made, such as values read into variables, registers or other buffers.
 
 ### 22.4 Actor Operations
 
