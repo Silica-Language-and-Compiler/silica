@@ -92,7 +92,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_memory_prim(name: string) -> boolean {
-    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes"
+    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes" or name == "zeroize"
 }
 
 // ref_eq(a, b): X1 = ref A, X2 = ref B -> boolean in dest (pointer identity).
@@ -546,6 +546,28 @@ fn emit_random_bytes() -> string {
     "    LDR X17, [X1, #-8]\n    CMP X2, X17\n    B.HI L_buf_bounds\n    MOV X0, X1\n    MOV X1, X2\n    BL silica_rt_random_bytes"
 }
 
+// zeroize(region, buf) (specification §12.3.3): X1 = the buffer. Every element is cleared: the element
+// count is the word below element 0 (emit_alloc_buf), the element size comes from the buffer operand's
+// type (prims_tuple@buf_elem_type, the one source of element sizes), and a zero byte is stored at each
+// of count * size bytes, lowest address first. The stores are emitted as written for every call: no
+// stage of this compiler removes, merges or reorders a store, and none may start to for this prim (it
+// clears secrets; that the buffer is not read again is the normal case). X1 is kept. Result unit, as
+// buf_store: nothing is written to the destination.
+fn emit_zeroize(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    buf_type: string <- sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
+    case length_bytes(prims_tuple@buf_elem_type(buf_type)) > 0 of {
+        false -> ".error \"zeroize: the operand's type is not a buffer type\"\n";
+        true -> {
+            shift: int64 <- elem_size_shift_from_buf_type(buf_type);
+            scale: string <- case shift > 0 of {
+                true -> concat(concat("    LSL X17, X17, #", int64_to_str(shift)), "\n");
+                false -> ""
+            };
+            concat(concat("    LDR X17, [X1, #-8]\n", scale), "    MOV X16, X1\n    CBZ X17, 91f\n90:\n    STRB WZR, [X16], #1\n    SUBS X17, X17, #1\n    B.NE 90b\n91:")
+        }
+    }
+}
+
 // fresh_lifetime(): returns unique lifetime value. No args.
 // Stack-based: use SP as unique identifier (each call has distinct SP).
 fn emit_fresh_lifetime(dest: string) -> string {
@@ -861,6 +883,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "ref_eq" -> emit_ref_eq(dest);
         "retire" -> emit_retire(term);
         "random_bytes" -> emit_random_bytes();
+        "zeroize" -> emit_zeroize(term);
         _: string -> concat(concat(".error \"unsupported memory prim: ", concat(sir_term_root_node(term).name, "\"\n")), "")
     }
 }

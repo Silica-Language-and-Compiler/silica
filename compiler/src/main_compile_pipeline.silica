@@ -41,9 +41,10 @@ use type_checker_start_order;
 use type_checker_cast_convention;
 use sir_state_release;
 use sir_inline;
+use sir_con_time;
 
 export compile_to_sir_module/6;
-export publish_unit_iface/4;
+export publish_unit_iface/5;
 
 fn list_string_contains_hygiene(lst: List[string, mem(normal)], s: string) -> boolean {
     case lst.is_nil of {
@@ -123,11 +124,11 @@ fn list_string_to_iface_strings(lst: List[string, mem(normal)], acc: List[string
 }
 
 // Publish after emit so write_dag intern is not live under SIR (no GC).
-fn publish_unit_iface(filename: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, config_files: List[string, mem(normal)], inline_values: List[string, mem(normal)]) -> int64 {
+fn publish_unit_iface(filename: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, config_files: List[string, mem(normal)], inline_values: List[string, mem(normal)], con_time_values: List[string, mem(normal)]) -> int64 {
     sequence
         mod_name: string <- module_checker_core@module_from_path(filename);
         config_iface: List[string, mem(normal)] <- list_string_to_iface_strings(config_files, module_iface@empty_iface_string_list());
-        result: int64 <- module_iface@publish_module_iface(mod_name, filename, program, config_iface, inline_values)
+        result: int64 <- module_iface@publish_module_iface(mod_name, filename, program, config_iface, inline_values, con_time_values)
     produces
         pure result
     end
@@ -252,6 +253,15 @@ fn load_imported_inline(names: List[string, mem(normal)], config: List[string, m
     case names.is_nil of {
         true -> acc;
         false -> load_imported_inline(names.tail, config, sir_inline@imported_from_lines(names.head, module_iface@iface_inline_values(module_iface@iface_config_path_for_module(names.head, config)), acc))
+    }
+}
+
+// The con_time_fn functions of the modules a unit uses, from their interfaces (module_iface
+// con_time_fn header lines), named `module@name`.
+fn load_imported_con_time(names: List[string, mem(normal)], config: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case names.is_nil of {
+        true -> acc;
+        false -> load_imported_con_time(names.tail, config, sir_con_time@imported_from_lines(names.head, module_iface@iface_con_time_values(module_iface@iface_config_path_for_module(names.head, config)), acc))
     }
 }
 
@@ -382,7 +392,11 @@ fn compile_to_sir_module(filename: string, program: { declarations: List[{ tag: 
                                                                         // W2300 (E2321 under `strict state_release;`): the behaviours whose state release is not
                                                                         // proven (design §4.5).
                                                                         pin_r0: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- report_state_release(sir_module.functions, region_checker_core@program_declares_strict(program, "state_release"), program.declarations, program.location);
-                                                                        pin_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case inline_r.is_ok of { false -> inline_r; true -> pin_r0 };
+                                                                        // con_time_fn (sir_con_time): the promise of every con_time_fn of the unit is checked on its body as
+                                                                        // the emitter will see it (its inline_fn calls expanded).
+                                                                        imported_ct: List[string, mem(normal)] <- load_imported_con_time(use_names_iface, config_iface, sir_con_time@nil_names());
+                                                                        ct_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case inline_r.is_ok of { false -> inline_r; true -> sir_con_time@check_functions(inline_fns, program, imported_ct) };
+                                                                        pin_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case ct_r.is_ok of { false -> ct_r; true -> pin_r0 };
                                                                         // E4001: a builtin the type checker accepted but the SIR generator left as a bare
                                                                         // callee would only fail at link time; report it here with module, function, builtin.
                                                                         verify_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case pin_r.is_ok of { false -> pin_r; true -> sir_call_verify@verify_module_calls(sir_module, mangled_program) };

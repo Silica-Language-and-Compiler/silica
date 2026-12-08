@@ -31,6 +31,10 @@ export transport_arg_count/1;
 export transport_arg_type/3;
 export transport_result_type/2;
 export build_transport_prim/5;
+export is_con_time_builtin/1;
+export is_con_time_operand_type/1;
+export con_time_operand_type/3;
+export build_con_time_select/5;
 
 fn is_transport_builtin(name: string) -> boolean {
     case name of {
@@ -59,7 +63,33 @@ fn is_transport_builtin(name: string) -> boolean {
         "to_uint8" -> true;
         "to_uint16" -> true;
         "to_uint32" -> true;
-        _: string -> false
+        _: string -> is_con_time_builtin(name)
+    }
+}
+
+// The constant-time builtins (specification §7.3.2). They are checked and lowered with the transport
+// builtins' machinery (one table of argument and result types) and, like the integer conversions, are
+// pure. T is uint8, uint16, uint32 or uint64; every operand and the result have that one type:
+//   con_time_eq(a, b)         all ones when a == b, else 0          prim con_time_eq
+//   con_time_lt(a, b)         all ones when a < b (unsigned), else 0   prim con_time_lt
+//   con_time_select(m, a, b)  (a band m) bor (b band bnot m)        band / bor / bnot (build_con_time_select)
+fn is_con_time_builtin(name: string) -> boolean {
+    name == "con_time_eq" or name == "con_time_lt" or name == "con_time_select"
+}
+
+fn is_con_time_operand_type(t: string) -> boolean {
+    t == "uint8" or t == "uint16" or t == "uint32" or t == "uint64"
+}
+
+// The one type T of a constant-time builtin call: the type the context expects when that is an
+// unsigned integer type, else the type inferred for the first operand ("" when neither is known).
+fn con_time_operand_type(name: string, expected_type: string, inferred_first: string) -> string {
+    case is_con_time_builtin(name) of {
+        false -> inferred_first;
+        true -> case is_con_time_operand_type(expected_type) of {
+            true -> expected_type;
+            false -> inferred_first
+        }
     }
 }
 
@@ -84,6 +114,8 @@ fn prim_name(name: string) -> string {
         "char_of_code" -> "tr_char_of_code";
         "to_int64" -> "tr_to_int64";
         "to_uint64" -> "tr_to_uint64";
+        "con_time_eq" -> "con_time_eq";
+        "con_time_lt" -> "con_time_lt";
         _: string -> "tr_narrow"
     }
 }
@@ -92,6 +124,9 @@ fn transport_arg_count(name: string) -> int64 {
     case name of {
         "byte_at" -> 2;
         "byte_slice" -> 3;
+        "con_time_eq" -> 2;
+        "con_time_lt" -> 2;
+        "con_time_select" -> 3;
         _: string -> 1
     }
 }
@@ -119,6 +154,9 @@ fn transport_arg_type(name: string, i: int64, operand_type: string) -> string {
         "char_of_code" -> "int64";
         "to_int64" -> operand_type;
         "to_uint64" -> operand_type;
+        "con_time_eq" -> operand_type;
+        "con_time_lt" -> operand_type;
+        "con_time_select" -> operand_type;
         _: string -> "int64"
     }
 }
@@ -150,23 +188,87 @@ fn transport_result_type(name: string, operand_type: string) -> string {
         "to_uint8" -> "uint8";
         "to_uint16" -> "uint16";
         "to_uint32" -> "uint32";
+        "con_time_eq" -> operand_type;
+        "con_time_lt" -> operand_type;
+        "con_time_select" -> operand_type;
         _: string -> "int64"
     }
 }
 
 fn build_transport_prim(name: string, operand_type: string, a1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, a2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, a3: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
-    rt: string <- types@type_name_to_sir(transport_result_type(name, operand_type));
-    value: string <- case name == "to_int64" or name == "to_uint64" of {
-        true -> operand_type;
-        false -> ""
-    };
-    pn: string <- prim_name(name);
-    case transport_arg_count(name) of {
-        1 -> sir_ast@make_sir_term(6, rt, value, pn, a1, sir_ast@dummy_sir_term());
-        2 -> sir_ast@make_sir_term(6, rt, value, pn, a1, a2);
-        _: int64 -> {
-            rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, "int64", "", "tr_rest", a2, a3);
-            sir_ast@make_sir_term(6, rt, value, pn, a1, rest)
+    // con_time_select has no prim of its own (build_con_time_select; terms.silica calls it with the
+    // call's own site id, this arm only keeps the table whole).
+    case name == "con_time_select" of {
+        true -> build_con_time_select(operand_type, "x", a1, a2, a3);
+        false -> {
+            rt: string <- types@type_name_to_sir(transport_result_type(name, operand_type));
+            value: string <- case name == "to_int64" or name == "to_uint64" of {
+                true -> operand_type;
+                false -> ""
+            };
+            pn: string <- prim_name(name);
+            case transport_arg_count(name) of {
+                1 -> sir_ast@make_sir_term(6, rt, value, pn, a1, sir_ast@dummy_sir_term());
+                2 -> sir_ast@make_sir_term(6, rt, value, pn, a1, a2);
+                _: int64 -> {
+                    rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, "int64", "", "tr_rest", a2, a3);
+                    sir_ast@make_sir_term(6, rt, value, pn, a1, rest)
+                }
+            }
+        }
+    }
+}
+
+// ---- con_time_select -----------------------------------------------------------------------------
+
+fn con_time_count_nodes(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], acc: int64) -> int64 {
+    case nodes.is_nil of {
+        true -> acc;
+        false -> con_time_count_nodes(nodes.tail, acc + 1)
+    }
+}
+
+fn con_time_kind_from_head(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], skip: int64) -> int64 {
+    case nodes.is_nil of {
+        true -> -1;
+        false -> case skip <= 0 of {
+            true -> nodes.head.kind;
+            false -> con_time_kind_from_head(nodes.tail, skip - 1)
+        }
+    }
+}
+
+// The kind of a term's root node (node i is at list position count - 1 - i: sir_ast prepends).
+fn con_time_root_kind(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    case t.root < 0 of {
+        true -> -1;
+        false -> con_time_kind_from_head(t.nodes, con_time_count_nodes(t.nodes, 0) - 1 - t.root)
+    }
+}
+
+fn con_time_formula(t: string, m_first: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, m_second: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, b: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    keep_a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, t, "", "band", a, m_first);
+    not_m: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, t, "", "bnot", m_second, sir_ast@dummy_sir_term());
+    keep_b: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, t, "", "band", b, not_m);
+    sir_ast@make_sir_term(6, t, "", "bor", keep_a, keep_b)
+}
+
+// con_time_select(m, a, b) is exactly (a band m) bor (b band bnot m), built from the three bitwise
+// prims every target emits without a branch: no compare, no conditional move, and any mask value is
+// defined. A mask that is a constant or a name is written at both of its uses. Any other mask is
+// evaluated once, before a and b, into a binding of its own, named with the call's source offset
+// (site_id, unique in the function; the inliner's renaming keeps a copy's name its own):
+//     let(%ct_m_<site>, T, m, bor(band(a, %ct_m_<site>), band(b, bnot(%ct_m_<site>))))
+fn build_con_time_select(operand_type: string, site_id: string, m: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, b: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    t: string <- types@type_name_to_sir(operand_type);
+    k: int64 <- con_time_root_kind(m);
+    case k == 0 or k == 1 of {
+        true -> con_time_formula(t, m, m, a, b);
+        false -> {
+            m_name: string <- concat("%ct_m_", site_id);
+            m_one: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(1, t, "", m_name, sir_ast@dummy_sir_term(), sir_ast@dummy_sir_term());
+            m_two: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(1, t, "", m_name, sir_ast@dummy_sir_term(), sir_ast@dummy_sir_term());
+            sir_ast@make_sir_term(2, t, "", m_name, m, con_time_formula(t, m_one, m_two, a, b))
         }
     }
 }
