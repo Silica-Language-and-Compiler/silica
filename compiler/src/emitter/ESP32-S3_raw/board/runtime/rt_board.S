@@ -29,6 +29,7 @@
 //   silica_rt_gpio_read(pin) -> 0 | 1
 //   silica_rt_delay_us(us)                busy-wait (ROM ets_delay_us, which knows the CPU clock)
 //   silica_rt_cycles() -> CCOUNT          free-running CPU cycle counter
+//   silica_rt_random_bytes(buf, n)        the hardware random number generator (random_bytes)
 // and the board pin builtins (pin_mode / pin_pull / pin_write / pin_read, at the end of the file).
 
 #define IO_MUX_GPIO0_REG          0x60009004     // + 4 * pin
@@ -207,6 +208,54 @@ silica_rt_cycles:
     rsr     a2, ccount
     retw
     .size   silica_rt_cycles, . - silica_rt_cycles
+
+// ---- random_bytes (specification §22.14) ----------------------------------------------------------
+//
+// silica_rt_random_bytes(a2 = the first byte, a4 = the byte count; the emitted code checked the count
+// against the buffer's length). The source is the chip's hardware random number generator, read one
+// 32-bit word at a time from RNG_DATA_REG; a word gives four bytes, low byte first.
+//
+// PRECONDITION (ESP32-S3 Technical Reference Manual, "Random Number Generator"): the generator's
+// output is true random only while an entropy source feeds it: the RF subsystem (Wi-Fi or Bluetooth
+// enabled) or the SAR ADC noise source a bootloader switches on. With neither, the register still
+// answers, from the generator's state and the always-on RC_FAST_CLK sampling, and the manufacturer
+// does not guarantee those words as true random. The register has no status bit that tells the two
+// cases apart, so this routine cannot detect a missing entropy source and has no failure path: a
+// program that needs cryptographic bytes on this board must have the radio on (or the SAR ADC source
+// enabled) when it calls random_bytes.
+//
+// The generator must not be read faster than entropy enters it: ESP-IDF waits 1778 APB cycles between
+// words on this chip (APB_CYCLE_WAIT_NUM). The wait here is counted on CCOUNT, 1778 * 3 CPU cycles, the
+// largest CPU : APB ratio (240 MHz : 80 MHz), so it is long enough at every CPU clock; it is taken
+// before every word, the first included (the time of the previous read is not kept).
+#define RNG_DATA_REG              0x6003507C
+#define RNG_WAIT_CYCLES           5334
+
+    .align  4
+    .global silica_rt_random_bytes
+    .type   silica_rt_random_bytes, @function
+silica_rt_random_bytes:
+    entry   a1, 32
+    beqz    a4, 9f
+    movi    a6, RNG_DATA_REG
+    movi    a7, RNG_WAIT_CYCLES
+1:  rsr     a8, ccount
+2:  rsr     a9, ccount
+    sub     a9, a9, a8
+    bltu    a9, a7, 2b
+    l32i    a9, a6, 0
+    movi    a8, 4
+3:  s8i     a9, a2, 0
+    srli    a9, a9, 8
+    addi    a2, a2, 1
+    addi    a4, a4, -1
+    beqz    a4, 9f
+    addi    a8, a8, -1
+    bnez    a8, 3b
+    j       1b
+9:  movi    a9, 0                       // no part of a delivered word stays in a register
+    retw
+    .size   silica_rt_random_bytes, . - silica_rt_random_bytes
 
 // ---- board pin builtins (board_pin_builtins_design.md) -------------------------------------------
 //

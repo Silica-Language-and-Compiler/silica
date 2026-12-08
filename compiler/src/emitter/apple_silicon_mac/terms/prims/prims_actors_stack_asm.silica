@@ -1257,6 +1257,82 @@ Lsrm_fail_reason:
 ")
 }
 
+// random_bytes (specification §22.14): the platform's cryptographic random source is getentropy(2),
+// which fills at most 256 bytes a call, so the request is taken 256 bytes at a time. Any failure of the
+// source ends the calling actor with (:explicit, :entropy_unavailable) through the ordinary failure path
+// (its supervisor sees it as any other failure); main, which has no actor, aborts (71). The routine
+// returns only when every byte was filled by the source: no weak or partial result is ever reported.
+fn stack_asm_entropy(entropy_idx: string) -> string {
+    concat(concat("	.section	__DATA,__data
+	.p2align	3
+	.globl	_silica_rt_entropy_unavailable_atom
+_silica_rt_entropy_unavailable_atom:
+	.quad	", entropy_idx), "
+	.section	__TEXT,__cstring,cstring_literals
+Lrnd_r_entropy:
+	.asciz	\"the random source is unavailable\"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_silica_rt_random_bytes
+	.p2align	2
+_silica_rt_random_bytes:
+; X0 = the first byte, X1 = the byte count (the emitted code checked it against the buffer's length).
+; X19 = the next byte, X20 = the bytes left, [sp, #32] = the size of the request in flight.
+	stp	x29, x30, [sp, #-48]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	mov	x19, x0
+	mov	x20, x1
+Lrnd_next:
+	cbz	x20, Lrnd_done
+	mov	x1, #256
+	cmp	x20, x1
+	csel	x1, x20, x1, lo
+	str	x1, [sp, #32]
+	mov	x0, x19
+	bl	_silica_rt_nc_getentropy
+	cbnz	w0, Lrnd_fail
+	ldr	x1, [sp, #32]
+	add	x19, x19, x1
+	sub	x20, x20, x1
+	b	Lrnd_next
+Lrnd_done:
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #48
+	ret
+Lrnd_fail:
+; getentropy answered -1 (it has no retryable error). The link is the emitted call site, which the
+; abort in main reports.
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #48
+	.globl	_silica_rt_entropy_failed
+_silica_rt_entropy_failed:
+	stp	x29, x30, [sp, #-16]!
+	mov	x29, sp
+	bl	_silica_rt_tls_current_actor_get
+	cbz	x0, Lrnd_main
+	adrp	x8, _silica_rt_entropy_unavailable_atom@PAGE
+	add	x8, x8, _silica_rt_entropy_unavailable_atom@PAGEOFF
+	ldr	x1, [x8]
+	bl	_silica_rt_actor_fail_current
+Lrnd_main:
+	ldp	x29, x30, [sp], #16
+	adrp	x0, Lrnd_r_entropy@PAGE
+	add	x0, x0, Lrnd_r_entropy@PAGEOFF
+	b	_silica_rt_abort_with
+	.globl	_silica_rt_nc_getentropy
+	.p2align	2
+_silica_rt_nc_getentropy:
+	mov	x16, x30
+	bl	_silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	_silica_rt_nc_in
+	bl	_getentropy
+	b	_silica_rt_nc_out
+1:	b	_getentropy
+")
+}
+
 // Stack chunks (hosted_chained_stack_chunks.md, stage 1, design A): the primitives the chained stacks are
 // built from. Each actor maps its own chunks and unmaps them; a chunk is zeroed on claim (cache-allocating)
 // and cleared before it is unmapped (non-temporal), spec 12.4.4.
@@ -3149,5 +3225,6 @@ fn emit_actor_stack_runtime_asm(table: { is_empty: boolean, index_map: { root: r
     bounds_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_bounds"));
     invalid_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_invalid"));
     list_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":list_index"));
-    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), concat(stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx), stack_asm_chunks()))
+    entropy_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":entropy_unavailable"));
+    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), concat(stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx), concat(stack_asm_entropy(entropy_idx), stack_asm_chunks())))
 }

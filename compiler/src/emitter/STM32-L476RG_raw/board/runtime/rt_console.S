@@ -638,6 +638,9 @@ silica_rt_reason_buf_invalid:
     .global silica_rt_reason_buf_bounds
 silica_rt_reason_buf_bounds:
     .asciz  "buffer index out of bounds"
+    .global silica_rt_reason_entropy
+silica_rt_reason_entropy:
+    .asciz  "the random source is unavailable"
     .global silica_rt_reason_list_index
 silica_rt_reason_list_index:
     .asciz  "list index out of range"

@@ -1,0 +1,100 @@
+// random_bytes(region, buf, n) fills the first n bytes of a buffer from the system entropy source and leaves the rest alone.
+// The random bytes themselves are never printed; every line below reports a property that holds on every run:
+//   n = 0 touches nothing; a 32-byte fill of a 300-byte buffer changes the first 32 bytes only (the other 268 stay 0);
+//   a 300-byte fill covers the whole buffer (the last 44 bytes, past the first 256, are not all zero); two independent
+//   32-byte fills are not identical.
+// The three "true" lines that rest on randomness (32-byte fill not all zero, the 44 bytes not all zero, two fills not
+// identical) can fail only if the source returns 32 zero bytes, 44 zero bytes or two equal 32-byte strings: a chance of
+// about 2^-256 or less per run, so a failure is a defect and not bad luck.
+//
+// Expected output:
+//   n = 0 leaves all 300 bytes zero: true
+//   32-byte fill leaves 268 untouched bytes zero: true
+//   32-byte fill is not all zero: true
+//   300-byte fill: last 44 bytes are not all zero: true
+//   two 32-byte fills are not identical: true
+//   0
+
+fn zero_at(r: region(L1, normal), b: buf(L1, normal, uint8, 300), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        v: uint8 <- read_buf(b, i);
+        z: int64 <- case v == 0 of { true -> 1; false -> 0 }
+    produces
+        pure z
+    end
+}
+
+fn count_zero(r: region(L1, normal), b: buf(L1, normal, uint8, 300), i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> count_zero(r, b, i + 1, n, acc + zero_at(r, b, i))
+    }
+}
+
+fn same_at(r: region(L1, normal), a: buf(L1, normal, uint8, 300), b: buf(L1, normal, uint8, 300), i: int64) -> int64 {
+    sequence proc[mem(normal)]
+        x: uint8 <- read_buf(a, i);
+        y: uint8 <- read_buf(b, i);
+        z: int64 <- case x == y of { true -> 1; false -> 0 }
+    produces
+        pure z
+    end
+}
+
+fn count_same(r: region(L1, normal), a: buf(L1, normal, uint8, 300), b: buf(L1, normal, uint8, 300), i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> count_same(r, a, b, i + 1, n, acc + same_at(r, a, b, i))
+    }
+}
+
+// The count is a run-time value here; entropy is declared where random_bytes is called, not in the callers.
+fn fill(r: region(L1, normal), b: buf(L1, normal, uint8, 300), n: int64) -> int64 {
+    sequence proc[mem(normal), entropy]
+        _: atom <- random_bytes(r, b, n)
+    produces
+        pure n
+    end
+}
+
+fn report(label: string, ok: boolean) -> int64 {
+    sequence proc[device_io]
+        print_string(label);
+        print_string(": ");
+        print_boolean(ok);
+        println("")
+    produces
+        pure 0
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        a: buf(L1, normal, uint8, 300) <- alloc_buf(r, 300);
+        b: buf(L1, normal, uint8, 300) <- alloc_buf(r, 300);
+        c: buf(L1, normal, uint8, 300) <- alloc_buf(r, 300);
+        _: int64 <- fill(r, c, 0);
+        zero_all: int64 <- count_zero(r, c, 0, 300, 0);
+        ok1: boolean <- zero_all == 300;
+        r1: int64 <- report("n = 0 leaves all 300 bytes zero", ok1);
+        _: int64 <- fill(r, a, 32);
+        zero_tail: int64 <- count_zero(r, a, 32, 300, 0);
+        ok2: boolean <- zero_tail == 268;
+        r2: int64 <- report("32-byte fill leaves 268 untouched bytes zero", ok2);
+        zero_head: int64 <- count_zero(r, a, 0, 32, 0);
+        ok3: boolean <- zero_head < 32;
+        r3: int64 <- report("32-byte fill is not all zero", ok3);
+        _: int64 <- fill(r, c, 300);
+        zero_last: int64 <- count_zero(r, c, 256, 300, 0);
+        ok4: boolean <- zero_last < 44;
+        r4: int64 <- report("300-byte fill: last 44 bytes are not all zero", ok4);
+        _: int64 <- fill(r, b, 32);
+        equal_pairs: int64 <- count_same(r, a, b, 0, 32, 0);
+        ok5: boolean <- equal_pairs < 32;
+        r5: int64 <- report("two 32-byte fills are not identical", ok5)
+    produces
+        pure 0
+    end
+}

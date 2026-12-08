@@ -22,10 +22,11 @@ use constraint_runner;
 use parser_ast;
 use parser_core;
 use carried_on_expand;
+use lexer_token_kind;
 
 export parse_program/1;
 
-fn parse_program(tokens: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+fn parse_program_carried(tokens: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     // Carrier declarations (transport_links_design.md §3.3, specification §16.4.9) are read and
     // expanded at the token level first: `carried_on` lines are checked for shape, a declaration's
     // name in an expression becomes its kind's atom, and spawn_dangerous_carrier becomes the spawn
@@ -34,6 +35,78 @@ fn parse_program(tokens: List[{ kind: int64, lexeme: string, location: { file: s
     case ex.is_ok of {
         false -> parser_core@parse_err(ex.error_code, ex.error_location, ex.error_message, "sect16.4");
         true -> parse_expanded(carried_on_expand@reverse_token_list(ex.tokens), ex.modules)
+    }
+}
+
+// inline_fn (specification §8): `inline_fn name(params) -> T { body }` is parsed as a function (the
+// lexer gives the keyword the fn token kind). Each one gets a marker declaration, tag 12, named
+// "inline_fn <name>" (a name no identifier can spell), which sir_inline reads after SIR generation.
+// inline_fn anywhere else than in front of a function's name is E1082.
+
+fn inline_nil_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn inline_cons_string(s: string, rest: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- prepend[string, mem(normal)](s, rest)
+    produces
+        pure r
+    end
+}
+
+fn inline_skip_space(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    case ts.is_nil of {
+        true -> ts;
+        false -> case ts.head.lexeme == " " or ts.head.lexeme == "\t" or ts.head.lexeme == "\n" or ts.head.lexeme == "\r" of {
+            true -> inline_skip_space(ts.tail);
+            false -> ts
+        }
+    }
+}
+
+// ts in source order -> (every inline_fn is followed by a name, the names, the first one that is not).
+fn inline_fn_names(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], acc: List[string, mem(normal)]) -> (boolean, List[string, mem(normal)], { file: string, line: int64, column: int64, offset: int64 }) {
+    case ts.is_nil of {
+        true -> (true, acc, parser_ast@zero_location());
+        false -> case ts.head.kind == lexer_token_kind@token_kind_fn_keyword() and ts.head.lexeme == "inline_fn" of {
+            false -> inline_fn_names(ts.tail, acc);
+            true -> inline_fn_name_after(ts.head.location, inline_skip_space(ts.tail), acc)
+        }
+    }
+}
+
+fn inline_fn_name_after(kw_loc: { file: string, line: int64, column: int64, offset: int64 }, nx: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], acc: List[string, mem(normal)]) -> (boolean, List[string, mem(normal)], { file: string, line: int64, column: int64, offset: int64 }) {
+    case nx.is_nil of {
+        true -> (false, acc, kw_loc);
+        false -> case nx.head.kind == lexer_token_kind@token_kind_identifier() of {
+            true -> inline_fn_names(nx.tail, inline_cons_string(nx.head.lexeme, acc));
+            false -> (false, acc, kw_loc)
+        }
+    }
+}
+
+fn inline_marker_decl(fn_name: string) -> { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } {
+    zero: { file: string, line: int64, column: int64, offset: int64 } <- parser_ast@zero_location();
+    { tag: 12, name: concat("inline_fn ", fn_name), parameters: parser_ast@nil_list_param(), return_type_name: "", return_type_location: zero, location: zero, body: parser_ast@dummy_expr(), declared_effects: parser_ast@empty_effect_name_list() }
+}
+
+fn add_inline_markers(r: { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, names: List[string, mem(normal)]) -> { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case names.is_nil or r.is_ok == false of {
+        true -> r;
+        false -> add_inline_markers({ is_ok: r.is_ok, program: { declarations: parser_ast@cons_declaration(inline_marker_decl(names.head), r.program.declarations), location: r.program.location }, error_code: r.error_code, error_location: r.error_location, error_message: r.error_message, spec_section: r.spec_section }, names.tail)
+    }
+}
+
+fn parse_program(tokens: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    (inline_ok: boolean, inline_names: List[string, mem(normal)], inline_loc: { file: string, line: int64, column: int64, offset: int64 }) <- inline_fn_names(carried_on_expand@reverse_token_list(tokens), inline_nil_strings());
+    case inline_ok of {
+        false -> parser_core@parse_err("E1082", inline_loc, "inline_fn starts a function declaration: write inline_fn name(parameters) -> Type { body }. It is not a function type and not a name", "sect8");
+        true -> add_inline_markers(parse_program_carried(tokens), inline_names)
     }
 }
 
