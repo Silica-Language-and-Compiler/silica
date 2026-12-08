@@ -22,6 +22,11 @@ ASFLAGS_macos := -mmacosx-version-min=$(MACOS_MIN_VERSION)
 LINKER_CLANG := $(or $(LINKER_CLANG), $(shell test -x /opt/homebrew/opt/llvm/bin/clang && echo "/opt/homebrew/opt/llvm/bin/clang" || echo "clang"))
 # Raise main-thread stack when modules recurse deeply (macOS default is often 8MB).
 LDFLAGS_STACK ?= -Wl,-stack_size,0x10000000
+# The emitted entry symbol is `main` without the leading underscore macOS expects, so the macOS link
+# names it as the entry point (otherwise: Undefined symbols "_main"). Linux flags are unchanged.
+ifeq ($(shell uname -s),Darwin)
+LDFLAGS_ENTRY ?= -Wl,-e,main
+endif
 
 # Parallel .sams → .o assembly (Stage 2). Silica emission (Stage 1) stays serial
 # (leaf-to-root + process-per-unit). Override: make build JOBS=4
@@ -230,7 +235,7 @@ executables: objects
 	link_archives=""; \
 	if [ -x "$(SILICA_LINK_SH)" ]; then link_archives=$$("$(SILICA_LINK_SH)" .); fi; \
 	echo "Linking: $(EXECUTABLE)"; \
-	if ! $(LINKER_CLANG) $$objs $$link_archives $(LDFLAGS_STACK) -o $(EXECUTABLE); then \
+	if ! $(LINKER_CLANG) $$objs $$link_archives $(LDFLAGS_ENTRY) $(LDFLAGS_STACK) -o $(EXECUTABLE); then \
 		echo "FAIL: linker failed"; \
 		$(REPORT_COMPILE_TIME); \
 		exit 1; \

@@ -208,6 +208,8 @@ Parser
 - B6: bxor is not an operator token, so the trailing tokens are being swallowed by the
   statement splitter; make a stray identifier after a complete expression an E1040 with the
   offending token named (or add bxor properly if the specification is amended).
+  2026-12-07: the specification was amended and bxor is now a bitwise XOR operator
+  (§3.3.1), so B6 no longer applies.
 - B7: no compiler source uses a standalone if, so reject extract_if_expression outside a
   case guard with a new syntax error; keep the guard path.
 

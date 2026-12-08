@@ -183,7 +183,7 @@ Counts are from the two generation runs (151 rejected candidate mistakes in tota
 | B3 | Wrong effect inside a `case` arm | `sequence proc[mem(normal)] … case x of { 0 -> print_int64(0); … }` | `E3002` fires only for effectful calls at the top level of the sequence body. |
 | B4 | `mem(normal_writeback)` list ops under `proc[device_io]` | `List[int64, mem(normal_writeback)]` literal inside `sequence proc[device_io]` | With `mem(normal)` the same program is rejected (E3002). |
 | B5 | Unused `mem(normal)` on a pure sequence | `sequence proc[mem(normal)] produces pure 42 end` | `E3010` fires only when the block contains a call (`seq_lifetime_only` trial). |
-| B6 | `bxor` | `three bxor five` | Not an operator per §3.3.1; parses anyway. |
+| B6 | `bxor` | `three bxor five` | Not an operator per §3.3.1; parses anyway. (2026-12-07: `bxor` is now a bitwise XOR operator, §3.3.1; B6 no longer applies.) |
 | B7 | Standalone `if … { } else { }` | `if x > 2 { 1 } else { 0 }` | §3.3.5 says `if` is only a case guard. |
 | B8 | Float literal returned from an integer function | `fn main() -> int64 { 2.5 }` | |
 | B9 | Integer literal to `print_bool` | `print_bool(5)` | (`print_bool("5")` also accepted in generated programs; a minimal case is rejected.) |
