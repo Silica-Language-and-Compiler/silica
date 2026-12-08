@@ -144,7 +144,20 @@
     isb     sy
     bx      r5                              // silica_rt_chunk_return: the chunk below, this sp, label 6
 4:  mov     sp, r6
-6:  pop     {r2-r7, r12, pc}
+    // This save area is released here, so it is zeroed first (spec 12.4.4: zero on release). The stores
+    // are at or above sp and sp moves last: an interrupt taken meanwhile stacks below the area.
+6:  ldm     sp, {r2-r7, r12, lr}
+    movw    r10, #0
+    str     r10, [sp, #0]
+    str     r10, [sp, #4]
+    str     r10, [sp, #8]
+    str     r10, [sp, #12]
+    str     r10, [sp, #16]
+    str     r10, [sp, #20]
+    str     r10, [sp, #24]
+    str     r10, [sp, #28]
+    add     sp, sp, #32
+    bx      lr
     .size   silica_rt_ffi_call, . - silica_rt_ffi_call
 
 // silica_rt_ffi_string_in(X0 = s): see the top. A handle whose tag is not -1 is not a string.

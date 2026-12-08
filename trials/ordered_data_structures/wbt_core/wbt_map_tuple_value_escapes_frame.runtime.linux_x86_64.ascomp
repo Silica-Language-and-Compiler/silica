@@ -1875,7 +1875,7 @@ Lacb_timed_entry:
 # reply is discarded. A limit above 0 arms a timer through the timer service before the enqueue, while
 # no replier can yet write under the published rsp: its record (prims_actors_timer_asm) names this
 # record at +56 and holds it (holders 3); its firing sets +180 (fired) unless a reply is set. No memory
-# for the timer record: the call waits without a limit, as call() does.
+# for the timer record: the caller ends (LBB4_arm_nomem).
 	mov	rcx, QWORD PTR [rbp - 80]
 	test	rcx, rcx
 	jz	LBB4_untimed
@@ -1884,12 +1884,24 @@ Lacb_timed_entry:
 	jne	LBB4_arm
 	mov	DWORD PTR [rax + 136], 3
 	jmp	LBB4_untimed
+LBB4_arm_nomem:
+# No memory for the timer record: the caller ends as for a mailbox buffer's failure
+# (silica_rt_region_alloc_failed), as silica_rt_call_timed_prepare does and as the boards do. Nothing
+# was enqueued and no timer names the call record, so the record, the message's buffer block (0 is
+# accepted) and the hold on the target go back first.
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_free_clear
+	mov	rdi, QWORD PTR [rbp - 56]
+	call	silica_rt_free_clear
+	mov	rdi, QWORD PTR [rbp - 16]
+	call	silica_rt_acb_release
+	call	silica_rt_region_alloc_failed
 LBB4_arm:
 	mov	edi, 1
 	mov	esi, 64
 	call	silica_rt_nc_calloc
 	test	rax, rax
-	jz	LBB4_untimed
+	jz	LBB4_arm_nomem
 	mov	rcx, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 56], rcx
 	mov	rdx, QWORD PTR [rbp - 16]
@@ -14140,11 +14152,34 @@ silica_rt_actor_altstack_install:
 # X0 = ACB. A fault may be taken with rsp anywhere in an actor's chunk or on a foreign call's chunk, so the
 # handler needs an alternate stack of its own on this thread (#352). A carrier installs one for
 # its thread the same way (silica_rt_altstack_install_at, the word in its own block).
+# Called on the thread's own stack by actor_thread_main, before the actor's first dispatch. A thread
+# without its alternate stack would take a later fault on the stack it stands on, and an actor's chunk
+# has no room for that, so when the stack cannot be had the actor ends here with (:explicit,
+# :out_of_memory), as it does for a first chunk it cannot have (silica_rt_stack_dispatch_sp), and this
+# does not return (silica_rt_actor_fail_current sets the started word for the spawner).
+# Frame: [rbp - 8] the ACB.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
 	add	rdi, 352
+	call	silica_rt_altstack_install_at
+	test	rax, rax
+	jnz	Lsaa_failed
+	leave
+	ret
+Lsaa_failed:
+	call	silica_rt_chunk_map_failed_note
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rip + silica_rt_out_of_memory_atom]
+	call	silica_rt_actor_fail_current
+	jmp	silica_rt_abort_region_overflow
 	.globl	silica_rt_altstack_install_at
 	.p2align	2
 silica_rt_altstack_install_at:
-# X0 = the word that records the 64 KB mapping for this thread's signal alternate stack.
+# rdi = the word that records the 64 KB mapping for this thread's signal alternate stack.
+# -> rax = 0 when the thread has its alternate stack, 1 when the host refused the mapping or the
+# registration (a refused registration gives the mapping back, cleared, and leaves the word 0).
 # Frame: [rbp - 8] the word (x19); stack_t at [rsp]: ss_sp @0, ss_flags (int) @8, ss_size @16.
 	push	rbp
 	mov	rbp, rsp
@@ -14159,7 +14194,7 @@ silica_rt_altstack_install_at:
 	xor	r9d, r9d
 	call	silica_rt_nc_mmap
 	cmp	rax, -1
-	je	Lsai_ret
+	je	Lsai_refused
 	mov	rcx, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rcx], rax
 	mov	QWORD PTR [rsp], rax
@@ -14173,7 +14208,26 @@ silica_rt_altstack_install_at:
 	mov	rdi, rsp
 	xor	esi, esi
 	call	silica_rt_nc_sigaltstack
-Lsai_ret:
+	test	eax, eax
+	jnz	Lsai_unregistered
+	xor	eax, eax
+	leave
+	ret
+Lsai_unregistered:
+# The kernel did not take the stack: the mapping is released (cleared first, spec 12.4.4) and the word
+# says the thread has none.
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rcx]
+	mov	esi, 65536
+	call	silica_rt_clear_release
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rcx]
+	mov	esi, 65536
+	call	silica_rt_nc_munmap
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rcx], 0
+Lsai_refused:
+	mov	eax, 1
 	leave
 	ret
 	.globl	silica_rt_actor_stack_free
@@ -15002,6 +15056,16 @@ silica_rt_nc_probe:
 	mov	r9, QWORD PTR [rbp - 48]
 	mov	rax, QWORD PTR [rbp - 56]
 	mov	r10, QWORD PTR [rbp - 64]
+# This frame is released here, so it is zeroed first (spec 12.4.4: zero on release): the saved argument
+# words of the call would otherwise stay on the chunk below the caller's rsp until the chunk is next cleared.
+	mov	QWORD PTR [rbp - 8], 0
+	mov	QWORD PTR [rbp - 16], 0
+	mov	QWORD PTR [rbp - 24], 0
+	mov	QWORD PTR [rbp - 32], 0
+	mov	QWORD PTR [rbp - 40], 0
+	mov	QWORD PTR [rbp - 48], 0
+	mov	QWORD PTR [rbp - 56], 0
+	mov	QWORD PTR [rbp - 64], 0
 	leave
 	test	r11, r11
 	jz	Lncp_ret
@@ -15517,6 +15581,25 @@ Lffc_call:
 	push	QWORD PTR [rbp + 24]
 	push	QWORD PTR [rbp + 16]
 	call	QWORD PTR [rbp - 8]
+# This frame is released here, so its 240 bytes are zeroed first (spec 12.4.4: zero on release): the
+# saved argument words would otherwise stay on the Silica chunk below the caller's rsp until the chunk
+# is next cleared. The results are in rax, rdx, xmm0 and xmm1; xmm2 is caller-saved and is the zero.
+	pxor	xmm2, xmm2
+	movups	XMMWORD PTR [rbp - 16], xmm2
+	movups	XMMWORD PTR [rbp - 32], xmm2
+	movups	XMMWORD PTR [rbp - 48], xmm2
+	movups	XMMWORD PTR [rbp - 64], xmm2
+	movups	XMMWORD PTR [rbp - 80], xmm2
+	movups	XMMWORD PTR [rbp - 96], xmm2
+	movups	XMMWORD PTR [rbp - 112], xmm2
+	movups	XMMWORD PTR [rbp - 128], xmm2
+	movups	XMMWORD PTR [rbp - 144], xmm2
+	movups	XMMWORD PTR [rbp - 160], xmm2
+	movups	XMMWORD PTR [rbp - 176], xmm2
+	movups	XMMWORD PTR [rbp - 192], xmm2
+	movups	XMMWORD PTR [rbp - 208], xmm2
+	movups	XMMWORD PTR [rbp - 224], xmm2
+	movups	XMMWORD PTR [rbp - 240], xmm2
 	leave
 	ret
 	.globl	silica_rt_clear_claim
@@ -18460,6 +18543,30 @@ Lstw_of_zero:
 	mov	QWORD PTR [r10 + 56], rax
 	mov	rdi, rax
 	mov	rsi, r10
+# A current actor with a cap (+280, the stack policy's reserve): the walk's chain counts against it.
+# This context's cap is what the actor has left (its cap less the bytes its own chain holds; 1 when
+# nothing is left, so no chunk is granted) and its ACB word names the actor, so the actor's state
+# segments count as they do for its own chunks (silica_rt_stack_next_chunk_try). A chunk that would
+# pass it ends the actor with (:explicit, :reservation_exceeded) (Lstw_refused). Main, and an actor
+# without a cap, keep the machine's bound.
+	mov	rax, QWORD PTR [rsp + 56]
+	test	rax, rax
+	jz	Lstw_of_nocap
+	mov	rcx, QWORD PTR [rax + 280]
+	test	rcx, rcx
+	jz	Lstw_of_nocap
+	mov	rdx, QWORD PTR [rax + 624]
+	test	rdx, rdx
+	jz	Lstw_of_left
+	mov	rdx, QWORD PTR [rdx + 40]
+Lstw_of_left:
+	sub	rcx, rdx
+	ja	Lstw_of_cap
+	mov	ecx, 1
+Lstw_of_cap:
+	mov	QWORD PTR [rdi + 48], rcx
+	mov	QWORD PTR [rdi + 64], rax
+Lstw_of_nocap:
 # With no current actor (main) nothing sends the C library to another stack, so 65,536 bytes are left
 # for it under the floor of each chunk of the walk's chain (walk block +16).
 	mov	rax, QWORD PTR [rsp + 32]
@@ -20853,6 +20960,8 @@ Lrta_r_carrier_table:
 	.asciz	"the carrier table could not be made"
 Lrta_r_thread_record:
 	.asciz	"the thread's actor record could not be made"
+Lrta_r_carrier_altstack:
+	.asciz	"the carrier's signal alternate stack could not be made"
 	.text
 	.globl	silica_rt_carrier_adopt
 	.p2align	4
@@ -21149,6 +21258,10 @@ Ltas_failed:
 	lea	rdi, [rip + Lrta_r_thread_record]
 	call	silica_rt_abort_with
 	jmp	Ltas_failed
+Lcar_no_altstack:
+	lea	rdi, [rip + Lrta_r_carrier_altstack]
+	call	silica_rt_abort_with
+	jmp	Lcar_no_altstack
 	.globl	silica_rt_carrier_main
 	.p2align	4
 silica_rt_carrier_main:
@@ -21164,6 +21277,10 @@ silica_rt_carrier_main:
 	mov	rax, QWORD PTR [rbp - 8]
 	lea	rdi, [rax + 56]
 	call	silica_rt_altstack_install_at
+# A carrier without its alternate stack cannot run an actor (a fault would be taken on the actor's
+# chunk, which has no room for it): the process ends with a runtime abort, status 71.
+	test	rax, rax
+	jnz	Lcar_no_altstack
 # Affinity to logical core i (the carrier's index): pthread_setaffinity_np(self, 128, cpu_set_t
 # naming cpu i), a real binding on Linux (the thread runs only on that core while the kernel
 # honours it; the Darwin tree can only hint). The result is recorded in the block (+224: 0 bound,

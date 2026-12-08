@@ -1,0 +1,75 @@
+// Copy cost, scaling (chunk 15 design 4.4): the whole-state copy is linear in the state. The same 2,000 timed calls
+// on a 4 KiB state (T1) and a 64 KiB state (T2): T2 <= 64 * T1 + 2,000 * 100,000 ns. Linear scaling predicts about
+// 16 * T1; the factor 64 and the 100 us per call floor leave room for noise, and a quadratic copy (or a clear that
+// walks the whole committed area for every dispatch) fails. UNCONFIRMED until run.
+
+use trial_support_int64;
+
+fn grow(s: string, n: int64) -> string {
+    case n == 0 of {
+        true -> s;
+        false -> grow(concat(s, s), n - 1)
+    }
+}
+
+// Unproven behaviour (W2300): the state text is replaced by a fresh copy each message, so every
+// dispatch end takes the whole-state fallback copy (chunk 15 design 4.4).
+fn keeper(msg: int64, state: { count: int64, text: string }) -> (:reply, int64, { count: int64, text: string }) {
+    n: int64 <- state.count;
+    text: string <- state.text;
+    fresh: string <- substring(text, 0, length_bytes(text));
+    (:reply, n + 1, { count: n + 1, text: fresh })
+}
+
+// Calls the actor n times (i = 0 .. n - 1) and answers the last reply.
+fn drive(w: actor_ref, i: int64, n: int64, last: int64) -> int64 {
+    case i == n of {
+        true -> last;
+        false -> {
+            sequence proc[concurrency]
+                r: int64 <- call(w, i impl ActorMessage {});
+                rest: int64 <- drive(w, i + 1, n, r)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn timed(w: actor_ref) -> int64 {
+    sequence proc[concurrency]
+        a: int64 <- drive(w, 0, 200, 0);
+        started: int64 <- monotonic_time();
+        b: int64 <- drive(w, 0, 2000, 0);
+        finished: int64 <- monotonic_time()
+    produces
+        pure finished - started
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                small: string <- grow("0123456789abcdef", 8);
+                big: string <- grow("0123456789abcdef", 12);
+                ws: actor_ref <- spawn({ count: 0, text: small }, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                wb: actor_ref <- spawn({ count: 0, text: big }, keeper, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                t1: int64 <- timed(ws);
+                t2: int64 <- timed(wb);
+                print_int64(length_bytes(small));
+                println("");
+                print_int64(length_bytes(big));
+                println("");
+                print_boolean(t2 <= 64 * t1 + 2000 * 100000);
+                println("")
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

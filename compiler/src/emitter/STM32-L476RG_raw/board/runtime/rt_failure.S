@@ -1680,6 +1680,9 @@ silica_registry_atom_ingress_full:
     .weak   silica_registry_atom_out_of_memory
 silica_registry_atom_out_of_memory:
     .word   -1
+    .weak   silica_registry_atom_reservation_exceeded
+silica_registry_atom_reservation_exceeded:
+    .word   -1
     .weak   silica_registry_atom_buf_bounds
 silica_registry_atom_buf_bounds:
     .word   -1

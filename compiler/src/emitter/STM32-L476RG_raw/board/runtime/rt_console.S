@@ -498,6 +498,8 @@ silica_rt_print_string_stderr:
     ABORT_ENTRY silica_rt_abort_heap_exhausted, silica_rt_reason_heap_exhausted
     ABORT_ENTRY silica_rt_abort_ingress_full, silica_rt_reason_ingress_full
     ABORT_ENTRY silica_rt_abort_copier_overrun, silica_rt_reason_copier_overrun
+// A checked runtime frame on a stack silica_rt_stack_extend cannot place (rt_actors.S).
+    ABORT_ENTRY silica_rt_abort_runtime_stack, silica_rt_reason_runtime_stack
 // badarith / case_clause and the bounds and allocation failures end an actor and are main's
 // language-level failure or abort: rt_failure.S.
 
@@ -654,6 +656,8 @@ silica_rt_reason_heap_exhausted:
     .asciz  "heap exhausted"
 silica_rt_reason_copier_overrun:
     .asciz  "copier overrun (the measure and the copy disagree)"
+silica_rt_reason_runtime_stack:
+    .asciz  "runtime frame on an unknown stack"
 silica_rt_fault_cause:
     .asciz  " fault: cause="
 silica_rt_fault_pc:

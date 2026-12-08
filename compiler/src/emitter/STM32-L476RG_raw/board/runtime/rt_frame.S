@@ -124,7 +124,7 @@
     cmp     r0, #0
     beq.w   9f
     adds    r1, r0, #1
-    beq.w   9f                              // -1
+    beq.w   8f                              // -1: the lowered reservation
     str     r4, [r0, #CH_RET]
     movw    r1, #0
     str     r1, [r0, #CH_MIRROR]
@@ -152,6 +152,16 @@
     it      lo
     strlo   r2, [r5, #ACB_HW_A]
 9:  pop     {r4, r5, pc}
+8:  // The lowered reservation of `acb` would be passed. The running actor ends here with
+    // (:explicit, :reservation_exceeded) (rt_actors.S silica_rt_reservation_reached; this frame is given
+    // back first, so the end runs no deeper than the caller's allocation failure would). For a parked
+    // caller (a reply being placed) the answer is -1 and the caller of this routine decides.
+    MOV32   r1, silica_rt_cores
+    ldr     r1, [r1, #CORE_CURRENT]
+    cmp     r1, r5
+    bne.w   9b
+    pop     {r4, r5, lr}
+    b.w     silica_rt_reservation_reached
     .size   silica_rt_aux_chunk_append, . - silica_rt_aux_chunk_append
 
 // silica_rt_aux_publish_chunk(r0 = chunk): the running context moves to this auxiliary chunk

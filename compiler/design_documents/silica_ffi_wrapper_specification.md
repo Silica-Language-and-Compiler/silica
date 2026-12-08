@@ -1744,6 +1744,12 @@ The copied string memory is valid only for the duration of the foreign function 
 
 The wrapper must not retain a pointer to the copied string memory after returning.
 
+The Silica runtime owns the copy for the duration of the call, and a string argument that a call builds (for example, the result of another call passed straight in) is copied and marshalled in the same way. The copy lies in the frame of the calling actor, so it is zeroed when it is claimed and is cleared when that frame is popped, as §12.4.4 of the language specification requires; neither clear is skipped.
+
+### 11.1.1 Foreign string results
+
+A string result returned by a foreign function is copied into a Silica string built in the caller's frame, and that string is owned by the calling actor like any other frame value, so it is cleared when the frame is popped. The span the wrapper returned is owned by the Silica runtime once the call returns: the runtime releases it on every path (a result, an empty result, a null span or an error), clearing it first and then freeing it, so the span is zeroed on release as §12.4.4 requires. An empty, null or error result gives the empty string, never a null pointer. The wrapper must not retain or reuse a span it has returned.
+
 ### 11.2 Retained data
 
 If a C library needs to retain data passed from Silica, the wrapper must copy the data into wrapper-owned or library-owned memory.

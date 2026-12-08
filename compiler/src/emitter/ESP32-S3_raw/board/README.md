@@ -200,7 +200,8 @@ of heap chunks that grow on demand and are released by the actor's `stack_policy
   are printed and kept in `<name>.stack`. A `main` from which recursion or a call through a function
   value is reachable cannot be bounded and keeps the documented defaults in `silica_esp32s3.ld`:
   128 KB of machine stack (about 2000 nested 48-byte frames) and 64 KB auxiliary, the budget the port
-  had before. So does a `main` that receives a result of run-time size (an evacuation), and a `main` whose own frame
+  had before. A `main` that receives a result of run-time size (an evacuation) keeps its machine bound and gets
+  16 KB of auxiliary stack (`BOARD_MAIN_AUX_UNBOUNDED` overrides); the full defaults also go to a `main` whose own frame
   passes about 1 KB (the walk cannot follow the auxiliary stack pointer's restore from a frame record that far
   up: about 20 cells bound in `main` itself); bind such values in a called function instead
   (`board_deep_value_copy_addition/copy_chain_main_overflow_esp32s3` does). A converted app (`main` starts a supervisor, casts the work to it and waits) needs under

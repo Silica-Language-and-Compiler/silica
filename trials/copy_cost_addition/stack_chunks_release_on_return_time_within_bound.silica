@@ -1,0 +1,66 @@
+// Copy cost, stack chunks (hosted chained chunks, spec 12.4.4): a message that recurses 20,000 frames deep claims
+// a chain of stack chunks, and :release_on_return clears every one when the message ends. 200 such messages cost
+// at most 20 ms each (4,000,000,000 ns in all): the claim zeroing, the frames and the release clearing together.
+// The actor then holds nothing (committed 0, retained 0) and its high-water mark shows it ran. The reservation
+// (4 MiB) is generous for the chain. UNCONFIRMED until run.
+
+use trial_support_int64;
+
+fn depth(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> {
+            r: int64 <- depth(n - 1);
+            r + 1
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    r: int64 <- depth(msg);
+    (:reply, r, state)
+}
+
+// Calls the actor n times with msg and adds up the replies.
+fn drive_sum(w: actor_ref, i: int64, n: int64, msg: int64, acc: int64) -> int64 {
+    case i == n of {
+        true -> acc;
+        false -> {
+            sequence proc[concurrency]
+                r: int64 <- call(w, msg impl ActorMessage {});
+                rest: int64 <- drive_sum(w, i + 1, n, msg, acc + r)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(4194304, :release_on_return), state_policy(:keep_state_area));
+                warm: int64 <- drive_sum(w, 0, 5, 20000, 0);
+                started: int64 <- monotonic_time();
+                total: int64 <- drive_sum(w, 0, 200, 20000, 0);
+                finished: int64 <- monotonic_time();
+                u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_int64(total);
+                println("");
+                print_boolean(finished - started <= 200 * 20000000);
+                println("");
+                print_boolean(u.committed == 0 and u.retained == 0);
+                println("");
+                print_boolean(u.high_water > 0);
+                println("")
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

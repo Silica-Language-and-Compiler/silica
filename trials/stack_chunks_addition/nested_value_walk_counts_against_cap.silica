@@ -1,0 +1,120 @@
+// The reserve in stack_policy(reserve, ...) is a cap over everything the actor holds, and the stack the
+// runtime itself needs to place a deeply nested state at dispatch end counts against it. A keeper actor
+// with a cap of 3,145,728 bytes builds a chain of 20,000 cells with a tail loop (so its own stack stays
+// flat), each cell a recursive tuple (int64, ref?(L, normal, rec)) holding the next, and returns the
+// chain as its new state. The cells and their copy in the state area fit the cap (at most 96 bytes a
+// cell together, 1,920,000 bytes). Placing the state walks the chain one level a cell, on stack the
+// runtime takes for the walk (more than 100 bytes a level, over 2,000,000 bytes in all), and that stack
+// plus what the keeper already holds passes the cap: the keeper must end with
+// (:explicit, :reservation_exceeded) at the end of the :build dispatch. If the walk were not counted the
+// keeper would live, take :report, print "not ended" and end the program with status 1.
+// The driver monitors the keeper, casts it :build and :report, and reads the reason from the DOWN. It
+// prints whether the reason is :reservation_exceeded, then done, and ends the program with cast_exit(0).
+// Expected: true, done, then the status line 0.
+
+fn cell(v: int64, next: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    sequence proc[mem(normal)]
+        c: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec((v, next))
+    produces
+        pure c
+    end
+}
+
+fn make_chain(n: int64, acc: ref?(L, normal, (int64, ref?(L, normal, rec)))) -> ref?(L, normal, (int64, ref?(L, normal, rec))) {
+    case n == 0 of {
+        true -> acc;
+        false -> make_chain(n - 1, cell(n, acc))
+    }
+}
+
+fn build(state: { chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }) -> (:no_reply, { chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }) {
+    (:no_reply, { chain: make_chain(20000, :none) })
+}
+
+fn report(state: { chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }) -> (:no_reply, { chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }) {
+    sequence proc[concurrency, device_io]
+        println("not ended");
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn keeper(msg: :build | :report, state: { chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }) -> (:no_reply, { chain: ref?(L, normal, (int64, ref?(L, normal, rec))) }) {
+    case msg of {
+        :build -> build(state);
+        :report -> report(state)
+    }
+}
+
+fn begin(state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency]
+        _: monitor_ref <- monitor(state);
+        _: boolean <- cast(state, :build impl ActorMessage {});
+        _: boolean <- cast(state, :report impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn reason_seen(why: atom, state: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[concurrency, device_io]
+        print_boolean(why == :reservation_exceeded);
+        println("");
+        println("done");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn driver(msg: :start | (:down, monitor_ref, actor_ref, (:explicit, atom)), state: actor_ref) -> (:no_reply, actor_ref) {
+    case msg of {
+        :start -> begin(state);
+        (:down, _: monitor_ref, _: actor_ref, (:explicit, why: atom)) -> reason_seen(why, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        k: actor_ref <- spawn({ chain: :none }, keeper, stack_policy(3145728, :keep_high_water), state_policy(:keep_state_area));
+        d: actor_ref <- spawn(k, driver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, :start impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report: no supervisor and frame #0 `<unknown behavior>`.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+// A registered reporter receives every report; it keeps the keeper's own (expected) report to itself, and a
+// failure that reaches the root supervisor ends the program with status 70, so a broken run never hangs.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

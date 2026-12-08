@@ -610,6 +610,18 @@ silica_rt_ccb_block:
     bl      silica_rt_region_alloc_failed
     .size   rt_copy_fail, . - rt_copy_fail
 
+// rt_copy_reserved(): a checked frame of the copier needs a machine chunk the running actor's lowered
+// reservation does not allow (rt_actors.S silica_rt_stack_extend answered 2). What the copier holds
+// goes back as in rt_copy_fail, and the actor ends with (:explicit, :reservation_exceeded)
+// (silica_rt_reservation_reached). Only an actor gets here. Never returns.
+    LFUNC rt_copy_reserved
+    MOV32   r4, silica_rt_ccb_block
+    ldr     r0, [r4, #CCB_BLOCK]
+    bl      silica_rt_free                  // (0 is ignored)
+    bl      rt_tab_drop
+    bl      silica_rt_reservation_reached
+    .size   rt_copy_reserved, . - rt_copy_reserved
+
 // rt_slot_enter() -> r0 = the saved spine flag / rt_slot_leave(r0 = that flag): a state copy empties
 // the table before a slot (a ref, list, string, buffer reached through the aggregate spine) and keeps
 // it within the slot. An evacuation never sets the flag.
@@ -702,7 +714,9 @@ silica_rt_ccb_block:
 //   a frame on a fixed stack with room, or above the limit, runs where it is;
 //   no room does not come back: the copy ends as an allocation failure ends it (rt_copy_fail: what the
 //     copier holds goes back and the running actor ends (:explicit, :out_of_memory)); main under its
-//     own stack's last STACK_FIXED_ROOM bytes is main's fatal stack overflow.
+//     own stack's last STACK_FIXED_ROOM bytes is main's fatal stack overflow;
+//   an actor whose lowered reservation the chunk would pass does not come back either: what the copier
+//     holds goes back and the actor ends (:explicit, :reservation_exceeded) (rt_copy_reserved).
 // So a value of any depth is copied, or the copy ends with a reason; no frame is built below a limit's
 // reserve. The check uses 32 bytes under the asking sp plus silica_rt_stack_extend's chain (the chain
 // of silica_rt_stack_grow), inside the reserve every limit keeps.
@@ -742,6 +756,8 @@ silica_rt_ccb_block:
     push    {r4, lr}
     movw    r1, #COPIER_CHUNK_NEED
     bl      silica_rt_stack_extend
+    cmp     r0, #2
+    beq.w   2f
     cmp     r0, #1
     bne.w   9f
     bl      silica_rt_current
@@ -751,6 +767,7 @@ silica_rt_ccb_block:
     ldr     r0, [sp, #4]                    // main: the fatal overflow, reported at the checked frame
     bl      silica_rt_fatal_overflow
 1:  bl      rt_copy_fail
+2:  bl      rt_copy_reserved
 9:  pop     {r4, pc}
     .size   rt_copier_room, . - rt_copier_room
 
@@ -913,17 +930,62 @@ silica_rt_ccb_block:
     // Only the handle and the chunks the callee made are copied, so a list passed on through a self
     // tail call (build(n - 1, cons(n, acc))) costs its new handle and chunk an iteration, not a copy
     // of the whole list. The measure and the copy apply the same test (rt_is_old on the chunk).
+    //
+    // Followed elements (a pointer slot whose element entry is a node kind, 2 .. 8: strings, records,
+    // lists, ...): the old chunk stays as well, but the slots this list sees in it, [cursor, CDATA),
+    // are looked at, because a prepend made by the callee may have written a node of the callee's
+    // frames into a free slot of the caller's chunk (rt_list.S silica_rt_list_prepend, in place). Each
+    // such element is measured and copied, and the copy pass stores the copy's address back into the
+    // slot. No chunk after the first old one needs the look: a chunk becomes a successor only when it
+    // is full (prepend label 5; the copy-on-write chunk inherits the successor), and a full chunk is
+    // never written again, so its elements are older than the chunk that names it. A slot handled
+    // once is entered in the table under its own address (two new handles may reach one old chunk;
+    // after the store the slot holds an address the frame rule calls new). Elements of the other
+    // kinds (1, 9, 10) keep the full copy.
+    MOV32   r12, silica_rt_ccb_block
+    ldr     r0, [r12, #CCB_OMODE]
+    cmp     r0, #2
+    bne.w   78f
     ldr     r0, [sp, #0]                    // SLOT
     cmp     r0, #8
     bne.w   77f
     ldr     r0, [r5, #16]                   // the element entry's KIND
     cmp     r0, #0
-    bne.w   78f                             // followed elements: every chunk is copied
-77: MOV32   r12, silica_rt_ccb_block
-    ldr     r0, [r12, #CCB_OMODE]
+    beq.w   77f
     cmp     r0, #2
-    bne.w   78f
+    blo.w   78f
+    cmp     r0, #8
+    bhi.w   78f
     mov     r0, r8
+    bl      rt_is_old
+    cmp     r0, #0
+    beq.w   78f
+85: ldr     r0, [sp, #4]                    // an old chunk of followed elements: its visible slots
+    cmp     r4, r0
+    bhs.w   29b
+    cmp     r7, #0
+    beq.w   29b
+    ldr     r0, [r8, r4]
+    cmp     r0, #65536
+    blo.w   86f
+    bl      rt_is_old
+    cmp     r0, #0
+    bne.w   86f
+    add     r0, r8, r4
+    bl      rt_tab_find
+    cmp     r0, #0
+    bne.w   86f
+    add     r0, r8, r4
+    movw    r1, #1
+    bl      rt_tab_put
+    ldr     r0, [r8, r4]
+    ldr     r1, [r5, #16]
+    ldr     r2, [r5, #24]
+    bl      rt_sm_val
+86: add     r4, r4, #8
+    sub     r7, r7, #1
+    b.w     85b
+77: mov     r0, r8
     bl      rt_is_old
     cmp     r0, #0
     bne.w   29b                             // an old chunk: nothing more to copy
@@ -1203,17 +1265,61 @@ silica_rt_ccb_block:
     cmp     r7, #0
     beq.w   79f
     // an old chunk under the frame rule is kept, as the measure counted (see rt_sm_val)
+    // (r8, the value's high word, is not read again on the list path: it holds the slot's address)
+    MOV32   r12, silica_rt_ccb_block
+    ldr     r0, [r12, #CCB_OMODE]
+    cmp     r0, #2
+    bne.w   78f
     ldr     r0, [sp, #16]                   // SLOT
     cmp     r0, #8
     bne.w   77f
     ldr     r0, [r5, #16]                   // the element entry's KIND
     cmp     r0, #0
-    bne.w   78f
-77: MOV32   r12, silica_rt_ccb_block
-    ldr     r0, [r12, #CCB_OMODE]
+    beq.w   77f
     cmp     r0, #2
-    bne.w   78f
+    blo.w   78f
+    cmp     r0, #8
+    bhi.w   78f
     mov     r0, r7
+    bl      rt_is_old
+    cmp     r0, #0
+    beq.w   78f
+    ldr     r2, [sp, #12]                   // the link names the old chunk itself
+    str     r7, [r2, #0]
+    movw    r3, #0
+    str     r3, [r2, #4]
+85: ldr     r0, [sp, #20]                   // followed elements: the slots this list sees in it
+    cmp     r4, r0
+    bhs.w   79f
+    ldr     r0, [sp, #8]
+    cmp     r0, #0
+    beq.w   79f
+    sub     r0, r0, #1
+    str     r0, [sp, #8]
+    add     r8, r7, r4
+    ldr     r0, [r8, #0]
+    cmp     r0, #65536
+    blo.w   86f
+    bl      rt_is_old
+    cmp     r0, #0
+    bne.w   86f
+    mov     r0, r8
+    bl      rt_tab_find
+    cmp     r0, #0
+    bne.w   86f                             // handled through another handle of this value
+    mov     r0, r8
+    movw    r1, #1
+    bl      rt_tab_put
+    ldr     r0, [r8, #0]
+    ldr     r1, [r8, #4]
+    ldr     r2, [r5, #16]
+    ldr     r3, [r5, #24]
+    bl      rt_sc_val
+    str     r0, [r8, #0]                    // the old chunk's slot names the copy
+    str     r1, [r8, #4]
+86: add     r4, r4, #8
+    b.w     85b
+77: mov     r0, r7
     bl      rt_is_old
     cmp     r0, #0
     beq.w   78f
@@ -1621,7 +1727,20 @@ silica_rt_ccb_block:
     str     r8, [sp, #16]                   // X2 = block
     str     r1, [sp, #20]
     ENTRY_RET
-5:  pop     {r0-r8, r12, lr}                // every register as the caller had it: a buffer copy
+5:  ldm     sp, {r0-r8, r12, lr}            // every register as the caller had it: a buffer copy
+    movw    r10, #0                         // the save area is zeroed before sp moves past it (spec
+    str     r10, [sp, #0]                   // 12.4.4: zero on release)
+    str     r10, [sp, #4]
+    str     r10, [sp, #8]
+    str     r10, [sp, #12]
+    str     r10, [sp, #16]
+    str     r10, [sp, #20]
+    str     r10, [sp, #24]
+    str     r10, [sp, #28]
+    str     r10, [sp, #32]
+    str     r10, [sp, #36]
+    str     r10, [sp, #40]
+    add     sp, sp, #44
     b.w     silica_rt_message_buffer
     .size   silica_rt_message_forward, . - silica_rt_message_forward
 

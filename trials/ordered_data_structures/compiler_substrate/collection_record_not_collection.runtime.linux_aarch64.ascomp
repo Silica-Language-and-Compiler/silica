@@ -1771,12 +1771,25 @@ Lacb_timed_entry:
 	mov	w9, #3
 	str	w9, [x19, #136]
 	b	LBB4_untimed
+LBB4_arm_nomem:
+// No memory for the timer record: the caller ends as for a mailbox buffer's failure
+// (silica_rt_region_alloc_failed), as silica_rt_call_timed_prepare does and as the boards do. Nothing
+// was enqueued and no timer names the call record, so the record, the message's buffer block and the
+// hold on the target go back first.
+	mov	x0, x19
+	bl	silica_rt_free_clear
+	cbz	x24, LBB4_arm_nomem_held
+	mov	x0, x24
+	bl	silica_rt_free_clear
+LBB4_arm_nomem_held:
+	mov	x0, x20
+	bl	silica_rt_acb_release
+	bl	silica_rt_region_alloc_failed
 LBB4_arm:
-// No memory for the timer record: the call waits without a limit, as call() does.
 	mov	w0, #1
 	mov	w1, #64
 	bl	silica_rt_nc_calloc
-	cbz	x0, LBB4_untimed
+	cbz	x0, LBB4_arm_nomem
 	mov	x22, x0
 	str	x19, [x22, #56]
 	ldr	x9, [x20, #408]
@@ -14054,11 +14067,35 @@ silica_rt_actor_altstack_install:
 // X0 = ACB. A fault may be taken with SP anywhere in an actor's chunk or on a foreign call's chunk, so the
 // handler needs an alternate stack of its own on this thread (#352). A carrier installs one for
 // its thread the same way (silica_rt_altstack_install_at, the word in its own block).
+// Called on the thread's own stack by actor_thread_main, before the actor's first dispatch. A thread
+// without its alternate stack would take a later fault on the stack it stands on, and an actor's chunk
+// has no room for that, so when the stack cannot be had the actor ends here with (:explicit,
+// :out_of_memory), as it does for a first chunk it cannot have (silica_rt_stack_dispatch_sp), and this
+// does not return (silica_rt_actor_fail_current sets the started word for the spawner).
+	stp	x29, x30, [sp, #-32]!
+	mov	x29, sp
+	str	x19, [sp, #16]
+	mov	x19, x0
 	add	x0, x0, #352
+	bl	silica_rt_altstack_install_at
+	cbnz	x0, Lsaa_failed
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #32
+	ret
+Lsaa_failed:
+	bl	silica_rt_chunk_map_failed_note
+	mov	x0, x19
+	adrp	x8, silica_rt_out_of_memory_atom
+	add	x8, x8, :lo12:silica_rt_out_of_memory_atom
+	ldr	x1, [x8]
+	bl	silica_rt_actor_fail_current
+	b	silica_rt_abort_region_overflow
 	.globl	silica_rt_altstack_install_at
 	.p2align	2
 silica_rt_altstack_install_at:
 // X0 = the word that records the 64 KB mapping for this thread's signal alternate stack.
+// -> X0 = 0 when the thread has its alternate stack, 1 when the host refused the mapping or the
+// registration (a refused registration gives the mapping back, cleared, and leaves the word 0).
 	stp	x29, x30, [sp, #-48]!
 	mov	x29, sp
 	str	x19, [sp, #16]
@@ -14071,7 +14108,7 @@ silica_rt_altstack_install_at:
 	mov	x5, xzr
 	bl	silica_rt_nc_mmap
 	cmn	x0, #1
-	b.eq	Lsai_ret
+	b.eq	Lsai_refused
 	str	x0, [x19]
 	str	x0, [sp, #24]
 // The mapping is zeroed for the claim before the kernel is told of it, like every runtime mapping (spec
@@ -14084,7 +14121,24 @@ silica_rt_altstack_install_at:
 	add	x0, sp, #24
 	mov	x1, xzr
 	bl	silica_rt_nc_sigaltstack
+	cbnz	w0, Lsai_unregistered
+	mov	x0, xzr
 Lsai_ret:
+	ldr	x19, [sp, #16]
+	ldp	x29, x30, [sp], #48
+	ret
+Lsai_unregistered:
+// The kernel did not take the stack: the mapping is released (cleared first, spec 12.4.4) and the word
+// says the thread has none.
+	ldr	x0, [x19]
+	mov	x1, #65536
+	bl	silica_rt_clear_release
+	ldr	x0, [x19]
+	mov	x1, #65536
+	bl	silica_rt_nc_munmap
+	str	xzr, [x19]
+Lsai_refused:
+	mov	x0, #1
 	ldr	x19, [sp, #16]
 	ldp	x29, x30, [sp], #48
 	ret
@@ -14831,7 +14885,16 @@ silica_rt_nc_probe:
 	ldp	x4, x5, [sp, #48]
 	ldp	x6, x7, [sp, #64]
 	ldp	x8, x16, [sp, #80]
-	ldp	x29, x30, [sp], #96
+// This frame is released here, so it is zeroed first (spec 12.4.4: zero on release): the saved argument
+// words of the call would otherwise stay on the chunk below the caller's SP until the chunk is next cleared.
+	ldp	x29, x30, [sp]
+	stp	xzr, xzr, [sp]
+	stp	xzr, xzr, [sp, #16]
+	stp	xzr, xzr, [sp, #32]
+	stp	xzr, xzr, [sp, #48]
+	stp	xzr, xzr, [sp, #64]
+	stp	xzr, xzr, [sp, #80]
+	add	sp, sp, #96
 	cbz	x17, Lncp_ret
 	ldr	x9, [x17, #368]
 	cmp	x9, #0
@@ -15362,8 +15425,22 @@ Lffc_call:
 	ldp	d6, d7, [x29, #144]
 	mov	sp, x9
 	blr	x16
+// This frame is released here, so it is zeroed first (spec 12.4.4: zero on release): the saved argument
+// words would otherwise stay on the Silica chunk below the caller's SP until the chunk is next cleared.
+// The results are in X0, X1 and D0-D3; nothing else is needed from the frame.
 	mov	sp, x29
-	ldp	x29, x30, [sp], #160
+	ldp	x29, x30, [sp]
+	stp	xzr, xzr, [sp]
+	stp	xzr, xzr, [sp, #16]
+	stp	xzr, xzr, [sp, #32]
+	stp	xzr, xzr, [sp, #48]
+	stp	xzr, xzr, [sp, #64]
+	stp	xzr, xzr, [sp, #80]
+	stp	xzr, xzr, [sp, #96]
+	stp	xzr, xzr, [sp, #112]
+	stp	xzr, xzr, [sp, #128]
+	stp	xzr, xzr, [sp, #144]
+	add	sp, sp, #160
 	ret
 	.globl	silica_rt_clear_claim
 	.p2align	2
@@ -17691,6 +17768,26 @@ Lstw_own_first:
 	str	x10, [x9, #16]
 	str	x10, [x9, #32]
 	str	x9, [x10, #56]
+// A current actor with a cap (#280, the stack policy's reserve): the walk's chain counts against it.
+// This context's cap is what the actor has left (its cap less the bytes its own chain holds// 1 when
+// nothing is left, so no chunk is granted) and its ACB word names the actor, so the actor's state
+// segments count as they do for its own chunks (silica_rt_stack_next_chunk_try). A chunk that would
+// pass it ends the actor with (:explicit, :reservation_exceeded) (Lstw_refused). Main, and an actor
+// without a cap, keep the machine's bound.
+	ldr	x11, [x29, #72]
+	cbz	x11, Lstw_of_nocap
+	ldr	x12, [x11, #280]
+	cbz	x12, Lstw_of_nocap
+	ldr	x13, [x11, #624]
+	cbz	x13, Lstw_of_left
+	ldr	x13, [x13, #40]
+Lstw_of_left:
+	subs	x12, x12, x13
+	mov	x13, #1
+	csel	x12, x12, x13, hi
+	str	x12, [x9, #48]
+	str	x11, [x9, #64]
+Lstw_of_nocap:
 // With no current actor (main) nothing sends the C library to another stack, so 65,536 bytes are left
 // for it under the floor of each chunk of the walk's chain (walk block +16).
 	ldr	x11, [x29, #72]
@@ -19333,6 +19430,8 @@ Lrta_r_carrier_table:
 	.asciz	"the carrier table could not be made"
 Lrta_r_thread_record:
 	.asciz	"the thread's actor record could not be made"
+Lrta_r_carrier_altstack:
+	.asciz	"the carrier's signal alternate stack could not be made"
 	.text
 	.globl	silica_rt_carrier_adopt
 	.p2align	2
@@ -19640,6 +19739,11 @@ Ltas_failed:
 	add	x0, x0, :lo12:Lrta_r_thread_record
 	bl	silica_rt_abort_with
 	b	Ltas_failed
+Lcar_no_altstack:
+	adrp	x0, Lrta_r_carrier_altstack
+	add	x0, x0, :lo12:Lrta_r_carrier_altstack
+	bl	silica_rt_abort_with
+	b	Lcar_no_altstack
 	.globl	silica_rt_carrier_main
 	.p2align	2
 silica_rt_carrier_main:
@@ -19652,6 +19756,9 @@ silica_rt_carrier_main:
 	bl	silica_rt_tls_record_set
 	add	x0, x19, #56
 	bl	silica_rt_altstack_install_at
+// A carrier without its alternate stack cannot run an actor (a fault would be taken on the actor's
+// chunk, which has no room for it): the process ends with a runtime abort, status 71.
+	cbnz	x0, Lcar_no_altstack
 // Affinity to logical core i (the carrier's index): pthread_setaffinity_np(self, 128, cpu_set_t
 // naming cpu i), a real binding on Linux (the thread runs only on that core while the kernel
 // honours it; the Darwin tree can only hint). The result is recorded in the block (+224: 0 bound,

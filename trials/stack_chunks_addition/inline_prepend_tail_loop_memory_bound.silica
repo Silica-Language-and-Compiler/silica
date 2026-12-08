@@ -1,0 +1,95 @@
+// Inline list prepend in a tail loop costs 48 bytes of stack per element, not 64. The prepend is in
+// build's OWN body (not in a helper), and build calls itself in tail position, so the loop keeps every
+// iteration's allocations in its frame until it returns (a list parameter is a nested node; see
+// tail_loop_nested_param_grows_documented). A List[int64] prepend takes a 32-byte handle every time and a
+// 32-byte data chunk (16 data + 8 next + 8 claim) only every second prepend, when the free slot of the
+// current chunk is full: 32 + 32/2 = 48 bytes per element; the older code took the 64-byte pair every time.
+// The trial builds N = 18,000 elements in an actor under :keep_high_water, then bounds the actor's
+// high_water (get_actor_memory_usage: the most bytes of stack chunks, state segments and foreign chunk it
+// has ever held) so that 64 bytes per element fails and 48 passes.
+// Arithmetic: 48 * 18000 = 864,000 bytes, 64 * 18000 = 1,152,000 bytes. High water is counted in whole
+// chunks (first chunk 16 KiB, each further chunk twice the last up to 256 KiB, so 8 KiB first on 4 KiB-page
+// hosts): 864,000 bytes plus a small fixed overhead fits the chain that ends at 1,032,192 bytes (16 KiB
+// pages; 1,040,384 with 8 KiB first chunk), while 1,152,000 bytes needs the next chunk, a chain of
+// 1,294,336 bytes. The bound 1,100,000 lies between the two chain sizes (below 1,294,336, above the
+// 48-byte chain with 59,000 bytes of slack). The raw byte figure is not printed (it depends on the target).
+// build returns a scalar computed at n == 0, never the list: a list result bound by the caller is evacuated
+// (copied out of the frame) through the doubling scratch block of L_ev_frame, and that copy of all 18,000
+// elements would dominate high_water, so the bound would measure the evacuation, not the prepend.
+// Message 18000 builds the list and replies with its head (build_head returns acc.head at n == 0: 1, the last
+// element prepended, since n counts 18000 down to 1). The high water is read right after that reply.
+// Message -18000 builds again and replies with the list's length (build_len returns it at n == 0, in its own
+// sequence block), 18000, which checks the elements exist.
+// Expected: 1, then within bound:, then true, then 18000, then done, then the status line.
+// (Output derived by hand, not yet confirmed by a run.)
+
+use trial_support_atom;
+
+fn build_head(n: int64, acc: List[int64, mem(normal)]) -> int64 {
+    case n == 0 of {
+        true -> acc.head;
+        false -> {
+            sequence proc[mem(normal)]
+                ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n, acc)
+            produces
+                pure build_head(n - 1, ys)
+            end
+        }
+    }
+}
+
+fn build_len(n: int64, acc: List[int64, mem(normal)]) -> int64 {
+    case n == 0 of {
+        true -> {
+            sequence proc[mem(normal)]
+                k: int64 <- length[int64, mem(normal)](acc)
+            produces
+                pure k
+            end
+        };
+        false -> {
+            sequence proc[mem(normal)]
+                ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n, acc)
+            produces
+                pure build_len(n - 1, ys)
+            end
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[mem(normal)]
+        e: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        k: int64 <- case msg > 0 of { true -> msg; false -> 0 - msg };
+        out: int64 <- case msg > 0 of { true -> build_head(k, e); false -> build_len(k, e) }
+    produces
+        pure (:reply, out, state)
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                r1: int64 <- call(w, 18000 impl ActorMessage {});
+                u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_int64(r1);
+                println("");
+                println("within bound:");
+                print_boolean(u.high_water < 1100000);
+                println("");
+                r2: int64 <- call(w, 0 - 18000 impl ActorMessage {});
+                print_int64(r2);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

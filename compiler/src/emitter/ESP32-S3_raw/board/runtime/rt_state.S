@@ -953,14 +953,55 @@ rt_sm_val:
     // Only the handle and the chunks the callee made are copied, so a list passed on through a self
     // tail call (build(n - 1, cons(n, acc))) costs its new handle and chunk an iteration, not a copy
     // of the whole list. The measure and the copy apply the same test (rt_is_old on the chunk).
+    //
+    // Followed elements (a pointer slot whose element entry is a node kind, 2 .. 8: strings, records,
+    // lists, ...): the old chunk stays as well, but the slots this list sees in it, [cursor, CDATA),
+    // are looked at, because a prepend made by the callee may have written a node of the callee's
+    // frames into a free slot of the caller's chunk (rt_list.S silica_rt_list_prepend, in place). Each
+    // such element is measured and copied, and the copy pass stores the copy's address back into the
+    // slot. No chunk after the first old one needs the look: a chunk becomes a successor only when it
+    // is full (the copy-on-write chunk inherits the successor), and a full chunk is never written
+    // again, so its elements are older than the chunk that names it. A slot handled once is entered
+    // in the table under its own address (two new handles may reach one old chunk; after the store
+    // the slot holds an address the frame rule calls new). Elements of the other kinds (1, 9, 10)
+    // keep the full copy.
+    call8   rt_ccb
+    l32i    a8, a10, CCB_OMODE
+    bnei    a8, 2, 78f
     l32i    a8, a1, 4                   // SLOT
     bnei    a8, 8, 77f
     l32i    a8, a4, 16                  // the element entry's KIND
-    bnez    a8, 78f                     // followed elements: every chunk is copied
-77: call8   rt_ccb
-    l32i    a8, a10, CCB_OMODE
-    bnei    a8, 2, 78f
+    beqz    a8, 77f
+    bltui   a8, 2, 78f
+    movi    a9, 8
+    bltu    a9, a8, 78f
     mov     a10, a6
+    call8   rt_is_old
+    beqz    a10, 78f
+85: l32i    a8, a1, 8                   // an old chunk of followed elements: its visible slots
+    bgeu    a7, a8, 79f
+    beqz    a5, 79f
+    add     a8, a6, a7
+    l32i    a10, a8, 0
+    movi    a9, 65536
+    bltu    a10, a9, 86f
+    call8   rt_is_old
+    bnez    a10, 86f
+    add     a10, a6, a7
+    call8   rt_tab_find
+    bnez    a10, 86f
+    add     a10, a6, a7
+    movi    a11, 1
+    call8   rt_tab_put
+    add     a8, a6, a7
+    l32i    a10, a8, 0
+    l32i    a11, a4, 16
+    l32i    a12, a4, 24
+    call8   rt_sm_val
+86: addi    a7, a7, 8
+    addi    a5, a5, -1
+    j       85b
+77: mov     a10, a6
     call8   rt_is_old
     bnez    a10, 79f                    // an old chunk: nothing more to copy
 78: l32i    a10, a1, 8
@@ -1308,14 +1349,52 @@ rt_sc_val:
     beqz    a8, 79f
     beqz    a6, 79f
     // an old chunk under the frame rule is kept, as the measure counted (see rt_sm_val)
+    // (a3, the value's high word, is not read again on the list path: it holds the slot's address)
+    call8   rt_ccb
+    l32i    a8, a10, CCB_OMODE
+    bnei    a8, 2, 78f
     l32i    a8, a1, 32                  // SLOT
     bnei    a8, 8, 77f
     l32i    a8, a5, 16                  // the element entry's KIND
-    bnez    a8, 78f
-77: call8   rt_ccb
-    l32i    a8, a10, CCB_OMODE
-    bnei    a8, 2, 78f
+    beqz    a8, 77f
+    bltui   a8, 2, 78f
+    movi    a9, 8
+    bltu    a9, a8, 78f
     mov     a10, a6
+    call8   rt_is_old
+    beqz    a10, 78f
+    l32i    a8, a1, 24                  // the link names the old chunk itself
+    s32i    a6, a8, 0
+    movi    a9, 0
+    s32i    a9, a8, 4
+85: l32i    a8, a1, 36                  // followed elements: the slots this list sees in it
+    bgeu    a7, a8, 79f
+    l32i    a8, a1, 20
+    beqz    a8, 79f
+    addi    a8, a8, -1
+    s32i    a8, a1, 20
+    add     a3, a6, a7
+    l32i    a10, a3, 0
+    movi    a9, 65536
+    bltu    a10, a9, 86f
+    call8   rt_is_old
+    bnez    a10, 86f
+    mov     a10, a3
+    call8   rt_tab_find
+    bnez    a10, 86f                    // handled through another handle of this value
+    mov     a10, a3
+    movi    a11, 1
+    call8   rt_tab_put
+    l32i    a10, a3, 0
+    l32i    a11, a3, 4
+    l32i    a12, a5, 16
+    l32i    a13, a5, 24
+    call8   rt_sc_val
+    s32i    a10, a3, 0                  // the old chunk's slot names the copy
+    s32i    a11, a3, 4
+86: addi    a7, a7, 8
+    j       85b
+77: mov     a10, a6
     call8   rt_is_old
     beqz    a10, 78f
     l32i    a8, a1, 24                  // the link of the handle or of the last copied chunk
