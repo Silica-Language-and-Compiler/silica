@@ -18,8 +18,7 @@ passes and a runtime defect (a creep, a quadratic walk, a clear of the whole kep
 | `stack_chunks_release_on_return_time_within_bound` | claim, frames and release clearing of a 20,000-frame chunk chain; the actor holds nothing afterwards | <= 20 ms per message; committed 0, retained 0 |
 | `stack_chunks_kept_boundary_clear_independent_of_high_water` | a message boundary under `:keep_high_water` clears what the message touched, not the kept high water | T(kept, deep once) <= 8 x T(fresh) + 50 us per call |
 
-Status: written without a compiler or a run. The output of each is derived by reasoning (the replies are counts); the
-bounds, the 64 MB ceiling and the stack frame size behind `depth(20000)` (4 MiB reservation) are unconfirmed until run.
-The boards are skipped (`targets/*.skip` entries are listed in the hand-off, not added).
+Status: the trials have been run. On the hosts (apple_silicon_mac, linux_aarch64, linux_x86_64) all five pass in the 2026-12-07 full run, so the outputs and bounds are confirmed there.
+The boards are skipped. Both `targets/ESP32-S3_raw.skip` and `targets/STM32-L476RG_raw.skip` carry a `copy_cost_addition` line. The 32-64 KiB states, the 20,000-frame 4 MiB chain and the host nanosecond limits do not fit a board heap. On the boards three trials end `:out_of_memory`, one exceeds the time bound and one does not exit.
 
 Run: `make -C copy_cost_addition integrate` (host), or `make integrate TRIAL_SUITES=copy_cost_addition` from `trials/`.
