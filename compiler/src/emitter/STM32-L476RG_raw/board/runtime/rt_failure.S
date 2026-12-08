@@ -211,6 +211,9 @@ silica_rt_registry_name_taken:
     FAILURE_ENTRY silica_rt_buf_invalid_failed, silica_registry_atom_buf_invalid, silica_rt_reason_buf_invalid
     FAILURE_ENTRY silica_rt_region_alloc_failed, silica_registry_atom_out_of_memory, silica_rt_reason_out_of_memory
     FAILURE_ENTRY silica_rt_list_index_failed, silica_registry_atom_list_index, silica_rt_reason_list_index
+// random_bytes found the RNG peripheral failing (rt_support.S silica_rt_random_bytes): (:explicit,
+// :entropy_unavailable) in an actor, the runtime abort of the call site in main.
+    FAILURE_ENTRY silica_rt_entropy_failed, silica_registry_atom_entropy_unavailable, silica_rt_reason_entropy
 
 // silica_rt_actor_unknown: the emitter's fallback name for a runtime prim it does not know
 // (prims_actors.silica); no emitted code reaches it. A runtime abort if anything ever does.
@@ -1685,6 +1688,9 @@ silica_registry_atom_reservation_exceeded:
     .word   -1
     .weak   silica_registry_atom_buf_bounds
 silica_registry_atom_buf_bounds:
+    .word   -1
+    .weak   silica_registry_atom_entropy_unavailable
+silica_registry_atom_entropy_unavailable:
     .word   -1
     .weak   silica_registry_atom_buf_invalid
 silica_registry_atom_buf_invalid:

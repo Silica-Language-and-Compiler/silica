@@ -308,6 +308,151 @@
     ENTRY_RET_X0
     .size   silica_rt_map_device_check, . - silica_rt_map_device_check
 
+// ---- random_bytes (specification §22.14) ----------------------------------------------------------
+//
+// silica_rt_random_bytes(X0 = the first byte, X1 = the byte count; the emitted code checked the count
+// against the buffer's length). The source is the chip's RNG peripheral (RM0351, "True random number
+// generator"), read one 32-bit word at a time; a word gives four bytes, low byte first.
+//
+// The clocks. The RNG's bus clock is RCC_AHB2ENR.RNGEN. Its kernel clock is the 48 MHz domain clock
+// CLK48 (RCC_CCIPR.CLK48SEL), which rt_start.S leaves off (SYSCLK is the main PLL's R output, 80 MHz from
+// a 160 MHz VCO on HSI16; no Q output of that VCO is 48 MHz). At the first call the routine therefore
+// starts PLLSAI1 on the same HSI16 input (N = 12: VCO 192 MHz; Q = /4: 48 MHz) and selects it as CLK48.
+// A program that selected a CLK48 source itself (CLK48SEL not 0) keeps it, and one that already runs
+// PLLSAI1 keeps its dividers (only the Q output is switched on): the RNG's own clock check (below)
+// then decides whether that clock is good enough. The start is made with interrupts masked, so two
+// actors cannot interleave in it.
+//
+// Failures. A word is read from RNG_DR only when RNG_SR.DRDY is set. A seed error or a clock error
+// (SECS, SEIS, CECS, CEIS), no DRDY within RNG_WAIT_TURNS polls, PLLSAI1 not locking, or a word equal to
+// the word before it (the continuous test RM0351 asks for: the first word after a start is never
+// delivered, each word is compared with its predecessor) ends the calling actor with (:explicit,
+// :entropy_unavailable) through silica_rt_entropy_failed (rt_failure.S); main, which has no actor,
+// aborts (71). Before that the error flags are cleared and the RNG is switched off, so the next call
+// starts it again from nothing. The routine returns only when every byte was filled by the generator.
+// The comparison word kept between calls (silica_rt_rng_last) is always one that was not delivered:
+// each call draws one word more than it hands out.
+// Frame: ENTRY_SAVE. r4 = the next byte, r5 = the bytes left, r6 = RNG_BASE, r7 = &silica_rt_rng_last,
+// r8 = the previous word. Entry convention (rt_defs.h): every register is kept except r10, r11, lr.
+#define RCC_PLLSAI1CFGR         0x10
+#define RCC_CCIPR               0x88
+#define RCC_CR_PLLSAI1ON        0x04000000
+#define RCC_CR_PLLSAI1RDY       0x08000000
+#define RCC_PLLSAI1_48MHZ       0x00300C00  // PLLSAI1N = 12 (bits 14:8), PLLSAI1QEN (bit 20), PLLSAI1Q = /4 (bits 22:21 = 01)
+#define RCC_PLLSAI1_QEN         0x00100000
+#define RCC_CCIPR_CLK48_MASK    0x0C000000  // CLK48SEL, bits 27:26
+#define RCC_CCIPR_CLK48_PLLSAI1 0x04000000  // 01: PLLSAI1 "PLL48M2CLK"
+#define RCC_AHB2ENR_RNGEN       0x00040000
+#define RNG_BASE                0x50060800
+#define RNG_CR                  0x00
+#define RNG_SR                  0x04
+#define RNG_DR                  0x08
+#define RNG_CR_RNGEN            0x04
+#define RNG_SR_DRDY             0x01
+#define RNG_SR_ERRORS           0x66        // CECS (bit 1), SECS (bit 2), CEIS (bit 5), SEIS (bit 6)
+#define RNG_WAIT_TURNS          1000000     // a word takes 40 periods of the 48 MHz clock, under a microsecond
+#define RNG_PLL_WAIT_TURNS      200000      // PLLSAI1 locks in tens of microseconds
+
+// r0 = the next word of the generator (r6 = RNG_BASE; r1 is the poll count), or a branch to 8f.
+.macro RNG_WORD
+    MOV32   r1, RNG_WAIT_TURNS
+71: ldr     r0, [r6, #RNG_SR]
+    tst     r0, #RNG_SR_ERRORS
+    bne.w   8f
+    tst     r0, #RNG_SR_DRDY
+    bne.w   72f
+    subs    r1, r1, #1
+    bne.w   71b
+    b.w     8f
+72: ldr     r0, [r6, #RNG_DR]
+.endm
+
+    FUNC silica_rt_random_bytes
+    ENTRY_SAVE
+    mov     r4, r0
+    mov     r5, r2
+    cmp     r5, #0
+    beq.w   9f
+    MOV32   r1, RCC_BASE
+    MOV32   r6, RNG_BASE
+    MOV32   r7, silica_rt_rng_last
+    ldr     r0, [r1, #RCC_AHB2ENR]
+    tst     r0, #RCC_AHB2ENR_RNGEN
+    beq.w   20f
+    ldr     r0, [r6, #RNG_CR]
+    tst     r0, #RNG_CR_RNGEN
+    bne.w   30f
+    // the start: the 48 MHz clock, the bus clock, RNGEN
+20: mrs     r10, primask
+    cpsid   i
+    ldr     r0, [r1, #RCC_CCIPR]
+    tst     r0, #RCC_CCIPR_CLK48_MASK
+    bne.w   25f
+    ldr     r0, [r1, #RCC_CR]
+    tst     r0, #RCC_CR_PLLSAI1ON
+    bne.w   21f
+    MOV32   r0, RCC_PLLSAI1_48MHZ
+    str     r0, [r1, #RCC_PLLSAI1CFGR]
+    ldr     r0, [r1, #RCC_CR]
+    orr     r0, r0, #RCC_CR_PLLSAI1ON
+    str     r0, [r1, #RCC_CR]
+    b.w     22f
+21: ldr     r0, [r1, #RCC_PLLSAI1CFGR]
+    orr     r0, r0, #RCC_PLLSAI1_QEN
+    str     r0, [r1, #RCC_PLLSAI1CFGR]
+22: MOV32   r3, RNG_PLL_WAIT_TURNS
+23: ldr     r0, [r1, #RCC_CR]
+    tst     r0, #RCC_CR_PLLSAI1RDY
+    bne.w   24f
+    subs    r3, r3, #1
+    bne.w   23b
+    msr     primask, r10
+    b.w     8f
+24: ldr     r0, [r1, #RCC_CCIPR]
+    orr     r0, r0, #RCC_CCIPR_CLK48_PLLSAI1
+    str     r0, [r1, #RCC_CCIPR]
+25: ldr     r0, [r1, #RCC_AHB2ENR]
+    orr     r0, r0, #RCC_AHB2ENR_RNGEN
+    str     r0, [r1, #RCC_AHB2ENR]
+    ldr     r0, [r1, #RCC_AHB2ENR]          // the read back is the delay RM0351 §6.2.18 asks for
+    movw    r0, #RNG_CR_RNGEN
+    str     r0, [r6, #RNG_CR]
+    msr     primask, r10
+    RNG_WORD                                // the first word after a start: the comparison word only
+    str     r0, [r7]
+30: ldr     r8, [r7]
+3:  RNG_WORD
+    cmp     r0, r8
+    beq.w   8f
+    mov     r8, r0
+    movw    r1, #4
+4:  strb    r0, [r4], #1
+    lsr     r0, r0, #8
+    subs    r5, r5, #1
+    beq.w   5f
+    subs    r1, r1, #1
+    bne.w   4b
+    b.w     3b
+5:  RNG_WORD                                // one word more: the next call's comparison word
+    cmp     r0, r8
+    beq.w   8f
+    str     r0, [r7]
+9:  ENTRY_RET
+    // the generator failed: flags cleared, RNG off (the next call starts it again), the caller's
+    // registers and link back, and the actor ends (silica_rt_entropy_failed reports at that link)
+8:  movw    r0, #0
+    str     r0, [r6, #RNG_SR]
+    str     r0, [r6, #RNG_CR]
+    pop     {r0-r8, r12, lr}
+    b.w     silica_rt_entropy_failed
+    .size   silica_rt_random_bytes, . - silica_rt_random_bytes
+
+    .pushsection .bss.silica_rt_rng, "aw", %nobits
+    .align  2
+silica_rt_rng_last:
+    .space  4
+    .popsection
+
 // ---- board pin builtins (board_pin_builtins_design.md) -------------------------------------------
 //
 // silica_rt_pin_mode(X1 pin, X2 mode)    mode 0 :input, 1 :output, 2 :output_open_drain

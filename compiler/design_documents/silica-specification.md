@@ -232,7 +232,10 @@ of         performance_cores proc      produces  provided pub       pure      re
 sequence   spawn     spawn_dangerous spawn_device spawn_device_registered spawn_registered spawn_registered_supervisor string    struct    supervisor_ref trait     true      type
 uint8      uint16     uint32     uint64    underscore unit       use        where
 band       bnot       bor        bxor      rotl       rotr       sar        shl        shr
+inline_fn
 ```
+
+`inline_fn` replaces `fn` at the start of a top-level function declaration (§3.4.1.2). It is not a type: written where a type is expected, or not followed by a function name, it is E1082.
 
 `region` is both a keyword and the name of the region type constructor, so it cannot be used as the name of a binding, parameter, or field (E1040); the samples in this specification name region handles `r`.
 
@@ -1677,6 +1680,40 @@ fn counter_actor(
     end
 }
 ```
+
+#### 3.4.1.2 Inline Functions (`inline_fn`)
+
+A small pure function can be declared with the keyword `inline_fn` in place of `fn`, at the top level:
+
+```silica
+inline_fn mix(x: uint64, k: uint64) -> uint64 {
+    (x rotl 13) bxor k
+}
+
+inline_fn twice(x: uint64, k: uint64) -> uint64 {
+    mix(mix(x, k), k)
+}
+```
+
+**Meaning.** The compiler replaces every call of an `inline_fn` by a copy of its body, at the SIR level, so the call costs no call frame, no argument registers and no return. The result of a program is the result it would have if the same function were an ordinary `fn`; `inline_fn` changes the cost and nothing else. The rules are:
+
+- **Arguments are evaluated exactly once, from left to right, before the body runs**, as for an ordinary call, even when the body uses a parameter twice or not at all. An argument that prints, for example, prints once, in call order.
+- **Across modules.** An exported `inline_fn` (`export mix/2;`) is inlined into the modules that call it as `module@mix(...)`. The body travels in the exporting module's `.iface` file on `inline_fn=` lines; an imported record that cannot be parsed is E4004.
+- **Also out of line.** Every `inline_fn` is emitted as an ordinary function as well, so its name may be used as a function value (`apply(mix, 5, 9)`); a call through a function value is an ordinary call.
+- Everything else about a function declaration (parameters, return type, at most 8 parameters) is as in §3.4.1. An `inline_fn` has no effects: it contains no `sequence` block (E4027).
+
+**Checked like effects: a violation is an error, never a silent fallback to an ordinary call.**
+
+| Code | Rule |
+| --- | --- |
+| E4027 | The body is not pure: it holds a `sequence proc[...]` block. |
+| E4028 | The function is recursive, directly or through other `inline_fn` functions; the message lists the functions in the cycle. |
+| E4029 | The body, with the `inline_fn` calls inside it expanded, is larger than 200 SIR nodes. |
+| E4035 | The body calls something that is not an `inline_fn`. Only operators, the `to_<integer type>` conversions and other `inline_fn` functions may be called. |
+| E4050 | The body holds an operation or form that cannot be copied. A body is built from arithmetic, comparisons, bitwise operators (including `bxor`, `sar`, `rotl`, `rotr`), boolean operators, the `to_<integer type>` conversions, `case` whose patterns are literals, names or `_`, let bindings, and calls of other `inline_fn` functions. Strings, tuples, records, list patterns, buffer reads, sum-typed parameters, generic `inline_fn` functions and overloaded `inline_fn` functions are not accepted. |
+| E4051 | A call names an `inline_fn` of another module whose `.iface` file carries no usable body for it (the `inline_fn=` record is missing or cannot be parsed). |
+| E1082 | `inline_fn` is not followed by a function name (for example, it is written where a function type is expected). |
+
 
 #### 3.4.2 Types are inline only (no custom types)
 
@@ -4781,6 +4818,9 @@ Silica defines several built-in effects that track different kinds of side effec
 - `register_rwr` - Direct device register (MMIO) access. On AArch64, requires `DSB SY` before and `ISB` after for device ordering. This effect authorizes **execution** of the poke prims `map_device`, `peek`, and `poke` (§9.2.2) inside a **device worker** behavior installed by `spawn_device` / `spawn_device_registered`; it does **not** authorize `main`, ordinary `spawn` behaviors, or the spawn install site. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md). Named exceptions (reset, early panic, IRQ enqueue) are listed in that document §7.
 - `external_danger` - Outbound calls to `dangerous_*` FFI wrapper modules inside an FFI worker actor's `external_danger` sequence. This effect authorizes **execution** of foreign calls inside the worker behavior installed by `spawn_dangerous`; it does **not** authorize callers at the `spawn_dangerous` install site. Full rules: [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4. On macOS, same-process guarded-FFI crash handling is best-effort and platform-specific; see [macos_crash_handling_for_silica.md](macos_crash_handling_for_silica.md). Other platform-specific crash-handling notes will be added as Silica expands to support those targets.
 - `transport` - Wire transport (§16.4): the derived calls `encode`, `decode` and `recreate`, and the byte-string builtins `byte_at`, `byte_slice`, `bytes_of` and `join_bytes` (§22.19). A sequence that calls one of them declares `transport` **beside** its allocation effect: `sequence proc[mem(normal), transport]`. The allocation effect may be any `mem(...)` kind (`mem(normal)` is not special; `mem(normal_noncacheable)`, `mem(atomic)`, ... satisfy it); `transport` alone is enough for `byte_at` and `recreate`, which allocate nothing. A transport operation in a sequence without `transport` is E3013; without any `mem(...)` it is the ordinary E3002; a declared `transport` that no operation in the block needs is E3010. Like every effect it is local to its sequence (§9.3.1 rule 4): a caller of a function that encodes needs no `transport` of its own.
+- `entropy` - Random bytes from the system entropy source (§22.3.3): the builtin `random_bytes(region, buf, n)`. A sequence that calls it declares `entropy` **beside** the buffer's allocation effect: `sequence proc[mem(normal), entropy]`, where `mem(Space)` is the space of the buffer. `random_bytes` without `entropy` is E3014; without the `mem(Space)` of the buffer it is the ordinary E3002 (reported first); a declared `entropy` that nothing in the block needs is E3010. Like every effect it is local to its sequence (§9.3.1 rule 4): a caller of a function that fills a buffer needs no `entropy` of its own.
+  - **Sources.** macOS: `getentropy`. Linux (AArch64 and x86-64): the `getrandom` system call. STM32-L476RG_raw: the RNG peripheral (clocked at 48 MHz from PLLSAI1, which is started on the first use; the data-ready flag is polled; the seed and clock error flags, a timeout, and two equal consecutive words from the continuous test are source failures). ESP32-S3_raw: the RNG data register (`RNG_DATA_REG`).
+  - **Known limitation, ESP32-S3_raw.** The ESP32-S3 RNG data register has no status or health bit, so the runtime cannot detect a failure of the source: `random_bytes` there never ends the actor with `:entropy_unavailable`. The register is a hardware random number generator only while the RF subsystem (Wi-Fi or Bluetooth) or the SAR ADC entropy source is enabled; otherwise it delivers pseudo-random values. The Silica runtime does not yet enable either source, so on that board `random_bytes` must not be relied on for keys or other secrets. This limitation is accepted and documented (Lee, 2026-12-08); a program that needs key-grade randomness on the ESP32-S3 must enable the RF subsystem or the SAR ADC entropy source itself.
 
 **Memory effect guarantees (hosting; normative at this time):** The **distinct hardware behaviors** associated with each `mem(Space)` and region `Space` (write-back, write-through, non-cacheable normal, device, and atomic backing rules in **§12.1.1** and following) are **fully supported and guaranteed only on OS-free executions**—for example bare-metal **boards**, firmware, or any environment where the **Silica runtime and linker script control** how memory regions are mapped and which **cacheability / ordering attributes** apply. On **OS-hosted** programs—**macOS**, **Linux**, **Windows**, **Solaris**, and comparable multiprogramming systems—application memory is exposed through the **traditional flat virtual address model** historically rooted in Unix and the **PDP-11** view of a process: ordinary allocations receive **uniform, OS-chosen** attributes, not a portable, per-allocation choice of Silica memory spaces. Because the **operating system controls and shares physical RAM** among processes, that model **cannot be sidestepped** by a portable application runtime to obtain, for all Silica regions, the same per-space **page-table / MAIR-class** distinctions the language describes. On OS-hosted targets, `mem(Space)` and `region(R, Space)` remain in the **type and effect system** for static discipline, documentation, and integration with **non-portable** or **driver-mediated** buffers where available, but **this specification does not guarantee**, at this time, that each memory space maps to **different hardware attributes** on those OSes. See **§12.1.1.0**.
 
@@ -5595,6 +5635,7 @@ When encountering effect errors, consider:
 - **E3011**: List memory space mismatch: a `List[T, S]` inside a sequence uses a space `S` different from the sequence's declared `mem(...)`
 - **E3012**: Nested `external_danger`: `sequence proc[external_danger]` is valid only as the root body of a function
 - **E3013**: Transport operation without the `transport` effect: a sequence calls `encode`, `decode`, `recreate`, `byte_at`, `byte_slice`, `bytes_of` or `join_bytes` and its `proc[...]` does not name `transport` (§9.1.1, §16.4). The allocation these operations need is checked separately and is satisfied by any `mem(...)` kind (E3002 when none is declared)
+- **E3014**: Entropy operation without the `entropy` effect: a sequence calls `random_bytes` and its `proc[...]` does not name `entropy` (§9.1.1, §22.3.3). The buffer's `mem(...)` effect is checked separately (E3002, reported first)
 
 #### 9.3.2 Effect Composition
 Effect polymorphism is achieved through concrete functions for each effect combination, preserving all effect information.
@@ -14967,7 +15008,37 @@ read_buf(buffer, index) -> T proc[mem(space)]
 write_buf(buffer, index, value) -> atom proc[mem(space)]
 buffer_length(buffer) -> int
 buffer_capacity(buffer) -> int
+random_bytes(region, buffer, n) -> atom proc[mem(space), entropy]
 ```
+
+`random_bytes` is described in §22.3.3.
+
+#### 22.3.3 Random Bytes
+
+```
+random_bytes(r: region(R, Space), b: buf(R, Space, uint8, N), n: int64) -> atom proc[mem(Space), entropy]
+```
+
+`random_bytes(r, b, n)` fills the first `n` bytes of the buffer `b` with bytes from the system entropy source and leaves the rest of the buffer unchanged. The region argument types as `region(R, Space)` for the region and space of the buffer. The result is an atom that signals completion and carries no information; bind it as `_: atom` and do not use its value.
+
+```silica
+fn fresh_key() -> int64 {
+    sequence proc[mem(normal), entropy]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        key: buf(L1, normal, uint8, 32) <- alloc_buf(r, 32);
+        _: atom <- random_bytes(r, key, 32)
+    produces
+        pure 0
+    end
+}
+```
+
+- **Count.** `n` is an `int64` with `0 <= n <= N`. A literal `n` larger than a literal `N` is E2314 at compile time. A run-time `n` out of range ends the actor with `(:explicit, :buf_bounds)` (in `main`, the process abort of §12.3.3), as for an out-of-range index. `n = 0` writes nothing.
+- **Effects.** The sequence declares `mem(Space)` of the buffer and `entropy` (§9.1.1): a missing `entropy` is E3014, a missing `mem` is E3002, an unused `entropy` is E3010.
+- **Source failure.** When the entropy source fails, the actor whose code made the call ends with `(:explicit, :entropy_unavailable)`, which its supervisor sees like any other failure; in `main` the process aborts with the message "the random source is unavailable". No weak or partial bytes are ever returned.
+- **Sources** are listed in §9.1.1. On ESP32-S3_raw the source cannot report failure and is not a true random generator unless the RF subsystem or the SAR ADC entropy source is enabled (§9.1.1, known limitation).
+
 
 ### 22.4 Actor Operations
 

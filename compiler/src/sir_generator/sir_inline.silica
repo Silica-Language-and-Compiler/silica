@@ -1,0 +1,876 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// inline_fn: the SIR pass that puts the body of an inline_fn at every call site.
+//
+// A function declared `inline_fn name(params) -> T { body }` is an ordinary function in every stage up
+// to here (the lexer gives `inline_fn` the fn keyword's token kind; parser_runner adds one marker
+// declaration, tag 12, named "inline_fn <name>", for each). This pass runs on the unit's SIR functions
+// after SIR generation and before the emitter:
+//
+//   1. The promise is checked, an error each (never a fallback to an ordinary call):
+//        E4027  the body holds a `sequence proc[...]` (an effect): not pure
+//        E4035  the body calls something that is not an inline_fn (an ordinary function, a function
+//               value, a built-in that stays a call): only operators, the pure conversions and other
+//               inline_fn functions are allowed, so purity is checked all the way down
+//        E4028  the function is recursive, directly or through other inline_fn functions
+//        E4029  the body, with its own inline calls expanded, is over inline_node_limit() SIR nodes
+//        E4050  the body or signature uses a form this pass cannot copy: a primitive outside
+//               inline_prim_allowed, a case pattern other than a literal, a name or `_`, a parameter of
+//               sum type, an overloaded or generic inline_fn, a call with the wrong argument count
+//        E4051  a call names an inline_fn of another module whose interface carries no body
+//   2. The inline_fn functions of the unit are finished callee first: a function whose body calls no
+//      unfinished inline_fn has the finished ones expanded into it and is then finished itself. A
+//      pass_no that finishes nothing means the remaining ones call each other (E4028).
+//   3. Every other function of the unit has its calls to finished inline_fn functions (the unit's and
+//      the imported ones) expanded.
+//
+// The expansion of call(f, a1 .. an), f having parameters p1 .. pn and body B:
+//     let(%p1_S, T1, a1, let(%p2_S, T2, a2, ... B_S))
+// so each argument is evaluated exactly once, left to right, before the body. B_S is B with every
+// variable and binder renamed with the site suffix S (unique in the unit), so nothing of the caller is
+// shadowed or captured, and with the label identities of its case and and/or nodes ("o<offset>")
+// given the same suffix, so two copies never define one assembly label.
+//
+// An inline_fn is still emitted as an ordinary function (its finished body), so its name can be used
+// as a function value and an export keeps its symbol.
+//
+// Across modules the finished body travels in the module interface: one header line
+// `inline_fn=<record>` per inline_fn (iface_lines here, written by module_iface@publish_module_iface;
+// read back by imported_from_lines). The record is a run of fields, each `<byte count>:<bytes>`.
+
+use parser_ast;
+use type_checker_core;
+use sir_ast;
+use types;
+
+export inline_node_limit/0;
+export marker_decl_name/1;
+export inline_functions/3;
+export iface_lines/2;
+export imported_from_lines/3;
+export nil_fns/0;
+export append_fns/2;
+
+// The size limit of an inline_fn: SIR nodes of its finished body (its own inline calls expanded).
+// `(x rotl 13) bxor k` is 5 nodes.
+fn inline_node_limit() -> int64 {
+    200
+}
+
+fn marker_decl_name(fn_name: string) -> string {
+    concat("inline_fn ", fn_name)
+}
+
+// ---- small lists ---------------------------------------------------------------------------------
+
+fn nil_nodes() -> List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] <- empty[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, rest: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] <- prepend[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)](n, rest)
+    produces
+        pure r
+    end
+}
+
+fn nil_fns() -> List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] {
+    sir_ast@nil_sir_functions()
+}
+
+fn append_fns(a: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], b: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] {
+    case a.is_nil of {
+        true -> b;
+        false -> sir_ast@cons_sir_functions(a.head, append_fns(a.tail, b))
+    }
+}
+
+fn reverse_fns(a: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], acc: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] {
+    case a.is_nil of {
+        true -> acc;
+        false -> reverse_fns(a.tail, sir_ast@cons_sir_functions(a.head, acc))
+    }
+}
+
+fn reverse_strings(a: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case a.is_nil of {
+        true -> acc;
+        false -> reverse_strings(a.tail, sir_ast@cons_sir_string(a.head, acc))
+    }
+}
+
+fn count_strings(a: List[string, mem(normal)], acc: int64) -> int64 {
+    case a.is_nil of {
+        true -> acc;
+        false -> count_strings(a.tail, acc + 1)
+    }
+}
+
+fn count_nodes(a: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], acc: int64) -> int64 {
+    case a.is_nil of {
+        true -> acc;
+        false -> count_nodes(a.tail, acc + 1)
+    }
+}
+
+fn nil_ints() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_int(n: int64, rest: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n, rest)
+    produces
+        pure r
+    end
+}
+
+fn reverse_ints(a: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case a.is_nil of {
+        true -> acc;
+        false -> reverse_ints(a.tail, cons_int(a.head, acc))
+    }
+}
+
+fn count_ints(a: List[int64, mem(normal)], acc: int64) -> int64 {
+    case a.is_nil of {
+        true -> acc;
+        false -> count_ints(a.tail, acc + 1)
+    }
+}
+
+fn find_fn(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], name: string) -> (boolean, { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) {
+    case fns.is_nil of {
+        true -> (false, sir_ast@dummy_sir_function());
+        false -> case fns.head.name == name of {
+            true -> (true, fns.head);
+            false -> find_fn(fns.tail, name)
+        }
+    }
+}
+
+fn has_fn(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], name: string) -> boolean {
+    case fns.is_nil of {
+        true -> false;
+        false -> case fns.head.name == name of {
+            true -> true;
+            false -> has_fn(fns.tail, name)
+        }
+    }
+}
+
+// ---- text ----------------------------------------------------------------------------------------
+
+fn digit_text(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+// Decimal text of n >= 0.
+fn int_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit_text(n);
+        false -> concat(int_text(n / 10), digit_text(n % 10))
+    }
+}
+
+fn digit_value(c: string) -> int64 {
+    case c of {
+        "0" -> 0; "1" -> 1; "2" -> 2; "3" -> 3; "4" -> 4;
+        "5" -> 5; "6" -> 6; "7" -> 7; "8" -> 8; "9" -> 9;
+        _: string -> -1
+    }
+}
+
+fn starts_with_text(s: string, p: string) -> boolean {
+    case length_bytes(s) < length_bytes(p) of {
+        true -> false;
+        false -> substring(s, 0, length_bytes(p)) == p
+    }
+}
+
+// The parts of s between "|" separators, first part first.
+fn split_bar(s: string, i: int64, start: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= length_bytes(s) of {
+        true -> reverse_strings(sir_ast@cons_sir_string(substring(s, start, length_bytes(s)), acc), sir_ast@nil_sir_strings());
+        false -> case substring(s, i, i + 1) == "|" of {
+            true -> split_bar(s, i + 1, i + 1, sir_ast@cons_sir_string(substring(s, start, i), acc));
+            false -> split_bar(s, i + 1, start, acc)
+        }
+    }
+}
+
+fn split_names(s: string) -> List[string, mem(normal)] {
+    case length_bytes(s) == 0 of {
+        true -> sir_ast@nil_sir_strings();
+        false -> split_bar(s, 0, 0, sir_ast@nil_sir_strings())
+    }
+}
+
+fn join_bar(parts: List[string, mem(normal)], acc: string) -> string {
+    case parts.is_nil of {
+        true -> acc;
+        false -> case length_bytes(acc) == 0 of {
+            true -> join_bar(parts.tail, parts.head);
+            false -> join_bar(parts.tail, concat(acc, concat("|", parts.head)))
+        }
+    }
+}
+
+fn sir_types_of(parts: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case parts.is_nil of {
+        true -> reverse_strings(acc, sir_ast@nil_sir_strings());
+        false -> sir_types_of(parts.tail, sir_ast@cons_sir_string(types@type_name_to_sir(parts.head), acc))
+    }
+}
+
+// ---- declarations --------------------------------------------------------------------------------
+
+fn decl_is_marked(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], fn_name: string) -> boolean {
+    case decls.is_nil of {
+        true -> false;
+        false -> case decls.head.tag == 12 and decls.head.name == marker_decl_name(fn_name) of {
+            true -> true;
+            false -> decl_is_marked(decls.tail, fn_name)
+        }
+    }
+}
+
+fn any_marker(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> boolean {
+    case decls.is_nil of {
+        true -> false;
+        false -> case decls.head.tag == 12 of {
+            true -> true;
+            false -> any_marker(decls.tail)
+        }
+    }
+}
+
+fn decl_location(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], fn_name: string, fallback: { file: string, line: int64, column: int64, offset: int64 }) -> { file: string, line: int64, column: int64, offset: int64 } {
+    case decls.is_nil of {
+        true -> fallback;
+        false -> case decls.head.tag == 0 and decls.head.name == fn_name of {
+            true -> decls.head.location;
+            false -> decl_location(decls.tail, fn_name, fallback)
+        }
+    }
+}
+
+fn count_tag0_named(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], fn_name: string, acc: int64) -> int64 {
+    case decls.is_nil of {
+        true -> acc;
+        false -> case decls.head.tag == 0 and decls.head.name == fn_name of {
+            true -> count_tag0_named(decls.tail, fn_name, acc + 1);
+            false -> count_tag0_named(decls.tail, fn_name, acc)
+        }
+    }
+}
+
+// E4027: a sequence block with effects anywhere in the body of an inline_fn.
+fn ast_nodes_have_effect_sequence(nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case nodes.head.kind == 11 and nodes.head.sequence_effects.is_nil == false of {
+            true -> true;
+            false -> ast_nodes_have_effect_sequence(nodes.tail)
+        }
+    }
+}
+
+fn check_purity(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], all_decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case decls.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> case decls.head.tag == 0 and decl_is_marked(all_decls, decls.head.name) and ast_nodes_have_effect_sequence(decls.head.body.nodes) of {
+            true -> type_checker_core@type_check_err("E4027", decls.head.location, concat(concat("inline_fn '", decls.head.name), "' is not pure: its body holds a sequence proc[...] block. An inline_fn is a checked promise of a pure function; write an ordinary fn for code with effects"), "sect8");
+            false -> check_purity(decls.tail, all_decls)
+        }
+    }
+}
+
+// Every marker names exactly one function of the unit, by its plain name.
+fn check_markers(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], all_decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], fallback: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case decls.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> case decls.head.tag == 12 of {
+            false -> check_markers(decls.tail, all_decls, fns, fallback);
+            true -> {
+                fn_name: string <- substring(decls.head.name, length_bytes(marker_decl_name("")), length_bytes(decls.head.name));
+                case count_tag0_named(all_decls, fn_name, 0) == 1 and has_fn(fns, fn_name) of {
+                    true -> check_markers(decls.tail, all_decls, fns, fallback);
+                    false -> type_checker_core@type_check_err("E4050", decl_location(all_decls, fn_name, fallback), concat(concat("inline_fn '", fn_name), "' cannot be inlined: an inline_fn has one definition under its plain name (no overloads by arity or type, no type parameters)"), "sect8")
+                }
+            }
+        }
+    }
+}
+
+// ---- SIR nodes -----------------------------------------------------------------------------------
+
+fn node_from_head(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], skip: int64) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case nodes.is_nil of {
+        true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+        false -> case skip <= 0 of {
+            true -> nodes.head;
+            false -> node_from_head(nodes.tail, skip - 1)
+        }
+    }
+}
+
+// Index i is at list position (len - 1 - i): the node list is built by prepending (sir_ast).
+fn node_at(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, idx: int64) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    node_from_head(nodes, len - 1 - idx)
+}
+
+fn is_call_kind(k: int64) -> boolean {
+    k == 4 or k == 5
+}
+
+fn nodes_call_any(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case is_call_kind(nodes.head.kind) and has_fn(fns, nodes.head.name) of {
+            true -> true;
+            false -> nodes_call_any(nodes.tail, fns)
+        }
+    }
+}
+
+// The argument node indexes of a call node, first argument first: inner is the first argument, right
+// the second, or a chain of user_call_rest prims holding the second and later ones (user_calls).
+fn rest_args(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, idx: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case idx < 0 of {
+        true -> acc;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- node_at(nodes, len, idx);
+            case n.kind == 6 and n.name == "user_call_rest" of {
+                true -> rest_args(nodes, len, n.right_expr, cons_int(n.inner, acc));
+                false -> cons_int(idx, acc)
+            }
+        }
+    }
+}
+
+fn call_args(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, cn: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> List[int64, mem(normal)] {
+    case cn.inner < 0 of {
+        true -> nil_ints();
+        false -> reverse_ints(rest_args(nodes, len, cn.right_expr, cons_int(cn.inner, nil_ints())), nil_ints())
+    }
+}
+
+fn find_inline_callee(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, env: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> (boolean, { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) {
+    case is_call_kind(n.kind) of {
+        true -> find_fn(env, n.name);
+        false -> (false, sir_ast@dummy_sir_function())
+    }
+}
+
+fn renamed(name: string, sfx: string) -> string {
+    case name == "%_" or name == "_" or length_bytes(name) == 0 of {
+        true -> name;
+        false -> concat(name, sfx)
+    }
+}
+
+// One node of an inlined copy: variables and binders renamed, label identities made the copy's own.
+fn rename_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, sfx: string) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case n.kind of {
+        1 -> { kind: n.kind, type_name: n.type_name, value: n.value, name: renamed(n.name, sfx), inner: n.inner, right_expr: n.right_expr };
+        2 -> { kind: n.kind, type_name: n.type_name, value: n.value, name: renamed(n.name, sfx), inner: n.inner, right_expr: n.right_expr };
+        3 -> { kind: n.kind, type_name: n.type_name, value: n.value, name: concat(n.name, sfx), inner: n.inner, right_expr: n.right_expr };
+        8 -> case n.value == "bind" of {
+            true -> { kind: n.kind, type_name: n.type_name, value: n.value, name: renamed(n.name, sfx), inner: n.inner, right_expr: n.right_expr };
+            false -> n
+        };
+        6 -> case (n.name == "and" or n.name == "or") and starts_with_text(n.value, "o") of {
+            true -> { kind: n.kind, type_name: n.type_name, value: concat(n.value, sfx), name: n.name, inner: n.inner, right_expr: n.right_expr };
+            false -> n
+        };
+        _: int64 -> n
+    }
+}
+
+fn rename_nodes(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], sfx: string) -> List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] {
+    case nodes.is_nil of {
+        true -> nil_nodes();
+        false -> cons_node(rename_node(nodes.head, sfx), rename_nodes(nodes.tail, sfx))
+    }
+}
+
+// let(%p1_S, T1, a1, let(%p2_S, T2, a2, ... body)): names and types first parameter first, args the
+// rebuilt argument terms in the same order.
+fn bind_params(names: List[string, mem(normal)], ptypes: List[string, mem(normal)], args: List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)], sfx: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    case names.is_nil or ptypes.is_nil or args.is_nil of {
+        true -> body;
+        false -> sir_ast@make_sir_term(2, ptypes.head, "", concat(concat("%", names.head), sfx), args.head, bind_params(names.tail, ptypes.tail, args.tail, sfx, body))
+    }
+}
+
+fn nil_terms() -> List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)] <- empty[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_term(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, rest: List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)]) -> List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)] <- prepend[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)](t, rest)
+    produces
+        pure r
+    end
+}
+
+// The term at idx with every call to a function of env expanded. tag names the copy sites of this
+// rebuild (unique in the unit); the site suffix adds the call node's index.
+fn rebuild(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, idx: int64, env: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], tag: string) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    case idx < 0 of {
+        true -> sir_ast@dummy_sir_term();
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- node_at(nodes, len, idx);
+            (is_inline: boolean, callee: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_inline_callee(n, env);
+            case is_inline of {
+                false -> sir_ast@make_sir_term(n.kind, n.type_name, n.value, n.name, rebuild(nodes, len, n.inner, env, tag), rebuild(nodes, len, n.right_expr, env, tag));
+                true -> {
+                    sfx: string <- concat(concat(tag, "_"), int_text(idx));
+                    args: List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)] <- rebuild_args(nodes, len, call_args(nodes, len, n), env, tag);
+                    body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- { nodes: rename_nodes(callee.body.nodes, sfx), root: callee.body.root };
+                    bind_params(split_names(callee.param_names), split_names(callee.param_types), args, sfx, body)
+                }
+            }
+        }
+    }
+}
+
+fn rebuild_args(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, args: List[int64, mem(normal)], env: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], tag: string) -> List[{ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mem(normal)] {
+    case args.is_nil of {
+        true -> nil_terms();
+        false -> cons_term(rebuild(nodes, len, args.head, env, tag), rebuild_args(nodes, len, args.tail, env, tag))
+    }
+}
+
+// E4050: a call to a function of env with another number of arguments than it has parameters.
+fn check_call_arity(scan: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, env: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], fn_name: string, loc: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case scan.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> {
+            (is_inline: boolean, callee: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_inline_callee(scan.head, env);
+            case is_inline and count_ints(call_args(nodes, len, scan.head), 0) != count_strings(split_names(callee.param_names), 0) of {
+                true -> type_checker_core@type_check_err("E4050", loc, concat(concat(concat(concat("function '", fn_name), "': the call to inline_fn '"), callee.name), "' cannot be inlined: its arguments do not match the parameters one for one"), "sect8");
+                false -> check_call_arity(scan.tail, nodes, len, env, fn_name, loc)
+            }
+        }
+    }
+}
+
+fn expand_fn(f: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, env: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], tag: string) -> { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } {
+    case nodes_call_any(f.body.nodes, env) of {
+        false -> f;
+        true -> { name: f.name, return_type: f.return_type, effects: f.effects, body: rebuild(f.body.nodes, count_nodes(f.body.nodes, 0), f.body.root, env, tag), param_names: f.param_names, param_types: f.param_types }
+    }
+}
+
+// ---- what an inline body may hold ----------------------------------------------------------------
+
+fn inline_prim_allowed(name: string) -> boolean {
+    case name of {
+        "add" -> true; "sub" -> true; "mul" -> true; "div" -> true; "rem" -> true; "neg" -> true;
+        "band" -> true; "bor" -> true; "bxor" -> true; "bnot" -> true;
+        "shl" -> true; "shr" -> true; "sar" -> true; "rotl" -> true; "rotr" -> true;
+        "eq" -> true; "nq" -> true; "lt" -> true; "le" -> true; "gt" -> true; "ge" -> true;
+        "and" -> true; "or" -> true; "not" -> true;
+        _: string -> starts_with_text(name, "tr_to_")
+    }
+}
+
+fn inline_pattern_allowed(kind_text: string) -> boolean {
+    case kind_text of {
+        "wild" -> true; "bind" -> true; "atom" -> true; "bool" -> true; "int" -> true;
+        _: string -> false
+    }
+}
+
+fn has_line_break(s: string) -> boolean {
+    contains(s, "\n") or contains(s, "\r")
+}
+
+// "" when the node may be copied, else what is in the way.
+fn node_obstacle(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> string {
+    case has_line_break(n.type_name) or has_line_break(n.value) or has_line_break(n.name) of {
+        true -> "a literal with a line break";
+        false -> case n.kind of {
+            0 -> "";
+            1 -> "";
+            2 -> "";
+            3 -> "";
+            7 -> "";
+            6 -> case inline_prim_allowed(n.name) of {
+                true -> "";
+                false -> concat(concat("the operation '", n.name), "' (an inline_fn body is built from arithmetic, bitwise, comparison and logical operators, the to_<integer type> conversions, case, bindings and calls to other inline_fn functions)")
+            };
+            8 -> case inline_pattern_allowed(n.value) of {
+                true -> "";
+                false -> concat(concat("a ", n.value), " pattern in a case (only literal, name and _ patterns are copied)")
+            };
+            _: int64 -> "a term this pass does not know"
+        }
+    }
+}
+
+fn check_body_nodes(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], fn_name: string, loc: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case nodes.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> case is_call_kind(nodes.head.kind) of {
+            true -> type_checker_core@type_check_err("E4035", loc, concat(concat(concat(concat("inline_fn '", fn_name), "' calls '"), nodes.head.name), "', which is not an inline_fn: an inline_fn may use operators, the to_<integer type> conversions and other inline_fn functions only, so that it is pure all the way down"), "sect8");
+            false -> {
+                why: string <- node_obstacle(nodes.head);
+                case length_bytes(why) == 0 of {
+                    true -> check_body_nodes(nodes.tail, fn_name, loc);
+                    false -> type_checker_core@type_check_err("E4050", loc, concat(concat(concat("inline_fn '", fn_name), "' cannot be inlined: its body holds "), why), "sect8")
+                }
+            }
+        }
+    }
+}
+
+fn any_has_bar(parts: List[string, mem(normal)]) -> boolean {
+    case parts.is_nil of {
+        true -> false;
+        false -> case contains(parts.head, "|") of {
+            true -> true;
+            false -> any_has_bar(parts.tail)
+        }
+    }
+}
+
+// A finished inline_fn of this unit: body checked, size checked, parameter types as SIR types.
+fn finish_fn(f: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, loc: { file: string, line: int64, column: int64, offset: int64 }) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) {
+    r_body: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_body_nodes(f.body.nodes, f.name, loc);
+    case r_body.is_ok of {
+        false -> (r_body, f);
+        true -> {
+            size: int64 <- count_nodes(f.body.nodes, 0);
+            case size > inline_node_limit() of {
+                true -> (type_checker_core@type_check_err("E4029", loc, concat(concat(concat(concat(concat(concat("inline_fn '", f.name), "' is too large to inline: its body is "), int_text(size)), " SIR nodes with its own inline calls expanded, the limit is "), int_text(inline_node_limit())), ". Make it an ordinary fn or split it"), "sect8"), f);
+                false -> {
+                    names: List[string, mem(normal)] <- split_names(f.param_names);
+                    // A sum type spells "|" itself, the separator of param_types: such a parameter list
+                    // does not split into one type a name.
+                    surface: List[string, mem(normal)] <- split_names(f.param_types);
+                    case count_strings(names, 0) == count_strings(surface, 0) and has_line_break(f.param_types) == false and has_line_break(f.return_type) == false of {
+                        false -> (type_checker_core@type_check_err("E4050", loc, concat(concat("inline_fn '", f.name), "' cannot be inlined: a parameter of sum type (a type spelled with |) is not copied; give the parameter a named or scalar type"), "sect8"), f);
+                        true -> (type_checker_core@type_check_ok(), { name: f.name, return_type: f.return_type, effects: f.effects, body: f.body, param_names: f.param_names, param_types: join_bar(sir_types_of(surface, sir_ast@nil_sir_strings()), "") })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One pass_no over the unfinished inline_fn functions: each has the finished ones expanded into it;
+// one that then calls no unfinished inline_fn is checked and finished. -> (result, still unfinished,
+// finished in this pass_no).
+fn finish_round(pending: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], all_pending: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], finished: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], pass_no: int64, ord: int64, decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], still: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], newly: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
+    case pending.is_nil of {
+        true -> (type_checker_core@type_check_ok(), reverse_fns(still, nil_fns()), reverse_fns(newly, nil_fns()));
+        false -> {
+            loc: { file: string, line: int64, column: int64, offset: int64 } <- decl_location(decls, pending.head.name, parser_ast@zero_location());
+            r_ar: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_call_arity(pending.head.body.nodes, pending.head.body.nodes, count_nodes(pending.head.body.nodes, 0), finished, pending.head.name, loc);
+            case r_ar.is_ok of {
+                false -> (r_ar, still, newly);
+                true -> {
+                    g: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } <- expand_fn(pending.head, finished, concat(concat(concat("__i", int_text(pass_no)), "_"), int_text(ord)));
+                    case nodes_call_any(g.body.nodes, all_pending) of {
+                        true -> finish_round(pending.tail, all_pending, finished, pass_no, ord + 1, decls, sir_ast@cons_sir_functions(g, still), newly);
+                        false -> {
+                            (r_fin: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, fin: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- finish_fn(g, loc);
+                            case r_fin.is_ok of {
+                                false -> (r_fin, still, newly);
+                                true -> finish_round(pending.tail, all_pending, finished, pass_no, ord + 1, decls, still, sir_ast@cons_sir_functions(fin, newly))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn names_text(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], acc: string) -> string {
+    case fns.is_nil of {
+        true -> acc;
+        false -> case length_bytes(acc) == 0 of {
+            true -> names_text(fns.tail, fns.head.name);
+            false -> names_text(fns.tail, concat(acc, concat(", ", fns.head.name)))
+        }
+    }
+}
+
+// finished holds the imported inline functions first, then every finished one of the unit.
+fn finish_all(pending: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], finished: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], pass_no: int64, decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], fallback: { file: string, line: int64, column: int64, offset: int64 }) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
+    case pending.is_nil of {
+        true -> (type_checker_core@type_check_ok(), finished);
+        false -> {
+            (r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, still: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], newly: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) <- finish_round(pending, pending, finished, pass_no, 0, decls, nil_fns(), nil_fns());
+            case r.is_ok of {
+                false -> (r, finished);
+                true -> case newly.is_nil of {
+                    true -> (type_checker_core@type_check_err("E4028", decl_location(decls, still.head.name, fallback), concat(concat(concat(concat("inline_fn '", still.head.name), "' is recursive: these inline_fn functions call themselves or each other ("), names_text(still, "")), "). A recursive function cannot be inlined; make it an ordinary fn"), "sect8"), finished);
+                    false -> finish_all(still, append_fns(finished, newly), pass_no + 1, decls, fallback)
+                }
+            }
+        }
+    }
+}
+
+fn marked_fns(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], acc: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] {
+    case fns.is_nil of {
+        true -> reverse_fns(acc, nil_fns());
+        false -> case decl_is_marked(decls, fns.head.name) of {
+            true -> marked_fns(fns.tail, decls, sir_ast@cons_sir_functions(fns.head, acc));
+            false -> marked_fns(fns.tail, decls, acc)
+        }
+    }
+}
+
+// The unit's functions for the emitter: an inline_fn with its finished body (its signature as it
+// was), every other function with its inline calls expanded.
+fn expand_unit(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], finished: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], ord: int64, fallback: { file: string, line: int64, column: int64, offset: int64 }, acc: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
+    case fns.is_nil of {
+        true -> (type_checker_core@type_check_ok(), reverse_fns(acc, nil_fns()));
+        false -> case decl_is_marked(decls, fns.head.name) of {
+            true -> {
+                (_: boolean, fin: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_fn(finished, fns.head.name);
+                out: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } <- { name: fns.head.name, return_type: fns.head.return_type, effects: fns.head.effects, body: fin.body, param_names: fns.head.param_names, param_types: fns.head.param_types };
+                expand_unit(fns.tail, decls, finished, ord + 1, fallback, sir_ast@cons_sir_functions(out, acc))
+            };
+            false -> {
+                r_ar: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_call_arity(fns.head.body.nodes, fns.head.body.nodes, count_nodes(fns.head.body.nodes, 0), finished, fns.head.name, decl_location(decls, fns.head.name, fallback));
+                case r_ar.is_ok of {
+                    false -> (r_ar, acc);
+                    true -> expand_unit(fns.tail, decls, finished, ord + 1, fallback, sir_ast@cons_sir_functions(expand_fn(fns.head, finished, concat("__u", int_text(ord))), acc))
+                }
+            }
+        }
+    }
+}
+
+// E4051: a call to `module@name` where the module's interface lists name as inline_fn without a body
+// never happens (a listed function carries its body); what can happen is a stale name list. missing
+// holds the names of imported functions known to be inline_fn whose record did not parse.
+fn check_missing(missing: List[string, mem(normal)], fallback: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case missing.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> type_checker_core@type_check_err("E4051", fallback, concat(concat("the interface of inline_fn '", missing.head), "' carries no usable body: recompile the module that defines it with this compiler"), "sect8")
+    }
+}
+
+// fns: the unit's SIR functions. imported: the finished inline functions of the modules it uses, named
+// `module@name` (imported_from_lines). -> the functions to emit.
+fn inline_functions(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
+    case any_marker(program.declarations) == false and imported.is_nil of {
+        true -> (type_checker_core@type_check_ok(), fns);
+        false -> {
+            r_missing: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_missing(missing_names(imported, sir_ast@nil_sir_strings()), program.location);
+            r_pure: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case r_missing.is_ok of {
+                false -> r_missing;
+                true -> check_purity(program.declarations, program.declarations)
+            };
+            r_mark: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case r_pure.is_ok of {
+                false -> r_pure;
+                true -> check_markers(program.declarations, program.declarations, fns, program.location)
+            };
+            case r_mark.is_ok of {
+                false -> (r_mark, fns);
+                true -> {
+                    (r_fin: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, finished: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) <- finish_all(marked_fns(fns, program.declarations, nil_fns()), imported, 0, program.declarations, program.location);
+                    case r_fin.is_ok of {
+                        false -> (r_fin, fns);
+                        true -> expand_unit(fns, program.declarations, finished, 0, program.location, nil_fns())
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- the interface record ------------------------------------------------------------------------
+//
+// name, return type, parameter names ("a|b"), parameter SIR types ("T1|T2"), root + 1, node count,
+// then for each node (list order) kind, inner + 1, right + 1, type_name, value, name. Every field is
+// `<byte count>:<bytes>`. A record that does not parse is answered as a function named
+// "?<module>@<name or empty>" with no body, which inline_functions reports (E4051).
+
+fn rec_field(s: string) -> string {
+    concat(concat(int_text(length_bytes(s)), ":"), s)
+}
+
+fn nodes_record(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], acc: string) -> string {
+    case nodes.is_nil of {
+        true -> acc;
+        false -> nodes_record(nodes.tail, concat(acc, concat(concat(concat(rec_field(int_text(nodes.head.kind)), rec_field(int_text(nodes.head.inner + 1))), concat(rec_field(int_text(nodes.head.right_expr + 1)), rec_field(nodes.head.type_name))), concat(rec_field(nodes.head.value), rec_field(nodes.head.name)))))
+    }
+}
+
+fn fn_record(f: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> string {
+    prefix: string <- concat(concat(concat(rec_field(f.name), rec_field(f.return_type)), concat(rec_field(f.param_names), rec_field(f.param_types))), concat(rec_field(int_text(f.body.root + 1)), rec_field(int_text(count_nodes(f.body.nodes, 0)))));
+    nodes_record(f.body.nodes, prefix)
+}
+
+fn records_of(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case fns.is_nil of {
+        true -> reverse_strings(acc, sir_ast@nil_sir_strings());
+        false -> case decl_is_marked(decls, fns.head.name) of {
+            false -> records_of(fns.tail, decls, acc);
+            true -> {
+                (r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, fin: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- finish_fn(fns.head, parser_ast@zero_location());
+                case r.is_ok of {
+                    true -> records_of(fns.tail, decls, sir_ast@cons_sir_string(fn_record(fin), acc));
+                    false -> records_of(fns.tail, decls, acc)
+                }
+            }
+        }
+    }
+}
+
+// The interface header values of a compiled unit: one record per inline_fn. fns are the functions
+// inline_functions answered (an inline_fn's body is its finished body).
+fn iface_lines(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }) -> List[string, mem(normal)] {
+    case any_marker(program.declarations) of {
+        false -> sir_ast@nil_sir_strings();
+        true -> records_of(fns, program.declarations, sir_ast@nil_sir_strings())
+    }
+}
+
+// -> (ok, value, position after the field)
+fn read_count(s: string, i: int64, acc: int64, digits: int64) -> (boolean, int64, int64) {
+    case i >= length_bytes(s) of {
+        true -> (false, 0, i);
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == ":" of {
+                true -> (digits > 0, acc, i + 1);
+                false -> case digit_value(c) < 0 of {
+                    true -> (false, 0, i);
+                    false -> read_count(s, i + 1, acc * 10 + digit_value(c), digits + 1)
+                }
+            }
+        }
+    }
+}
+
+fn read_field(s: string, i: int64) -> (boolean, string, int64) {
+    (ok: boolean, n: int64, at: int64) <- read_count(s, i, 0, 0);
+    case ok and at + n <= length_bytes(s) of {
+        false -> (false, "", i);
+        true -> (true, substring(s, at, at + n), at + n)
+    }
+}
+
+fn text_int(s: string, i: int64, acc: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> case digit_value(substring(s, i, i + 1)) < 0 of {
+            true -> -1000000;
+            false -> text_int(s, i + 1, acc * 10 + digit_value(substring(s, i, i + 1)))
+        }
+    }
+}
+
+fn read_int_field(s: string, i: int64) -> (boolean, int64, int64) {
+    (ok: boolean, t: string, at: int64) <- read_field(s, i);
+    case ok and length_bytes(t) > 0 and text_int(t, 0, 0) >= 0 of {
+        false -> (false, 0, i);
+        true -> (true, text_int(t, 0, 0), at)
+    }
+}
+
+// The nodes come back in list order: read first to last, consed, then reversed.
+fn read_nodes(s: string, i: int64, left: int64, acc: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> (boolean, List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) {
+    case left <= 0 of {
+        true -> (i == length_bytes(s), reverse_nodes(acc, nil_nodes()));
+        false -> {
+            (ok1: boolean, kind_v: int64, a1: int64) <- read_int_field(s, i);
+            (ok2: boolean, inner_v: int64, a2: int64) <- read_int_field(s, a1);
+            (ok3: boolean, right_v: int64, a3: int64) <- read_int_field(s, a2);
+            (ok4: boolean, type_v: string, a4: int64) <- read_field(s, a3);
+            (ok5: boolean, value_v: string, a5: int64) <- read_field(s, a4);
+            (ok6: boolean, name_v: string, a6: int64) <- read_field(s, a5);
+            case ok1 and ok2 and ok3 and ok4 and ok5 and ok6 of {
+                false -> (false, acc);
+                true -> read_nodes(s, a6, left - 1, cons_node({ kind: kind_v, type_name: type_v, value: value_v, name: name_v, inner: inner_v - 1, right_expr: right_v - 1 }, acc))
+            }
+        }
+    }
+}
+
+fn reverse_nodes(a: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], acc: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] {
+    case a.is_nil of {
+        true -> acc;
+        false -> reverse_nodes(a.tail, cons_node(a.head, acc))
+    }
+}
+
+fn unusable(module_name: string, fn_name: string) -> { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } {
+    { name: concat(concat(concat("?", module_name), "@"), fn_name), return_type: "", effects: "", body: sir_ast@dummy_sir_term(), param_names: "", param_types: "" }
+}
+
+fn record_fn(module_name: string, s: string) -> { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } {
+    (ok1: boolean, name_v: string, a1: int64) <- read_field(s, 0);
+    (ok2: boolean, ret_v: string, a2: int64) <- read_field(s, a1);
+    (ok3: boolean, pnames_v: string, a3: int64) <- read_field(s, a2);
+    (ok4: boolean, ptypes_v: string, a4: int64) <- read_field(s, a3);
+    (ok5: boolean, root_v: int64, a5: int64) <- read_int_field(s, a4);
+    (ok6: boolean, count_v: int64, a6: int64) <- read_int_field(s, a5);
+    case ok1 and ok2 and ok3 and ok4 and ok5 and ok6 of {
+        false -> unusable(module_name, "");
+        true -> {
+            (ok_n: boolean, nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) <- read_nodes(s, a6, count_v, nil_nodes());
+            case ok_n and root_v >= 1 and root_v <= count_v of {
+                false -> unusable(module_name, name_v);
+                true -> { name: concat(concat(module_name, "@"), name_v), return_type: ret_v, effects: "", body: { nodes: nodes, root: root_v - 1 }, param_names: pnames_v, param_types: ptypes_v }
+            }
+        }
+    }
+}
+
+// The inline functions of one used module from its interface's inline_fn header values, added to acc.
+fn imported_from_lines(module_name: string, lines: List[string, mem(normal)], acc: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] {
+    case lines.is_nil of {
+        true -> acc;
+        false -> imported_from_lines(module_name, lines.tail, sir_ast@cons_sir_functions(record_fn(module_name, lines.head), acc))
+    }
+}
+
+fn missing_names(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case fns.is_nil of {
+        true -> acc;
+        false -> case starts_with_text(fns.head.name, "?") of {
+            true -> missing_names(fns.tail, sir_ast@cons_sir_string(substring(fns.head.name, 1, length_bytes(fns.head.name)), acc));
+            false -> missing_names(fns.tail, acc)
+        }
+    }
+}

@@ -30,7 +30,7 @@ export iface_format_version/0;
 export iface_compiler_stamp/0;
 export iface_path_for_module/1;
 export iface_path_from_source/1;
-export publish_module_iface/4;
+export publish_module_iface/5;
 export unpublish_module_iface_at_path/1;
 export unpublish_module_iface/1;
 export iface_exists_for_source/1;
@@ -49,6 +49,7 @@ export append_iface_stub_programs/2;
 export export_key_iface/2;
 export parse_effects_iface_string/1;
 export import_ifaces_into_context/2;
+export iface_inline_values/1;
 
 fn iface_format_version() -> string { "2" }
 fn iface_compiler_stamp() -> string { "selfhost-iface-8" }
@@ -609,7 +610,48 @@ fn mark_dangerous_exports(header: string, exports: List[{ name: string, arity: i
 }
 
 // Publish after SIR/emit (caller), not after TC — write_dag intern must not sit under SIR.
-fn publish_module_iface(module_name: string, source_path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, config: List[string, mem(normal)]) -> int64 {
+// inline_fn bodies in the interface: `inline_fn=<record>` header lines (sir_inline).
+fn write_inline_values(path: string, values: List[string, mem(normal)]) -> int64 {
+    case values.is_nil of {
+        true -> 0;
+        false -> {
+            sequence
+                _: int64 <- append_line(path, concat("inline_fn=", values.head));
+                result: int64 <- write_inline_values(path, values.tail)
+            produces
+                pure result
+            end
+        }
+    }
+}
+
+fn inline_values_loop(lines: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case lines.is_nil of {
+        true -> reverse_iface_strings(acc, empty_iface_strings());
+        false -> case starts_with_iface(lines.head, "inline_fn=") of {
+            true -> inline_values_loop(lines.tail, cons_iface_string(header_value_after(lines.head, "inline_fn="), acc));
+            false -> inline_values_loop(lines.tail, acc)
+        }
+    }
+}
+
+// The inline_fn records of the interface published beside source_path ("" or no interface: none).
+fn iface_inline_values(source_path: string) -> List[string, mem(normal)] {
+    sequence proc[DeviceIO]
+        content: string <- case length_bytes(source_path) == 0 of {
+            true -> "";
+            false -> read_lines(iface_path_from_source(source_path))
+        };
+        result: List[string, mem(normal)] <- case contains(content, "\ninline_fn=") of {
+            false -> empty_iface_strings();
+            true -> inline_values_loop(split_lines_iface(content, 0, empty_iface_strings()), empty_iface_strings())
+        }
+    produces
+        pure result
+    end
+}
+
+fn publish_module_iface(module_name: string, source_path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, config: List[string, mem(normal)], inline_values: List[string, mem(normal)]) -> int64 {
     // Nested arms declare their own effects; extract_iface_tables encapsulates mem in helpers.
     sequence
         (ok: boolean, exports: List[{ name: string, arity: int64, decl_tag: int64, effects: string, type_surface: string }, mem(normal)], impls: List[{ name: string, arity: int64, decl_tag: int64, effects: string, type_surface: string }, mem(normal)], export_trait: string) <- extract_iface_tables(program);
@@ -658,6 +700,9 @@ fn publish_module_iface(module_name: string, source_path: string, program: { dec
                         true -> 0;
                         false -> append_line(path, concat("dangerous_behaviors=", dangerous_text))
                     };
+                    // The finished bodies of the unit's inline_fn functions (sir_inline@iface_lines), one
+                    // header line each; readers that do not know the key skip it.
+                    _: int64 <- write_inline_values(path, inline_values);
                     dag_lines: List[string, mem(normal)] <- module_iface_type_dag@dag_section_lines(exports, impls);
                     _: int64 <- write_iface_string_lines(path, dag_lines);
                     _: int64 <- write_export_blocks(path, exports);

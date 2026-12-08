@@ -1404,6 +1404,65 @@ Lsrm_fail_reason:
 ")
 }
 
+// random_bytes (specification §22.14): the platform's cryptographic random source is the getrandom
+// system call (number 318 on x86-64), made directly: flags 0 reads the urandom source and blocks only
+// until the kernel has seeded it once. A call interrupted by a signal (-EINTR = -4) is made again, and a
+// short read continues from the first unfilled byte. Any other failure of the source (and an answer of 0
+// bytes, which would never end) ends the calling actor with (:explicit, :entropy_unavailable) through
+// the ordinary failure path (its supervisor sees it as any other failure); main, which has no actor,
+// aborts (71). The routine returns only when every byte was filled by the kernel: no weak or partial
+// result is ever reported.
+fn stack_asm_entropy(entropy_idx: string) -> string {
+    concat(concat("	.data
+	.p2align	3
+	.globl	silica_rt_entropy_unavailable_atom
+silica_rt_entropy_unavailable_atom:
+	.quad	", entropy_idx), "
+	.section .rodata
+Lrnd_r_entropy:
+	.asciz	\"the random source is unavailable\"
+	.text
+	.globl	silica_rt_random_bytes
+	.p2align	4
+silica_rt_random_bytes:
+# rdi = the first byte, rsi = the byte count (the emitted code checked it against the buffer's length).
+# They stay the next byte and the bytes left: the system call keeps every register but rax, rcx and r11.
+Lrnd_next:
+	test	rsi, rsi
+	jz	Lrnd_done
+	xor	edx, edx
+	mov	eax, 318
+	syscall
+	test	rax, rax
+	jg	Lrnd_got
+	cmp	rax, -4
+	je	Lrnd_next
+	jmp	silica_rt_entropy_failed
+Lrnd_got:
+	add	rdi, rax
+	sub	rsi, rax
+	jmp	Lrnd_next
+Lrnd_done:
+	ret
+	.globl	silica_rt_entropy_failed
+	.p2align	4
+silica_rt_entropy_failed:
+# The return address is the emitted call site, which the abort in main reports.
+	push	rbp
+	mov	rbp, rsp
+	call	silica_rt_tls_current_actor_get
+	test	rdi, rdi
+	jz	Lrnd_main
+	lea	rax, [rip + silica_rt_entropy_unavailable_atom]
+	mov	rsi, QWORD PTR [rax]
+	call	silica_rt_actor_fail_current
+Lrnd_main:
+	pop	rbp
+	lea	rdi, [rip + Lrnd_r_entropy]
+	jmp	silica_rt_abort_with
+")
+}
+
 // Stack chunks (hosted_chained_stack_chunks.md, stage 1, design A): the primitives the chained stacks are
 // built from. Each actor maps its own chunks and unmaps them; a chunk is zeroed on claim (cache-allocating)
 // and cleared before it is unmapped (non-temporal), spec 12.4.4. Then the chained stacks themselves
@@ -3517,5 +3576,6 @@ fn emit_actor_stack_runtime_asm(table: { is_empty: boolean, index_map: { root: r
     bounds_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_bounds"));
     invalid_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_invalid"));
     list_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":list_index"));
-    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), concat(stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx), stack_asm_chunks()))
+    entropy_idx: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":entropy_unavailable"));
+    concat(concat(concat(concat(concat(stack_asm_data(reservation_exceeded_idx, out_of_memory_idx, state_too_large_idx, reserve_failed_idx, thread_limit_idx), stack_asm_init()), stack_asm_reserve()), stack_asm_grow_release()), stack_asm_fail_and_report()), concat(stack_asm_region_failures(region_idx, bounds_idx, invalid_idx, list_idx), concat(stack_asm_entropy(entropy_idx), stack_asm_chunks())))
 }
