@@ -7209,6 +7209,8 @@ write_buf(buffer, index, value) -> atom proc[mem(Space)]
 
 The byte-order forms `read_buf_le16`, `read_buf_be32`, `write_buf_le64` and their siblings, which read and write a whole 2, 4 or 8 byte word in a `uint8` buffer, are defined in §22.3.6.
 
+The bulk operations `copy_buf`, `fill_buf` and `xor_buf`, which act on whole buffers, are defined in §22.3.7.
+
 #### 12.3.3 Bounds Checking
 Buffer access is bounds-checked. The compiler emits bounds checks before every `buf_load` and `buf_store`:
 
@@ -15096,9 +15098,12 @@ write_buf_le64(buffer, offset, value) -> atom proc[mem(space)]
 write_buf_be16(buffer, offset, value) -> atom proc[mem(space)]
 write_buf_be32(buffer, offset, value) -> atom proc[mem(space)]
 write_buf_be64(buffer, offset, value) -> atom proc[mem(space)]
+copy_buf(dst, src) -> atom proc[mem(space_dst), mem(space_src)]
+fill_buf(buffer, value) -> atom proc[mem(space)]
+xor_buf(dst, src) -> atom proc[mem(space_dst), mem(space_src)]
 ```
 
-`random_bytes` is described in §22.3.3, `zeroize` in §22.3.4, `con_time_buf_eq` in §22.3.5 and the byte-order loads and stores in §22.3.6.
+`random_bytes` is described in §22.3.3, `zeroize` in §22.3.4, `con_time_buf_eq` in §22.3.5, the byte-order loads and stores in §22.3.6 and the bulk buffer operations in §22.3.7.
 
 #### 22.3.3 Random Bytes
 
@@ -15207,6 +15212,36 @@ fn word_round_trip(r: region(L1, normal), src: buf(L1, normal, uint8, 16), dst: 
 - **Bounds.** The access is valid when `offset + W <= N`, checked once per word. A literal offset out of range for a literal length is E2314: "buffer offset out of range: read_buf_le32 at literal offset 13 needs bytes 13 to 16 but buf(L1, normal, uint8, 16) holds 16". A run-time offset out of range ends the actor with `(:explicit, :buf_bounds)` (abort 71 in `main`), as `read_buf` does (§12.3.3), and the access is never performed. A negative run-time offset is out of range.
 - **Value and result types.** The value of a write has exactly the type `uint16`, `uint32` or `uint64` of its width; any other type is E2003, a type mismatch on the value, and nothing is truncated silently. A read bound to a different type is E2003: "read_buf_le64 returns uint64, got uint32".
 - **Effects.** The sequence declares the `mem(Space)` of the buffer, as `read_buf` and `write_buf` do; a missing `mem` is E3002. There is no other effect.
+- **Context.** The calls need a sequence with `mem`, so a `con_time_fn` cannot hold them (E4056, as for `read_buf`).
+
+#### 22.3.7 Bulk Buffer Operations
+
+```
+copy_buf(dst: buf(R1, Space1, T, N), src: buf(R2, Space2, T, N)) -> atom proc[mem(Space1), mem(Space2)]
+xor_buf(dst: buf(R1, Space1, T, N), src: buf(R2, Space2, T, N)) -> atom proc[mem(Space1), mem(Space2)]
+fill_buf(b: buf(R, Space, T, N), value: T) -> atom proc[mem(Space)]
+```
+
+`copy_buf(dst, src)` gives every element of `dst` the value of the same element of `src`. `xor_buf(dst, src)` sets `dst[i]` to `dst[i] bxor src[i]` for every element. `fill_buf(b, value)` gives every element of `b` the value `value`. Each returns an atom that signals completion; bind it as `_: atom`. They serve for copying keys and seeds, clearing or presetting working buffers, and XORing a block into a hash state (Keccak absorb, HMAC pads, AES-CTR keystream). One call and one length check replace a loop of `read_buf` / `write_buf` calls. The operations take whole buffers only, with no offsets and no count: an offset or count that is in range but wrong gives a silently partial copy, fill or XOR, so a sub-range is to be formed in one place, a later buffer-view feature. Like `read_buf` and `write_buf` (§12.3.2) the builtins take no region argument.
+
+```silica
+fn absorb_block(r: region(L1, normal), state: buf(L1, normal, uint64, 25), block: buf(L1, normal, uint64, 25)) -> int {
+    sequence proc[mem(normal)]
+        _: atom <- xor_buf(state, block)
+    produces
+        pure 0
+    end
+}
+```
+
+- **Argument types.** `dst` and `src` have exactly the same element type. For `copy_buf` and `fill_buf` it is `uint8`, `uint16`, `uint32`, `uint64`, `int8`, `int16`, `int32` or `int64`. For `xor_buf` it is `uint8`, `uint16`, `uint32` or `uint64` only, the rule of the `bxor` operator; otherwise E2003: "xor_buf works on two buffers of uint8, uint16, uint32 or uint64 elements, both of one element type; got int8 and int8". An argument that is not a buffer is E2010: "copy_buf: both arguments must have buf(R, Space, T, N) type". A wrong argument count is E2005: "copy_buf requires 2 arguments: (dst, src)".
+- **Regions and spaces.** `dst` and `src` may be in different regions and different spaces.
+- **Lengths.** The two buffers have equal lengths. Two different literal lengths are E2313: "buffer length mismatch: copy_buf copies between buffers of different lengths: 32 and 16" (for `xor_buf`: "xor_buf combines buffers of different lengths: 32 and 16"). Lengths that differ only at run time end the actor with `(:explicit, :buf_bounds)` (abort 71 in `main`), as `read_buf` does (§12.3.3). The length is checked once per call. A zero-length buffer is valid and nothing is done.
+- **Value of fill_buf.** The value has exactly the element type of the buffer; any other type is E2003, a type mismatch on the value, and nothing is truncated silently.
+- **Same buffer.** `dst` and `src` may be the same buffer: `copy_buf` then changes nothing and `xor_buf` clears it.
+- **Effects.** The sequence declares `mem(Space)` for each buffer's space, one `mem` if both are in one space; a missing one is E3002. There is no other effect.
+- **Timing.** The running time depends only on the length of the buffers, never on their contents.
+- **Zeroizing.** `fill_buf(b, 0)` is an ordinary write that an optimiser may remove if the buffer is not read again. To wipe secrets use `zeroize` (§22.3.4), which is never removed.
 - **Context.** The calls need a sequence with `mem`, so a `con_time_fn` cannot hold them (E4056, as for `read_buf`).
 
 ### 22.4 Actor Operations
