@@ -70,6 +70,8 @@ export x86_cmp_set/4;
 export x86_cmp_mask/4;
 export x86_zero_bytes/2;
 export x86_buf_eq_mask/4;
+export x86_buf_move/5;
+export x86_buf_fill/3;
 export x86_byte_swap/3;
 export x86_cmp_branch/4;
 export x86_cmp_select/6;
@@ -743,6 +745,70 @@ fn x86_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
     body: string <- concat("90:\n", concat(concat(pair, ins2("or", "rdx", "r13")), concat(ins2("sub", "rcx", "1"), ins1("jnz", "90b"))));
     mask: string <- concat("91:\n", concat(concat(ins2("cmp", "rdx", "1"), ins2("sbb", "rax", "rax")), concat(ins1("pop", "rdx"), ins1("pop", "rcx"))));
     concat(concat(concat(load, lengths), concat(head, body)), concat(mask, x86_vr@x86_put64(dst, "rax")))
+}
+
+// copy_buf / xor_buf: every element of the buffer d takes the element of the buffer s at the same index
+// (with_xor false), or its own value XOR that element (with_xor true). shift = log2 of the element size
+// (0 to 3). rax = d, r12 = s, r13 = the count and then one element, rcx = the elements left (the element
+// moved is the one at rcx - 1, so the walk is from the last element to the first); rcx is saved around
+// the walk, after the length test so the failure path leaves with nothing pushed. The counts (the
+// words below element 0) are compared once, before the loop: on a difference the jump is to `fail`
+// and nothing is read or written. Each element is read whole before it is written and no element
+// depends on another, so d and s may be one buffer. No branch looks at an element. d and s are read,
+// not written.
+fn x86_buf_move(with_xor: boolean, d: string, s: string, shift: int64, fail: string) -> string {
+    at: string <- case shift of {
+        0 -> " + rcx - 1]";
+        1 -> " + rcx*2 - 2]";
+        2 -> " + rcx*4 - 4]";
+        _: int64 -> " + rcx*8 - 8]"
+    };
+    size: string <- case shift of {
+        0 -> "BYTE PTR ";
+        1 -> "WORD PTR ";
+        2 -> "DWORD PTR ";
+        _: int64 -> "QWORD PTR "
+    };
+    reg: string <- case shift of {
+        0 -> "r13b";
+        1 -> "r13w";
+        2 -> "r13d";
+        _: int64 -> "r13"
+    };
+    md: string <- concat(size, concat("[rax", at));
+    ms: string <- concat(size, concat("[r12", at));
+    fold: string <- case with_xor of {
+        true -> ins2("xor", reg, md);
+        false -> ""
+    };
+    load: string <- concat(load64(d, "rax"), load64(s, "r12"));
+    lengths: string <- concat(concat(ins2("mov", "r13", "QWORD PTR [rax - 8]"), ins2("cmp", "r13", "QWORD PTR [r12 - 8]")), ins1("jne", fail));
+    head: string <- concat(concat(ins1("push", "rcx"), ins2("mov", "rcx", "r13")), concat(ins2("test", "rcx", "rcx"), ins1("jz", "95f")));
+    body: string <- concat("94:\n", concat(concat(concat(ins2("mov", reg, ms), fold), ins2("mov", md, reg)), concat(ins2("sub", "rcx", "1"), ins1("jnz", "94b"))));
+    concat(concat(concat(load, lengths), concat(head, body)), concat("95:\n", ins1("pop", "rcx")))
+}
+
+// fill_buf: every element of the buffer p takes the value v. shift = log2 of the element size (0 to 3);
+// the store is of the element's width, the low bytes of v. rax = p, r13 = v, r12 = the elements left
+// (the element written is the one at r12 - 1); a count of 0 stores nothing. p and v are read, not
+// written.
+fn x86_buf_fill(p: string, v: string, shift: int64) -> string {
+    m: string <- case shift of {
+        0 -> "BYTE PTR [rax + r12 - 1]";
+        1 -> "WORD PTR [rax + r12*2 - 2]";
+        2 -> "DWORD PTR [rax + r12*4 - 4]";
+        _: int64 -> "QWORD PTR [rax + r12*8 - 8]"
+    };
+    reg: string <- case shift of {
+        0 -> "r13b";
+        1 -> "r13w";
+        2 -> "r13d";
+        _: int64 -> "r13"
+    };
+    load: string <- concat(load64(p, "rax"), load64(v, "r13"));
+    head: string <- concat(ins2("mov", "r12", "QWORD PTR [rax - 8]"), concat(ins2("test", "r12", "r12"), ins1("jz", "95f")));
+    body: string <- concat("94:\n", concat(ins2("mov", m, reg), concat(ins2("sub", "r12", "1"), ins1("jnz", "94b"))));
+    concat(concat(load, head), concat(body, "95:\n"))
 }
 
 // The byte-order word prims (read_buf_be16 ... write_buf_be64): dst = src with the order of its low

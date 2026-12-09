@@ -61,6 +61,8 @@ export xt_cmp_set/4;
 export xt_cmp_mask/4;
 export xt_zero_bytes/2;
 export xt_buf_eq_mask/4;
+export xt_buf_move/5;
+export xt_buf_fill/3;
 export xt_load_word_bytes/5;
 export xt_store_word_bytes/5;
 export xt_cmp_branch/4;
@@ -853,6 +855,103 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
             body: string <- concat(concat("90:\n", op3("addi", "a2", "a2", step)), concat(concat(pair_a, pair_b), concat(concat(op3("xor", "a8", "a8", "a3"), op3("or", "a9", "a9", "a8")), xt_vr@xt_ins("bnez", "a2, 90b"))));
             mask: string <- concat("91:\n", concat(concat(op2("nsau", "a8", "a9"), op3("srli", "a8", "a8", "5")), concat(op2("neg", "a8", "a8"), op2("mov", "a9", "a8"))));
             concat(concat(concat(lengths, head), concat(body, mask)), put_result(dst, "a8", "a9"))
+        }
+    }
+}
+
+// copy_buf / xor_buf: every element of the buffer d takes the element of the buffer s at the same index
+// (with_xor false), or its own value XOR that element (with_xor true). shift = log2 of the element size
+// (0 to 3). d and s must have machine-register homes (the emitter passes X1 and X2: a12 and a14 are
+// the buffer addresses) and are read, not written, so the four scratch registers are enough: a2 = the
+// bytes left (the piece moved is the one at offset a2, from the last to the first), a8 = one piece
+// (first its address in s), a9 = its address in d, a3 = d's piece for the XOR. The counts (the low
+// words of the 8-byte length words below element 0) are compared once, before the loop: on a
+// difference the call is to abort_entry, inline (prims_memory emit_abort_when), and nothing is read or
+// written. A piece is the element, or one of the two 32-bit words of an 8-byte element; each is read
+// whole before it is written and no piece depends on another, so d and s may be one buffer. No branch
+// looks at a piece.
+fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entry: string) -> string {
+    case xt_vr@vr_is_phys(d) and xt_vr@vr_is_phys(s) of {
+        false -> "    .error \"copy_buf / xor_buf: the buffer operands must be in machine registers\"\n";
+        true -> {
+            rd: string <- xt_vr@vr_phys_lo(d);
+            rs: string <- xt_vr@vr_phys_lo(s);
+            load_op: string <- case shift of {
+                0 -> "l8ui";
+                1 -> "l16ui";
+                _: int64 -> "l32i"
+            };
+            store_op: string <- case shift of {
+                0 -> "s8i";
+                1 -> "s16i";
+                _: int64 -> "s32i"
+            };
+            step: string <- case shift of {
+                0 -> "-1";
+                1 -> "-2";
+                _: int64 -> "-4"
+            };
+            to_bytes: string <- case shift > 0 of {
+                true -> op3("slli", "a2", "a2", xt_vr@xt_itos(shift));
+                false -> ""
+            };
+            count_d: string <- concat(op3("addi", "a8", rd, "-8"), xt_vr@xt_ins("l32i", "a2, a8, 0"));
+            count_s: string <- concat(op3("addi", "a8", rs, "-8"), xt_vr@xt_ins("l32i", "a3, a8, 0"));
+            lengths: string <- concat(concat(count_d, count_s), concat(xt_vr@xt_ins("beq", "a2, a3, 1f"), concat(xt_call(abort_entry), "1:\n")));
+            head: string <- concat(xt_vr@xt_ins("beqz", "a2, 95f"), to_bytes);
+            from_s: string <- concat(op3("add", "a8", rs, "a2"), xt_vr@xt_ins(load_op, "a8, a8, 0"));
+            fold: string <- case with_xor of {
+                true -> concat(xt_vr@xt_ins(load_op, "a3, a9, 0"), op3("xor", "a8", "a8", "a3"));
+                false -> ""
+            };
+            to_d: string <- concat(concat(op3("add", "a9", rd, "a2"), fold), xt_vr@xt_ins(store_op, "a8, a9, 0"));
+            body: string <- concat(concat("94:\n", op3("addi", "a2", "a2", step)), concat(concat(from_s, to_d), xt_vr@xt_ins("bnez", "a2, 94b")));
+            concat(concat(lengths, head), concat(body, "95:\n"))
+        }
+    }
+}
+
+// fill_buf: every element of the buffer p takes the value v. shift = log2 of the element size (0 to 3);
+// the store is of the element's width, the low bytes of v, an 8-byte element as the two 32-bit words
+// every 64-bit value is held as here. p must have a machine-register home (the emitter passes X1) and
+// is read, not written, as v is (through a3 / a9 when it has no registers of its own). a2 = the bytes
+// left (the element written is the one at offset a2, from the last to the first), a8 = its address; a
+// count of 0 stores nothing.
+fn xt_buf_fill(p: string, v: string, shift: int64) -> string {
+    case xt_vr@vr_is_phys(p) of {
+        false -> "    .error \"fill_buf: the buffer operand must be in a machine register\"\n";
+        true -> {
+            rp: string <- xt_vr@vr_phys_lo(p);
+            value_load: string <- case shift == 3 of {
+                true -> opnd_load(v, "a3", "a9");
+                false -> opnd_load_lo(v, "a3")
+            };
+            vlo: string <- lo_of(v, "a3");
+            vhi: string <- hi_of(v, "a9");
+            store_op: string <- case shift of {
+                0 -> "s8i";
+                1 -> "s16i";
+                _: int64 -> "s32i"
+            };
+            step: string <- case shift of {
+                0 -> "-1";
+                1 -> "-2";
+                2 -> "-4";
+                _: int64 -> "-8"
+            };
+            to_bytes: string <- case shift > 0 of {
+                true -> op3("slli", "a2", "a2", xt_vr@xt_itos(shift));
+                false -> ""
+            };
+            high_word: string <- case shift == 3 of {
+                true -> xt_vr@xt_ins("s32i", concat(vhi, ", a8, 4"));
+                false -> ""
+            };
+            count: string <- concat(op3("addi", "a8", rp, "-8"), xt_vr@xt_ins("l32i", "a2, a8, 0"));
+            head: string <- concat(xt_vr@xt_ins("beqz", "a2, 95f"), to_bytes);
+            stores: string <- concat(concat(op3("add", "a8", rp, "a2"), xt_vr@xt_ins(store_op, concat(vlo, ", a8, 0"))), high_word);
+            body: string <- concat(concat("94:\n", op3("addi", "a2", "a2", step)), concat(stores, xt_vr@xt_ins("bnez", "a2, 94b")));
+            concat(concat(value_load, count), concat(concat(head, body), "95:\n"))
         }
     }
 }
