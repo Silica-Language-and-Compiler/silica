@@ -1,0 +1,69 @@
+use trial_wait_int64;
+
+module dangerous_foreign_raw_pair_tail_position;
+
+// A foreign call with a pointer-plus-length pair (wrapper specification §6.1-6.2) as the whole body of a function:
+// the call is in tail position and the one buf or string argument still supplies both words of its pair.
+// The buffer comes with its region (E2323): scaled is not a foreign fn, so its signature names region(L, normal) beside the buf.
+//   scaled(r, b) = scaled_sum_raw(3, b, 100) with the bytes 5, 6, 7, 8 (sum 26): 3 * 26 + 100       = 178
+//   weighed(s)  = scaled_sum_raw(2, s, 1) with "abc" (97 + 98 + 99 = 294):      2 * 294 + 1       = 589
+// Expected: each result and "done", then status 0.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_scaled_sum"
+fn scaled_sum_raw(scale: int64, data_ptr: uint8, data_len: uint64, bias: int64) -> int64;
+
+fn scaled(r: region(L, normal), b: buf(L, normal, uint8, 4)) -> int64 {
+    scaled_sum_raw(3, b, 100)
+}
+
+fn weighed(s: string) -> int64 {
+    scaled_sum_raw(2, s, 1)
+}
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency, mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        bf: buf(L1, normal, uint8, 4) <- alloc_buf(r, 4);
+        _: atom <- write_buf(bf, 0, 5);
+        _: atom <- write_buf(bf, 1, 6);
+        _: atom <- write_buf(bf, 2, 7);
+        _: atom <- write_buf(bf, 3, 8);
+        first: int64 <- scaled(r, bf);
+        second: int64 <- weighed("abc");
+        _: boolean <- cast(reply_to, first impl ActorMessage {});
+        _: boolean <- cast(reply_to, second impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                sink_ref: actor_ref <- spawn(0, result_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(sink_ref, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 0 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

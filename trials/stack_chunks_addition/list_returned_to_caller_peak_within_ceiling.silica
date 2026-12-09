@@ -1,0 +1,65 @@
+// Returning a large list to the caller peaks at about 3.5-4 times the list in the actor's stack. The
+// function build prepends N = 18,000 int64 elements (about 1 MB of data, 48 bytes per element in the
+// frame) and RETURNS the finished list. The return copies the whole list out of the callee's stack chunk
+// into the caller's, and the scratch for that copy (the L_ev_frame block) grows by doubling. The measured
+// high_water of the actor (get_actor_memory_usage: the most bytes of stack chunks, state segments and
+// foreign chunk it has ever held) is 3.7-3.9 MB here, against 1,032,192 bytes for the sibling
+// inline_prepend_tail_loop_memory_bound, whose loop returns a number instead of the list.
+// This trial records TODAY's behaviour, not the goal. The ceiling 4,200,000 bytes sits just above the
+// measured peak, so a regression (a larger peak) fails. The goal is a peak near 2 times the list. Candidate
+// fixes: size the copy's scratch from the list length up front, or hand the callee's chunk(s) to the
+// caller without copying. When a fix lands, lower the ceiling to match the new peak.
+// The raw byte figure is not printed (it depends on the target).
+// Message 18000 builds the list in build, returns it to the caller, which reads its length (printed) and
+// the actor's high water (printed as true when it is at most 4,200,000 bytes).
+// Expected: 18000, then within ceiling:, then true, then done, then the status line.
+// (Output derived by hand, not yet confirmed by a run.)
+
+use trial_support_atom;
+
+fn build(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[mem(normal)]
+                ys: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n, acc)
+            produces
+                pure build(n - 1, ys)
+            end
+        }
+    }
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    sequence proc[mem(normal)]
+        e: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        xs: List[int64, mem(normal)] <- build(msg, e);
+        k: int64 <- length[int64, mem(normal)](xs)
+    produces
+        pure (:reply, k, state)
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_atom@start();
+        _: boolean <- trial_support_atom@run(fn() -> atom {
+            sequence proc[concurrency, device_io]
+                w: actor_ref <- spawn(0, beh, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+                r1: int64 <- call(w, 18000 impl ActorMessage {});
+                u: { reserved: int64, committed: int64, retained: int64, high_water: int64 } <- get_actor_memory_usage(w);
+                print_int64(r1);
+                println("");
+                println("within ceiling:");
+                print_boolean(u.high_water <= 4200000);
+                println("");
+                _: atom <- println("done")
+            produces
+                pure :ok
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure :ok
+    end
+}

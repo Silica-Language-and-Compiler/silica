@@ -60,6 +60,7 @@ FAIL_CASES := \
 	error_app_cast_worker/dangerous_cast_registered_on_dangerous_atom \
 	error_app_cast_worker/dangerous_spawn_registered_dangerous_behavior \
 	error_app_cast_worker/dangerous_client_not_cast_only \
+	error_app_cast_worker/dangerous_external_danger_only_pure_helper \
 	error_app_ffi_result_cast/dangerous_taint_in_produces \
 	error_app_ffi_result_cast/dangerous_decode_outside_external_danger \
 	error_app_ffi_result_cast/dangerous_external_danger_message_boundary \

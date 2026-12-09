@@ -549,6 +549,13 @@ M4 figure is far below that. An actor that is spawned and never dispatched costs
   before its memory is returned, so a restart on the other core can meet a heap that is not yet free.
 - Tail loops with nested-value parameters do not yet run in constant stack: a 50,000-element list built by
   a tail-call prepend needed 8-32 MiB.
+- Returning a large list peaks at about 3.5-4 times the list. A function that builds 18,000 int64 elements
+  (about 1 MB) and returns the list to its caller makes the stack high water reach 3.7-3.9 MB. The return
+  copies the whole list out of the callee's chunk into the caller's, and the scratch for that copy grows by
+  doubling. Candidate fixes: size the scratch from the list length up front, which should bring the peak
+  near 2 times the list, or hand the callee's chunk or chunks to the caller without copying. The trial
+  `stack_chunks_addition/list_returned_to_caller_peak_within_ceiling` records today's peak (ceiling
+  4,200,000 bytes); lower its ceiling when a fix lands.
 - An actor whose state is not proven unchanged recopies its whole state at the end of every dispatch.
 - No proven-path updater exists for list or string state, so the large-hole reuse path of the state chain is
   not reachable from source.
