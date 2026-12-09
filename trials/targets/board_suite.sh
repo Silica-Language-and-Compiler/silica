@@ -163,6 +163,15 @@ if [ "${1:-}" = "--fail-one" ]; then
             echo "$tr.silica" >> "$tmp/silica.config"
         fi
     done
+    # and wire_etf for an :etf trial, wireframe for `use wireframe;` (the same rules as the host Makefile)
+    if grep -q ':etf' "$src/$stem.silica"; then
+        ln -sfn "$TRIALS_ROOT/../compiler/stdlib/wire_etf.silica" "$tmp/wire_etf.silica"
+        echo "wire_etf.silica" >> "$tmp/silica.config"
+    fi
+    if grep -q "use wireframe;" "$src/$stem.silica"; then
+        ln -sfn "$TRIALS_ROOT/../compiler/stdlib/wireframe.silica" "$tmp/wireframe.silica"
+        echo "wireframe.silica" >> "$tmp/silica.config"
+    fi
     # Sidecar .meta files named by wrapper_meta "<rel path>"; the host (error_enforcement_addition/Makefile)
     # links them into its scratch dir at the same relative path from <suite>/ffi_addition/error_app_sidecar_metadata/
     for rel in $(sed -nE 's/^wrapper_meta "([^"]+)";.*/\1/p' "$src/$stem.silica"); do
@@ -386,7 +395,11 @@ while IFS= read -r m; do
     staged=$((staged + 1))
 # Also the form transport_addition's Makefile uses (ln -sfn ../../../compiler/stdlib/<Module>.silica
 # .trial_stdlib/<Module>.silica, written relative to .trial_stdlib/): one ../ is dropped to read it from $src.
-done < <(sed -n -e 's#.*echo *"\(\.\./\.\./compiler/[^"]*\.silica\)".*#\1#p' -e 's#.*ln -sfn *\.\./\(\.\./\.\./compiler/[^ ]*\.silica\) *\.trial_stdlib/.*#\1#p' "$src/Makefile" 2>/dev/null | LC_ALL=C sort -u)
+# A suite's `STDLIB_MODS := a b c` line names modules of compiler/stdlib the host links into .trial_stdlib/
+# in a loop (so no literal path is in the recipe): each is staged here too.
+done < <({ sed -n -e 's#.*echo *"\(\.\./\.\./compiler/[^"]*\.silica\)".*#\1#p' -e 's#.*ln -sfn *\.\./\(\.\./\.\./compiler/[^ ]*\.silica\) *\.trial_stdlib/.*#\1#p' "$src/Makefile" 2>/dev/null
+    sed -n 's#^STDLIB_MODS *:\{0,1\}= *##p' "$src/Makefile" 2>/dev/null | tr -s ' \t' '\n\n' | sed -n '/./s#.*#../../compiler/stdlib/&.silica#p'
+  } | LC_ALL=C sort -u)
 
 # Item M: the trial-support modules the suite's programs use (trials/lib_trial_support), and the
 # Supervisor trait they implement, staged as support modules the way TRIAL_SUPPORT_CONFIG adds them

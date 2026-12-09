@@ -14,8 +14,8 @@ Open:
   `kept: :none | (:some, int64) <- v;`, is E1000 at the parser; spec §3.3.4, §3.5 `identifier_pattern ::= identifier ":" type`,
   §3.4.2; topic `case_addition`). Found 2026-10-23 writing `supervisor_exit_reports_addition`.
 - From the project BEES triage (2026-10-23, open, staged with `INTEGRATE_PENDING`; the set is described in
-  `../bees_gaps_open_addition/README.md`): `compile_defects_ffi_same_unit_adapter_addition` (a worker's
-  `external_danger` sequence calling a same-unit `dangerous_*` adapter is E3010, FFI spec §4.5; topic `ffi_addition`),
+  `../bees_gaps_open_addition/README.md`): the same-unit `dangerous_*` adapter defect (E3010 on a worker's
+  `external_danger` sequence, FFI spec §4.5) was fixed 2026-12-08 and its trial is now `ffi_addition/app_ffi_same_unit_adapter`;
   `compile_defects_case_512_arms_addition` (a case with 512+ literal arms is E1069; topic `case_addition`),
   `compile_defects_migrate_actor_uint64_core_addition` (a uint64 core for `migrate_actor` was E2003, spec §15.1.2;
   fixed 2026-11-30, a core id is a uint64 everywhere; a normal suite now, no longer `INTEGRATE_PENDING`; topic `actors_addition`). `compile_defects_lifetime_in_referent_type_addition` (SD-6, a lifetime inside the

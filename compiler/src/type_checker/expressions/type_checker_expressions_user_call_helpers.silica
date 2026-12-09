@@ -45,7 +45,9 @@ export get_params_inner_from_func_type/1;
 export inferred_types_concat_comma/1;
 export is_function_type_user_call/1;
 export list_param_length_call/1;
-export params_inner_is_ptr_len_pair/1;
+export ptr_len_leading_formal/1;
+export ptr_len_pair_count/1;
+export ptr_len_argument_expected/3;
 export parse_function_param_count/1;
 export parse_function_return_type/1;
 export return_type_has_ptr_len_out_fields/1;
@@ -303,12 +305,47 @@ fn return_type_has_ptr_len_out_fields(return_type: string) -> boolean {
     }
 }
 
-fn params_inner_is_ptr_len_pair(params_inner: string) -> boolean {
+// Pointer-plus-length pairs of a raw foreign binding (wrapper spec §6.1, §6.2): a `uint8` parameter
+// followed by a `uint64` one is ONE formal for the call, supplied by one Silica argument (a string or
+// a buf(L, Space, uint8, N)), wherever the pair sits among the other parameters and however many
+// pairs the binding has. Before 2026-12-07 the pair was recognised only when it was the whole
+// parameter list, so a binding such as (fd: int64, data_ptr: uint8, data_len: uint64) was E2005 at
+// every call.
+//
+// The leading formal of `params_inner` read that way: (the formal, the formals after it, true when
+// the formal is a pair). The formal of a pair is its uint8 half.
+fn ptr_len_leading_formal(params_inner: string) -> (string, string, boolean) {
     (first_param: string, rest_params: string) <- get_first_param_type(params_inner);
     (second_param: string, rest_rest: string) <- get_first_param_type(rest_params);
-    case length_bytes(rest_rest) > 0 of {
-        true -> false;
-        false -> trim_leading_user_call(first_param) == "uint8" and trim_leading_user_call(second_param) == "uint64"
+    case trim_leading_user_call(first_param) == "uint8" and trim_leading_user_call(second_param) == "uint64" of {
+        true -> (first_param, rest_rest, true);
+        false -> (first_param, rest_params, false)
+    }
+}
+
+// The number of pointer-plus-length pairs in a parameter list, read left to right.
+fn ptr_len_pair_count(params_inner: string) -> int64 {
+    case length_bytes(params_inner) == 0 of {
+        true -> 0;
+        false -> {
+            (_: string, rest_params: string, is_pair: boolean) <- ptr_len_leading_formal(params_inner);
+            case is_pair of {
+                true -> 1 + ptr_len_pair_count(rest_params);
+                false -> ptr_len_pair_count(rest_params)
+            }
+        }
+    }
+}
+
+// The type an argument is checked against: a pair's argument against its own buf type when it is a
+// buf of uint8 (§6.2) and against string otherwise (§6.1); any other formal as declared.
+fn ptr_len_argument_expected(formal: string, is_pair: boolean, arg_type: string) -> string {
+    case is_pair of {
+        false -> formal;
+        true -> case type_checker_memory_regions@extract_element_type_from_buf(arg_type) == "uint8" of {
+            true -> arg_type;
+            false -> "string"
+        }
     }
 }
 

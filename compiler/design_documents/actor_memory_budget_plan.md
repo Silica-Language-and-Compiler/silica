@@ -235,7 +235,7 @@ target as of 2026-10-07; board status checked against `board/runtime` that day.
     (bound + a quarter, at least 128, + the 64 B guard, rounded to 64) and the sizes in `<name>.stack`. A
     `main` the walk cannot bound (recursion reachable from it, or a call through a function value — one of
     the `generic_modules_addition` trials) keeps the documented default, 128 KB + 64 KB, the budget the port
-    had: no trial loses anything, and converted `main`s need under 1 KB + 256 B.*
+    had: no trial loses anything, and converted `main`s need under 1 KB + 256 B. Update 2026-12-08: on the ESP32-S3 the default auxiliary stack for such a `main` is 32 KB, not 64 KB (64 KB left `transport_etf_list_sum` over the RAM; 16 KB is too small for `transport_storelog`).*
   - *Actors and supervisors at reserve 0 take their sizes from the image's stack table (`silica_rt_stack_table`,
     the same tool: every behaviour and start trampoline whose address appears in a literal, bounded, with the
     actor loop's frames and the runtime reserve under the deepest frame, rounded up to 512 so the

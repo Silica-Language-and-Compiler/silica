@@ -88,6 +88,7 @@ export sir_infer_expr_type/2;
 export sir_infer_struct_literal_type/2;
 export region_call_second_arg/1;
 export call_params_tuple_for_sir/2;
+export call_formals_tuple_for_args_sir/3;
 export expected_or_inferred_call_arg_type/3;
 export lookup_function_type_for_call_sir/2;
 export user_call_node_type/3;
@@ -1135,6 +1136,47 @@ fn call_params_tuple_for_sir(context: { env: List[{ name: string, type_name: str
     case length_bytes(params) == 0 of {
         true -> "";
         false -> concat("(", concat(params, ")"))
+    }
+}
+
+// The formals of a call with one formal for each Silica argument. A raw foreign binding's
+// pointer-plus-length pair (`uint8` then `uint64`, wrapper spec §6.1, §6.2) is supplied by ONE argument,
+// so when the call has fewer arguments than the callee has parameters by exactly its pairs, each pair
+// is one formal here, "string" (the argument, a string or a buf, keeps its own inferred type; see
+// user_call_first_arg_expected_type). Without this a pair that is not the whole parameter list shifted
+// every later argument onto the formal before its own, and a numeric literal after the pair was lowered
+// with the pair's uint64. Any other call gets call_params_tuple_for_sir unchanged.
+fn call_formals_tuple_for_args_sir(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, call_name: string, arg_count: int64) -> string {
+    formal_tuple: string <- call_params_tuple_for_sir(context, call_name);
+    (formals: int64, pairs: int64, merged: string) <- ptr_len_formals_walk(tuple_inner_str(formal_tuple), 0, 0, "");
+    case pairs > 0 and arg_count + pairs == formals of {
+        true -> concat("(", concat(merged, ")"));
+        false -> formal_tuple
+    }
+}
+
+// Walks a parameter list left to right: (the parameter count, the pair count, the list with each pair
+// as the one formal "string").
+fn ptr_len_formals_walk(rest: string, formals: int64, pairs: int64, merged: string) -> (int64, int64, string) {
+    case length_bytes(tuple_trim_ws(rest)) == 0 of {
+        true -> (formals, pairs, merged);
+        false -> {
+            (first: string, after_first: string) <- tuple_split_first(rest);
+            (second: string, after_second: string) <- tuple_split_first(after_first);
+            is_pair: boolean <- tuple_trim_ws(first) == "uint8" and tuple_trim_ws(second) == "uint64";
+            formal: string <- case is_pair of {
+                true -> "string";
+                false -> tuple_trim_ws(first)
+            };
+            merged_next: string <- case length_bytes(merged) == 0 of {
+                true -> formal;
+                false -> concat(merged, concat(", ", formal))
+            };
+            case is_pair of {
+                true -> ptr_len_formals_walk(after_second, formals + 2, pairs + 1, merged_next);
+                false -> ptr_len_formals_walk(after_first, formals + 1, pairs, merged_next)
+            }
+        }
     }
 }
 

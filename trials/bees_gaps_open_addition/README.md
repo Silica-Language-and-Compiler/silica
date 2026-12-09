@@ -35,7 +35,7 @@ of the correct output.
 
 | directory | trial | defect | spec | repro | today |
 |---|---|---|---|---|---|
-| `../compile_defects_ffi_same_unit_adapter_addition` | `dangerous_ffi_same_unit_adapter` | a worker's `external_danger` sequence calling a same-unit `dangerous_*` adapter is E3010 "unused effect external_danger" | FFI spec §3.3, §4.5 (the effect is required) | `sd15c` | E3010 (line 42) |
+| `../ffi_addition/app_ffi_same_unit_adapter` (fixed 2026-12-08; the trial is now an `app_*` trial in `ffi_addition`) | `dangerous_ffi_same_unit_adapter` | a worker's `external_danger` sequence calling a same-unit `dangerous_*` adapter was E3010 "unused effect external_danger" | FFI spec §3.3, §4.5 (the effect is required) | `sd15c` | E3010 (line 42) |
 | `../compile_defects_case_512_arms_addition` | `case_512_literal_arms` | a `case` with 512 or more literal arms is E1069 "no parsable body" (511 + catch-all compiles) | §3.3.3, §3.6.4 | `arms` | E1069 |
 | `../compile_defects_migrate_actor_uint64_core_addition` (fixed 2026-11-30; a normal suite now) | `migrate_actor_uint64_core` | `migrate_actor(ref, core)` accepted only an int64 core; the spec declares `target_core: uint64`, and a core id is a uint64 everywhere | §15.1.2, §15.1.2.4 | `sd19u` | was E2003 "type mismatch: core" |
 | `../memory_region_addition` (fixed 2026-10-25, chunk 15 phase 1; was `../compile_defects_lifetime_in_referent_type_addition`) | `lifetime_in_referent_type` | SD-6: a lifetime inside the referent type (`ref(L, normal, (atom, int64, ref?(L, normal, rec)))`) is matched by name, so a `ref(M, ...)` argument is E2003 | §12.1.4 (decision Q10 a) | `sd6` | E2003 "type mismatch: cell" |

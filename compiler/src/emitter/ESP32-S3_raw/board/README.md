@@ -199,9 +199,10 @@ of heap chunks that grow on demand and are released by the actor's `stack_policy
   the bounds plus a quarter (at least 128 bytes) and the 64-byte guard band, rounded up to 64. The sizes
   are printed and kept in `<name>.stack`. A `main` from which recursion or a call through a function
   value is reachable cannot be bounded and keeps the documented defaults in `silica_esp32s3.ld`:
-  128 KB of machine stack (about 2000 nested 48-byte frames) and 64 KB auxiliary, the budget the port
-  had before. A `main` that receives a result of run-time size (an evacuation) keeps its machine bound and gets
-  16 KB of auxiliary stack (`BOARD_MAIN_AUX_UNBOUNDED` overrides); the full defaults also go to a `main` whose own frame
+  128 KB of machine stack (about 2000 nested 48-byte frames) and 32 KB auxiliary (64 KB until 2026-12-08; 64 KB left
+  `transport_etf_list_sum` 12,224 bytes over the RAM, and 16 KB is too small for `transport_storelog` and
+  `transport_etf_rejections`). A `main` that receives a result of run-time size (an evacuation) keeps its machine bound and gets
+  32 KB of auxiliary stack, as the unbounded `main` does (`BOARD_MAIN_AUX_UNBOUNDED=<bytes, a multiple of 64>` overrides both cases); the full defaults also go to a `main` whose own frame
   passes about 1 KB (the walk cannot follow the auxiliary stack pointer's restore from a frame record that far
   up: about 20 cells bound in `main` itself); bind such values in a called function instead
   (`board_deep_value_copy_addition/copy_chain_main_overflow_esp32s3` does). A converted app (`main` starts a supervisor, casts the work to it and waits) needs under
@@ -443,7 +444,7 @@ record for the language features.
 | `silica_04_print` | `print_int64`, `print_string`, `println` through `silica_rt_*` | ✓ matches the host |
 | `silica_05_int64_wide` | Values above 2^32: carry, 64-bit compare, div/rem | ✓ matches the host |
 | `silica_06_strings` | `concat`, `length_bytes`, `substring` (`rt_string.S`) | ✓ matches the host |
-| `silica_07_recursion_depth` | 2000 nested frames: window spills, aux-stack pushes | ✓ 2001000 (needed the 128 KB + 64 KB stacks) |
+| `silica_07_recursion_depth` | 2000 nested frames: window spills, aux-stack pushes | ✓ 2001000 (needed the 128 KB machine stack; last run with 64 KB aux, to be rechecked at the 32 KB default) |
 | `silica_08_stack_guard` | Unbounded recursion hits the stack-guard watchpoint | ✓ status 139, `exccause=1006 ... (stack guard` (before 2026-09-19; now expected: `[silica] fault at 0x....`, status 70; not yet run on the board) |
 | `silica_09_lists` | Literal/empty lists, length, prepend, patterns, remove_head, list_at, a 100-element fold (`rt_list.S`) | ✓ matches the host |
 | `silica_10_records_tuples` | Records (fields, parameters, results, nesting), tuple decomposition, a tuple literal in a record read back out, a list of records | ✓ matches the host |

@@ -1,0 +1,70 @@
+use trial_wait_int64;
+
+module dangerous_foreign_raw_pair_with_scalars;
+
+// A raw foreign binding's pointer-plus-length pair (wrapper specification §6.1-6.2) among other parameters:
+// the one Silica string or buf argument supplies both words of its pair wherever the pair sits.
+// Three calls, one buf of the bytes 5, 6, 7, 8 (sum 26) and the string "abc" (97 + 98 + 99 = 294):
+//   scaled_sum_raw(3, buf, 100)                 scalar, pair, scalar:  3 * 26 + 100                    = 178
+//   two_pairs_raw(2, buf, 10, "abc")            scalar, pair, scalar, pair: 2 * 26 + 10 * 294          = 2992
+//   tail_pair_raw(1, 2, 3, 4, 5, 6, buf)        six scalars, pair last (eight C parameters):
+//       654321 + 1000000 * 26 + 100000000 * 4                                                           = 426654321
+// Expected: each result and "done", then status 0.
+
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_ffi_scaled_sum"
+fn scaled_sum_raw(scale: int64, data_ptr: uint8, data_len: uint64, bias: int64) -> int64;
+
+foreign c_wrapper "silica_ffi_two_pairs"
+fn two_pairs_raw(scale_a: int64, a_ptr: uint8, a_len: uint64, scale_b: int64, b_ptr: uint8, b_len: uint64) -> int64;
+
+foreign c_wrapper "silica_ffi_tail_pair"
+fn tail_pair_raw(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, data_ptr: uint8, data_len: uint64) -> int64;
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn ffi_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency, mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        bf: buf(L1, normal, uint8, 4) <- alloc_buf(4);
+        _: atom <- write_buf(bf, 0, 5);
+        _: atom <- write_buf(bf, 1, 6);
+        _: atom <- write_buf(bf, 2, 7);
+        _: atom <- write_buf(bf, 3, 8);
+        first: int64 <- scaled_sum_raw(3, bf, 100);
+        second: int64 <- two_pairs_raw(2, bf, 10, "abc");
+        third: int64 <- tail_pair_raw(1, 2, 3, 4, 5, 6, bf);
+        _: boolean <- cast(reply_to, first impl ActorMessage {});
+        _: boolean <- cast(reply_to, second impl ActorMessage {});
+        _: boolean <- cast(reply_to, third impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                sink_ref: actor_ref <- spawn(0, result_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                worker_ref: dangerous_actor_ref <- spawn_dangerous(sink_ref, ffi_worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(worker_ref, 0 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

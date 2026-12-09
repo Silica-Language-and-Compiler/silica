@@ -75,6 +75,9 @@ Every target except the Ryzen was run on the same commit, 2c30640a41, with that 
 | Ryzen 5 PRO 3400G, 2026-12-07, high cluster | 739, 747, 737 | 737-747 |
 | ESP32-S3 | 97,056, 97,056, 97,056 | 97,056 |
 | NUCLEO-L476RG | 116,718, 116,718, 116,718 | 116,718 |
+| NUCLEO-L476RG, 2026-12-07, with the return-path clearing | 117,331, 117,331, 117,331 | 117,331 |
+
+**Nucleo, 2026-12-07.** With the return-path clearing, `claim_free_app` on STM32-L476RG_raw measured 117,331 ns per 8 KiB claim and free (three runs, identical; 16 warm-up and 10,000 timed cycles, checksum 50005000), against the 116,718 ns baseline from commit 2c30640a41: +613 ns, +0.53%. The figure includes all emitter changes since that commit, not only the clearing.
 
 The Apple M4's first run (143 ns) is the slowest of its five; the other four are 93-103 ns. The cause was not investigated.
 

@@ -608,21 +608,79 @@ fn stage_one(t: string, g: int64, f: int64, w: int64) -> (string, int64, string)
     }
 }
 
-fn stage_params(pt: string, g: int64, f: int64, w: int64) -> (string, int64, string) {
+// A pointer-length pair among other parameters (wrapper spec §6.1, §6.2): the pair is supplied by ONE
+// Silica argument, a string or a buf(L, S, uint8, N), wherever it sits and however many pairs the
+// binding has, so the walk below keeps two positions: the C parameter in hand and the Silica argument
+// (and its GPR slot) that supplies it.
+
+// The type of the call's Silica argument k (0-based), "" when the call has no such argument: the
+// first argument is the call's inner child, the others hang off its right child as a chain of
+// user_call_rest nodes that ends in the last argument itself.
+fn call_arg_type_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: int64) -> string {
+    case k <= 0 of {
+        true -> term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).inner)).type_name;
+        false -> rest_arg_type_at(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr), k - 1)
+    }
+}
+
+fn rest_arg_type_at(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: int64) -> string {
+    case term_sir_helpers@sir_term_root_node(rest).kind < 0 of {
+        true -> "";
+        false -> case term_sir_helpers@sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case k <= 0 of {
+                true -> term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).inner)).type_name;
+                false -> rest_arg_type_at(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).right_expr), k - 1)
+            };
+            false -> case k <= 0 of {
+                true -> term_sir_helpers@sir_term_root_node(rest).type_name;
+                false -> ""
+            }
+        }
+    }
+}
+
+// The declared C parameters from `pt` on, staged from block word w: k is the Silica argument in hand, g
+// and f its GPR and FP slots. A buf's pair is staged at once (stage_buf_pair). A string's pair needs
+// the copy helper, which changes X0 and X1, so its handle waits in the pair's pointer word and the copy
+// is made after every argument is in the block (string_pair_step).
+// (the staging asm, the string steps to run after it, the next free word, an error text or "").
+fn stage_params(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, pt: string, k: int64, g: int64, f: int64, w: int64) -> (string, string, int64, string) {
     case length_bytes(pt) == 0 of {
-        true -> ("", w, "");
+        true -> ("", "", w, "");
         false -> {
             sep: int64 <- find_field_sep(pt, param_type_sep(), 0);
             head: string <- case sep < 0 of { true -> pt; false -> substring(pt, 0, sep) };
             rest: string <- case sep < 0 of { true -> ""; false -> substring_to_end(pt, sep + 1) };
-            (asm1: string, w1: int64, err1: string) <- stage_one(head, g, f, w);
-            case length_bytes(err1) > 0 of {
-                true -> ("", w1, err1);
+            sep2: int64 <- find_field_sep(rest, param_type_sep(), 0);
+            second: string <- case sep2 < 0 of { true -> rest; false -> substring(rest, 0, sep2) };
+            rest_after_pair: string <- case sep2 < 0 of { true -> ""; false -> substring_to_end(rest, sep2 + 1) };
+            arg_type: string <- call_arg_type_at(term, k);
+            case head == "uint8" and second == "uint64" and (arg_type == "string" or is_uint8_buf_type(arg_type)) of {
+                true -> {
+                    wl: int64 <- even_up(w + 1);
+                    src: string <- concat("X", itos(g));
+                    now: string <- case arg_type == "string" of {
+                        true -> stage_lo(src, w);
+                        false -> stage_buf_pair(src, w, wl)
+                    };
+                    later: string <- case arg_type == "string" of {
+                        true -> string_pair_step(w);
+                        false -> ""
+                    };
+                    (asm2: string, later2: string, w2: int64, err2: string) <- stage_params(term, rest_after_pair, k + 1, g + 1, f, wl + 2);
+                    (concat(now, asm2), concat(later, later2), w2, err2)
+                };
                 false -> {
-                    g1: int64 <- case param_takes_fp_slot(head) of { true -> g; false -> g + 1 };
-                    f1: int64 <- case param_takes_fp_slot(head) of { true -> f + 1; false -> f };
-                    (asm2: string, w2: int64, err2: string) <- stage_params(rest, g1, f1, w1);
-                    (concat(asm1, asm2), w2, err2)
+                    (asm1: string, w1: int64, err1: string) <- stage_one(head, g, f, w);
+                    case length_bytes(err1) > 0 of {
+                        true -> ("", "", w1, err1);
+                        false -> {
+                            g1: int64 <- case param_takes_fp_slot(head) of { true -> g; false -> g + 1 };
+                            f1: int64 <- case param_takes_fp_slot(head) of { true -> f + 1; false -> f };
+                            (asm2: string, later2: string, w2: int64, err2: string) <- stage_params(term, rest, k + 1, g1, f1, w1);
+                            (concat(asm1, asm2), later2, w2, err2)
+                        }
+                    }
                 }
             }
         }
@@ -636,14 +694,35 @@ fn stage_ptr_len(w: int64) -> (string, int64, string) {
     (concat(stage_lo("X0", w), concat(stage_lo("X1", wl), stage_hi("X1", wl + 1))), wl + 2, "")
 }
 
-fn stage_arguments(param_types: string, arg1_type: string, w: int64) -> (string, int64, string) {
+fn stage_arguments(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_types: string, arg1_type: string, w: int64) -> (string, string, int64, string) {
     case needs_string_in_marshal(param_types, arg1_type) or needs_buf_in_marshal(param_types, arg1_type) of {
-        true -> stage_ptr_len(w);
+        true -> {
+            (asm: string, w1: int64, err: string) <- stage_ptr_len(w);
+            (asm, "", w1, err)
+        };
         false -> case param_types_are_ptr_len_pair(param_types) of {
-            true -> ("", w, "a uint8/uint64 pointer-length pair takes a string or a buf(L, S, uint8, N) argument");
-            false -> stage_params(param_types, 0, 0, w)
+            true -> ("", "", w, "a uint8/uint64 pointer-length pair takes a string or a buf(L, S, uint8, N) argument");
+            false -> stage_params(term, param_types, 0, 0, 0, w)
         }
     }
+}
+
+// A buf's pair from VR `src` (the buffer value: it points at the data, the 8-byte count word just
+// below it): the data pointer into word w, the count into the even pair at wl. r8 and r12 are the temps.
+fn stage_buf_pair(src: string, w: int64, wl: int64) -> string {
+    ptr: string <- concat(arm_vr@vr_lo_load(src, "r8"), block_word_store(arm_vr@vr_lo_reg(src, "r8"), w));
+    lo: string <- concat(ins("ldr", concat("r12, [", concat(arm_vr@vr_lo_reg(src, "r8"), ", #-8]"))), block_word_store("r12", wl));
+    hi: string <- concat(ins("ldr", concat("r12, [", concat(arm_vr@vr_lo_reg(src, "r8"), ", #-4]"))), block_word_store("r12", wl + 1));
+    concat(ptr, concat(lo, hi))
+}
+
+// A string's pair whose handle waits in block word w: the handle into X0 (r0:r1), the copy
+// (emit_string_in_marshal: X0 = the block, X1 = the byte count), the block's base again (the copy is a
+// frame allocation, which moves the call block), then the pointer and the count into the pair's words.
+fn string_pair_step(w: int64) -> string {
+    load: string <- concat(ins("ldr", concat("r0, [r11, #", concat(itos(w * 4), "]"))), ins("movw", "r1, #0"));
+    (store: string, _: int64, _: string) <- stage_ptr_len(w);
+    concat(load, concat(emit_string_in_marshal(), concat(block_base_load(), store)))
 }
 
 // r11 = SP, the call block.
@@ -758,7 +837,7 @@ fn foreign_call_body(
     expects_string: boolean <- foreign_call_expects_string(term, ctx.return_type, ctx.outer_reg);
     (mode: int64, mode_err: string) <- result_mode(ctx.return_type, expects_string);
     first_word: int64 <- case mode == 2 of { true -> 1; false -> 0 };
-    (args_asm: string, words: int64, args_err: string) <- stage_arguments(ctx.param_types, ctx.arg1_type, first_word);
+    (args_asm: string, strings_asm: string, words: int64, args_err: string) <- stage_arguments(term, ctx.param_types, ctx.arg1_type, first_word);
     case length_bytes(mode_err) > 0 of {
         true -> error_line(mode_err);
         false -> case length_bytes(args_err) > 0 of {
@@ -773,7 +852,7 @@ fn foreign_call_body(
                             false -> ""
                         }
                     };
-                    stage: string <- concat(block_base_load(), concat(stage_result_area(mode), concat(args_asm, stage_target_and_call(ctx.c_symbol))));
+                    stage: string <- concat(block_base_load(), concat(stage_result_area(mode), concat(args_asm, concat(strings_asm, stage_target_and_call(ctx.c_symbol)))));
                     string_out: string <- case expects_string and mode > 0 of {
                         true -> {
                             (_: int64, tag_off: int64, ptr_off: int64, len_off: int64) <- string_result_layout(ctx.return_type);
