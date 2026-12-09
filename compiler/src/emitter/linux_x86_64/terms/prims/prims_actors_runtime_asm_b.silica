@@ -361,6 +361,78 @@ L_c2s_alloc:
 	mov	QWORD PTR [rdi + 16], rax
 	leave
 	ret
+# program_args() -> List[string, mem(normal)] (spec §5.4.1): argv[1 .. argc - 1], the arguments after the
+# program's name, in order, from silica_rt_argc / silica_rt_argv (stored by main's prologue,
+# emitter_core program_args_capture_asm). Each element is a string header {-1, bytes, strlen} over the
+# argument's bytes where the host put them: argv's strings live, unchanged, for the whole process, as a
+# literal's rodata does (silica_rt_cstr_to_string); no UTF-8 check. The headers, an n-word element array
+# and the list are taken from a destination area reserved in this frame (8 n + 24 n + 24 + 32 * ((n + 1)
+# / 2) bytes and slack, its pair at [rbp-32] / [rbp-24]); the leave lowers rsp onto it and goes through
+# rbp, and the emitted call site adopts it into main's frame (chunk 15 stage 4e, as
+# silica_rt_get_efficiency_cores). No arguments answer 0 (the empty list) with rsp as it was. Nothing is
+# kept in a machine register across a call (regs/README.md: X19..X28 are frame slots on this target).
+# frame: [rbp-40] n (X19), [rbp-48] argv (X20), [rbp-56] the element array (X21), [rbp-64] i (X22)
+	.globl	silica_rt_program_args
+	.p2align	2
+silica_rt_program_args:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	rax, QWORD PTR [rip + silica_rt_argc]
+	mov	rcx, QWORD PTR [rip + silica_rt_argv]
+	sub	rax, 1
+	jle	LBBpa_nil
+	test	rcx, rcx
+	jz	LBBpa_nil
+	mov	QWORD PTR [rbp - 40], rax
+	mov	QWORD PTR [rbp - 48], rcx
+	lea	rdx, [rax + 1]
+	shr	rdx, 1
+	shl	rdx, 5
+	mov	r10, rax
+	shl	r10, 5
+	add	rdx, r10
+	add	rdx, 72
+	and	rdx, -16
+	mov	r10, rsp
+	sub	rsp, rdx
+	mov	QWORD PTR [rbp - 32], r10
+	mov	QWORD PTR [rbp - 24], rsp
+	lea	rdi, [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	shl	rsi, 3
+	call	silica_rt_dest_take
+	mov	QWORD PTR [rbp - 56], rdi
+	mov	QWORD PTR [rbp - 64], 0
+LBBpa_loop:
+	mov	rax, QWORD PTR [rbp - 64]
+	cmp	rax, QWORD PTR [rbp - 40]
+	jae	LBBpa_build
+	mov	rcx, QWORD PTR [rbp - 48]
+	mov	rdi, QWORD PTR [rcx + rax*8 + 8]
+	lea	rsi, [rbp - 32]
+	call	silica_rt_cstr_to_string
+	mov	rax, QWORD PTR [rbp - 64]
+	mov	rcx, QWORD PTR [rbp - 56]
+	mov	QWORD PTR [rcx + rax*8], rdi
+	add	rax, 1
+	mov	QWORD PTR [rbp - 64], rax
+	jmp	LBBpa_loop
+LBBpa_build:
+	mov	rdi, QWORD PTR [rbp - 56]
+	mov	rsi, QWORD PTR [rbp - 40]
+	lea	rdx, [rbp - 32]
+	call	silica_rt_build_list_from_words
+	mov	rax, QWORD PTR [rbp - 32]
+	and	rax, -16
+	mov	rsp, rax
+	mov	rax, QWORD PTR [rbp + 8]
+	mov	rbp, QWORD PTR [rbp]
+	jmp	rax
+LBBpa_nil:
+	xor	edi, edi
+	leave
+	ret
 # Machine-wide sysctl hw.optional.* flags -> List[string, mem(normal)] of their names (see
 # cpu_topology_implementation_plan): each present flag's name becomes a string header
 # (silica_rt_cstr_to_string) in the 8-word frame array at [rbp-144 .. rbp-80) (the AArch64
@@ -1092,6 +1164,15 @@ Lrrn_ret:
 # Lines owed for failure reports that could not be allocated (silica_rt_exit_oom_write).
 .globl	silica_rt_exit_oom_owed
 .comm	silica_rt_exit_oom_owed,8,8
+# §5.4.1 program_args: argc and argv as the host passed them to main (crt1's _start calls main as a C
+# function, so they are edi and rsi at its entry). The emitted main of a program that calls
+# program_args stores them here before anything else runs (emitter_core program_args_capture_asm; argc
+# as its 32-bit int into the zeroed word); silica_rt_program_args reads them. Only main reads them, so no
+# ordering is needed. 0 (no arguments) in a program that never calls it.
+.globl	silica_rt_argc
+.comm	silica_rt_argc,8,8
+.globl	silica_rt_argv
+.comm	silica_rt_argv,8,8
 	.text
 	.globl	silica_rt_migrate_actor
 	.p2align	2

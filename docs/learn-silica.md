@@ -893,6 +893,8 @@ fn main() -> int64 {
 
 Compiled with the standard-library `Supervisor.silica`, it prints `1: service started` and keeps running until standard input delivers `exit`. `init` is the supervisor's child table; everything after the supervisor's start is initialization and waiting.
 
+The program's command-line arguments are part of that initialization. `main` reads them with `program_args()`, which returns a `List[string, mem(normal)]` of the arguments after the program name (empty when there are none, and always empty on a board), and passes what each actor needs in the messages it casts. Only `main` may call `program_args`: a call in a helper or a behaviour is rejected with E2244, so every place the arguments go is visible in `main` (spec §5.4.1). `program_args` is specified but not yet in the compiler (2026-12-07).
+
 ### Ending the program, and ending a supervisor
 
 `wait_for_exit()` returns when it is told to, and `main` then returns and the program ends (running dispatches are abandoned, mailboxes are discarded). It is told to in two ways:

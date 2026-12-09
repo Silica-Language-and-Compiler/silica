@@ -2277,6 +2277,30 @@ fn stack_entry_check_asm(fn_name: string, below_fp: int64, bound: int64, body_te
     }
 }
 
+// §5.4.1 program_args: crt1's _start calls main as a C function (main(argc, argv, envp)), so argc and
+// argv are X0 and X1 at its entry. A main whose body calls program_args stores them in the runtime's
+// silica_rt_argc / silica_rt_argv (prims_actors_runtime_asm) before its first call; the prologue above it
+// moves neither register. Only X16 is used. Any other main emits nothing here, so its code is unchanged.
+fn program_args_capture_asm(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> string {
+    case nodes_call_program_args(nodes) of {
+        true -> "    ADRP X16, silica_rt_argc\n    STR X0, [X16, :lo12:silica_rt_argc]\n    ADRP X16, silica_rt_argv\n    STR X1, [X16, :lo12:silica_rt_argv]\n";
+        false -> ""
+    }
+}
+
+fn nodes_call_program_args(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case nodes.head.kind == 6 of {
+            true -> case nodes.head.name == "program_args" of {
+                true -> true;
+                false -> nodes_call_program_args(nodes.tail)
+            };
+            false -> nodes_call_program_args(nodes.tail)
+        }
+    }
+}
+
 fn fs_is_program_main_name(name: string) -> boolean {
     name == "main" or name == "main.main"
 }
@@ -3283,7 +3307,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // stores the actor_ref in silica_pid_registry_ref.
         is_program_main: boolean <- fn_val.name == "main" or fn_val.name == "main.main";
         registry_init_inject: string <- case is_program_main of {
-            true -> "    ADRP X28, silica_rt_stack_ctx_unbounded\n    ADD X28, X28, :lo12:silica_rt_stack_ctx_unbounded\n    BL silica_pid_registry_init\n    BL silica_dangerous_pid_registry_init\n    BL silica_device_pid_registry_init\n";
+            true -> concat(program_args_capture_asm(fn_val.body.nodes), "    ADRP X28, silica_rt_stack_ctx_unbounded\n    ADD X28, X28, :lo12:silica_rt_stack_ctx_unbounded\n    BL silica_pid_registry_init\n    BL silica_dangerous_pid_registry_init\n    BL silica_device_pid_registry_init\n");
             false -> ""
         };
         // A function whose body IS a tuple literal used to get |_tuple_sret=X8, making the make store its
