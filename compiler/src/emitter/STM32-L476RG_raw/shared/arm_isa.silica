@@ -61,6 +61,7 @@ export xt_cmp_flag/3;
 export xt_cmp_set/4;
 export xt_cmp_mask/4;
 export xt_zero_bytes/2;
+export xt_buf_eq_mask/4;
 export xt_cmp_branch/4;
 export xt_branch_below_frame/2;
 export xt_cmp_select/6;
@@ -821,6 +822,45 @@ fn xt_zero_bytes(p: string, n: string) -> string {
     head: string <- concat(ins("cmp", "r8, #0"), ins("beq.w", "91f"));
     body: string <- concat(concat(ins("mov", "r12, #0"), "90:\n"), concat(concat(ins("strb", "r12, [r10], #1"), ins("subs", "r8, r8, #1")), ins("bne.w", "90b")));
     concat(concat(load, stage), concat(concat(head, body), "91:\n"))
+}
+
+// con_time_buf_eq: dst = all ones (both words) when the buffers a and b hold equal elements, else 0.
+// shift = log2 of the element size (0 to 3). a and b must have machine-register homes (the emitter
+// passes X1 and X2: r2 and r4 are the buffer addresses) and are read, not written, so the four scratch
+// registers are enough: r8 = the bytes left (the pair read is the one at offset r8, from the last to
+// the first), r11 = the accumulator, r10 / r12 = one pair. The counts (the low words of the 8-byte
+// length words below element 0) are compared first: on a difference r11 stays 1 and no element is
+// read. Every pair is read with the element's width, a uint64 element as its two 32-bit words, and its
+// XOR is ORed into r11; no branch looks at r11 or at an element, and there is no IT block. The mask is
+// the borrow of r11 - 1 spread over the word by SBC (set only when r11 is 0).
+fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
+    case arm_vr@vr_is_phys(a) and arm_vr@vr_is_phys(b) of {
+        false -> "    .error \"con_time_buf_eq: the buffer operands must be in machine registers\"\n";
+        true -> {
+            ra: string <- arm_vr@vr_phys_lo(a);
+            rb: string <- arm_vr@vr_phys_lo(b);
+            load_op: string <- case shift of {
+                0 -> "ldrb";
+                1 -> "ldrh";
+                _: int64 -> "ldr"
+            };
+            step: string <- case shift of {
+                0 -> "#1";
+                1 -> "#2";
+                _: int64 -> "#4"
+            };
+            to_bytes: string <- case shift > 0 of {
+                true -> op3("lsl", "r8", "r8", concat("#", arm_vr@xt_itos(shift)));
+                false -> ""
+            };
+            lengths: string <- concat(concat(ins("ldr", concat("r8, [", concat(ra, ", #-8]"))), ins("ldr", concat("r10, [", concat(rb, ", #-8]")))), concat(concat(ins("mov", "r11, #1"), ins("cmp", "r8, r10")), ins("bne.w", "91f")));
+            head: string <- concat(concat(ins("mov", "r11, #0"), ins("cmp", "r8, #0")), concat(ins("beq.w", "91f"), to_bytes));
+            pair: string <- concat(ins(load_op, concat("r10, [", concat(ra, ", r8]"))), ins(load_op, concat("r12, [", concat(rb, ", r8]"))));
+            body: string <- concat(concat("90:\n", op3("sub", "r8", "r8", step)), concat(concat(pair, concat(ins("eor", "r10, r10, r12"), ins("orr", "r11, r11, r10"))), concat(ins("cmp", "r8, #0"), ins("bne.w", "90b"))));
+            mask: string <- concat("91:\n", concat(concat(ins("subs", "r11, r11, #1"), ins("sbc", "r10, r10, r10")), op2("mov", "r11", "r10")));
+            concat(concat(concat(lengths, head), concat(body, mask)), put_result(dst, "r10", "r11"))
+        }
+    }
 }
 
 // CMP a, b; B.cond label: the flags go straight to the branch (±1 MB with the .w form).

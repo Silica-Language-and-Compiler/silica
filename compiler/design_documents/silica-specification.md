@@ -4188,6 +4188,8 @@ con_time_select(m, a, b)  // (a band m) bor (b band bnot m)
 - On all five targets each builtin compiles to straight-line code with no conditional branch.
 - A signed operand, a mix of types, or a non-integer operand is `E2003`; a wrong number of arguments is `E2005`.
 
+A fourth constant-time builtin, `con_time_buf_eq(region, a, b)`, compares two whole buffers and returns a `uint64` mask. It touches memory, so it is not a pure expression builtin: it needs a sequence `proc[mem(Space)]` and cannot be used inside a `con_time_fn` (`E4056`). It is defined in §22.3.5.
+
 ```silica
 con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
     below: uint64 <- con_time_lt(a, b);
@@ -15079,9 +15081,10 @@ buffer_length(buffer) -> int
 buffer_capacity(buffer) -> int
 random_bytes(region, buffer, n) -> atom proc[mem(space), entropy]
 zeroize(region, buffer) -> atom proc[mem(space)]
+con_time_buf_eq(region, buffer_a, buffer_b) -> uint64 proc[mem(space)]
 ```
 
-`random_bytes` is described in §22.3.3 and `zeroize` in §22.3.4.
+`random_bytes` is described in §22.3.3, `zeroize` in §22.3.4 and `con_time_buf_eq` in §22.3.5.
 
 #### 22.3.3 Random Bytes
 
@@ -15135,6 +15138,30 @@ fn wipe_key() -> int64 {
 - **Argument types.** The second argument must be a buffer; any other type is E2010. The region argument types as `region(R, Space)` for the region and space of the buffer.
 - **Never removed.** The compiler never removes, merges, reorders away or shortens a `zeroize` call, including a call whose buffer is not read afterwards (the purpose of the call is to leave no secret behind in memory). The compiler's work-avoidance rules never apply to it: a call is not a redundant store, a dead write or a repeated computation of the same value (the rules of `silica-specification-additional.md` 3.2 to 3.8, none of which is implemented yet, are to treat `zeroize` as exempt when they are).
 - `zeroize` clears the buffer's elements only. It does not clear copies the program has already made, such as values read into variables, registers or other buffers.
+
+#### 22.3.5 Constant-Time Buffer Comparison
+
+```
+con_time_buf_eq(r: region(R, Space), a: buf(R, Space, T, N), b: buf(R, Space, T, M)) -> uint64 proc[mem(Space)]
+```
+
+`con_time_buf_eq(r, a, b)` compares the two whole buffers `a` and `b` in constant time and returns a `uint64` mask: all ones (18446744073709551615) when every element of `a` equals the element of `b` at the same index, otherwise 0. The mask feeds `con_time_select` (§7.3.2) directly. Intended uses are the re-encryption check of ML-KEM decapsulation and the checking of MACs and tags. See also §7.3.2.
+
+```silica
+fn tags_match(r: region(L1, normal), a: buf(L1, normal, uint8, 16), b: buf(L1, normal, uint8, 16)) -> uint64 {
+    sequence proc[mem(normal)]
+        m: uint64 <- con_time_buf_eq(r, a, b)
+    produces
+        pure m
+    end
+}
+```
+
+- **Argument types.** Both buffers are `buf(R, Space, T, N)` in the region passed as the first argument, and `T` is `uint8`, `uint16`, `uint32` or `uint64`, the same for both. Any other element type, signed or unsigned-mismatched, is E2003: "con_time_buf_eq works on two buffers of uint8, uint16, uint32 or uint64 elements, both of one element type; got <Ta> and <Tb>". An argument that is not a buffer is E2010; a wrong number of arguments is E2005. The result binds only to `uint64`; any other bound type is E2003.
+- **Lengths.** Two buffers whose literal lengths differ are E2313: "buffer length mismatch: con_time_buf_eq compares buffers of different lengths: 32 and 16". When the lengths are known only at run time and differ, the result is 0 and neither buffer is read past its length. Two buffers of length zero compare equal (all ones).
+- **Effects.** The sequence declares the `mem(Space)` of the buffers, as `read_buf` does; a missing `mem` is E3002. There is no other effect.
+- **Timing.** The loop always walks the full length of the buffers, which is public, with no early exit. Each element pair is combined by XOR and the differences are accumulated by OR; the mask is then formed without a branch. The only branches depend on the lengths, never on element values, so the running time does not depend on where, or whether, the buffers differ.
+- **Context.** The call needs a sequence, so it cannot be held by a `con_time_fn` (E4056, as for `zeroize`, §3.4.1.3).
 
 ### 22.4 Actor Operations
 

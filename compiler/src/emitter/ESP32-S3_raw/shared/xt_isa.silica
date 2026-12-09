@@ -60,6 +60,7 @@ export xt_cmp_flag/3;
 export xt_cmp_set/4;
 export xt_cmp_mask/4;
 export xt_zero_bytes/2;
+export xt_buf_eq_mask/4;
 export xt_cmp_branch/4;
 export xt_branch_below_frame/2;
 export xt_cmp_select/6;
@@ -810,6 +811,48 @@ fn xt_zero_bytes(p: string, n: string) -> string {
     head: string <- concat(xt_vr@xt_ins("beqz", "a2, 91f"), movi_line("a3", 0));
     body: string <- concat("90:\n", concat(concat(xt_vr@xt_ins("s8i", "a3, a8, 0"), xt_vr@xt_ins("addi", "a8, a8, 1")), concat(xt_vr@xt_ins("addi", "a2, a2, -1"), xt_vr@xt_ins("bnez", "a2, 90b"))));
     concat(concat(load, stage), concat(concat(head, body), "91:\n"))
+}
+
+// con_time_buf_eq: dst = all ones (both words) when the buffers a and b hold equal elements, else 0.
+// shift = log2 of the element size (0 to 3). a and b must have machine-register homes (the emitter
+// passes X1 and X2: a12 and a14 are the buffer addresses) and are read, not written, so the four
+// scratch registers are enough: a2 = the bytes left (the pair read is the one at offset a2, from the
+// last to the first), a9 = the accumulator, a8 / a3 = one pair (each first the element's address).
+// The counts (the low words of the 8-byte length words below element 0) are compared first: on a
+// difference a9 stays 1 and no element is read. Every pair is read with the element's width, a uint64
+// element as its two 32-bit words, and its XOR is ORed into a9; no branch looks at a9 or at an
+// element. The mask is NSAU of a9 (32 only when a9 is 0) shifted down to 0 / 1 and negated.
+fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
+    case xt_vr@vr_is_phys(a) and xt_vr@vr_is_phys(b) of {
+        false -> "    .error \"con_time_buf_eq: the buffer operands must be in machine registers\"\n";
+        true -> {
+            ra: string <- xt_vr@vr_phys_lo(a);
+            rb: string <- xt_vr@vr_phys_lo(b);
+            load_op: string <- case shift of {
+                0 -> "l8ui";
+                1 -> "l16ui";
+                _: int64 -> "l32i"
+            };
+            step: string <- case shift of {
+                0 -> "-1";
+                1 -> "-2";
+                _: int64 -> "-4"
+            };
+            to_bytes: string <- case shift > 0 of {
+                true -> op3("slli", "a2", "a2", xt_vr@xt_itos(shift));
+                false -> ""
+            };
+            count_a: string <- concat(op3("addi", "a8", ra, "-8"), xt_vr@xt_ins("l32i", "a2, a8, 0"));
+            count_b: string <- concat(op3("addi", "a8", rb, "-8"), xt_vr@xt_ins("l32i", "a3, a8, 0"));
+            lengths: string <- concat(concat(count_a, count_b), concat(movi_line("a9", 1), xt_vr@xt_ins("bne", "a2, a3, 91f")));
+            head: string <- concat(concat(movi_line("a9", 0), xt_vr@xt_ins("beqz", "a2, 91f")), to_bytes);
+            pair_a: string <- concat(op3("add", "a8", ra, "a2"), xt_vr@xt_ins(load_op, "a8, a8, 0"));
+            pair_b: string <- concat(op3("add", "a3", rb, "a2"), xt_vr@xt_ins(load_op, "a3, a3, 0"));
+            body: string <- concat(concat("90:\n", op3("addi", "a2", "a2", step)), concat(concat(pair_a, pair_b), concat(concat(op3("xor", "a8", "a8", "a3"), op3("or", "a9", "a9", "a8")), xt_vr@xt_ins("bnez", "a2, 90b"))));
+            mask: string <- concat("91:\n", concat(concat(op2("nsau", "a8", "a9"), op3("srli", "a8", "a8", "5")), concat(op2("neg", "a8", "a8"), op2("mov", "a9", "a8"))));
+            concat(concat(concat(lengths, head), concat(body, mask)), put_result(dst, "a8", "a9"))
+        }
+    }
 }
 
 // CMP a, b; B.cond label
