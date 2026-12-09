@@ -61,6 +61,8 @@ export xt_cmp_set/4;
 export xt_cmp_mask/4;
 export xt_zero_bytes/2;
 export xt_buf_eq_mask/4;
+export xt_load_word_bytes/5;
+export xt_store_word_bytes/5;
 export xt_cmp_branch/4;
 export xt_branch_below_frame/2;
 export xt_cmp_select/6;
@@ -853,6 +855,79 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
             concat(concat(concat(lengths, head), concat(body, mask)), put_result(dst, "a8", "a9"))
         }
     }
+}
+
+// The byte-order word prims (read_buf_le16 ... write_buf_be64). L16UI and L32I need an aligned
+// address and a word may start at any byte, so a word is read and written a byte at a time. Byte i of
+// the `width` bytes (2, 4 or 8) at the address has the bit position 8 * i in a little-endian word and
+// 8 * (width - 1 - i) in a big-endian one; positions 0 to 31 are in the low word of the value, 32 to
+// 63 in the high word.
+
+// The bit position of byte i of the word.
+fn word_byte_shift(i: int64, width: int64, big_endian: boolean) -> int64 {
+    case big_endian of {
+        true -> (width - 1 - i) * 8;
+        false -> i * 8
+    }
+}
+
+// a8 = the word's address; a2 (low word) and a3 (high word) start at 0 and take each byte: L8UI into
+// a9, SLLI to its position within its word, OR.
+fn word_bytes_gather(i: int64, width: int64, big_endian: boolean) -> string {
+    case i >= width of {
+        true -> "";
+        false -> {
+            bit_pos: int64 <- word_byte_shift(i, width, big_endian);
+            word_reg: string <- case bit_pos >= 32 of { true -> "a3"; false -> "a2" };
+            word_pos: int64 <- bit_pos % 32;
+            byte_load: string <- xt_vr@xt_ins("l8ui", concat("a9, a8, ", xt_vr@xt_itos(i)));
+            shifted: string <- case word_pos == 0 of {
+                true -> "";
+                false -> op3("slli", "a9", "a9", xt_vr@xt_itos(word_pos))
+            };
+            concat(concat(byte_load, shifted), concat(op3("or", word_reg, word_reg, "a9"), word_bytes_gather(i + 1, width, big_endian)))
+        }
+    }
+}
+
+// dst = the word of `width` bytes at base + offset_vr (the low words of both; read, not written), zero
+// extended. The address is formed in a8 before a2 is cleared, so off may be read through a2.
+fn xt_load_word_bytes(dst: string, base: string, offset_vr: string, width: int64, big_endian: boolean) -> string {
+    addr_asm: string <- concat(concat(opnd_load_lo(base, "a8"), opnd_load_lo(offset_vr, "a2")), op3("add", "a8", lo_of(base, "a8"), lo_of(offset_vr, "a2")));
+    zero_asm: string <- concat(movi_line("a2", 0), movi_line("a3", 0));
+    concat(concat(addr_asm, zero_asm), concat(word_bytes_gather(0, width, big_endian), put_result(dst, "a2", "a3")))
+}
+
+// a8 = the word's address; slo / shi hold the value's words. Each byte is taken from its position
+// (EXTUI into a9; a byte at position 0 of a word is that register's low byte, which S8I stores as it
+// is) and stored with S8I.
+fn word_bytes_scatter(i: int64, width: int64, big_endian: boolean, slo: string, shi: string) -> string {
+    case i >= width of {
+        true -> "";
+        false -> {
+            bit_pos: int64 <- word_byte_shift(i, width, big_endian);
+            word_reg: string <- case bit_pos >= 32 of { true -> shi; false -> slo };
+            word_pos: int64 <- bit_pos % 32;
+            at_byte: string <- concat(", a8, ", xt_vr@xt_itos(i));
+            store_one: string <- case word_pos == 0 of {
+                true -> xt_vr@xt_ins("s8i", concat(word_reg, at_byte));
+                false -> concat(xt_vr@xt_ins("extui", concat(concat("a9, ", word_reg), concat(concat(", ", xt_vr@xt_itos(word_pos)), ", 8"))), xt_vr@xt_ins("s8i", concat("a9", at_byte)))
+            };
+            concat(store_one, word_bytes_scatter(i + 1, width, big_endian, slo, shi))
+        }
+    }
+}
+
+// The low `width` bytes of src stored at base + offset_vr (the low words of both) in the given byte order.
+// src, base and off are read, not written: the value is in a2 / a3 or its own registers, the address
+// in a8 (off read through a9, which is then the byte temp).
+fn xt_store_word_bytes(src: string, base: string, offset_vr: string, width: int64, big_endian: boolean) -> string {
+    value_load: string <- case width == 8 of {
+        true -> opnd_load(src, "a2", "a3");
+        false -> opnd_load_lo(src, "a2")
+    };
+    addr_asm: string <- concat(concat(opnd_load_lo(base, "a8"), opnd_load_lo(offset_vr, "a9")), op3("add", "a8", lo_of(base, "a8"), lo_of(offset_vr, "a9")));
+    concat(concat(value_load, addr_asm), word_bytes_scatter(0, width, big_endian, lo_of(src, "a2"), hi_of(src, "a3")))
 }
 
 // CMP a, b; B.cond label

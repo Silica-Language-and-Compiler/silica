@@ -24,6 +24,8 @@ use sir_ast;
 use types;
 
 export is_region_builtin/1;
+export buf_word_call_width/1;
+export buf_word_call_type/1;
 export build_region_prim_from_sir/4;
 
 // Valid memory spaces per spec §4.4.1
@@ -33,7 +35,47 @@ fn is_valid_memory_space(space: string) -> boolean {
 
 // True if call_name is a region built-in
 fn is_region_builtin(call_name: string) -> boolean {
-    call_name == "alloc_region" or call_name == "alloc_ref" or call_name == "alloc_rec" or call_name == "read_ref" or call_name == "write_ref" or call_name == "retire" or call_name == "alloc_buf" or call_name == "alloc_buf_retained" or call_name == "buf_load" or call_name == "buf_store" or call_name == "read_buf" or call_name == "write_buf" or call_name == "fresh_lifetime" or call_name == "ref_eq" or call_name == "random_bytes" or call_name == "zeroize" or call_name == "con_time_buf_eq"
+    call_name == "alloc_region" or call_name == "alloc_ref" or call_name == "alloc_rec" or call_name == "read_ref" or call_name == "write_ref" or call_name == "retire" or call_name == "alloc_buf" or call_name == "alloc_buf_retained" or call_name == "buf_load" or call_name == "buf_store" or call_name == "read_buf" or call_name == "write_buf" or call_name == "fresh_lifetime" or call_name == "ref_eq" or call_name == "random_bytes" or call_name == "zeroize" or call_name == "con_time_buf_eq" or buf_word_call_width(call_name) > 0
+}
+
+// The byte-order word built-ins on a uint8 buffer (read_buf_le16 ... write_buf_be64). The SIR prim keeps
+// the source name: it is how the width, the byte order and read-or-write reach each emitter, which
+// alone decides the instructions. A read has the shape of buf_load (inner = buffer, right = byte
+// offset), a write the shape of buf_store (inner = buffer, right = tuple_make(byte offset, value)).
+// buf_word_call_width: the width of the word in bytes, or 0 for any other name.
+fn buf_word_call_width(name: string) -> int64 {
+    ending: string <- case length_bytes(name) == 13 of {
+        true -> case substring(name, 0, 9) == "read_buf_" of {
+            true -> substring(name, 9, 13);
+            false -> ""
+        };
+        false -> case length_bytes(name) == 14 of {
+            true -> case substring(name, 0, 10) == "write_buf_" of {
+                true -> substring(name, 10, 14);
+                false -> ""
+            };
+            false -> ""
+        }
+    };
+    case ending of {
+        "le16" -> 2;
+        "be16" -> 2;
+        "le32" -> 4;
+        "be32" -> 4;
+        "le64" -> 8;
+        "be64" -> 8;
+        _: string -> 0
+    }
+}
+
+// The unsigned type of the word: the result of a read, the value of a write.
+fn buf_word_call_type(name: string) -> string {
+    case buf_word_call_width(name) of {
+        2 -> "uint16";
+        4 -> "uint32";
+        8 -> "uint64";
+        _: int64 -> ""
+    }
 }
 
 // Map source call name to SIR prim name (read_buf->buf_load, write_buf->buf_store)
@@ -175,6 +217,17 @@ fn extract_space_from_expected(expected_type: string) -> string {
 }
 
 fn result_type_for_prim(call_name: string, expected_type: string) -> string {
+    case buf_word_call_width(call_name) > 0 of {
+        // A word read has the word's unsigned type; a word write is unit, as buf_store.
+        true -> case length_bytes(call_name) == 14 of {
+            true -> "unit";
+            false -> buf_word_call_type(call_name)
+        };
+        false -> result_type_for_named_prim(call_name, expected_type)
+    }
+}
+
+fn result_type_for_named_prim(call_name: string, expected_type: string) -> string {
     case call_name of {
         "alloc_region" -> "region(R, normal)";
         "alloc_ref" -> expected_type;
