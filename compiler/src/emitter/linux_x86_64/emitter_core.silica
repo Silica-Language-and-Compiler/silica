@@ -2210,6 +2210,32 @@ fn stack_entry_check_asm(fn_name: string, below: int64, bound: int64, body_text:
     }
 }
 
+// §5.4.1 program_args: crt1's _start calls main as a C function (main(argc, argv, envp)), so argc and argv
+// are edi and rsi at its entry. A main whose body calls program_args stores them in the runtime's
+// silica_rt_argc / silica_rt_argv (prims_actors_runtime_asm_b) before its first call; the prologue above
+// it (push rbp, the frame, the C callee-saved stores and the floor word) moves neither register. argc is
+// a C int, so only its low 32 bits are stored, into the zeroed 8-byte word. No register is used besides
+// the two read. Any other main emits nothing here, so its code is unchanged.
+fn program_args_capture_asm(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> string {
+    case nodes_call_program_args(nodes) of {
+        true -> "    mov DWORD PTR [rip + silica_rt_argc], edi\n    mov QWORD PTR [rip + silica_rt_argv], rsi\n";
+        false -> ""
+    }
+}
+
+fn nodes_call_program_args(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case nodes.head.kind == 6 of {
+            true -> case nodes.head.name == "program_args" of {
+                true -> true;
+                false -> nodes_call_program_args(nodes.tail)
+            };
+            false -> nodes_call_program_args(nodes.tail)
+        }
+    }
+}
+
 fn fs_is_program_main_name(name: string) -> boolean {
     name == "main" or name == "main.main" or name == "main.m"
 }
@@ -3182,7 +3208,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
             false -> control@function_epilogue_with_effects(fn_val.effects)
         };
         registry_init_inject: string <- case is_program_main of {
-            true -> concat(x86_isa@x86_call("silica_pid_registry_init"), concat(x86_isa@x86_call("silica_dangerous_pid_registry_init"), x86_isa@x86_call("silica_device_pid_registry_init")));
+            true -> concat(program_args_capture_asm(fn_val.body.nodes), concat(x86_isa@x86_call("silica_pid_registry_init"), concat(x86_isa@x86_call("silica_dangerous_pid_registry_init"), x86_isa@x86_call("silica_device_pid_registry_init"))));
             false -> ""
         };
         // A function whose body IS a tuple literal used to get |_tuple_sret=X8, making the make store its

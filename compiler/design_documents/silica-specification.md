@@ -3534,7 +3534,7 @@ read_lines(path: string) -> list<string> proc[device_io]
 
 Read entire file contents or lines from a file.
 
-**Implementation status (2026-10-16).** Only `read_lines`, `file_exists`, `append_file` and `delete_file` of §5.2 exist in the compilers. `read_lines(path: string) -> string` returns the whole content of the file as one string, not a list of lines; there is no `read_file`. `write_file`, `get_file_size`, the directory operations (§5.2.4), `exec_command` (§5.4) and `get_cpu_topology_info` (§5.5) are not implemented. The same holds for the matching entries of §22.6, §22.8 and §22.9. The intended `read_lines` result type is kept above as the design.
+**Implementation status (2026-10-16).** Only `read_lines`, `file_exists`, `append_file` and `delete_file` of §5.2 exist in the compilers. `read_lines(path: string) -> string` returns the whole content of the file as one string, not a list of lines; there is no `read_file`. `write_file`, `get_file_size`, the directory operations (§5.2.4), `exec_command` (§5.4.2) and `get_cpu_topology_info` (§5.5) are not implemented. The same holds for the matching entries of §22.6, §22.8 and §22.9. The intended `read_lines` result type is kept above as the design.
 
 #### 5.2.2 File Writing
 ```
@@ -3613,6 +3613,65 @@ Check string prefixes, suffixes, and containment.
 
 ### 5.4 Process Execution
 
+#### 5.4.1 Program Arguments
+```
+program_args() -> List[string, mem(normal)] proc[device_io]
+```
+
+Return the arguments the program was started with. Requires the `device_io` effect.
+
+The list holds the arguments in the order they were given, one string for each argument. The program's own
+name is not included. Started as `./app build -v`, the program gets `["build", "-v"]`. Started with no
+arguments, it gets the empty list.
+
+Each string holds exactly the bytes of its argument as the host passed it. The runtime does not split, join,
+expand or decode arguments; quoting and globbing belong to the shell that started the program. An argument may
+be the empty string, and it may contain bytes that are not valid UTF-8 (§4.1.6). The string operations of
+§5.3 treat such bytes as they treat them in any other string.
+
+`program_args` is called in the body of `main` itself. It may not be called in any other function, including
+one that `main` calls, or in an actor's behaviour (E2244). The check is lexical: the call must appear in the
+function named `main`. Arguments are input to the program, and the program's input enters at `main`: `main`
+passes what an actor needs to that actor in the message that starts its work, so a reader of `main` sees every
+place the arguments go. `main` may call `program_args` more than once; each call returns a new list with the
+same contents. The list is allocated in `main`'s `normal` memory, like any list `main` builds. Its strings
+are not copied: each one refers to the bytes the host passed, which the runtime keeps unchanged for the whole run, as
+it keeps string literals. A string sent to an actor is copied like any other message contents.
+
+A raw target has no host to give arguments, so there `program_args` returns the empty list. One program builds
+for every target, and a program meant for a board treats the empty list as "no arguments given".
+
+The example prints each argument on its own line. `print_each` receives the list as an ordinary parameter; it
+does not call `program_args` itself.
+
+```silica
+fn print_each(args: List[string, mem(normal)]) -> atom {
+    case args of {
+        []: List[string, mem(normal)] -> :ok;
+        [h: string, t: List[string, mem(normal)]] -> {
+            sequence proc[device_io]
+                _: atom <- println(h);
+                o: atom <- print_each(t)
+            produces
+                pure o
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[device_io]
+        args: List[string, mem(normal)] <- program_args();
+        _: atom <- print_each(args)
+    produces
+        pure 0
+    end
+}
+```
+
+**Implementation status (2026-12-07).** `program_args` is not yet implemented.
+
+#### 5.4.2 Command Execution
 ```
 exec_command(command: string, args: list<string>) -> string proc[device_io]
 ```
@@ -14892,7 +14951,7 @@ module arch.apple.amx {
 
 This section documents all built-in functions and primitives available in Silica. These are always available without requiring imports. A builtin is always called unqualified; a module function with a builtin's name is called only as `module@name(...)` (§19.3.3).
 
-**Implementation status (2026-10-16).** Not every function in this section exists in the compilers. Checked against the type checker, the SIR generator and the emitters, these are absent: `panic`, `assert`, `unreachable` (§22.16; `stop_self` and `fail_self` of §15.1.2.3 exist since 2026-10-23); `register`, `whereis`, `unregister` (§20.3.1); (`call_with_timeout`, `monotonic_time`, `current_time`, `send_after`, `cancel_timer` and the `timer_ref` type of §22.14 exist: the timers since 2026-10-23, `call_with_timeout` since 2026-12-02); `random_int` and `hash` (§22.14); `read_file`, `write_file`, `get_file_size` and the directory operations (§22.6); `exec_command` (§22.8); `get_cpu_topology_info` (§22.9); `get_sve_vector_length` (§22.11); the atomic operations (§22.12; `alloc_atomic` is not added, Q8); `size_of`, `align_of`, `buffer_length`, `buffer_capacity`; `string_slice`; and `int_to_string` and `string_to_int`. The compilers also provide functions this section does not list, among them `println_stderr`, `heap_used`, `get_actor_memory_usage`, `peek`, `poke`, `map_device`, `actor_ref_bits`, `atom_bits` and `supervisor_get_child`. A name listed here is part of the language design; only the entries named above are known to be missing.
+**Implementation status (2026-10-16).** Not every function in this section exists in the compilers. Checked against the type checker, the SIR generator and the emitters, these are absent: `panic`, `assert`, `unreachable` (§22.16; `stop_self` and `fail_self` of §15.1.2.3 exist since 2026-10-23); `register`, `whereis`, `unregister` (§20.3.1); (`call_with_timeout`, `monotonic_time`, `current_time`, `send_after`, `cancel_timer` and the `timer_ref` type of §22.14 exist: the timers since 2026-10-23, `call_with_timeout` since 2026-12-02); `random_int` and `hash` (§22.14); `read_file`, `write_file`, `get_file_size` and the directory operations (§22.6); `program_args` and `exec_command` (§22.8; `program_args` is in progress, 2026-12-07); `get_cpu_topology_info` (§22.9); `get_sve_vector_length` (§22.11); the atomic operations (§22.12; `alloc_atomic` is not added, Q8); `size_of`, `align_of`, `buffer_length`, `buffer_capacity`; `string_slice`; and `int_to_string` and `string_to_int`. The compilers also provide functions this section does not list, among them `println_stderr`, `heap_used`, `get_actor_memory_usage`, `peek`, `poke`, `map_device`, `actor_ref_bits`, `atom_bits` and `supervisor_get_child`. A name listed here is part of the language design; only the entries named above are known to be missing.
 
 ### 22.1 Memory Management Primitives
 
@@ -15139,6 +15198,13 @@ contains(s: string, substr: string) -> boolean
 ```
 
 ### 22.8 Process Execution
+
+```
+program_args() -> List[string, mem(normal)] proc[device_io]
+```
+
+Return the arguments the program was started with, without the program's name. Callable only in the body of
+`main` (§5.4.1).
 
 ```
 exec_command(command: string, args: list<string>) -> string proc[device_io]
