@@ -35,6 +35,8 @@ fn build_region_prim_in_body(context: { env: List[{ name: string, type_name: str
         true -> build_region_prim_in_body_random_bytes(context, expr, bound_name, bound_type, lower_in_body);
         false -> case type_checker_expressions_helpers@expr_name(expr) == "zeroize" of {
         true -> build_region_prim_in_body_zeroize(context, expr, bound_name, bound_type, lower_in_body);
+        false -> case type_checker_expressions_helpers@expr_name(expr) == "con_time_buf_eq" of {
+        true -> build_region_prim_in_body_con_time_buf_eq(context, expr, bound_name, bound_type, lower_in_body);
         false -> case type_checker_expressions_helpers@expr_name(expr) == "retire" of {
         true -> build_region_prim_in_body_retire(context, expr, bound_name, bound_type, lower_in_body);
         false -> case type_checker_expressions_helpers@expr_name(expr) == "alloc_region" or type_checker_expressions_helpers@expr_name(expr) == "read_ref" of {
@@ -43,9 +45,13 @@ fn build_region_prim_in_body(context: { env: List[{ name: string, type_name: str
                 true -> build_region_prim_in_body_2arg(context, expr, bound_name, bound_type, expected_type, lower_expected, lower_in_body);
                 false -> case type_checker_expressions_helpers@expr_name(expr) == "buf_store" or type_checker_expressions_helpers@expr_name(expr) == "write_buf" of {
                     true -> build_region_prim_in_body_buf_store(context, expr, bound_name, bound_type, expected_type, lower_expected, lower_in_body);
-                    false -> sir_ast@dummy_sir_term()
+                    false -> case memory_region_calls@buf_word_call_width(type_checker_expressions_helpers@expr_name(expr)) > 0 of {
+                        true -> build_region_prim_in_body_buf_word(context, expr, bound_name, bound_type, lower_in_body);
+                        false -> sir_ast@dummy_sir_term()
+                    }
                 }
             }
+        }
         }
         }
         }
@@ -66,6 +72,40 @@ fn build_region_prim_in_body_random_bytes(context: { env: List[{ name: string, t
     arg1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_in_body(context, terms_helpers@region_call_second_arg(expr), bound_name, bound_type, buf_t);
     arg2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_in_body(context, type_checker_expressions_helpers@call_third_arg_expr(expr), bound_name, bound_type, "int64");
     memory_region_calls@build_region_prim_from_sir("random_bytes", arg1, arg2, buf_t)
+}
+
+// The byte-order word built-ins on a uint8 buffer (read_buf_le16 ... write_buf_be64; names of 13 bytes
+// read, names of 14 write). The prim keeps the source name, which carries the width, the byte order
+// and read-or-write to the emitters. A read has buf_load's shape (inner = buffer, right = the byte
+// offset, an int64); a write has buf_store's (inner = buffer, right = tuple_make(offset, value), the
+// value lowered with the word's unsigned type). The buffer is lowered with its own inferred type and
+// that type gives the effect set [mem(Space)]; the result is the word's type for a read, unit for a
+// write (memory_region_calls@result_type_for_prim).
+fn build_region_prim_in_body_buf_word(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, bound_name: string, bound_type: string, lower_in_body: fn({ env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, string, string, string) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    name: string <- type_checker_expressions_helpers@expr_name(expr);
+    buf_t: string <- terms_helpers@sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr));
+    arg1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_in_body(context, type_checker_expressions_helpers@expr_child_inner(expr), bound_name, bound_type, buf_t);
+    off_sir: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_in_body(context, terms_helpers@region_call_second_arg(expr), bound_name, bound_type, "int64");
+    case length_bytes(name) == 14 of {
+        false -> memory_region_calls@build_region_prim_from_sir(name, arg1, off_sir, buf_t);
+        true -> {
+            word_t: string <- memory_region_calls@buf_word_call_type(name);
+            val_sir: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_in_body(context, type_checker_expressions_helpers@call_third_arg_expr(expr), bound_name, bound_type, word_t);
+            memory_region_calls@build_region_prim_from_sir(name, arg1, sir_ast@make_sir_term(6, types@type_name_to_sir(word_t), "", "tuple_make", off_sir, val_sir), buf_t)
+        }
+    }
+}
+
+// con_time_buf_eq(region, a, b): the prim carries the two buffers (inner = a, right = b), each lowered
+// with its own inferred type: the emitters read the element size off the first buffer's type and the
+// element counts off the two length words. The region argument is the type checker's witness, as in
+// random_bytes. The effect set is [mem(Space)] of the buffers' space; the result is a uint64 mask.
+fn build_region_prim_in_body_con_time_buf_eq(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, bound_name: string, bound_type: string, lower_in_body: fn({ env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, string, string, string) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    buf_t: string <- terms_helpers@sir_infer_expr_type(context, terms_helpers@region_call_second_arg(expr));
+    arg1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_in_body(context, terms_helpers@region_call_second_arg(expr), bound_name, bound_type, buf_t);
+    b_t: string <- terms_helpers@sir_infer_expr_type(context, type_checker_expressions_helpers@call_third_arg_expr(expr));
+    arg2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_in_body(context, type_checker_expressions_helpers@call_third_arg_expr(expr), bound_name, bound_type, b_t);
+    memory_region_calls@build_region_prim_from_sir("con_time_buf_eq", arg1, arg2, buf_t)
 }
 
 // zeroize(region, buf): the prim carries the buffer alone (inner = buf), lowered with its own inferred
@@ -153,6 +193,8 @@ fn build_region_prim(context: { env: List[{ name: string, type_name: string, dec
         true -> build_region_prim_random_bytes(context, expr, lower_expected);
         false -> case type_checker_expressions_helpers@expr_name(expr) == "zeroize" of {
         true -> build_region_prim_zeroize(context, expr, lower_expected);
+        false -> case type_checker_expressions_helpers@expr_name(expr) == "con_time_buf_eq" of {
+        true -> build_region_prim_con_time_buf_eq(context, expr, lower_expected);
         false -> case type_checker_expressions_helpers@expr_name(expr) == "retire" of {
         true -> build_region_prim_retire(context, expr, lower_expected);
         false -> case type_checker_expressions_helpers@expr_name(expr) == "alloc_region" or type_checker_expressions_helpers@expr_name(expr) == "read_ref" of {
@@ -161,9 +203,13 @@ fn build_region_prim(context: { env: List[{ name: string, type_name: string, dec
                 true -> build_region_prim_2arg(context, expr, expected_type, lower_expected, lower_in_body);
                 false -> case type_checker_expressions_helpers@expr_name(expr) == "buf_store" or type_checker_expressions_helpers@expr_name(expr) == "write_buf" of {
                     true -> build_region_prim_buf_store(context, expr, expected_type, lower_expected, lower_in_body);
-                    false -> sir_ast@dummy_sir_term()
+                    false -> case memory_region_calls@buf_word_call_width(type_checker_expressions_helpers@expr_name(expr)) > 0 of {
+                        true -> build_region_prim_buf_word(context, expr, lower_expected);
+                        false -> sir_ast@dummy_sir_term()
+                    }
                 }
             }
+        }
         }
         }
         }
@@ -180,6 +226,31 @@ fn build_region_prim_random_bytes(context: { env: List[{ name: string, type_name
     arg1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, terms_helpers@region_call_second_arg(expr), buf_t);
     arg2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, type_checker_expressions_helpers@call_third_arg_expr(expr), "int64");
     memory_region_calls@build_region_prim_from_sir("random_bytes", arg1, arg2, buf_t)
+}
+
+// The byte-order word built-ins: see build_region_prim_in_body_buf_word.
+fn build_region_prim_buf_word(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, lower_expected: fn({ env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, string) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    name: string <- type_checker_expressions_helpers@expr_name(expr);
+    buf_t: string <- terms_helpers@sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr));
+    arg1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, type_checker_expressions_helpers@expr_child_inner(expr), buf_t);
+    off_sir: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, terms_helpers@region_call_second_arg(expr), "int64");
+    case length_bytes(name) == 14 of {
+        false -> memory_region_calls@build_region_prim_from_sir(name, arg1, off_sir, buf_t);
+        true -> {
+            word_t: string <- memory_region_calls@buf_word_call_type(name);
+            val_sir: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, type_checker_expressions_helpers@call_third_arg_expr(expr), word_t);
+            memory_region_calls@build_region_prim_from_sir(name, arg1, sir_ast@make_sir_term(6, types@type_name_to_sir(word_t), "", "tuple_make", off_sir, val_sir), buf_t)
+        }
+    }
+}
+
+// con_time_buf_eq(region, a, b): see build_region_prim_in_body_con_time_buf_eq.
+fn build_region_prim_con_time_buf_eq(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, lower_expected: fn({ env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, string) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    buf_t: string <- terms_helpers@sir_infer_expr_type(context, terms_helpers@region_call_second_arg(expr));
+    arg1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, terms_helpers@region_call_second_arg(expr), buf_t);
+    b_t: string <- terms_helpers@sir_infer_expr_type(context, type_checker_expressions_helpers@call_third_arg_expr(expr));
+    arg2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, type_checker_expressions_helpers@call_third_arg_expr(expr), b_t);
+    memory_region_calls@build_region_prim_from_sir("con_time_buf_eq", arg1, arg2, buf_t)
 }
 
 // zeroize(region, buf): see build_region_prim_in_body_zeroize.

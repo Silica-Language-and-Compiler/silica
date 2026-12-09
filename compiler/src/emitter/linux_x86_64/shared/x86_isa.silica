@@ -69,6 +69,8 @@ export x86_csel/4;
 export x86_cmp_set/4;
 export x86_cmp_mask/4;
 export x86_zero_bytes/2;
+export x86_buf_eq_mask/4;
+export x86_byte_swap/3;
 export x86_cmp_branch/4;
 export x86_cmp_select/6;
 export x86_cbz/2;
@@ -711,6 +713,48 @@ fn x86_zero_bytes(p: string, n: string) -> string {
     head: string <- concat(ins2("test", "r12", "r12"), ins1("jz", "91f"));
     body: string <- concat("90:\n", concat(concat(ins2("mov", "BYTE PTR [rax]", "0"), ins2("add", "rax", "1")), concat(ins2("sub", "r12", "1"), ins1("jnz", "90b"))));
     concat(concat(load, head), concat(body, "91:\n"))
+}
+
+// con_time_buf_eq: dst = all ones when the buffers a and b hold equal elements, else 0. shift = log2 of
+// the element size (0 to 3). rax = a, r12 = b, rcx = the elements left (the pair read is the one at
+// rcx - 1, so the walk is from the last element to the first), rdx = the accumulator, r13 = one
+// element pair's XOR; rcx and rdx are saved around the walk. The counts (the words below element 0)
+// are compared first: on a difference rdx stays 1 and no element is read. Every pair is read with the
+// element's width and ORed into rdx; no branch looks at rdx or at an element. The mask is the borrow
+// of rdx - 1 spread by SBB (set only when rdx is 0). a and b are read, not written.
+fn x86_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
+    at: string <- case shift of {
+        0 -> " + rcx - 1]";
+        1 -> " + rcx*2 - 2]";
+        2 -> " + rcx*4 - 4]";
+        _: int64 -> " + rcx*8 - 8]"
+    };
+    ma: string <- concat("[rax", at);
+    mb: string <- concat("[r12", at);
+    pair: string <- case shift of {
+        0 -> concat(ins2("movzx", "r13d", concat("BYTE PTR ", ma)), ins2("xor", "r13b", concat("BYTE PTR ", mb)));
+        1 -> concat(ins2("movzx", "r13d", concat("WORD PTR ", ma)), ins2("xor", "r13w", concat("WORD PTR ", mb)));
+        2 -> concat(ins2("mov", "r13d", concat("DWORD PTR ", ma)), ins2("xor", "r13d", concat("DWORD PTR ", mb)));
+        _: int64 -> concat(ins2("mov", "r13", concat("QWORD PTR ", ma)), ins2("xor", "r13", concat("QWORD PTR ", mb)))
+    };
+    load: string <- concat(concat(load64(a, "rax"), load64(b, "r12")), concat(ins1("push", "rcx"), ins1("push", "rdx")));
+    lengths: string <- concat(concat(ins2("mov", "rcx", "QWORD PTR [rax - 8]"), ins2("mov", "edx", "1")), concat(ins2("cmp", "rcx", "QWORD PTR [r12 - 8]"), ins1("jne", "91f")));
+    head: string <- concat(ins2("mov", "edx", "0"), concat(ins2("test", "rcx", "rcx"), ins1("jz", "91f")));
+    body: string <- concat("90:\n", concat(concat(pair, ins2("or", "rdx", "r13")), concat(ins2("sub", "rcx", "1"), ins1("jnz", "90b"))));
+    mask: string <- concat("91:\n", concat(concat(ins2("cmp", "rdx", "1"), ins2("sbb", "rax", "rax")), concat(ins1("pop", "rdx"), ins1("pop", "rcx"))));
+    concat(concat(concat(load, lengths), concat(head, body)), concat(mask, x86_vr@x86_put64(dst, "rax")))
+}
+
+// The byte-order word prims (read_buf_be16 ... write_buf_be64): dst = src with the order of its low
+// `width` bytes (2, 4 or 8) reversed, the rest of the register zero. ROL by 8 on ax for a 16-bit word,
+// BSWAP on eax or rax for the others (BSWAP on a 16-bit register is undefined). src is read, dst written
+// through rax, so the two may be one register.
+fn x86_byte_swap(width: int64, dst: string, src: string) -> string {
+    case width of {
+        2 -> concat(concat(load32(src, "rax"), ins2("rol", "ax", "8")), concat(ins2("movzx", "eax", "ax"), x86_vr@x86_put64(dst, "rax")));
+        4 -> concat(concat(load32(src, "rax"), ins1("bswap", "eax")), x86_vr@x86_put64(dst, "rax"));
+        _: int64 -> concat(concat(load64(src, "rax"), ins1("bswap", "rax")), x86_vr@x86_put64(dst, "rax"))
+    }
 }
 
 // CMP a, b; B.cond label

@@ -4188,6 +4188,8 @@ con_time_select(m, a, b)  // (a band m) bor (b band bnot m)
 - On all five targets each builtin compiles to straight-line code with no conditional branch.
 - A signed operand, a mix of types, or a non-integer operand is `E2003`; a wrong number of arguments is `E2005`.
 
+A fourth constant-time builtin, `con_time_buf_eq(region, a, b)`, compares two whole buffers and returns a `uint64` mask. It touches memory, so it is not a pure expression builtin: it needs a sequence `proc[mem(Space)]` and cannot be used inside a `con_time_fn` (`E4056`). It is defined in §22.3.5.
+
 ```silica
 con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
     below: uint64 <- con_time_lt(a, b);
@@ -7204,6 +7206,8 @@ Buffers support indexed access:
 read_buf(buffer, index) -> T proc[mem(Space)]
 write_buf(buffer, index, value) -> atom proc[mem(Space)]
 ```
+
+The byte-order forms `read_buf_le16`, `read_buf_be32`, `write_buf_le64` and their siblings, which read and write a whole 2, 4 or 8 byte word in a `uint8` buffer, are defined in §22.3.6.
 
 #### 12.3.3 Bounds Checking
 Buffer access is bounds-checked. The compiler emits bounds checks before every `buf_load` and `buf_store`:
@@ -15079,9 +15083,22 @@ buffer_length(buffer) -> int
 buffer_capacity(buffer) -> int
 random_bytes(region, buffer, n) -> atom proc[mem(space), entropy]
 zeroize(region, buffer) -> atom proc[mem(space)]
+con_time_buf_eq(region, buffer_a, buffer_b) -> uint64 proc[mem(space)]
+read_buf_le16(buffer, offset) -> uint16 proc[mem(space)]
+read_buf_le32(buffer, offset) -> uint32 proc[mem(space)]
+read_buf_le64(buffer, offset) -> uint64 proc[mem(space)]
+read_buf_be16(buffer, offset) -> uint16 proc[mem(space)]
+read_buf_be32(buffer, offset) -> uint32 proc[mem(space)]
+read_buf_be64(buffer, offset) -> uint64 proc[mem(space)]
+write_buf_le16(buffer, offset, value) -> atom proc[mem(space)]
+write_buf_le32(buffer, offset, value) -> atom proc[mem(space)]
+write_buf_le64(buffer, offset, value) -> atom proc[mem(space)]
+write_buf_be16(buffer, offset, value) -> atom proc[mem(space)]
+write_buf_be32(buffer, offset, value) -> atom proc[mem(space)]
+write_buf_be64(buffer, offset, value) -> atom proc[mem(space)]
 ```
 
-`random_bytes` is described in §22.3.3 and `zeroize` in §22.3.4.
+`random_bytes` is described in §22.3.3, `zeroize` in §22.3.4, `con_time_buf_eq` in §22.3.5 and the byte-order loads and stores in §22.3.6.
 
 #### 22.3.3 Random Bytes
 
@@ -15135,6 +15152,62 @@ fn wipe_key() -> int64 {
 - **Argument types.** The second argument must be a buffer; any other type is E2010. The region argument types as `region(R, Space)` for the region and space of the buffer.
 - **Never removed.** The compiler never removes, merges, reorders away or shortens a `zeroize` call, including a call whose buffer is not read afterwards (the purpose of the call is to leave no secret behind in memory). The compiler's work-avoidance rules never apply to it: a call is not a redundant store, a dead write or a repeated computation of the same value (the rules of `silica-specification-additional.md` 3.2 to 3.8, none of which is implemented yet, are to treat `zeroize` as exempt when they are).
 - `zeroize` clears the buffer's elements only. It does not clear copies the program has already made, such as values read into variables, registers or other buffers.
+
+#### 22.3.5 Constant-Time Buffer Comparison
+
+```
+con_time_buf_eq(r: region(R, Space), a: buf(R, Space, T, N), b: buf(R, Space, T, M)) -> uint64 proc[mem(Space)]
+```
+
+`con_time_buf_eq(r, a, b)` compares the two whole buffers `a` and `b` in constant time and returns a `uint64` mask: all ones (18446744073709551615) when every element of `a` equals the element of `b` at the same index, otherwise 0. The mask feeds `con_time_select` (§7.3.2) directly. Intended uses are the re-encryption check of ML-KEM decapsulation and the checking of MACs and tags. See also §7.3.2.
+
+```silica
+fn tags_match(r: region(L1, normal), a: buf(L1, normal, uint8, 16), b: buf(L1, normal, uint8, 16)) -> uint64 {
+    sequence proc[mem(normal)]
+        m: uint64 <- con_time_buf_eq(r, a, b)
+    produces
+        pure m
+    end
+}
+```
+
+- **Argument types.** Both buffers are `buf(R, Space, T, N)` in the region passed as the first argument, and `T` is `uint8`, `uint16`, `uint32` or `uint64`, the same for both. Any other element type, signed or unsigned-mismatched, is E2003: "con_time_buf_eq works on two buffers of uint8, uint16, uint32 or uint64 elements, both of one element type; got <Ta> and <Tb>". An argument that is not a buffer is E2010; a wrong number of arguments is E2005. The result binds only to `uint64`; any other bound type is E2003.
+- **Lengths.** Two buffers whose literal lengths differ are E2313: "buffer length mismatch: con_time_buf_eq compares buffers of different lengths: 32 and 16". When the lengths are known only at run time and differ, the result is 0 and neither buffer is read past its length. Two buffers of length zero compare equal (all ones).
+- **Effects.** The sequence declares the `mem(Space)` of the buffers, as `read_buf` does; a missing `mem` is E3002. There is no other effect.
+- **Timing.** The loop always walks the full length of the buffers, which is public, with no early exit. Each element pair is combined by XOR and the differences are accumulated by OR; the mask is then formed without a branch. The only branches depend on the lengths, never on element values, so the running time does not depend on where, or whether, the buffers differ.
+- **Context.** The call needs a sequence, so it cannot be held by a `con_time_fn` (E4056, as for `zeroize`, §3.4.1.3).
+
+#### 22.3.6 Byte-Order Loads and Stores
+
+```
+read_buf_le16(b, offset) -> uint16 proc[mem(Space)]     read_buf_be16(b, offset) -> uint16 proc[mem(Space)]
+read_buf_le32(b, offset) -> uint32 proc[mem(Space)]     read_buf_be32(b, offset) -> uint32 proc[mem(Space)]
+read_buf_le64(b, offset) -> uint64 proc[mem(Space)]     read_buf_be64(b, offset) -> uint64 proc[mem(Space)]
+write_buf_le16(b, offset, value) -> atom proc[mem(Space)]     write_buf_be16(b, offset, value) -> atom proc[mem(Space)]
+write_buf_le32(b, offset, value) -> atom proc[mem(Space)]     write_buf_be32(b, offset, value) -> atom proc[mem(Space)]
+write_buf_le64(b, offset, value) -> atom proc[mem(Space)]     write_buf_be64(b, offset, value) -> atom proc[mem(Space)]
+```
+
+Each `read_buf_leW` / `read_buf_beW` reads the W/8 bytes of the `uint8` buffer `b` that start at byte `offset` as one little-endian or big-endian word and returns it as a `uint16`, `uint32` or `uint64`. Each `write_buf_leW` / `write_buf_beW` stores a word of that width into those bytes and returns an atom that signals completion; bind it as `_: atom`. Hashes read message words big-endian (SHA-2) or little-endian (Keccak), and ML-KEM and ML-DSA pack coefficients to and from bytes. One call and one bounds check replace two, four or eight `read_buf` calls with shifts. Like `read_buf` and `write_buf` (§12.3.2) the builtins take no region argument.
+
+```silica
+fn word_round_trip(r: region(L1, normal), src: buf(L1, normal, uint8, 16), dst: buf(L1, normal, uint8, 16)) -> uint32 {
+    sequence proc[mem(normal)]
+        w: uint32 <- read_buf_be32(src, 4);
+        _: atom <- write_buf_le64(dst, 8, 1099511627776)
+    produces
+        pure w
+    end
+}
+```
+
+- **Argument types.** The buffer is `buf(R, Space, uint8, N)`. Another element type is E2003: "read_buf_be32 works on a buffer of uint8 elements; got buf(...)". A first argument that is not a buffer is E2010: "read_buf_be16: first argument must have buf(R, Space, uint8, N) type". A wrong argument count is E2005: "read_buf_le16 requires 2 arguments: (buffer, offset)".
+- **Offset and width.** `offset` is a byte offset. The word of width W (2, 4 or 8 bytes) occupies the bytes `offset` to `offset + W - 1`. Any offset is allowed; there is no alignment requirement.
+- **Byte order.** The order is that of the bytes in the buffer and is the same on every target. With the bytes `[0x01, 0x02]` at `offset`, `read_buf_le16` gives `0x0201` and `read_buf_be16` gives `0x0102`. The result type is exactly the width of the word; nothing is extended.
+- **Bounds.** The access is valid when `offset + W <= N`, checked once per word. A literal offset out of range for a literal length is E2314: "buffer offset out of range: read_buf_le32 at literal offset 13 needs bytes 13 to 16 but buf(L1, normal, uint8, 16) holds 16". A run-time offset out of range ends the actor with `(:explicit, :buf_bounds)` (abort 71 in `main`), as `read_buf` does (§12.3.3), and the access is never performed. A negative run-time offset is out of range.
+- **Value and result types.** The value of a write has exactly the type `uint16`, `uint32` or `uint64` of its width; any other type is E2003, a type mismatch on the value, and nothing is truncated silently. A read bound to a different type is E2003: "read_buf_le64 returns uint64, got uint32".
+- **Effects.** The sequence declares the `mem(Space)` of the buffer, as `read_buf` and `write_buf` do; a missing `mem` is E3002. There is no other effect.
+- **Context.** The calls need a sequence with `mem`, so a `con_time_fn` cannot hold them (E4056, as for `read_buf`).
 
 ### 22.4 Actor Operations
 

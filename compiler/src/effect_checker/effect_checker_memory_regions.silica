@@ -161,7 +161,34 @@ fn list_string_nth(lst: List[string, mem(normal)], n: int64) -> string {
 // that is not a built-in (the list once held "build") would give a user function of that name the
 // mem effect of an allocation.
 fn is_region_builtin_fn(fn_name: string) -> boolean {
-    fn_name == "alloc_region" or fn_name == "alloc_region_on_numa_node" or fn_name == "alloc_ref" or fn_name == "alloc_buf" or fn_name == "alloc_buf_retained" or fn_name == "read_ref" or fn_name == "write_ref" or fn_name == "read_buf" or fn_name == "write_buf" or fn_name == "buf_load" or fn_name == "buf_store" or fn_name == "alloc_rec" or fn_name == "retire" or fn_name == "ref_eq" or fn_name == "random_bytes" or fn_name == "zeroize"
+    fn_name == "alloc_region" or fn_name == "alloc_region_on_numa_node" or fn_name == "alloc_ref" or fn_name == "alloc_buf" or fn_name == "alloc_buf_retained" or fn_name == "read_ref" or fn_name == "write_ref" or fn_name == "read_buf" or fn_name == "write_buf" or fn_name == "buf_load" or fn_name == "buf_store" or fn_name == "alloc_rec" or fn_name == "retire" or fn_name == "ref_eq" or fn_name == "random_bytes" or fn_name == "zeroize" or fn_name == "con_time_buf_eq" or buf_word_call_width(fn_name) > 0
+}
+
+// The byte-order word built-ins on a uint8 buffer (read_buf_le16 ... write_buf_be64): the width of the
+// word in bytes, or 0 for any other name (type_checker_memory_regions@buf_word_call_width).
+fn buf_word_call_width(name: string) -> int64 {
+    ending: string <- case length_bytes(name) == 13 of {
+        true -> case substring(name, 0, 9) == "read_buf_" of {
+            true -> substring(name, 9, 13);
+            false -> ""
+        };
+        false -> case length_bytes(name) == 14 of {
+            true -> case substring(name, 0, 10) == "write_buf_" of {
+                true -> substring(name, 10, 14);
+                false -> ""
+            };
+            false -> ""
+        }
+    };
+    case ending of {
+        "le16" -> 2;
+        "be16" -> 2;
+        "le32" -> 4;
+        "be32" -> 4;
+        "le64" -> 8;
+        "be64" -> 8;
+        _: string -> 0
+    }
 }
 
 // Extract Space from memory region type string.
@@ -235,22 +262,25 @@ fn space_from_alloc_region_arg(first_arg: { nodes: List[{ kind: int64, value: st
    alloc_region: Space from first arg (expr.inner).
    alloc_region_on_numa_node: Space from second arg (not available here); fallback mem(normal).
    alloc_ref, alloc_buf, alloc_rec: Space from binding_type (result type); if Space is atomic, also atomic (§17.1.2).
-   read_ref, write_ref, read_buf, write_buf, buf_load, buf_store: Space from first_arg_type if ref/buf; else binding_type if ref/buf; else mem(normal).
+   read_ref, write_ref, read_buf, write_buf, buf_load, buf_store and the byte-order word built-ins
+   (read_buf_le16 ... write_buf_be64): Space from first_arg_type if ref/buf; else binding_type if ref/buf; else mem(normal).
    Returns (true, effects) if handled, (false, empty) if not a region op or Space unknown. -}
 fn get_region_call_effects(fn_name: string, first_arg: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, first_arg_type: string, binding_type: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> (boolean, List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) {
     sequence
         zero: { file: string, line: int64, column: int64, offset: int64 } <- parser_ast@zero_location();
         loc: { file: string, line: int64, column: int64, offset: int64 } <- case length_bytes(location.file) > 0 of { true -> location; false -> zero };
-        result: (boolean, List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) <- case fn_name == "random_bytes" or fn_name == "zeroize" of {
+        result: (boolean, List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) <- case fn_name == "random_bytes" or fn_name == "zeroize" or fn_name == "con_time_buf_eq" of {
             // random_bytes(region, buf, n): mem(Space) of the region it is given (the buffer's space,
             // the type checker holds the two to one region type), as write_buf, and entropy beside it.
             // zeroize(region, buf): the same mem(Space), and nothing beside it.
+            // con_time_buf_eq(region, a, b): the same mem(Space) (it reads the buffers, as read_buf),
+            // and nothing beside it.
             true -> {
                 (ok_rb: boolean, space_rb: string) <- extract_space_from_region_type(first_arg_type);
                 space_rb_use: string <- case ok_rb of { true -> space_rb; false -> "normal" };
                 mem_rb: { name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } } <- { name: "mem", parameter: space_rb_use, location: loc };
                 entropy_rb: { name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } } <- { name: "entropy", parameter: "", location: loc };
-                case fn_name == "zeroize" of {
+                case fn_name == "zeroize" or fn_name == "con_time_buf_eq" of {
                     true -> (true, parser_ast@cons_effect_name(mem_rb, parser_ast@empty_effect_name_list()));
                     false -> (true, parser_ast@cons_effect_name(mem_rb, parser_ast@cons_effect_name(entropy_rb, parser_ast@empty_effect_name_list())))
                 }
@@ -290,7 +320,7 @@ fn get_region_call_effects(fn_name: string, first_arg: { nodes: List[{ kind: int
                         }
                     };
                     // retire(r) (chunk 15 phase 3c, design §4.2): proc[mem(S)] of the ref's space, as read_ref.
-                    false -> case fn_name == "read_ref" or fn_name == "write_ref" or fn_name == "read_buf" or fn_name == "write_buf" or fn_name == "buf_load" or fn_name == "buf_store" or fn_name == "retire" of {
+                    false -> case fn_name == "read_ref" or fn_name == "write_ref" or fn_name == "read_buf" or fn_name == "write_buf" or fn_name == "buf_load" or fn_name == "buf_store" or fn_name == "retire" or buf_word_call_width(fn_name) > 0 of {
                             true -> {
                                 (ok_arg: boolean, space_arg: string) <- extract_space_from_region_type(first_arg_type);
                                 source_type: string <- case ok_arg of { true -> first_arg_type; false -> binding_type };

@@ -39,6 +39,8 @@ export is_memory_prim/1;
 export emit_prim_op/2;
 export emit_buf_bounds_check/3;
 export emit_buf_store/3;
+export is_buf_word_read_prim/1;
+export is_buf_word_write_prim/1;
 export module_uses_region_allocation/1;
 export module_uses_alloc_region/1;
 export emit_region_helpers/0;
@@ -95,7 +97,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_memory_prim(name: string) -> boolean {
-    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes" or name == "zeroize"
+    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes" or name == "zeroize" or name == "con_time_buf_eq" or buf_word_prim_width(name) > 0
 }
 
 // ref_eq(a, b): X1 = ref A, X2 = ref B -> boolean in dest (pointer identity).
@@ -493,9 +495,111 @@ fn buf_store_value_type(tuple_type: string) -> string {
     }
 }
 
+// The byte-order word prims on a uint8 buffer (specification §12.3.3): read_buf_le16, read_buf_le32,
+// read_buf_le64, read_buf_be16, read_buf_be32, read_buf_be64 and write_buf_ with the same six endings.
+// The prim's name carries the width, the byte order of the word in the buffer and read-or-write; the
+// instructions are this target's own choice. buf_word_prim_width: the width in bytes, 0 for any
+// other name.
+fn buf_word_prim_width(name: string) -> int64 {
+    ending: string <- case length_bytes(name) == 13 of {
+        true -> case substring(name, 0, 9) == "read_buf_" of {
+            true -> substring(name, 9, 13);
+            false -> ""
+        };
+        false -> case length_bytes(name) == 14 of {
+            true -> case substring(name, 0, 10) == "write_buf_" of {
+                true -> substring(name, 10, 14);
+                false -> ""
+            };
+            false -> ""
+        }
+    };
+    case ending of {
+        "le16" -> 2;
+        "be16" -> 2;
+        "le32" -> 4;
+        "be32" -> 4;
+        "le64" -> 8;
+        "be64" -> 8;
+        _: string -> 0
+    }
+}
+
+fn is_buf_word_read_prim(name: string) -> boolean {
+    buf_word_prim_width(name) > 0 and length_bytes(name) == 13
+}
+
+fn is_buf_word_write_prim(name: string) -> boolean {
+    buf_word_prim_width(name) > 0 and length_bytes(name) == 14
+}
+
+// True when the word's most significant byte is at the lowest address (the be names).
+fn buf_word_prim_big_endian(name: string) -> boolean {
+    buf_word_prim_width(name) > 0 and substring(name, length_bytes(name) - 4, length_bytes(name) - 2) == "be"
+}
+
+// Bounds check of a word access: X1 = buffer, X2 = byte offset, width = the word's bytes. The element
+// count N is the word below element 0 (emit_alloc_buf; a uint8 buffer, so bytes). The access is in
+// range when offset + width <= N, tested as N >= width and offset <= N - width, both unsigned, so no
+// sum can wrap and a negative offset is rejected with the rest. One check for the whole word; the
+// failure is L_buf_bounds, the path of an out-of-bounds index. X17 is scratch (emit_buf_bounds_check).
+fn emit_buf_word_bounds_check(width: int64) -> string {
+    imm_text: string <- concat("#", int64_to_str(width));
+    concat(concat(x86_mem@x86_ldr("X17", "[X1, #-8]"), x86_isa@x86_cmp_branch("LO", "X17", imm_text, "L_buf_bounds")), concat(x86_isa@x86_sub("X17", "X17", imm_text), x86_isa@x86_cmp_branch("HI", "X2", "X17", "L_buf_bounds")))
+}
+
+// read_buf_le16 ... read_buf_be64 (buffer, offset): X1 = buffer, X2 = byte offset. x86-64 loads at any
+// address, so the word is one MOVZX / MOV at X1 + X2 (the 16- and 32-bit forms zero the rest of the
+// register); this target is little-endian, so a be word is then byte-reversed (x86_isa@x86_byte_swap:
+// ROL by 8 on the 16-bit register, BSWAP on the 32- or 64-bit one).
+fn emit_buf_word_load(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    name: string <- sir_term_root_node(term).name;
+    width: int64 <- buf_word_prim_width(name);
+    wd: string <- w_reg_from_gpr(dest);
+    load: string <- case width of {
+        2 -> x86_mem@x86_ldrh(wd, "[X1, X2]");
+        4 -> x86_mem@x86_ldr(wd, "[X1, X2]");
+        _: int64 -> x86_mem@x86_ldr(dest, "[X1, X2]")
+    };
+    swap: string <- case buf_word_prim_big_endian(name) of {
+        true -> x86_isa@x86_byte_swap(width, dest, dest);
+        false -> ""
+    };
+    concat(concat(emit_buf_word_bounds_check(width), load), swap)
+}
+
+// write_buf_le16 ... write_buf_be64 (buffer, offset, value): X1 = buffer, X2 = pointer to
+// tuple(offset, value) from tuple_make, as buf_store. The value is byte-reversed for a be word, then
+// stored with one MOV of the word's width at X1 + X2. Result unit: nothing is written to the destination.
+fn emit_buf_word_store(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    name: string <- sir_term_root_node(term).name;
+    width: int64 <- buf_word_prim_width(name);
+    value_reg: string <- case width == 8 of { true -> "X3"; false -> "W3" };
+    operand_asm: string <- concat(x86_mem@x86_ldr(value_reg, "[X2, #8]"), x86_mem@x86_ldr("X2", "[X2]"));
+    swap: string <- case buf_word_prim_big_endian(name) of {
+        true -> x86_isa@x86_byte_swap(width, "X3", "X3");
+        false -> ""
+    };
+    store: string <- case width of {
+        2 -> x86_mem@x86_strh("W3", "[X1, X2]");
+        4 -> x86_mem@x86_str("W3", "[X1, X2]");
+        _: int64 -> x86_mem@x86_str("X3", "[X1, X2]")
+    };
+    concat(concat(operand_asm, emit_buf_word_bounds_check(width)), concat(swap, store))
+}
+
+// The store prims the emitter stages alike (X1 = buffer, X2 = pointer to tuple(index or offset, value)):
+// buf_store, and the byte-order word writes write_buf_le16 ... write_buf_be64.
+fn emit_buf_store(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, outer_reg: string) -> string {
+    case is_buf_word_write_prim(sir_term_root_node(term).name) of {
+        true -> emit_buf_word_store(term);
+        false -> emit_buf_store_element(term, dest, outer_reg)
+    }
+}
+
 // buf_store(buf, index, value): store value at buf[index]
 // Operands: X1 = buf, X2 = pointer to tuple(index, value) from tuple_make.
-fn emit_buf_store(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, outer_reg: string) -> string {
+fn emit_buf_store_element(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, outer_reg: string) -> string {
     value_type: string <- buf_store_width_type(term, buf_store_value_type(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).type_name));
     ldr_val: string <- case value_type of {
         "int8" -> x86_mem@x86_ldrsb("W3", "[X2, #8]");
@@ -555,6 +659,23 @@ fn emit_zeroize(term: { nodes: List[{ kind: int64, type_name: string, value: str
             };
             concat(concat(x86_mem@x86_ldr("X17", "[X1, #-8]"), scale), x86_isa@x86_zero_bytes("X1", "X17"))
         }
+    }
+}
+
+// con_time_buf_eq(region, a, b) (specification §7.3.2): X1 = buffer a, X2 = buffer b; dest = a uint64
+// mask, all ones when the buffers hold equal elements, else 0. The element counts are the words below
+// element 0 (emit_alloc_buf); the element size comes from the first operand's buffer type (the type
+// checker holds both to one element type). Constant time in the contents: the two counts are compared
+// first (lengths are public; on a difference no element is read and the answer is 0), then every
+// element pair is read with the element's width and its XOR is ORed into one accumulator; nothing
+// leaves the loop early and no branch looks at an element or at the accumulator. The only branches
+// are the length test, the zero-length test and the loop's own on the counter. The mask is made from
+// the accumulator without a branch. X1 and X2 are kept.
+fn emit_con_time_buf_eq(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    buf_type: string <- sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
+    case length_bytes(prims_tuple@buf_elem_type(buf_type)) > 0 of {
+        false -> ".error \"con_time_buf_eq: the operand's type is not a buffer type\"\n";
+        true -> x86_isa@x86_buf_eq_mask(dest, "X1", "X2", elem_size_shift_from_buf_type(buf_type))
     }
 }
 
@@ -619,7 +740,7 @@ fn emit_alloc_rec_region(term: { nodes: List[{ kind: int64, type_name: string, v
 // A buffer access branches to L_buf_bounds (emit_buf_bounds_check), which emit_region_helpers
 // defines, so a module whose only buffer use is reading a buffer it was passed needs the helpers too.
 fn is_buf_access_prim(name: string) -> boolean {
-    name == "buf_load" or name == "read_buf" or name == "buf_store" or name == "write_buf" or name == "random_bytes"
+    name == "buf_load" or name == "read_buf" or name == "buf_store" or name == "write_buf" or name == "random_bytes" or buf_word_prim_width(name) > 0
 }
 
 // Descends into the children of every kind rather than a list of the kinds that were expected to
@@ -830,7 +951,14 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "retire" -> emit_retire(term);
         "random_bytes" -> emit_random_bytes();
         "zeroize" -> emit_zeroize(term);
-        _: string -> concat(concat(".error \"unsupported memory prim: ", concat(sir_term_root_node(term).name, "\"\n")), "")
+        "con_time_buf_eq" -> emit_con_time_buf_eq(term, dest);
+        _: string -> case is_buf_word_read_prim(sir_term_root_node(term).name) of {
+            true -> emit_buf_word_load(term, dest);
+            false -> case is_buf_word_write_prim(sir_term_root_node(term).name) of {
+                true -> emit_buf_word_store(term);
+                false -> concat(concat(".error \"unsupported memory prim: ", concat(sir_term_root_node(term).name, "\"\n")), "")
+            }
+        }
     }
 }
 
