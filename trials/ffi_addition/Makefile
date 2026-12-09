@@ -68,7 +68,11 @@ APP_DIRS := \
 	app_frame_buf_nonretaining_wrapper \
 	app_text_pick_results \
 	app_text_pick_loop \
-	app_text_pick_round_trip
+	app_text_pick_round_trip \
+	app_foreign_raw_pair_with_scalars \
+	app_foreign_raw_pair_tail_position \
+	app_ffi_same_unit_adapter \
+	app_foreign_raw_pair_small_scalars
 
 GUARDED_APP_DIRS := \
 	$(APP_GUARDED_ONCE_DIR) \

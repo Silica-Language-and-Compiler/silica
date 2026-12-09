@@ -225,3 +225,48 @@ int64_t silica_retain_slots_check4_all(int64_t n) {
     }
     return bad;
 }
+
+/* Raw pointer-plus-length pairs among other parameters (wrapper specification §6.1-6.2): the Silica caller
+ * supplies each pair as one string or buf argument. silica_ffi_scaled_sum: scale * (sum of the bytes) + bias. */
+int64_t silica_ffi_scaled_sum(int64_t scale, const uint8_t *data, uint64_t len, int64_t bias) {
+    int64_t sum = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        sum += (int64_t)data[i];
+    }
+    return scale * sum + bias;
+}
+
+/* Two pairs: scale_a * (sum of a) + scale_b * (sum of b). */
+int64_t silica_ffi_two_pairs(int64_t scale_a, const uint8_t *a, uint64_t a_len,
+                             int64_t scale_b, const uint8_t *b, uint64_t b_len) {
+    int64_t sum_a = 0;
+    int64_t sum_b = 0;
+    for (uint64_t i = 0; i < a_len; i++) {
+        sum_a += (int64_t)a[i];
+    }
+    for (uint64_t i = 0; i < b_len; i++) {
+        sum_b += (int64_t)b[i];
+    }
+    return scale_a * sum_a + scale_b * sum_b;
+}
+
+/* Six scalars, then the pair last (eight C parameters: on x86-64 the pair is two stack words):
+ * a + 10 b + 100 c + 1000 d + 10000 e + 100000 f + 1000000 * (sum of the bytes) + 100000000 * len. */
+int64_t silica_ffi_tail_pair(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f,
+                             const uint8_t *data, uint64_t len) {
+    int64_t sum = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        sum += (int64_t)data[i];
+    }
+    return a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * f + 1000000 * sum + 100000000 * (int64_t)len;
+}
+
+/* Board-sized pair at a non-first position (at most six 32-bit argument words: 1 + 1 + 2 + 1 = 5): a scalar, the
+ * pair, then a scalar. scale * (sum of the bytes) + bias. */
+int64_t silica_ffi_mid_pair_small(int32_t scale, const uint8_t *data, uint64_t len, int32_t bias) {
+    int64_t sum = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        sum += (int64_t)data[i];
+    }
+    return (int64_t)scale * sum + (int64_t)bias;
+}

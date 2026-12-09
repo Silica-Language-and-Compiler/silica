@@ -44,16 +44,18 @@
 # linked again with --defsym _silica_main_stack_req / _silica_main_aux_req set to those bounds plus
 # margin (a quarter, at least 128 bytes, then the 64-byte guard band, rounded up to 64) and
 # _silica_rt_depth_reserve set to the deepest runtime chain emitted code can call (the limit every
-# emitted prologue checks against). A main the walk cannot bound keeps the script's defaults
-# (128 KB + 64 KB) and the .stack file says why; when only its auxiliary stack has no bound (a list,
+# emitted prologue checks against). A main the walk cannot bound keeps the script's machine default
+# (128 KB) and the .stack file says why; when only its auxiliary stack has no bound (a list,
 # a string or another value of run-time size built in main's frame) the machine stack keeps its
-# bound and the auxiliary stack alone takes 16 KB (BOARD_MAIN_AUX_UNBOUNDED=N overrides, a multiple of
-# 64). No recursion and no call through a function value is reachable from such a main, so what its
-# auxiliary stack holds beyond the fixed reservations is a fixed number of values of run-time size (a
-# reply or another result moved into main's frame, a string a runtime call builds), not a structure
-# built level by level; 64 KB stays for the main that recurses, whose auxiliary use grows with its
-# depth. The second link moves only the heap/stack boundary, so the bound taken from the first image
-# holds for the second.
+# bound. In both unbounded cases the auxiliary stack takes 32 KB by default
+# (BOARD_MAIN_AUX_UNBOUNDED=<bytes, a multiple of 64> overrides both). What the auxiliary stack holds
+# beyond the fixed reservations is a value of run-time size (a reply or another result moved into
+# main's frame, a string a runtime call builds). Measured on the board (2026-12-08): 16 KB is too small
+# (transport_addition/transport_storelog aborts out of memory, transport_etf_rejections hits the stack
+# guard), 32 KB and 64 KB both pass, and 64 KB left transport_addition/transport_etf_list_sum 12,224
+# bytes over the RAM below the ROM's area, so it was 64 KB until 2026-12-08 and is 32 KB now (20,544 bytes
+# spare on that trial). The second link moves only the heap/stack boundary, so the
+# bound taken from the first image holds for the second.
 #
 # Toolchain: Espressif's xtensa-esp-elf GCC (assembler, linker, libgcc) and esptool from the
 # ESP-IDF Python environment. No ESP-IDF component, header or library is linked.
@@ -193,9 +195,9 @@ case "$status $aux" in
         ;;
     "bounded unbounded"*)
         # only the auxiliary stack has no bound (a frame allocation or an evacuation of run-time
-        # size): the machine stack keeps its bound, the auxiliary stack takes 16 KB (see the header)
+        # size): the machine stack keeps its bound, the auxiliary stack takes 32 KB (see the header)
         stack=$(size_with_margin "$machine")
-        auxsz=$(( ${BOARD_MAIN_AUX_UNBOUNDED:-0x4000} ))
+        auxsz=$(( ${BOARD_MAIN_AUX_UNBOUNDED:-0x8000} ))
         link -Wl,--defsym,_silica_main_stack_req=$stack -Wl,--defsym,_silica_main_aux_req=$auxsz \
              -Wl,--defsym,_silica_rt_depth_req=$rt_depth
         printf 'main_stack %d\nmain_aux %d\nbound_machine %d\nbound_aux %s\nrt_depth %d\nstatus %s\n' \
@@ -204,8 +206,9 @@ case "$status $aux" in
     *)
         # unbounded (recursion from main, a call through a function value, or an untracked SP
         # store): the script's defaults stay; the reserve is still exact for this image
-        link -Wl,--defsym,_silica_rt_depth_req=$rt_depth
-        stack=$(( 0x20000 )); auxsz=$(( 0x10000 ))
+        # the machine stack keeps 128 KB; the auxiliary stack takes 32 KB (see the header)
+        stack=$(( 0x20000 )); auxsz=$(( ${BOARD_MAIN_AUX_UNBOUNDED:-0x8000} ))
+        link -Wl,--defsym,_silica_main_aux_req=$auxsz -Wl,--defsym,_silica_rt_depth_req=$rt_depth
         reason=$status; case "$aux" in unbounded*) [ "$status" = bounded ] && reason="aux $aux" ;; esac
         printf 'main_stack %d\nmain_aux %d\nbound_machine %s\nbound_aux %s\nrt_depth %d\nstatus %s\n' \
             "$stack" "$auxsz" "$machine" "$aux" "$rt_depth" "$reason" > "$out.stack"

@@ -53,6 +53,8 @@ Memory is zeroed on claim and again on release on every target (specification se
 | ESP32-S3_raw | 97,056 |
 | STM32-L476RG_raw (Nucleo) | 116,718 |
 
+On the Nucleo, with the return-path clearing, `claim_free_app` measured 117,331 ns per 8 KiB claim and free on 2026-12-07 (three runs, identical; 16 warm-up and 10,000 timed cycles, checksum 50005000), against the 116,718 ns baseline from commit 2c30640a41: +613 ns, +0.53%. The figure includes all emitter changes since that commit, not only the clearing.
+
 On the Nucleo the zero loop was 480.6 us per claim before the faster loop (commit 275d6b4173) and 61.2 us after it, with zeroing on claim only. `clearing_memory_white_paper.md` in `claim_free_app/` has the full history.
 
 ```sh

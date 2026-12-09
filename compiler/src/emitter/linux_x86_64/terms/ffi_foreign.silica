@@ -37,6 +37,7 @@ export emit_foreign_scratch_setup_string_in_only/0;
 export foreign_call_uses_heap_scratch/3;
 export needs_string_in_marshal/2;
 export emit_foreign_tail_call/4;
+export encoded_binding_has_pair/2;
 
 
 // Local SIRTerm arena helpers (sir_ast node accessors are not exported).
@@ -564,6 +565,154 @@ fn emit_buf_in_marshal() -> string {
     "    mov rsi, QWORD PTR [rdi - 8]\n"
 }
 
+// --- pointer-plus-length pairs among other parameters (wrapper spec §6.1, §6.2) ----------------------
+//
+// A raw binding's `name_ptr: uint8, name_len: uint64` pair is supplied by ONE Silica argument, a string
+// or a buf(L, Space, uint8, N), wherever the pair sits and however many pairs there are. The call site
+// evaluates one VR home per Silica argument (X0.. for the integer class, D0.. for floats), so the C
+// argument list, which has one more integer register per pair, is made here:
+//   1. every integer argument moves from its Silica register to its C register, the last one first
+//      (a C register is never below the Silica one, so no move overwrites a value still to move);
+//   2. each string is copied into a block of this frame (emit_string_in_marshal) and its pointer and
+//      byte count take the pair's two homes. The copy calls a helper, so X0-X7 wait in a 64-byte
+//      save area on SP meanwhile, laid out by C argument; the area is zeroed when it is released;
+//   3. each buf's count word, just below its data, is loaded into the register after its pointer.
+// A binding whose whole parameter list is one pair keeps the direct forms above (needs_string_in_marshal,
+// needs_buf_in_marshal); this is every other binding, and emits nothing for one without a pair. X6 and
+// X7 are the 7th and 8th integer arguments, which x86_call_c pushes; a hidden result pointer shifts
+// every home up one afterwards (emit_sret_hidden_arg_shift), as for the direct forms.
+
+// (the first field of a param_types text, the fields after it).
+fn first_param_field(param_types: string) -> (string, string) {
+    sep: int64 <- find_field_sep(param_types, param_type_sep(), 0);
+    case sep < 0 of {
+        true -> (param_types, "");
+        false -> (substring(param_types, 0, sep), substring_to_end(param_types, sep + length_bytes(param_type_sep())))
+    }
+}
+
+// The type of the call's Silica argument k (0-based), "" when the call has no such argument: the
+// first argument is the call's inner child, the others hang off its right child as a chain of
+// user_call_rest nodes that ends in the last argument itself.
+fn call_arg_type_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: int64) -> string {
+    case k <= 0 of {
+        true -> sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
+        false -> rest_arg_type_at(sir_term_at(term, sir_term_root_node(term).right_expr), k - 1)
+    }
+}
+
+fn rest_arg_type_at(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: int64) -> string {
+    case sir_term_root_node(rest).kind < 0 of {
+        true -> "";
+        false -> case sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case k <= 0 of {
+                true -> sir_term_root_node(sir_term_at(rest, sir_term_root_node(rest).inner)).type_name;
+                false -> rest_arg_type_at(sir_term_at(rest, sir_term_root_node(rest).right_expr), k - 1)
+            };
+            false -> case k <= 0 of {
+                true -> sir_term_root_node(rest).type_name;
+                false -> ""
+            }
+        }
+    }
+}
+
+fn int_arg_reg(i: int64) -> string {
+    concat("X", atom_table@int64_to_decimal_string(i))
+}
+
+fn save_slot(c: int64) -> string {
+    concat("[SP, #", concat(atom_table@int64_to_decimal_string(c * 8), "]"))
+}
+
+// One string of a pair at C register c: the handle from its save slot, the copy, then the pointer
+// and the byte count into the pair's two slots.
+fn string_pair_step(c: int64) -> string {
+    load: string <- x86_mem@x86_ldr("X0", save_slot(c));
+    store: string <- concat(x86_mem@x86_str("X0", save_slot(c)), x86_mem@x86_str("X1", save_slot(c + 1)));
+    concat(load, concat(emit_string_in_marshal(), store))
+}
+
+// Walks the C parameters from `param_types` on: k is the Silica argument in hand, g the integer
+// register the call site left it in, c the integer register C reads it from. Answers (the register
+// moves, last argument first; the buf count loads; the string steps; the integer registers C reads).
+fn pair_plan(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_types: string, k: int64, g: int64, c: int64) -> (string, string, string, int64) {
+    case length_bytes(param_types) == 0 of {
+        true -> ("", "", "", c);
+        false -> {
+            (head: string, rest: string) <- first_param_field(param_types);
+            (second: string, rest_after_pair: string) <- first_param_field(rest);
+            arg_type: string <- call_arg_type_at(term, k);
+            case param_field_is_float(head) of {
+                true -> pair_plan(term, rest, k + 1, g, c);
+                false -> {
+                    move: string <- case c == g of {
+                        true -> "";
+                        false -> x86_isa@x86_mov(int_arg_reg(c), int_arg_reg(g))
+                    };
+                    case head == "uint8" and second == "uint64" and (arg_type == "string" or is_uint8_buf_type(arg_type)) of {
+                        true -> {
+                            (moves_after: string, bufs_after: string, strings_after: string, used: int64) <- pair_plan(term, rest_after_pair, k + 1, g + 1, c + 2);
+                            buf_load: string <- case arg_type == "string" of {
+                                true -> "";
+                                false -> x86_mem@x86_ldr(int_arg_reg(c + 1), concat("[", concat(int_arg_reg(c), ", #-8]")))
+                            };
+                            string_step: string <- case arg_type == "string" of {
+                                true -> string_pair_step(c);
+                                false -> ""
+                            };
+                            (concat(moves_after, move), concat(buf_load, bufs_after), concat(string_step, strings_after), used)
+                        };
+                        false -> {
+                            (moves_after: string, bufs_after: string, strings_after: string, used: int64) <- pair_plan(term, rest, k + 1, g + 1, c + 1);
+                            (concat(moves_after, move), bufs_after, strings_after, used)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// True when `local_name` is a foreign binding (in the encoded list of encode_bindings_for_outer) with a
+// pointer-plus-length pair among its parameters. A call of such a binding marshals its string or buf
+// argument in the calling frame and needs that frame until the C function has returned, so it is never
+// lowered as a tail call: emit_foreign_tail_call marshals nothing (emitter_core kind5_frame_blocks_tail).
+fn encoded_binding_has_pair(encoded: string, local_name: string) -> boolean {
+    (found: boolean, _: string, param_types: string, _: string) <- lookup_in_encoded(encoded, local_name);
+    found and param_fields_have_pair(param_types)
+}
+
+fn param_fields_have_pair(param_types: string) -> boolean {
+    case length_bytes(param_types) == 0 of {
+        true -> false;
+        false -> {
+            (head: string, rest: string) <- first_param_field(param_types);
+            (second: string, _: string) <- first_param_field(rest);
+            case head == "uint8" and second == "uint64" of {
+                true -> true;
+                false -> param_fields_have_pair(rest)
+            }
+        }
+    }
+}
+
+fn emit_pair_arguments(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_types: string) -> string {
+    (moves: string, bufs: string, strings: string, used: int64) <- pair_plan(term, param_types, 0, 0, 0);
+    has_pair: boolean <- length_bytes(bufs) > 0 or length_bytes(strings) > 0;
+    save: string <- concat(x86_isa@x86_sub("SP", "SP", "#64"), concat(concat(x86_mem@x86_stp("X0", "X1", "[SP, #0]"), x86_mem@x86_stp("X2", "X3", "[SP, #16]")), concat(x86_mem@x86_stp("X4", "X5", "[SP, #32]"), x86_mem@x86_stp("X6", "X7", "[SP, #48]"))));
+    reload: string <- concat(concat(x86_mem@x86_ldp("X0", "X1", "[SP, #0]"), x86_mem@x86_ldp("X2", "X3", "[SP, #16]")), concat(x86_mem@x86_ldp("X4", "X5", "[SP, #32]"), x86_mem@x86_ldp("X6", "X7", "[SP, #48]")));
+    zero: string <- concat(concat(x86_mem@x86_stp("XZR", "XZR", "[SP, #0]"), x86_mem@x86_stp("XZR", "XZR", "[SP, #16]")), concat(x86_mem@x86_stp("XZR", "XZR", "[SP, #32]"), x86_mem@x86_stp("XZR", "XZR", "[SP, #48]")));
+    restore: string <- concat(reload, concat(zero, x86_isa@x86_add("SP", "SP", "#64")));
+    case has_pair and used > 8 of {
+        true -> ".error \"a foreign call with a pointer-length pair and more than eight integer arguments is not supported on this target\"\n";
+        false -> case length_bytes(strings) == 0 of {
+            true -> concat(moves, bufs);
+            false -> concat(moves, concat(save, concat(strings, concat(restore, bufs))))
+        }
+    }
+}
+
 fn emit_string_in_cleanup() -> string {
     ""
 }
@@ -608,7 +757,7 @@ fn emit_foreign_user_call(
         true -> emit_string_in_marshal();
         false -> case needs_buf_in_marshal(ctx.param_types, ctx.arg1_type) of {
             true -> emit_buf_in_marshal();
-            false -> ""
+            false -> emit_pair_arguments(term, ctx.param_types)
         }
     };
     // After string_in (which calls a runtime helper), X8 = rbx may have been clobbered: the sret struct
