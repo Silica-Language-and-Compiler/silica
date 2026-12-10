@@ -38,6 +38,7 @@ export emit_buf_bounds_check/3;
 export emit_buf_store/3;
 export is_buf_word_read_prim/1;
 export is_buf_word_write_prim/1;
+export is_buf_bulk_prim/1;
 export module_uses_region_allocation/1;
 export module_uses_alloc_region/1;
 export emit_region_helpers/0;
@@ -94,7 +95,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_memory_prim(name: string) -> boolean {
-    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes" or name == "zeroize" or name == "con_time_buf_eq" or buf_word_prim_width(name) > 0
+    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes" or name == "zeroize" or name == "con_time_buf_eq" or buf_word_prim_width(name) > 0 or is_buf_bulk_prim(name)
 }
 
 // ref_eq(a, b): X1 = ref A, X2 = ref B -> boolean in dest (pointer identity).
@@ -707,6 +708,73 @@ fn emit_con_time_buf_eq(term: { nodes: List[{ kind: int64, type_name: string, va
     }
 }
 
+// The whole-buffer prims (specification §12.3.3): copy_buf(dst, src), xor_buf(dst, src) and
+// fill_buf(buffer, value). The prim's name is the operation; the instructions are this target's own
+// choice.
+fn is_buf_bulk_prim(name: string) -> boolean {
+    name == "copy_buf" or name == "xor_buf" or name == "fill_buf"
+}
+
+// copy_buf / xor_buf: X1 = dst, X2 = src. fill_buf: X1 = the buffer, X2 = the value. The element counts
+// are the words below element 0 (emit_alloc_buf); the element size comes from the first operand's
+// buffer type (the type checker holds dst and src to one element type). copy_buf and xor_buf compare
+// the two counts once, before the loop; a difference is L_buf_bounds, the path of an out-of-bounds
+// index. Then one loop over whole elements, from the last to the first, each moved with a load and a
+// store of the element's own width: no check inside the loop, nothing leaves it early and no branch
+// looks at an element, so the time depends on the length alone. The only branches are the length test,
+// the zero-length test and the loop's own on the counter. Each element is read before it is written
+// and no element depends on another, so dst and src may be one buffer (copy_buf then changes nothing
+// and xor_buf clears it). The stores are emitted as written for every call (emit_zeroize). X16 = the
+// elements left, X17 = the second count, X9 / X10 = the element: the scratch registers of every prim.
+// X1 and X2 are kept. Result unit, as buf_store: nothing is written to the destination.
+fn emit_buf_bulk(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    name: string <- sir_term_root_node(term).name;
+    buf_type: string <- sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
+    case length_bytes(prims_tuple@buf_elem_type(buf_type)) > 0 of {
+        false -> concat(concat(".error \"", name), ": the operand's type is not a buffer type\"\n");
+        true -> {
+            shift: int64 <- elem_size_shift_from_buf_type(buf_type);
+            // The addressing of element X16 of the buffer in X1 / X2, and the register form of the
+            // element's width (the W forms store the low 1, 2 or 4 bytes).
+            at_dst: string <- case shift of {
+                0 -> "[X1, X16]\n";
+                1 -> "[X1, X16, LSL #1]\n";
+                2 -> "[X1, X16, LSL #2]\n";
+                _: int64 -> "[X1, X16, LSL #3]\n"
+            };
+            at_src: string <- case shift of {
+                0 -> "[X2, X16]\n";
+                1 -> "[X2, X16, LSL #1]\n";
+                2 -> "[X2, X16, LSL #2]\n";
+                _: int64 -> "[X2, X16, LSL #3]\n"
+            };
+            load: string <- case shift of {
+                0 -> "    LDRB W";
+                1 -> "    LDRH W";
+                2 -> "    LDR W";
+                _: int64 -> "    LDR X"
+            };
+            store: string <- case shift of {
+                0 -> "    STRB W";
+                1 -> "    STRH W";
+                2 -> "    STR W";
+                _: int64 -> "    STR X"
+            };
+            case name == "fill_buf" of {
+                true -> concat(concat("    LDR X16, [X1, #-8]\n    CBZ X16, 95f\n94:\n    SUB X16, X16, #1\n", concat(concat(store, "2, "), at_dst)), "    CBNZ X16, 94b\n95:");
+                false -> {
+                    head: string <- "    LDR X16, [X1, #-8]\n    LDR X17, [X2, #-8]\n    CMP X16, X17\n    B.NE L_buf_bounds\n    CBZ X16, 95f\n94:\n    SUB X16, X16, #1\n";
+                    fold: string <- case name == "xor_buf" of {
+                        true -> concat(concat(concat(load, "10, "), at_dst), "    EOR X9, X9, X10\n");
+                        false -> ""
+                    };
+                    concat(concat(concat(head, concat(concat(load, "9, "), at_src)), concat(fold, concat(concat(store, "9, "), at_dst))), "    CBNZ X16, 94b\n95:")
+                }
+            }
+        }
+    }
+}
+
 // fresh_lifetime(): returns unique lifetime value. No args.
 // Stack-based: use SP as unique identifier (each call has distinct SP).
 fn emit_fresh_lifetime(dest: string) -> string {
@@ -778,7 +846,7 @@ fn emit_alloc_rec_region(term: { nodes: List[{ kind: int64, type_name: string, v
 // A buffer access branches to L_buf_bounds (emit_buf_bounds_check), which emit_region_helpers
 // defines, so a module whose only buffer use is reading a buffer it was passed needs the helpers too.
 fn is_buf_access_prim(name: string) -> boolean {
-    name == "buf_load" or name == "read_buf" or name == "buf_store" or name == "write_buf" or name == "random_bytes" or buf_word_prim_width(name) > 0
+    name == "buf_load" or name == "read_buf" or name == "buf_store" or name == "write_buf" or name == "random_bytes" or buf_word_prim_width(name) > 0 or name == "copy_buf" or name == "xor_buf"
 }
 
 // Descends into the children of every kind rather than a list of the kinds that were expected to
@@ -1024,6 +1092,9 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "random_bytes" -> emit_random_bytes();
         "zeroize" -> emit_zeroize(term);
         "con_time_buf_eq" -> emit_con_time_buf_eq(term, dest);
+        "copy_buf" -> emit_buf_bulk(term);
+        "xor_buf" -> emit_buf_bulk(term);
+        "fill_buf" -> emit_buf_bulk(term);
         _: string -> case is_buf_word_read_prim(sir_term_root_node(term).name) of {
             true -> emit_buf_word_load(term, dest);
             false -> case is_buf_word_write_prim(sir_term_root_node(term).name) of {

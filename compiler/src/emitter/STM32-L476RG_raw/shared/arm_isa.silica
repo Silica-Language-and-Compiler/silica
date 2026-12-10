@@ -62,6 +62,8 @@ export xt_cmp_set/4;
 export xt_cmp_mask/4;
 export xt_zero_bytes/2;
 export xt_buf_eq_mask/4;
+export xt_buf_move/5;
+export xt_buf_fill/3;
 export xt_byte_swap/3;
 export xt_cmp_branch/4;
 export xt_branch_below_frame/2;
@@ -860,6 +862,102 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
             body: string <- concat(concat("90:\n", op3("sub", "r8", "r8", step)), concat(concat(pair, concat(ins("eor", "r10, r10, r12"), ins("orr", "r11, r11, r10"))), concat(ins("cmp", "r8, #0"), ins("bne.w", "90b"))));
             mask: string <- concat("91:\n", concat(concat(ins("subs", "r11, r11, #1"), ins("sbc", "r10, r10, r10")), op2("mov", "r11", "r10")));
             concat(concat(concat(lengths, head), concat(body, mask)), put_result(dst, "r10", "r11"))
+        }
+    }
+}
+
+// copy_buf / xor_buf: every element of the buffer d takes the element of the buffer s at the same index
+// (with_xor false), or its own value XOR that element (with_xor true). shift = log2 of the element size
+// (0 to 3). d and s must have machine-register homes (the emitter passes X1 and X2: r2 and r4 are the
+// buffer addresses) and are read, not written, so the scratch registers are enough: r8 = the bytes
+// left (the piece moved is the one at offset r8, from the last to the first), r10 = one piece, r12 =
+// d's piece for the XOR. The counts (the low words of the 8-byte length words below element 0) are
+// compared once, before the loop: on a difference the call is to abort_entry, inline (prims_memory
+// emit_abort_when), and nothing is read or written. A piece is the element, or one of the two 32-bit
+// words of an 8-byte element; each is read whole before it is written and no piece depends on another,
+// so d and s may be one buffer. No branch looks at a piece, and there is no IT block.
+fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entry: string) -> string {
+    case arm_vr@vr_is_phys(d) and arm_vr@vr_is_phys(s) of {
+        false -> "    .error \"copy_buf / xor_buf: the buffer operands must be in machine registers\"\n";
+        true -> {
+            rd: string <- arm_vr@vr_phys_lo(d);
+            rs: string <- arm_vr@vr_phys_lo(s);
+            load_op: string <- case shift of {
+                0 -> "ldrb";
+                1 -> "ldrh";
+                _: int64 -> "ldr"
+            };
+            store_op: string <- case shift of {
+                0 -> "strb";
+                1 -> "strh";
+                _: int64 -> "str"
+            };
+            step: string <- case shift of {
+                0 -> "#1";
+                1 -> "#2";
+                _: int64 -> "#4"
+            };
+            to_bytes: string <- case shift > 0 of {
+                true -> op3("lsl", "r8", "r8", concat("#", arm_vr@xt_itos(shift)));
+                false -> ""
+            };
+            at_d: string <- concat("[", concat(rd, ", r8]"));
+            at_s: string <- concat("[", concat(rs, ", r8]"));
+            counts: string <- concat(ins("ldr", concat("r8, [", concat(rd, ", #-8]"))), ins("ldr", concat("r10, [", concat(rs, ", #-8]"))));
+            lengths: string <- concat(concat(counts, concat(ins("cmp", "r8, r10"), ins("beq.w", "1f"))), concat(xt_call(abort_entry), "1:\n"));
+            head: string <- concat(concat(ins("cmp", "r8, #0"), ins("beq.w", "95f")), to_bytes);
+            fold: string <- case with_xor of {
+                true -> concat(ins(load_op, concat("r12, ", at_d)), ins("eor", "r10, r10, r12"));
+                false -> ""
+            };
+            piece: string <- concat(concat(ins(load_op, concat("r10, ", at_s)), fold), ins(store_op, concat("r10, ", at_d)));
+            body: string <- concat(concat("94:\n", op3("sub", "r8", "r8", step)), concat(piece, concat(ins("cmp", "r8, #0"), ins("bne.w", "94b"))));
+            concat(concat(lengths, head), concat(body, "95:\n"))
+        }
+    }
+}
+
+// fill_buf: every element of the buffer p takes the value v. shift = log2 of the element size (0 to 3);
+// the store is of the element's width, the low bytes of v, an 8-byte element as the two 32-bit words
+// every 64-bit value is held as here. p must have a machine-register home (the emitter passes X1) and
+// is read, not written, as v is (through r10 / r11 when it has no registers of its own). r8 = the bytes
+// left (the element written is the one at offset r8, from the last to the first), r12 = the address of
+// an 8-byte element; a count of 0 stores nothing.
+fn xt_buf_fill(p: string, v: string, shift: int64) -> string {
+    case arm_vr@vr_is_phys(p) of {
+        false -> "    .error \"fill_buf: the buffer operand must be in a machine register\"\n";
+        true -> {
+            rp: string <- arm_vr@vr_phys_lo(p);
+            value_load: string <- case shift == 3 of {
+                true -> opnd_load(v, "r10", "r11");
+                false -> opnd_load_lo(v, "r10")
+            };
+            vlo: string <- lo_of(v, "r10");
+            vhi: string <- hi_of(v, "r11");
+            store_op: string <- case shift of {
+                0 -> "strb";
+                1 -> "strh";
+                _: int64 -> "str"
+            };
+            step: string <- case shift of {
+                0 -> "#1";
+                1 -> "#2";
+                2 -> "#4";
+                _: int64 -> "#8"
+            };
+            to_bytes: string <- case shift > 0 of {
+                true -> op3("lsl", "r8", "r8", concat("#", arm_vr@xt_itos(shift)));
+                false -> ""
+            };
+            high_word: string <- case shift == 3 of {
+                true -> concat(op3("add", "r12", rp, "r8"), ins("str", concat(vhi, ", [r12, #4]")));
+                false -> ""
+            };
+            count: string <- ins("ldr", concat("r8, [", concat(rp, ", #-8]")));
+            head: string <- concat(concat(ins("cmp", "r8, #0"), ins("beq.w", "95f")), to_bytes);
+            stores: string <- concat(ins(store_op, concat(concat(vlo, ", ["), concat(rp, ", r8]"))), high_word);
+            body: string <- concat(concat("94:\n", op3("sub", "r8", "r8", step)), concat(stores, concat(ins("cmp", "r8, #0"), ins("bne.w", "94b"))));
+            concat(concat(value_load, count), concat(concat(head, body), "95:\n"))
         }
     }
 }
