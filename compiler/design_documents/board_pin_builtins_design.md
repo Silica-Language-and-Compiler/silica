@@ -180,7 +180,7 @@ crosstalk.
 ## 8. Error codes
 
 New diagnostics (unknown pin, reserved pin, bad mode/pull atom, input-only pin) take the next free numbers in
-the device range of `error_codes.md`; the codes are assigned when the checks are written and the failure
+the device range of `silica-specification.md` §1.6; the codes are assigned when the checks are written and the failure
 trials name them. E2220 is the existing code for a target that lacks the builtin.
 
 ## 9. Order of work
@@ -219,7 +219,7 @@ is not consulted by the builtins.
 - ESP32-S3 e-badge: the §5.1 table exactly (usable GPIO13-18, 35, 36; read-only 8, 9, 10, 11, 21, 33, 34, 47;
   22-25 and 27-32 not pins; every other number up to 48 reserved).
 
-**Error codes** (the next free numbers of the device range, `error_codes.md`):
+**Error codes** (the next free numbers of the device range, `silica-specification.md` §1.6):
 
 | Code | Name | Where |
 | --- | --- | --- |

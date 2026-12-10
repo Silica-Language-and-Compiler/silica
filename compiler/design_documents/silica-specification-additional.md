@@ -25,7 +25,7 @@
 | 3.8 Multiply by power of two | NOT implemented |
 | 4 Actor execution contract | Implemented as described; the behaviour's return forms are now the `(:reply, ...)` / `(:noreply, ...)` / state-only shapes of silica-specification.md section 15 |
 
-Rules 3.2 to 3.8 remain a specification of intent. A new error code for any of them must be registered in `../error_codes.md` when it is implemented.
+Rules 3.2 to 3.8 remain a specification of intent. A new error code for any of them must be registered in `silica-specification.md` §1.6 when it is implemented.
 
 ---
 

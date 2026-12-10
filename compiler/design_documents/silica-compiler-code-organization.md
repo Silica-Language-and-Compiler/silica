@@ -61,7 +61,7 @@ compiler/src/
 │   │                                   case/sequence/region/actor lowering, user calls, device calls
 │   ├── patterns/, effects/, types/
 ├── lowering_cleanup/               -- lowering_cleanup_core
-├── diagnostics/                    -- diagnostics_core (error codes and messages; registry in ../error_codes.md)
+├── diagnostics/                    -- diagnostics_core (error codes and messages; registry in `silica-specification.md` §1.6)
 ├── data_structures/                -- compiler_maps, string_escapes, string_parse
 ├── build_output/                   -- build_output (compiler artifacts written by the driver)
 ├── lib/                            -- OrderedMap, wbt_map, Supervisor (the compiler's own library copies)
@@ -120,7 +120,7 @@ Examples:
 1. **Lexer**: add a token kind or literal lexer under `lexer/` only if new tokens are needed.
 2. **Parser**: add a capability file under `parser/capabilities/` and wire it in at the constraint dispatcher.
 3. **Type checker**: add the rule under `type_checker/expressions/` (or `declarations/`, `traits/`), and register builtin signatures in `type_checker_builtin_signatures.silica` when it is a builtin.
-4. **Effect checker and diagnostics**: add effect rules to `effect_checker/`; register any new error code in `error_codes.md` and `diagnostics/`.
+4. **Effect checker and diagnostics**: add effect rules to `effect_checker/`; register any new error code in `silica-specification.md` §1.6 and `diagnostics/`.
 5. **SIR**: add lowering under `sir_generator/terms/` (or `declarations/`, `patterns/`).
 6. **Emitters**: implement the term in every backend under `emitter/*/terms/`; a backend that cannot yet do it must reject the program with a diagnostic rather than emit wrong code.
 7. **Trials**: add a trial under `trials/` with its `.scout` golden; a defect with no covering trial gets a trial even if the fix is deferred.

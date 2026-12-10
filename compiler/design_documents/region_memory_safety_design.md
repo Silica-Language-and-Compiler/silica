@@ -98,7 +98,7 @@ it says "by reading". Line numbers are from `apple_silicon_mac` unless stated. `
 
 **E2100 has two meanings.** `type_checker_memory_regions.silica:585` emits E2100 for "reference outlives region".
 `ffi/ffi_taint_checker.silica:453` emits it for external-danger taint in a produced value, which is the only meaning
-`error_codes.md:93` registers. No error golden uses E2100 in either meaning today, so the region meaning can be moved
+`silica-specification.md` §1.6 registers. No error golden uses E2100 in either meaning today, so the region meaning can be moved
 without touching goldens (§10).
 
 **No move, use-after-move or linearity diagnostic exists anywhere.** ROADMAP's "the compiler checks only a parameter
@@ -671,6 +671,8 @@ atomic_compare_exchange(c: ref(L, atomic, T), expected: T, new: T, order: atom) 
 load takes no `:release`, a store no `:acquire`), else **E2317**. An `atomic_*` operation on a non-atomic ref is
 **E2315**. The effects stay `mem(atomic)` plus `atomic` (`effect_checker_memory_regions`).
 
+**Status 2026-12-10.** The compiler has no `atomic_*` built-in, so E2315 and E2316 and E2317 are never emitted. The main specification (§17.1) promises none of these errors until the built-ins exist.
+
 ### 9.3 Lowering
 
 | Target | load / store | fetch_add | compare_exchange | allocation bump |
@@ -698,7 +700,7 @@ costs one atomic RMW per stdlib node allocation, which is uncontended in the com
 
 ## 10. Error codes
 
-**Update 2026-10-24 (decision 16).** The region checker enforces lifetimes and isolation only. The last column gives each code's disposition. Retired codes stay in the table as the record and stay numbered (numbers are not reused); the registry (`error_codes.md`, `error_codes.jsonld`) is not edited here. Codes that will need registry updates: E2300 (moved from E2100), E2302, E2310, E2311, E2315, E2316, E2317 and E2318 are to be registered as active; E2301 is also to be registered as active (a lifetime error, decision 22); E2303 to E2309 and E2312 are to be registered, if at all, as retired (E2308 and E2309 by decision 23); a new code for the `device_window` single-owner check is for the detailed design (decision 24); E2313 and E2314 are already registered.
+**Update 2026-10-24 (decision 16).** The region checker enforces lifetimes and isolation only. The last column gives each code's disposition. Retired codes stay in the table as the record and stay numbered (numbers are not reused); the registry (`silica-specification.md` §1.6) is not edited here. Codes that will need registry updates: E2300 (moved from E2100), E2302, E2310, E2311, E2315, E2316, E2317 and E2318 are to be registered as active; E2301 is also to be registered as active (a lifetime error, decision 22); E2303 to E2309 and E2312 are to be registered, if at all, as retired (E2308 and E2309 by decision 23); a new code for the `device_window` single-owner check is for the detailed design (decision 24); E2313 and E2314 are already registered.
 
 `E23xx` is unused (registry and sources). The block `E2300–E2318` becomes the region-safety family, next to the
 device family (E22xx). The type checker's "reference outlives region" moves from E2100 to E2300, which leaves E2100 with
@@ -729,9 +731,9 @@ its one registered meaning. E2319 and E2320, drafted for counted storage, were r
 Run-time outcomes, not codes (decided 2026-10-23): buffer bounds, invalid size and list index (actor failure `(:explicit, :buf_bounds)` /
 `:buf_invalid` / `:list_index` per Q9), region growth failure and H5's null paths (actor failure `(:explicit, :region_alloc_failed)`); each is abort 71 only in `main`.
 
-E2313 *BufferLengthMismatch* and E2314 *BufferIndexOutOfRange* (§8, spec §12.3.3) are registered in `compiler/error_codes.md` and `error_codes.jsonld`.
+E2313 *BufferLengthMismatch* and E2314 *BufferIndexOutOfRange* (§8, spec §12.3.3) are registered in `silica-specification.md` §1.6.
 
-**Status 2026-11-18.** Emitted by the compiler: E2300 (case a, FFI retention), E2301 and E2302 (region checker, under `strict region_check;`), E2311 and E2313/E2314 (type checker). E2300, E2301, E2302, E2311, E2313 and E2314 are registered in `compiler/error_codes.md` and `error_codes.jsonld`. Not emitted and not registered: E2310 and E2315 to E2318 (a grep of `compiler/src` finds none of them). **Status 2026-11-19:** E2318 is now emitted by the type checker (`b67521cd75`) and registered in `compiler/error_codes.md` (`63dffc7fd2`), with the error trials `compare_regions_e2318`, `compare_refs_e2318` and `compare_ref_opt_none_e2318`; E2310 and E2315 to E2317 are still neither emitted nor registered.
+**Status 2026-11-18.** Emitted by the compiler: E2300 (case a, FFI retention), E2301 and E2302 (region checker, under `strict region_check;`), E2311 and E2313/E2314 (type checker). E2300, E2301, E2302, E2311, E2313 and E2314 are registered in `silica-specification.md` §1.6. Not emitted and not registered: E2310 and E2315 to E2318 (a grep of `compiler/src` finds none of them). **Status 2026-11-19:** E2318 is now emitted by the type checker (`b67521cd75`) and registered in `silica-specification.md` §1.6 (`63dffc7fd2`), with the error trials `compare_regions_e2318`, `compare_refs_e2318` and `compare_ref_opt_none_e2318`; E2310 and E2315 to E2317 are still neither emitted nor registered.
 
 Each message carries `spec:§4.4.2`, `§12.1.4`, `§12.1.6`, `§12.4.1`, `§12.3.3` or `§17` and the standard metadata
 block (spec §1.6), like every other code.
