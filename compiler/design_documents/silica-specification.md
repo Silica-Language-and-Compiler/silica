@@ -207,8 +207,9 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | Range | Phase | Sections |
 | --- | --- | --- |
 | E0001 to E0007 | Lexer: characters, literals, comments | §2.1, §2.2, §2.3.2, §2.5 |
-| E1000 to E1073 | Parser: statements, blocks, declarations, literals, sequences | §3.10 (every code listed), §3.3.3, §3.3.5, §3.3.6, §3.4, §3.4.1, §3.4.2, §9.3.1, §15.4.8.5 |
-| E1009 to E1011, E4005 to E4018 | Module checker: `use`, `export`, module names, traits | §19.6.1 to §19.6.3 |
+| E1000 to E1073 | Parser: statements, blocks, declarations, literals, sequences | §3.10 (every code listed), §3.3.3, §3.3.5, §3.3.6, §3.4, §3.4.1, §3.4.2, §9.3.1, §15.4.8.5; the groupings of syntax errors are in §1.6.6 |
+| E1009 to E1011, E4005 to E4019 | Module checker: `use`, `export`, module names, traits, files listed in `silica.config` | §19.6.1 to §19.6.3 |
+| E1084, W4002, E9001 to E9003 | Build set-up and compiler defects: a missing `silica.config`, a failed interface extract, a compiler crash | §1.6.5 |
 | E1080, E4020 to E4026, W4001 | Parser and module checker: `dangerous_*` modules and foreign declarations | §26.3.3 |
 | E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
@@ -222,13 +223,13 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2110 to E2114 | Foreign declaration types and adapters | §26.3.6 |
 | E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
 | E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
-| E2220 to E2222, E2226, E2227 | Board pin built-ins | §9.2.2.5 |
+| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for device prims on a target without devices and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
 | E2313, E2314, E2323 to E2325 | Buffer lengths, offsets, views | §12.3.3, §22.3.8 |
 | E2318 | Comparison of regions, references, buffers | §12.2.4 |
 | E2321, W2300, E4037, E4039 | State release proof | §15.1.1.2 |
-| E2401 to E2418, W2401 | Wire transport, carriers, links | §16.4.1 to §16.4.11 |
+| E2401 to E2418, W2401 | Wire transport, carriers, links; E2003 and E2005 for the transport built-ins | §16.4.1 to §16.4.11, §22.19 |
 | E3000 to E3014 | Effect checker | §9.3.1, §9.3.3 |
 | E4001 | Internal check in the SIR generator; a program does not cause it | §1.6.4 |
 | E4036, E4038 | Pinned FFI actors | §26.3.8 |
@@ -237,16 +238,30 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 
 E2100 is the one number two rules share: a reference that outlives its region (§12.1.4) and external-danger data in a produced value (§26.3.7). The message tells them apart. The range E21xx is not reserved for lifetime errors: lifetime errors use E2100, and region binding errors use E2311 in the E23xx range.
 
-An error without a code is a defect, so every message a program can cause carries one. Four messages print without a metadata block; they are explained in §1.6.5.
+An error without a code is a defect, so every message the compiler prints carries one. Every error and every warning uses the structured format of §1.6.1, with the metadata block. The class word in the first line names the kind of defect: `LexicalError`, `ParseError`, `TypeError`, `EffectError`, `CodegenError`, `ModuleError`, `InternalError` and `ModuleWarning`. `InternalError` is the class of the E9xxx range: a defect in the compiler, not in the program. `ModuleWarning` is the class of a warning from the module checker (W4002); a warning prints `warning` as its `errorType`. The messages that report the build or the compiler itself are explained in §1.6.5.
 
-#### 1.6.5 Messages Printed Without the Metadata Block
+#### 1.6.5 Build and Compiler Messages
 
-Four messages print as plain lines. The first is reported against the build, the last two report a defect in the compiler:
+These messages report the build, not a construct in the source. Each uses the structured format of §1.6.1, with the file and line given below. The first two and the last are about the build; E9001 to E9003 report a defect in the compiler.
 
-- **E4012, two modules with one name.** The line reads `Error E4012: two modules named <name>: <file> and <file>`. Two files of one build may not share a module name (§19.3.1). Rename one of the files.
-- **`silica.config` not found or empty.** The line reads `Error: silica.config not found or empty. Create silica.config with one .silica file per line.` A build is the list of files in `silica.config`, one per line (§19.4.5). Run the compiler in the directory that holds `silica.config`. The next free code in the E1xxx range will name this condition.
-- **`Error: internal parse table missing file`.** The compiler lost a file it had already parsed. The cause is a compiler defect; the program is not at fault. The next free code in the E9xxx range will name it.
-- **`Error: the compiler crashed while compiling these units`.** The driver lists the units whose compilation ended in a crash of the compiler. This is a compiler defect; keep the listed files, they reproduce it. The next free code in the E9xxx range will name it.
+- **E1084, `silica.config` not found or empty** (`ModuleError`). The message reads `silica.config not found or empty. Create silica.config with one .silica file per line.` A build is the list of files in `silica.config`, one per line (§19.4.5). Run the compiler in the directory that holds `silica.config`. The location is `silica.config`, line 0.
+- **E4019, a listed file does not exist** (`ModuleError`, §19.6.1). The message reads `File not found: <file>. Check silica.config - the file listed does not exist.` Every line of `silica.config` names a file that exists. The location is the missing file, line 0.
+- **E4012, two modules with one name** (`ModuleError`, §19.6.1). The message reads `two modules named <name>: <file> and <file>. Every file in a build needs a distinct module name (spec 19.3.1).` Rename one of the files (§19.3.1).
+- **E9001, internal parse table missing a file** (`InternalError`). The message reads `internal parse table missing file <path>`. The compiler lost a file it had already parsed. The program is not at fault.
+- **E9002, the compiler crashed while compiling units** (`InternalError`). The message reads `the compiler crashed while compiling these units (recorded as failed):` and lists one unit per line. This is a compiler defect; keep the listed files, they reproduce it. The location is `silica.config`, line 0.
+- **E9003, the compiler crashed while compiling one unit** (`InternalError`). The message reads `the compiler crashed while compiling <unit>; the unit is recorded as failed and skipped`. The compiler goes on with the other units. The location is the unit, line 0.
+- **W4002, interface extract failed** (`ModuleWarning`, a warning). The message reads `iface extract failed for <module>`. The compiler could not write the interface of that module. The location is the module's source file, line 0.
+
+#### 1.6.6 Syntax Defects With No Specific Rule
+
+The parser groups its errors by the construct it was reading. The code names the group; the message names the defect and the place.
+
+- **E1000 to E1073, statements and declarations.** A statement, block, binding, `case`, `sequence`, function or type declaration that does not have the form §3 gives. Each code is listed with its rule in §3.10 and the sections it points to. The message gives the token where the parser stopped.
+- **E1040, a missing separator.** The parser expected `;` after a statement before the next statement. Look at the end of the previous statement.
+- **E1058, a reserved word used as a name.** A binding named `region` or another keyword (§2.2.1).
+- **E1081 to E1083, declarations with their own form.** `carried_on` (§16.4.9), `inline_fn` (§3.4.1.2) and `con_time_fn` (§3.4.1.3).
+- **E1000, a syntax defect with no specific rule.** The parser found a defect that none of the other codes describes. The location is the position before the defect: the defect is on the line before the reported line, or at the end of it. Read the construct there against its form in §3. A defect that shows up here often enough gets a code of its own, so E1000 reports a missing description, not a rule of the language.
+- **E1001, a parse failure with no code.** The unit is not valid Silica; read the form of the construct at the reported place (§3.10.6).
 
 ## 2. Lexical Structure
 
@@ -3746,6 +3761,8 @@ Print boolean, character and atom values to stdout. Returns `:ok` on success.
 
 All file I/O functions (read, write, directory operations) require the `device_io` effect.
 
+A target that has no file system rejects a file I/O built-in with **E2220** at compile time. A bare-metal board has none, so `read_lines`, `file_exists`, `delete_file` and `append_file` are rejected there: `the prim 'main.read_lines' cannot be compiled for STM32-L476RG_raw: ... file io is not supported on this target (no filesystem on bare metal)`. The message names the module, the function and the prim.
+
 #### 5.2.1 File Reading
 ```
 read_file(path: string) -> string proc[device_io]
@@ -3830,6 +3847,8 @@ contains(s: string, substr: string) -> boolean
 ```
 
 Check string prefixes, suffixes, and containment.
+
+Each predicate answers `boolean`. A result bound to another type is **E2003** (`starts_with returns boolean, got expected type string`).
 
 ### 5.4 Process Execution
 
@@ -5164,7 +5183,7 @@ poke(window: device_window(R, D), register: atom, value: T) -> atom proc[registe
 
 - **Where they may appear:** only in a `register_rwr` sequence of a device-worker behavior installed by `spawn_device` / `spawn_device_registered`, in a `device_*` module.
 - **Names:** `map_device`, `peek`, and `poke` are not reserved words, but they are builtins, so the builtin-name rule of §19.3.3 applies: an unqualified call is always the prim (and is rejected where it is not allowed, as above), and a module's own function with one of these names is called only module-qualified (`m@peek(...)`), never unqualified.
-- **Targets:** every port checks these rules the same way. An OS-hosted target rejects each call at compile time in its code generator, naming the module, function, and prim.
+- **Targets:** every port checks these rules the same way. A target that reaches no device rejects each call with **E2220** at compile time, naming the module, function, and prim: `the prim 'peek' cannot be compiled for linux_aarch64: ...`. The rule is that `map_device`, `peek` and `poke` compile only for a board target. The pin built-ins have the same rule (§9.2.2.5).
 
 Full rules (markers, device descriptions, access modes, handle movement, enforcement): [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7–§4.9, §10, §11.
 
@@ -13022,8 +13041,9 @@ silica-comp -I modules -I stdlib main.silica
 - **E4007**: a file declares its module twice (§19.1).
 - **E4008**: a module imports itself (§19.4).
 - **E4009**: a file names the same module in two `use` declarations (§19.3.1).
-- **E4012**: two files of one build have the same module name (§19.3.1); this error is printed without the metadata block (§1.6.5).
+- **E4012**: two files of one build have the same module name (§19.3.1): `two modules named <name>: <file> and <file>`. Rename one of the files (§1.6.5).
 - **E4016**: a module defines no `main/0`, exports no function and exports no trait (§19.1, §3.4.8).
+- **E4019**: a file listed in `silica.config` does not exist: `File not found: <file>. Check silica.config - the file listed does not exist.` Every line of `silica.config` names an existing file (§19.4.5). The message locates the missing file at line 0.
 
 #### 19.6.2 Export Validation Errors
 - **Undefined Export** (E4010): Exporting a function that doesn't exist in the module
@@ -15669,9 +15689,9 @@ fn first_word(r: region(L1, normal), b: buf(L1, normal, uint8, 64)) -> uint32 {
 }
 ```
 
-**Bounds are checked once, when the view is made.** The compiler rejects a view that cannot lie inside its parent when the parent's length is a literal: `N` larger than the parent's length, or a literal `offset` with `offset + N` beyond it, is E2314 (`buffer view out of range: view_buf asks for 20 elements but buf(L1, normal, uint8, 16) has length 16`). When the parent's length is a name or the offset is a run-time value, the check runs when the view is made: a view that does not fit, or a negative offset, ends the actor with `(:explicit, :buf_bounds)` (abort 71 in `main`), as an out-of-range `read_buf` does (§12.3.3). A negative literal offset is not rejected at compile time; the run-time check rejects it. A later access through the view is checked against `N`.
+**Bounds are checked once, when the view is made.** The compiler rejects a view that cannot lie inside its parent when the parent's length is a literal: `N` larger than the parent's length, or a literal `offset` with `offset + N` beyond it, is E2314 (`buffer view out of range: view_buf asks for 20 elements but buf(L1, normal, uint8, 16) has length 16`). A negative literal `offset` is E2314 too (`buffer view out of range: view_buf at literal offset -1 starts before element 0 of buf(L1, normal, uint8, 16)`). When the parent's length is a name or the offset is a run-time value, the check runs when the view is made: a view that does not fit, or a negative run-time offset, ends the actor with `(:explicit, :buf_bounds)` (abort 71 in `main`), as an out-of-range `read_buf` does (§12.3.3). A later access through the view is checked against `N`.
 
-**Accessing a view.** The `*_view` built-ins act on a view the way their `*_buf` counterparts act on a buffer. Each takes one kind of value: a `*_buf` built-in takes a buffer and a `*_view` built-in takes a view. Giving a view to a `*_buf` built-in is E2010 (`read_buf: first argument must have buf(R, Space, T, N) type; the argument is a buf_view, which read_view takes`), and the reverse is E2010 too. A built-in's other rules (element types, argument counts, effects) are those of its counterpart; a wrong argument count is E2005 and a wrong result type E2003.
+**Accessing a view.** The `*_view` built-ins act on a view the way their `*_buf` counterparts act on a buffer. Each takes one kind of value: a `*_buf` built-in takes a buffer and a `*_view` built-in takes a view. Giving a view to any `*_buf` built-in is E2010 and cites this section (`read_buf: first argument must have buf(R, Space, T, N) type; the argument is a buf_view, which read_view takes`), and the reverse is E2010 too. A built-in's other rules (element types, argument counts, effects) are those of its counterpart; a wrong argument count is E2005 and a wrong result type E2003.
 
 | View built-in | Buffer counterpart | Section of the counterpart |
 | --- | --- | --- |
@@ -15697,7 +15717,7 @@ An index outside the view's `N` elements, even when the buffer has an element th
 - **E2324.** A view is returned from a function, alone or inside another value; is a field of a record, an element of a tuple, list or sum, the target of a `ref` or an element of a buffer; is part of a function type; is a parameter of a foreign function; is an element of a tuple pattern or a parameter of a function literal; or is used as a type argument or part of a literal's type. The message states which. Bind a view to a name of its own, or pass it to a named function, and return the buffer or the numbers you read from it.
 - **E2325.** A view or a value that holds one is an argument to an actor built-in (`cast`, `call`, `send`, `spawn`, `spawn_*`, `move`): a view cannot be sent in a message, be a spawn's initial state or cross to another actor. Send the buffer's contents or send the buffer with its region (§12.1.6).
 - **E2323.** The signature of a function has `buf_view(L, ...)` but no `region(L, S)` parameter. Add the region to the same signature as a parameter `r: region(L, S)`.
-- **E2318.** Two views are compared with `==` or another comparison operator (§12.2.4).
+- **E2318.** Two views are compared with `==` or another comparison operator: `comparison operator == is not defined on ...: region, ref, ref?, buf, buf_view and device_window values have no equality or ordering` (§12.2.4).
 - **E2100.** A nested `sequence` block produces a view. A view cannot leave the sequence that made it (§12.1.4).
 - **E1072.** A function literal captures a name that is a view. A literal captures only names bound to integer literals (§3.3.6).
 - **E2010.** A `buf_view` type with other than four parameters, an empty region or element type, a length that is not a non-negative integer literal, or an `offset` or `length` of `view_buf` or `view_view` that is not accepted: `view_buf: the length must be a non-negative integer literal; a view's length is part of its type`.
@@ -16176,6 +16196,8 @@ actor_ref_bits(a: actor_ref) -> int64,  actor_ref_of_word(w: int64) -> actor_ref
 
 The byte builtins answer `int64`, not `uint8`, because arithmetic on the result is what every decoder does
 next.
+
+**Errors.** A call with another argument count than the signature has is **E2005** (`byte_at expects 2 argument(s)`). `to_int64` and `to_uint64` take an integer value bound to a typed name; any other argument type, or an expression whose type the compiler does not infer, is **E2003** (`to_int64 expects an integer argument bound to a typed name; got string`). A result position of another type than the built-in returns is **E2003** (`byte_at returns int64, got expected type string`). The `con_time_*` built-ins have their own rules in §7.3.2.
 ## 23. Runtime System
 
 ### 23.1 Execution Environment
