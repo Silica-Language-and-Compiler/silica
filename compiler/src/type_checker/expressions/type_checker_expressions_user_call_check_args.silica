@@ -47,6 +47,65 @@ fn check_user_call_args_recursive(expr: { nodes: List[{ kind: int64, value: stri
     }
 }
 
+// The result of checking one argument, with two rules stated in the call's terms (Lee 2026-12-10):
+//   E2326  the callee is a foreign binding and the argument's type is a view or holds one, whatever
+//          the check of the argument said (type_checker_expressions@call_view_guard states the rule);
+//   E2003  a name whose type is the formal's but for the lifetime: the message names both lifetimes
+//          and the parameter (type_checker_memory_regions@lifetime_mismatch_message).
+// `arg_type` is the argument's inferred type and `formal` the type it was checked against.
+fn arg_result_explained(r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, arg: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, arg_type: string, formal: string, call_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case contains(arg_type, "buf_view(") and type_checker_core@env_names_foreign_binding(context.env, type_checker_core@user_call_base_function_name(type_checker_expressions_helpers@expr_name(call_expr))) of {
+        true -> type_checker_core@type_check_err("E2326", type_checker_expressions_helpers@expr_loc(call_expr), type_checker_core@foreign_view_message(type_checker_expressions_helpers@expr_name(call_expr)), "sect22.3.8");
+        false -> case r.is_ok of {
+            true -> r;
+            false -> case r.error_code == "E2003" and type_checker_expressions_helpers@expr_kind(arg) == 1 of {
+                false -> r;
+                true -> {
+                    (is_lifetime: boolean, carrier: string, actual_lifetime: string, expected_lifetime: string) <- type_checker_memory_regions@lifetime_mismatch_parts(arg_type, formal);
+                    case is_lifetime of {
+                        false -> r;
+                        true -> type_checker_core@type_check_err("E2003", r.error_location, type_checker_memory_regions@lifetime_mismatch_message(type_checker_expressions_helpers@expr_name(arg), carrier, actual_lifetime, expected_lifetime, arg_site_text(call_expr, r.error_location.offset)), type_checker_memory_regions@lifetime_mismatch_section(carrier, r.spec_section))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// "parameter 2 of first" for the argument of `call_expr` that starts at `offset`; "the parameter of
+// first" when the position is not found (a function has at most 8 parameters).
+fn arg_site_text(call_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, offset: int64) -> string {
+    n: int64 <- arg_position(call_expr, offset, 1);
+    digit: string <- case n >= 1 and n <= 8 of {
+        true -> substring("12345678", n - 1, n);
+        false -> ""
+    };
+    case length_bytes(digit) == 0 of {
+        true -> concat("the parameter of ", type_checker_expressions_helpers@expr_name(call_expr));
+        false -> concat(concat(concat("parameter ", digit), " of "), type_checker_expressions_helpers@expr_name(call_expr))
+    }
+}
+
+// `expr` is the call or a node of its argument chain (kind 4, unnamed); its inner child is argument n.
+fn arg_position(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, offset: int64, n: int64) -> int64 {
+    case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_inner(expr)) == -1 of {
+        true -> 0;
+        false -> case type_checker_expressions_helpers@expr_loc(type_checker_expressions_helpers@expr_child_inner(expr)).offset == offset of {
+            true -> n;
+            false -> case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_right(expr)) == -1 of {
+                true -> 0;
+                false -> case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_right(expr)) == 4 and length_bytes(type_checker_expressions_helpers@expr_name(type_checker_expressions_helpers@expr_child_right(expr))) == 0 of {
+                    true -> arg_position(type_checker_expressions_helpers@expr_child_right(expr), offset, n + 1);
+                    false -> case type_checker_expressions_helpers@expr_loc(type_checker_expressions_helpers@expr_child_right(expr)).offset == offset of {
+                        true -> n + 1;
+                        false -> 0
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn check_user_call_args_walk(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, params_inner: string, expected_type: int64, return_type: string, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }, call_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, world: List[{ module_name: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], check_surface: fn({ nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, string, { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }, List[{ module_name: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } })) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_inner(expr)) == -1 of {
         true -> case length_bytes(params_inner) == 0 of {
@@ -75,7 +134,8 @@ fn check_user_call_args_walk(expr: { nodes: List[{ kind: int64, value: string, n
                     };
                     resolved_param: string <- type_checker_collections@resolve_call_formal(formal_bind, "", type_checker_expressions_user_call_check_args_result@call_acc_witness(call_expr, expected_type, context), first_param);
                     check_param: string <- type_checker_expressions_user_call_resolve_fit@specialize_trait_formal_from_actual(arg_inferred, resolved_param, world);
-                    (r1, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), check_param, context, world);
+                    (r1_raw, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), check_param, context, world);
+                    r1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- arg_result_explained(r1_raw, type_checker_expressions_helpers@expr_child_inner(expr), arg_inferred, check_param, call_expr, context);
                     case r1.is_ok of {
                         false -> r1;
                         true -> case length_bytes(rest_params) == 0 of {
@@ -99,7 +159,8 @@ fn check_user_call_args_walk(expr: { nodes: List[{ kind: int64, value: string, n
                                                 resolved_second: string <- type_checker_collections@resolve_call_formal(formal_bind, "", type_checker_expressions_user_call_check_args_result@call_acc_witness(call_expr, expected_type, context), second_param);
                                                 second_inferred: string <- type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_right(expr), context);
                                                 check_second: string <- type_checker_expressions_user_call_resolve_fit@specialize_trait_formal_from_actual(second_inferred, resolved_second, world);
-                                                (r2, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), check_second, context, world);
+                                                (r2_raw, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), check_second, context, world);
+                                                r2: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- arg_result_explained(r2_raw, type_checker_expressions_helpers@expr_child_right(expr), second_inferred, check_second, call_expr, context);
                                                 case r2.is_ok of {
                                                     false -> r2;
                                                     true -> type_checker_expressions_user_call_check_args_result@check_user_call_result_user_call(call_expr, expected_type, return_type, context, world)
@@ -135,7 +196,8 @@ fn check_user_call_pair_args_walk(expr: { nodes: List[{ kind: int64, value: stri
                 true -> type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(call_expr), concat(type_checker_expressions_helpers@expr_name(call_expr), " argument count mismatch"), "sect10.3.4");
                 false -> {
                     arg_type: string <- type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_inner(expr), context);
-                    (r1, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), type_checker_expressions_user_call_helpers@ptr_len_argument_expected(formal, is_pair, arg_type), context, world);
+                    (r1_raw, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), type_checker_expressions_user_call_helpers@ptr_len_argument_expected(formal, is_pair, arg_type), context, world);
+                    r1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- arg_result_explained(r1_raw, type_checker_expressions_helpers@expr_child_inner(expr), arg_type, type_checker_expressions_user_call_helpers@ptr_len_argument_expected(formal, is_pair, arg_type), call_expr, context);
                     case r1.is_ok of {
                         false -> r1;
                         true -> check_user_call_pair_args_next(expr, rest_params, expected_type, return_type, context, call_expr, world, check_surface)
@@ -168,7 +230,8 @@ fn check_user_call_pair_args_next(expr: { nodes: List[{ kind: int64, value: stri
                         true -> type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(call_expr), concat(type_checker_expressions_helpers@expr_name(call_expr), " argument count mismatch"), "sect10.3.4");
                         false -> {
                             arg_type: string <- type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_right(expr), context);
-                            (r2, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), type_checker_expressions_user_call_helpers@ptr_len_argument_expected(formal, is_pair, arg_type), context, world);
+                            (r2_raw, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), type_checker_expressions_user_call_helpers@ptr_len_argument_expected(formal, is_pair, arg_type), context, world);
+                            r2: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- arg_result_explained(r2_raw, type_checker_expressions_helpers@expr_child_right(expr), arg_type, type_checker_expressions_user_call_helpers@ptr_len_argument_expected(formal, is_pair, arg_type), call_expr, context);
                             case r2.is_ok of {
                                 false -> r2;
                                 true -> type_checker_expressions_user_call_check_args_result@check_user_call_result_user_call(call_expr, expected_type, return_type, context, world)
