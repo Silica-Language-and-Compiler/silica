@@ -1,0 +1,73 @@
+// random_bytes inside actors (spec 22.3.3): the worker actor of the trial support module draws 8 random bytes itself and
+// asks two other actors, each of which fills a 32-byte buffer in its own behaviour and replies with its first 8 bytes read as
+// one uint64 (read_buf_le64). Actor a is asked twice. The values are never printed; each line reports a property that holds
+// on every run: no value is zero, and the four values (worker, a, b, a again) are pairwise different. A false failure
+// needs two equal 64-bit values or a zero one: a chance of about 2^-60 or less per run, so a failure is a defect.
+//
+// Expected output: four "true" lines, then the exit status 0.
+
+use trial_support_int64;
+
+fn drawer(msg: int64, state: uint64) -> (:reply, uint64, uint64) {
+    sequence proc[mem(normal), entropy]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, uint8, 32) <- alloc_buf(r, 32);
+        _: atom <- random_bytes(r, b, 32);
+        v: uint64 <- read_buf_le64(b, 0)
+    produces
+        pure (:reply, v, v)
+    end
+}
+
+fn draw_here() -> uint64 {
+    sequence proc[mem(normal), entropy]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, uint8, 8) <- alloc_buf(r, 8);
+        _: atom <- random_bytes(r, b, 8);
+        v: uint64 <- read_buf_le64(b, 0)
+    produces
+        pure v
+    end
+}
+
+fn report(label: string, ok: boolean) -> int64 {
+    sequence proc[device_io]
+        print_string(label);
+        print_string(": ");
+        print_boolean(ok);
+        println("")
+    produces
+        pure 0
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                a: actor_ref <- spawn(0, drawer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                b: actor_ref <- spawn(0, drawer, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                own: uint64 <- draw_here();
+                va: uint64 <- call(a, 1 impl ActorMessage {});
+                vb: uint64 <- call(b, 1 impl ActorMessage {});
+                va2: uint64 <- call(a, 2 impl ActorMessage {});
+                k1: boolean <- own != 0 and va != 0 and vb != 0 and va2 != 0;
+                k2: boolean <- own != va and own != vb and own != va2;
+                k3: boolean <- va != vb and va2 != vb;
+                k4: boolean <- va != va2;
+                _: int64 <- report("no value is zero", k1);
+                _: int64 <- report("worker draw differs from the actors' draws", k2);
+                _: int64 <- report("actors a and b draw different bytes", k3);
+                _: int64 <- report("actor a draws different bytes on its second call", k4)
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
