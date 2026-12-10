@@ -226,7 +226,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for device prims on a target without devices and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
-| E2313, E2314, E2323 to E2325 | Buffer lengths, offsets, views | §12.3.3, §22.3.8 |
+| E2313, E2314, E2323 to E2326 | Buffer lengths, offsets, views; E2326 is a view passed to foreign code | §12.3.3, §22.3.8, §26.3.6 |
 | E2318 | Comparison of regions, references, buffers | §12.2.4 |
 | E2321, W2300, E4037, E4039 | State release proof | §15.1.1.2 |
 | E2401 to E2418, W2401 | Wire transport, carriers, links; E2003 and E2005 for the transport built-ins | §16.4.1 to §16.4.11, §22.19 |
@@ -1679,7 +1679,7 @@ If you need to define a helper function that is only used within another functio
 - **Move the function to top-level**: Declare it at the module level and pass any needed context as parameters
 - **Use function literals (lambdas)**: Anonymous functions created with `fn(...) { ... }` can be used within expressions and can capture variables from their enclosing scope
 
-**Restriction: A function may have at most 8 parameters.** The AArch64 architecture provides 8 argument registers (X0–X7) per procedure call. Arguments beyond the first 8 must be passed on the stack, which is less efficient than register passing. Silica enforces this limit at parse time (error E1070) so that all parameters are passed in registers and code generation remains efficient. Functions requiring more than 8 arguments should be refactored to use tuples or records to group related parameters.
+**Restriction: A function takes at most 8 parameters.** A function with more than 8 parameters is error E1070 (`function '<f>' has more than 8 parameters; a function takes at most 8 parameters: group related parameters into a record or a tuple`). The parser reports it. Group related parameters into a record or a tuple.
 
 **Example - Invalid (nested function):**
 ```silica
@@ -1921,7 +1921,7 @@ con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
 | E1083 | `con_time_fn` is not followed by a function name (for example, it is written where a function type is expected). |
 | E4052 | The body holds a `case`, also one that comes in with the body of an `inline_fn` it calls. Use `con_time_select`. |
 | E4053 | The function is recursive, directly or through other `con_time_fn` functions; the message lists the functions in the cycle. |
-| E4054 | The body uses `/` or `%`, which take a data-dependent time on the M4, the Xtensa core and x86-64. |
+| E4054 | The body uses `/` or `%`. Integer division and remainder are not constant-time operations: the time they take can depend on their operands. Use shifts, masks or `con_time_select`. |
 | E4055 | The body calls something that is not a `con_time_fn`, an `inline_fn`, an allowed operator or conversion, or a `con_time_*` builtin (for example an ordinary `fn`). |
 | E4056 | The body is not pure: it holds a `sequence proc[...]` block. |
 | E4057 | The body uses `and` or `or`, which are short-circuit operators and compile to a branch. Combine masks with `band` and `bor`. |
@@ -3563,6 +3563,8 @@ buf(L1, normal, int64, capacity)      // buffer sized by runtime int64 value `ca
 Region-backed collections grow functionally: allocate a fresh region and larger `buf`, copy the live elements, and return a record containing the new region handle, capacity, and buffer. Code that needs a runtime size after effectful buffer operations should bind the size to a local value before the operations and use that saved value in the returned record.
 
 **Errors (E2010).** `buf(R, Space, T, N) requires 4 parameters`; `buf: region identifier R cannot be empty`; `buf: element type T cannot be empty`; `buf: invalid memory space '<s>'`; `buf: length N must be non-negative`; `buf: length N must be a non-negative integer literal or runtime int64 identifier`; `buf: runtime length identifier '<n>' is not in scope`; `buf: runtime length identifier '<n>' must have type int64`. A buffer argument of a buffer built-in that is not a `buf(R, Space, T, N)` is E2010 as well (§22.3.3 to §22.3.7).
+
+**Lifetime mismatch (E2003).** A buffer travels with the region it was made in: its lifetime `L` is the region's. A buffer of lifetime `L1` where a buffer of lifetime `L2` is expected is E2003 and cites this section. The message names the buffer's lifetime, the lifetime expected and, for a call argument, the parameter by position: `type mismatch: b is a buffer of lifetime L1, but parameter 1 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass b together with that region`. Pass the buffer together with the region it was made in (§10.3.1).
 
 A **buffer view**, `buf_view(L, Space, T, N)`, names a window of `N` elements of a buffer or view without copying it. `N` is a non-negative integer literal. Its rules, its built-ins and where a view may and may not go are in §22.3.8.
 
@@ -5224,7 +5226,7 @@ The window of a device is as large as its highest `offset + width / 8`. The base
 
 - **E2211.** A `peek` or a `poke` value has no `RegisterN` marker.
 - **E2212.** The marked expression has another type than the marker's: `impl Register32 {}` needs a `uint32`.
-- **E2213.** The first argument of `map_device` is not a device tag such as `(:esp32s3_uart)`, the first argument of `peek` or `poke` is not a `device_window`, or the register is not an atom literal that the device's description lists.
+- **E2213.** The first argument of `map_device` is not a device tag such as `(:my_uart)`, the first argument of `peek` or `poke` is not a `device_window`, or the register is not an atom literal that the device's description lists.
 - **E2214.** The marker's width differs from the register's described width.
 - **E2215.** A `poke` to a `:read_only` register, or a `peek` of a `:write_only` register.
 - **W2201 (warning).** A `poke` writes back the value a `peek` of the same `:write_one_to_clear` register returned. That clears every bit that was set. Poke only the bits to clear.
@@ -6321,6 +6323,7 @@ A value must have the type its position expects: the annotation of a binding, th
 
 - **E2001.** A literal does not fit the type its position expects. A boolean literal needs a boolean position, a string literal a `string` position, an atom literal an atom position, and an integer or float literal a numeric position. The message reads `<kind> literal requires <type>, got <type>`. Change the literal or the annotation.
 - **E2003.** An expression has a type other than the one expected. The message names the binding or built-in (`type mismatch: x`, `print_int8 expects atom result, got int64`, `field has type string, expected int64`). A record literal's fields are each checked against the field's declared type (§3.3.7). Change the expression or the declared type.
+  **Lifetime mismatch.** A buffer, a view or a reference travels with the region it was made in. A `ref`, a `region` or a `device_window` of one lifetime is not a value of another lifetime. When two types are the same carrier and differ in the lifetime alone, the message names the value's lifetime, the lifetime expected and, for a call argument, the parameter by position: `type mismatch: r is a reference of lifetime L1, but parameter 2 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass r together with that region`. Outside a call argument it reads `type mismatch: r is a reference of lifetime L1, but lifetime L2 is expected here; a buffer, view or reference travels with the region it was made in: pass r together with that region`. The kind word is `buffer`, `view`, `reference`, `region` or `device window`. For a region argument the call form ends `pass the region the other arguments were made in`. A buffer cites §4.4.4 and a view cites §22.3.8. Pass the value together with the region it was made in.
 - **E2005.** The shape of an expression does not match the shape expected: a call with the wrong number of arguments (§10.3.4), a `case` pattern whose type is not the scrutinee's type (§3.6.2), a tuple decomposition pattern that does not match the right-hand side (§4.2.2), a record without the field named, a built-in given an argument of another kind. The message names the construct.
 - **E2011.** An integer literal is outside the range of the integer type it must have: `integer literal -1 is out of range for uint8`. The range of each type is in §4.1.3. Use a literal in range or a wider type.
 - **E2000.** A type error that carries no code of its own is reported as E2000. It marks a gap in the checker, not a rule; the message describes the failure.
@@ -6357,7 +6360,7 @@ Function expects n arguments, but got m
 #### 10.3.6 Declarations
 
 - **E2006.** A single-element tuple type `(T)` does not exist; a tuple has at least two elements. `unit` is not a return type (§4.1.1); a function returns a value.
-- **E2012.** A tuple decomposition pattern binds at most 14 names. Split a longer tuple into nested tuples and decompose in two steps (§4.2.2).
+- **E2012.** A tuple decomposition binds at most 14 names (`tuple decomposition pattern has <n> elements; a tuple decomposition binds at most 14 names: split the tuple into nested tuples and decompose it in two steps`). Split a longer tuple into nested tuples and decompose in two steps (§4.2.2).
 - **E2014.** A guard in a `case` arm must use at least one name the arm's pattern binds: `Guard does not depend on pattern bindings`. A condition that does not depend on the pattern belongs before the `case` (§3.3.5).
 - **E2018.** A binding has an explicit type: `name: <type> <- ...` (§8.3.1).
 - **E2019.** `main` returns an integer, a float or an atom. It does not return a tuple, a record, a list or `unit`: `main must return an integer, float, or atom, got (int64, int64)`. Return the status as one integer or atom (§3.2).
@@ -15714,7 +15717,11 @@ An index outside the view's `N` elements, even when the buffer has an element th
 
 **Where a view may go.** A view lives in the sequence that makes it and in the functions it is passed to. It may be bound to a name of its own (`w: buf_view(L1, normal, uint8, 8) <- view_buf(b, 0, 8);`) and may be a parameter of a named function, as the whole type of the parameter. It may be passed as an argument and made in the call: `bump(r, view_buf(b, 6, 4))`. A function that takes a view carries the region of the view's buffer as a `region(L, Space)` parameter of the same signature. Nothing else is allowed:
 
-- **E2324.** A view is returned from a function, alone or inside another value; is a field of a record, an element of a tuple, list or sum, the target of a `ref` or an element of a buffer; is part of a function type; is a parameter of a foreign function; is an element of a tuple pattern or a parameter of a function literal; or is used as a type argument or part of a literal's type. The message states which. Bind a view to a name of its own, or pass it to a named function, and return the buffer or the numbers you read from it.
+- **E2324.** A view is returned from a function, alone or inside another value; is a field of a record, an element of a tuple, list or sum, the target of a `ref` or an element of a buffer; is part of a function type; is a parameter of a foreign function (a foreign function declared with a view parameter); is an element of a tuple pattern or a parameter of a function literal; or is used as a type argument or part of a literal's type. The message states which. Bind a view to a name of its own, or pass it to a named function, and return the buffer or the numbers you read from it.
+  The type checker also reports E2324 for a tuple, list or record literal that holds a view, even when no type is written. The message is `this <tuple|list|record> literal is a value that holds a view: a buf_view cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element); a view may only be bound to a name of its own or be passed whole to a named function`, located at the literal. The rule holds for a literal given as an argument, bound to a name (including `_`), used as a case-arm value or used as a function's tail expression. When a call passes its own check with such a literal as an argument, the message is `<callee>: an argument is a literal that holds a view: a buf_view cannot be stored inside another value (...); a view may only be bound to a name of its own or be passed whole to a named function`, located at the call.
+- **E2326.** A view, or a value that holds one, is an argument to a foreign function: `<callee>: an argument is a view or holds one; a buf_view cannot be passed to foreign code: it has no length word and foreign code could reach outside the window; pass the whole buffer`. A pointer-plus-length pair is no exception. A foreign function declared with a view parameter is E2324, not E2326 (§26.3.6). A helper may take a view and pass something else to foreign code, for example an element read from the view with `read_view`, or the whole buffer.
+- **E2003.** A view name where a type that is not a view is expected: the value given to `write_buf`, `write_ref`, `alloc_ref` or `prepend`, a record field or update value, or a tail expression or case-arm value of a function that does not return a view. The message is `type mismatch: <name> is a buf_view and <expected type> is expected here; a view is not a buffer and cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element): it may only be bound to a name of its own or be passed whole to a named function that takes a buf_view`, and it cites this section.
+- **E2003 (lifetime).** A view travels with the region it was made in. A view of lifetime `L1` where lifetime `L2` is expected is E2003 and cites this section: `type mismatch: v is a view of lifetime L1, but parameter 1 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass v together with that region`. Outside a call argument the text is `type mismatch: v is a view of lifetime L1, but lifetime L2 is expected here; ...`. Pass the view together with the region it was made in (§10.3.1).
 - **E2325.** A view or a value that holds one is an argument to an actor built-in (`cast`, `call`, `send`, `spawn`, `spawn_*`, `move`): a view cannot be sent in a message, be a spawn's initial state or cross to another actor. Send the buffer's contents or send the buffer with its region (§12.1.6).
 - **E2323.** The signature of a function has `buf_view(L, ...)` but no `region(L, S)` parameter. Add the region to the same signature as a parameter `r: region(L, S)`.
 - **E2318.** Two views are compared with `==` or another comparison operator: `comparison operator == is not defined on ...: region, ref, ref?, buf, buf_view and device_window values have no equality or ordering` (§12.2.4).
@@ -16737,6 +16744,7 @@ The `wrapper_meta` path (or a `meta` path on the binding) names the sidecar file
 - **E4025.** An exported function of a `dangerous_*` module has no body. Only an ordinary function with a body is a valid export.
 - **E4023.** A module that declares foreign bindings gives no `wrapper_meta` path, and its bindings carry no `meta` path.
 - **E4024.** A `wrapper_meta` or `meta` path is not under `dangerous_exposure_source` at the root of the Silica project.
+- **E2326.** A call to a foreign function passes a view, or a value that holds one (§22.3.8, §26.3.6).
 - **E4026.** `spawn_dangerous`, `spawn_dangerous_registered` or `dangerous_actor_ref` appears in a module that does not begin with `dangerous_`.
 
 A module that uses both `dangerous_*` and `device_*` modules is E2231 (§9.2.2.1).
@@ -16778,6 +16786,7 @@ A raw binding crosses the C boundary with fixed-width scalars, `boolean`, and in
 - **E2112.** A raw binding uses a type that does not cross: only fixed-width scalars, `boolean` and inline non-recursive records do.
 - **E2113.** The sidecar's result convention does not match the binding's return type: `scalar` needs a scalar return type, `tagged_result` needs `{ tag: int64, value: int64, error_code: int64 }`, `struct` needs an inline record.
 - **E2114.** An adapter that takes or returns a `string` calls a raw binding that does not use the pointer-plus-length form.
+- **E2326.** A view, or a value that holds one, is an argument to a foreign function. A foreign function takes whole buffers only: a view has no length word and foreign code could reach outside the window. Pass the whole buffer. The rule and the message are in §22.3.8. A foreign function declared with a view parameter is E2324 (§22.3.8).
 
 #### 26.3.7 External-Danger Taint
 
