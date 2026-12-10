@@ -63,6 +63,10 @@ export lifetime_conflict_message/2;
 export lifetime_unify/4;
 export lifetime_result_only_names/2;
 export lifetime_subst_apply/2;
+export lifetime_mismatch_parts/2;
+export lifetime_mismatch_message/5;
+export lifetime_mismatch_section/2;
+export view_mismatch_message/2;
 export is_valid_memory_space/1;
 
 // Valid memory space keywords per spec §4.4.1
@@ -1158,6 +1162,92 @@ fn lifetime_unify(formal: string, actual: string, map: string, only: string) -> 
         true -> map;
         false -> lt_walk(lt_strip(formal), lt_strip(actual), 0, 0, 0, map, only, 0)
     }
+}
+
+// ---- A lifetime mismatch that explains itself (E2003; Lee 2026-12-10) -----------------------------
+//
+// After a call's substitution the formals compare literally, so a buffer, view, reference or region
+// of one lifetime met by a formal of another was the bare "type mismatch: <name>". The two surfaces
+// are the same carrier with the same parameters and differ in the lifetime alone:
+// lifetime_mismatch_parts says so and gives the carrier and the two lifetimes (the actual's, then the
+// expected one's). Any other difference (another carrier, element type, length, space) is not a
+// lifetime mismatch and keeps the generic text.
+fn lifetime_mismatch_parts(actual: string, expected: string) -> (boolean, string, string, string) {
+    case actual == expected or lifetime_text_has_carrier(actual) == false or lifetime_text_has_carrier(expected) == false of {
+        true -> (false, "", "", "");
+        false -> lt_mismatch_stripped(lt_strip(actual), lt_strip(expected))
+    }
+}
+
+fn lt_mismatch_stripped(a: string, b: string) -> (boolean, string, string, string) {
+    pa: string <- lt_carrier_at(a, 0);
+    pb: string <- lt_carrier_at(b, 0);
+    case length_bytes(pa) == 0 or lt_carriers_compatible(pa, pb) == false of {
+        true -> (false, "", "", "");
+        false -> {
+            ea: int64 <- lt_expr_end(a, length_bytes(pa), 0);
+            eb: int64 <- lt_expr_end(b, length_bytes(pb), 0);
+            la: string <- substring(a, length_bytes(pa), ea);
+            lb: string <- substring(b, length_bytes(pb), eb);
+            case (la == lb) == false and substring(a, ea, length_bytes(a)) == substring(b, eb, length_bytes(b)) of {
+                true -> (true, pa, la, lb);
+                false -> (false, "", "", "")
+            }
+        }
+    }
+}
+
+fn lt_mismatch_kind_word(carrier: string) -> string {
+    case carrier == "buf(" of {
+        true -> "buffer";
+        false -> case carrier == "buf_view(" of {
+            true -> "view";
+            false -> case carrier == "region(" of {
+                true -> "region";
+                false -> case carrier == "device_window(" of {
+                    true -> "device window";
+                    false -> "reference"
+                }
+            }
+        }
+    }
+}
+
+// `site` names what expects the other lifetime ("parameter 2 of first"); "" when the mismatch is not
+// at a call argument.
+fn lifetime_mismatch_message(name: string, carrier: string, actual_lifetime: string, expected_lifetime: string, site: string) -> string {
+    msg_head: string <- concat(concat(concat(concat(concat("type mismatch: ", name), " is a "), lt_mismatch_kind_word(carrier)), " of lifetime "), actual_lifetime);
+    middle: string <- case length_bytes(site) == 0 of {
+        true -> concat(concat(", but lifetime ", expected_lifetime), " is expected here");
+        false -> concat(concat(concat(concat(", but ", site), " belongs to lifetime "), expected_lifetime), " in this call (the lifetime of the region or of another argument passed with it)")
+    };
+    msg_tail: string <- case carrier == "region(" of {
+        true -> "; a buffer, view or reference travels with the region it was made in: pass the region the other arguments were made in";
+        false -> concat(concat("; a buffer, view or reference travels with the region it was made in: pass ", name), " together with that region")
+    };
+    concat(concat(msg_head, middle), msg_tail)
+}
+
+// The section a lifetime mismatch cites: the views' for a view, the buffer type's for a buffer, and
+// the section of the site that found it for anything else.
+fn lifetime_mismatch_section(carrier: string, site_section: string) -> string {
+    case carrier == "buf_view(" of {
+        true -> "sect22.3.8";
+        false -> case carrier == "buf(" of {
+            true -> "sect4.4.4";
+            false -> site_section
+        }
+    }
+}
+
+// A name of view type where another type is expected (a buffer parameter, an element written into a
+// buffer, a ref, a list or a literal): the mismatch says what a view is not.
+fn view_mismatch_message(name: string, expected: string) -> string {
+    wanted: string <- case length_bytes(trim_type(expected)) == 0 of {
+        true -> "another type";
+        false -> trim_type(expected)
+    };
+    concat(concat(concat(concat("type mismatch: ", name), " is a buf_view and "), wanted), " is expected here; a view is not a buffer and cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element): it may only be bound to a name of its own or be passed whole to a named function that takes a buf_view")
 }
 
 // The lifetimes the result names and no parameter does, as "~M~N~" ("" when none): the ones a call
