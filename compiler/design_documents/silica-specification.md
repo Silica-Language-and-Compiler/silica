@@ -21,7 +21,7 @@ Platform-specific runtime notes are added as Silica grows to support each target
 ## 1. Introduction
 
 ### 1.1 Overview
-Silica is a functional systems programming language designed for AArch64 architectures. It emphasizes explicit effect tracking, message-passing concurrency through actors, and memory safety through region-based ownership without garbage collection.
+Silica is a functional systems programming language designed for modern chip architectures (the supported targets are listed in §1.4). It emphasizes explicit effect tracking, message-passing concurrency through actors, and memory safety through region-based ownership without garbage collection.
 
 ### 1.2 Design Principles
 **Important: transport is a full and equal citizen of Silica.** Data transport is a full behavior of modern computing devices, so it is built into the language and its compiler and checked by the effect system (the `transport` effect, §9.1.1), as actors and regions are; it is not an add-on library.
@@ -1932,7 +1932,7 @@ con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
 **Two facts that are public by design.**
 
 - *Stack-growth guard.* The prologue of a `con_time_fn` that is not a leaf (one that calls another function) holds the standard stack-growth check (§15.1.2). It branches on the stack pointer only, so its timing depends on the stack depth at the call and never on a value of the body.
-- *64-bit shifts on the 32-bit boards.* On the ESP32-S3 and the STM32-L476RG a `uint64` or `int64` shift or rotate (`shl`, `shr`, `sar`, `rotl`, `rotr`) is a helper whose time depends on the shift **amount**, never on the value shifted. A `con_time_fn` that applies these to a secret value must therefore use a public amount (a literal, or a value that is not secret). The compiler does not restrict amounts.
+- *64-bit shifts on targets with 32-bit registers.* On such a target (today the ESP32-S3 and the STM32-L476RG) a `uint64` or `int64` shift or rotate (`shl`, `shr`, `sar`, `rotl`, `rotr`) is a helper whose time depends on the shift **amount**, never on the value shifted. A `con_time_fn` that applies these to a secret value must therefore use a public amount (a literal, or a value that is not secret). The compiler does not restrict amounts.
 
 `zeroize` (§22.3.4) needs a `sequence` and is not allowed in a `con_time_fn` (E4056); call it from the ordinary function that owns the buffer.
 
@@ -3365,8 +3365,8 @@ Two atoms are equal if and only if they have the same name. Atom comparison is O
 :ok != :error        // true
 ```
 
-**AArch64 Representation:**
-Atoms are represented as 64-bit integer indices into the atom table. The atom table is generated at compile time and stored in a read-only data section. Atom comparison compiles to a single `CMP` instruction on the integer index.
+**Representation:**
+Atoms are represented as integer indices into the atom table. The atom table is generated at compile time and stored in read-only data. Atom comparison is one integer comparison of the two indices. The index width and the comparison instruction are chosen by each port: for example, the AArch64 ports use 64-bit indices and compare with a single `CMP` instruction (§26.1).
 
 ### 4.2 Compound Types
 
@@ -3467,7 +3467,7 @@ Examples:
 
 **Head Operations Only**: All list modification operations work only on the head of the list. There are no operations to remove elements from the middle or end of a list.
 
-**Internal Representation**: Lists are composed of sets of buffers. The buffers are sized to match the vector processing units found on the target chip architecture (e.g., 128-bit or 256-bit buffers for NEON/SVE on AArch64). When a non-primitive type is stored in a list, a reference to a Silica region is placed in the buffer at the correct location relative to existing region references. This design enables efficient vectorized operations on list elements and aligns with AArch64 vector processing capabilities.
+**Internal Representation**: Lists are composed of sets of buffers. The buffer size is chosen by the implementation, not by the program, and is not part of the language's rules. An implementation may size the buffers to the vector processing units of its target so that list operations can be vectorized: for example, 128-bit or 256-bit buffers for NEON/SVE on AArch64 (§21.1, §21.2). When a non-primitive type is stored in a list, a reference to a Silica region is placed in the buffer at the correct location relative to existing region references.
 
 A `List` type names its memory space, `List[T, mem(S)]`; `List[int64]` is **E2015** (§10.3.7).
 
@@ -3580,10 +3580,10 @@ An atomic cell written with a type that does not have three parameters, or with 
 
 #### 4.4.6 Device window type
 
-`device_window(L, D)` is the mapped register range of one device. `L` is a lifetime identifier and `D` is a **device tag**, a one-atom tagged tuple type such as `(:esp32s3_uart)` that names the device's description. It is created only by `map_device` (§9.2.2), is move-only like a region handle, and is accepted only by `peek` and `poke`; `alloc_ref`, `alloc_buf`, `read_ref`, `write_ref`, and the other region prims reject it. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7, §4.9.
+`device_window(L, D)` is the mapped register range of one device. `L` is a lifetime identifier and `D` is a **device tag**, a one-atom tagged tuple type such as `(:my_uart)` that names the device's description. It is created only by `map_device` (§9.2.2), is move-only like a region handle, and is accepted only by `peek` and `poke`; `alloc_ref`, `alloc_buf`, `read_ref`, `write_ref`, and the other region prims reject it. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7, §4.9.
 
 ```
-device_window(L1, (:esp32s3_uart))    // mapped registers of the device tagged :esp32s3_uart
+device_window(L1, (:my_uart))    // mapped registers of the device tagged :my_uart
 ```
 
 ### 4.5 Actor Types
@@ -3720,7 +3720,7 @@ Print a string to stdout. `println` appends a newline. Returns `:ok` on success.
 
 `println_stderr(value: string) -> atom proc[device_io]` writes the string and a newline to standard error in the same way.
 
-A line written by `println` is not split by the output of other actors. Hosted targets write the text and its newline with one system call (`writev`); the ESP32-S3 console routines hold one console lock from the text to its newline.
+A line written by `println` is not split by the output of other actors. Each port guarantees this by its own means: the hosted targets write the text and its newline with one system call (`writev`); the ESP32-S3 console routines hold one console lock from the text to its newline.
 
 #### 5.1.2 Numeric Printing
 ```
@@ -5104,13 +5104,12 @@ Silica defines several built-in effects that track different kinds of side effec
 - `atomic` - Atomic memory operations
 - `device_io` - Limited to: print (stdout), read from file, write to file, read from console
 - `network_io` - Network communications of all kinds (sockets, HTTP, etc.), reached through Fifi wrappers (§20.4)
-- `hot_swap` - Code loading (dynamic loading, JIT, self-modifying code). On AArch64, requires `ISB` barrier to ensure instruction fetch sees code writes.
-- `register_rwr` - Direct device register (MMIO) access. On AArch64, requires `DSB SY` before and `ISB` after for device ordering. This effect authorizes **execution** of the poke prims `map_device`, `peek`, and `poke` (§9.2.2) inside a **device worker** behavior installed by `spawn_device` / `spawn_device_registered`; it does **not** authorize `main`, ordinary `spawn` behaviors, or the spawn install site. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md). Named exceptions (reset, early panic, IRQ enqueue) are listed in that document §7.
-- `external_danger` - Outbound calls to `dangerous_*` FFI wrapper modules inside an FFI worker actor's `external_danger` sequence. This effect authorizes **execution** of foreign calls inside the worker behavior installed by `spawn_dangerous`; it does **not** authorize callers at the `spawn_dangerous` install site. Full rules: [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4. On macOS, same-process guarded-FFI crash handling is best-effort and platform-specific; see [macos_crash_handling_for_silica.md](macos_crash_handling_for_silica.md). Other platform-specific crash-handling notes will be added as Silica expands to support those targets.
+- `hot_swap` - Code loading (dynamic loading, JIT, self-modifying code). Code written by the program must be visible to instruction fetch before it runs; the implementation makes it so, and the program never issues a barrier itself. (AArch64 does it with an `ISB` barrier, §18.2.3.2.)
+- `register_rwr` - Direct device register (MMIO) access. Register accesses happen in program order and are not merged, reordered or elided; the implementation supplies whatever ordering the target needs and the program never issues a barrier itself. (AArch64 uses `DSB SY` before and `ISB` after, §18.2.3.2.) This effect authorizes **execution** of the poke prims `map_device`, `peek`, and `poke` (§9.2.2) inside a **device worker** behavior installed by `spawn_device` / `spawn_device_registered`; it does **not** authorize `main`, ordinary `spawn` behaviors, or the spawn install site. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md). Named exceptions (reset, early panic, IRQ enqueue) are listed in that document §7.
+- `external_danger` - Outbound calls to `dangerous_*` FFI wrapper modules inside an FFI worker actor's `external_danger` sequence. This effect authorizes **execution** of foreign calls inside the worker behavior installed by `spawn_dangerous`; it does **not** authorize callers at the `spawn_dangerous` install site. Full rules: [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4. Same-process guarded-FFI crash handling is best-effort and differs by platform. The per-platform notes are separate documents: macOS is in [macos_crash_handling_for_silica.md](macos_crash_handling_for_silica.md), and notes for other platforms will be added as Silica expands to support them.
 - `transport` - Wire transport (§16.4): the derived calls `encode`, `decode` and `recreate`, and the byte-string builtins `byte_at`, `byte_slice`, `bytes_of` and `join_bytes` (§22.19). A sequence that calls one of them declares `transport` **beside** its allocation effect: `sequence proc[mem(normal), transport]`. The allocation effect may be any `mem(...)` kind (`mem(normal)` is not special; `mem(normal_noncacheable)`, `mem(atomic)`, ... satisfy it); `transport` alone is enough for `byte_at` and `recreate`, which allocate nothing. A transport operation in a sequence without `transport` is E3013; without any `mem(...)` it is the ordinary E3002; a declared `transport` that no operation in the block needs is E3010. Like every effect it is local to its sequence (§9.3.1 rule 4): a caller of a function that encodes needs no `transport` of its own.
 - `entropy` - Random bytes from the system entropy source (§22.3.3): the builtin `random_bytes(region, buf, n)`. A sequence that calls it declares `entropy` **beside** the buffer's allocation effect: `sequence proc[mem(normal), entropy]`, where `mem(Space)` is the space of the buffer. `random_bytes` without `entropy` is E3014; without the `mem(Space)` of the buffer it is the ordinary E3002 (reported first); a declared `entropy` that nothing in the block needs is E3010. Like every effect it is local to its sequence (§9.3.1 rule 4): a caller of a function that fills a buffer needs no `entropy` of its own.
-  - **Sources.** macOS: `getentropy`. Linux (AArch64 and x86-64): the `getrandom` system call. STM32-L476RG_raw: the RNG peripheral (clocked at 48 MHz from PLLSAI1, which is started on the first use; the data-ready flag is polled; the seed and clock error flags, a timeout, and two equal consecutive words from the continuous test are source failures). ESP32-S3_raw: the RNG data register (`RNG_DATA_REG`).
-  - **Known limitation, ESP32-S3_raw.** The ESP32-S3 RNG data register has no status or health bit, so the runtime cannot detect a failure of the source: `random_bytes` there never ends the actor with `:entropy_unavailable`. The register is a hardware random number generator only while the RF subsystem (Wi-Fi or Bluetooth) or the SAR ADC entropy source is enabled; otherwise it delivers pseudo-random values. The Silica runtime does not yet enable either source, so on that board `random_bytes` must not be relied on for keys or other secrets. This limitation is accepted and documented (Lee, 2026-12-08); a program that needs key-grade randomness on the ESP32-S3 must enable the RF subsystem or the SAR ADC entropy source itself.
+  - **Sources.** The bytes come from the operating system's entropy source on a hosted target and from the chip's hardware random number generator on a board. A source that fails ends the actor with `:entropy_unavailable`; a source that cannot report failure is a documented limit of its port. The per-target sources and limits are in §22.3.3.
 
 **Memory effect guarantees (hosting; normative at this time):** The **distinct hardware behaviors** associated with each `mem(Space)` and region `Space` (write-back, write-through, non-cacheable normal, device, and atomic backing rules in **§12.1.1** and following) are **fully supported and guaranteed only on OS-free executions**—for example bare-metal **boards**, firmware, or any environment where the **Silica runtime and linker script control** how memory regions are mapped and which **cacheability / ordering attributes** apply. On **OS-hosted** programs—**macOS**, **Linux**, **Windows**, **Solaris**, and comparable multiprogramming systems—application memory is exposed through the **traditional flat virtual address model** historically rooted in Unix and the **PDP-11** view of a process: ordinary allocations receive **uniform, OS-chosen** attributes, not a portable, per-allocation choice of Silica memory spaces. Because the **operating system controls and shares physical RAM** among processes, that model **cannot be sidestepped** by a portable application runtime to obtain, for all Silica regions, the same per-space **page-table / MAIR-class** distinctions the language describes. On OS-hosted targets, `mem(Space)` and `region(R, Space)` remain in the **type and effect system** for static discipline, documentation, and integration with **non-portable** or **driver-mediated** buffers where available, but **this specification does not guarantee**, at this time, that each memory space maps to **different hardware attributes** on those OSes. See **§12.1.1.0**.
 
@@ -5181,7 +5180,7 @@ poke(window: device_window(R, D), register: atom, value: T) -> atom proc[registe
 
 `D` is a device tag (§4.4.6). Every device needs a **device description**: the programmer's implementation of the built-in `DeviceDescription` trait for that tag, listing each register's name, offset, width, and access mode (`:read_write`, `:read_only`, `:write_only`, `:write_one_to_clear`). The compiler reads it as data and checks every access against it; a `map_device` whose tag has no description is a compile-time error.
 
-`map_device((:esp32s3_uart), base)` binds the device's registers at `base` (a bind, not an allocation); the window's size comes from the description. `peek` is one volatile load and `poke` one volatile store of a register named by an atom literal, never by offset. The programmer states every access width with one of four closed built-in marker traits, `Register8`, `Register16`, `Register32`, and `Register64`, each implemented only by `uint8`, `uint16`, `uint32`, or `uint64` respectively. The marker is required: `peek(uart, :status) impl Register32 {}` and `poke(uart, :fifo, value impl Register32 {})`. The marked expression's type must be the marker's type, and the marker's width must be the register's described width. A `poke` to a read-only register or a `peek` of a write-only one is a compile-time error. Every `peek` is performed even when its result is unused; a read done only for its effect binds to `_`. There is no read-modify-write prim.
+`map_device((:my_uart), base)` binds the device's registers at `base` (a bind, not an allocation); the window's size comes from the description. `peek` is one volatile load and `poke` one volatile store of a register named by an atom literal, never by offset. The programmer states every access width with one of four closed built-in marker traits, `Register8`, `Register16`, `Register32`, and `Register64`, each implemented only by `uint8`, `uint16`, `uint32`, or `uint64` respectively. The marker is required: `peek(uart, :status) impl Register32 {}` and `poke(uart, :fifo, value impl Register32 {})`. The marked expression's type must be the marker's type, and the marker's width must be the register's described width. A `poke` to a read-only register or a `peek` of a write-only one is a compile-time error. Every `peek` is performed even when its result is unused; a read done only for its effect binds to `_`. There is no read-modify-write prim.
 
 - **Where they may appear:** only in a `register_rwr` sequence of a device-worker behavior installed by `spawn_device` / `spawn_device_registered`, in a `device_*` module.
 - **Names:** `map_device`, `peek`, and `poke` are not reserved words, but they are builtins, so the builtin-name rule of §19.3.3 applies: an unqualified call is always the prim (and is rejected where it is not allowed, as above), and a module's own function with one of these names is called only module-qualified (`m@peek(...)`), never unqualified.
@@ -7602,7 +7601,7 @@ Memory is zeroed when it is claimed and again when it is released. This is a nor
 
 **Scope.** The guarantee holds on every target, hosted and bare metal (apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw, and STM32-L476RG_raw), and in every build. A program cannot turn it off. An implementation may not skip either zeroing, not even when it could prove that the memory is already zero or unchanged.
 
-**Method.** The method is the implementation's choice. It may use word or paired stores, `DC ZVA` on AArch64, 128-bit PIE stores on the ESP32-S3, non-temporal stores, or any other means, and it may differ per target, per release kind and per size. Only the result is specified: every byte reads zero.
+**Method.** The method is the implementation's choice. It may use word or paired stores, wide or vector stores, non-temporal stores, a cache-line zeroing instruction where the target has one, or any other means, and it may differ per target, per release kind and per size. Only the result is specified: every byte reads zero.
 
 ## 13. Operational Semantics
 
@@ -8777,7 +8776,7 @@ The runtime never decides on its own to migrate an actor (Actor Pinning Policy, 
 
 **NUMA Topology Detection:**
 
-The runtime detects NUMA topology using AArch64 system registers and kernel interfaces, and exposes it to programs through the topology queries (§22.10):
+The runtime detects NUMA topology from the target's own topology interfaces (on AArch64, system registers and kernel interfaces), and exposes it to programs through the topology queries (§22.10):
 
 ```pseudocode
 function detect_numa_topology():
@@ -8886,7 +8885,7 @@ The runtime provides the following behavioral guarantees for every move a progra
 2. **Message Delivery**: Messages continue to be delivered correctly during and after migration, regardless of NUMA placement
 3. **State Consistency**: Actor state remains consistent during migration - no partial state visible across NUMA boundaries
 4. **Memory Access**: Memory access remains valid, but latency may increase for cross-NUMA access
-5. **Cache Coherency**: Cache coherency is maintained across NUMA boundaries via AArch64 cache coherency protocols
+5. **Cache Coherency**: Cache coherency is maintained across NUMA boundaries by the target's hardware cache coherency protocol (on AArch64, the AArch64 coherency protocols)
 
 **NUMA Migration Decision Factors:**
 
@@ -9084,7 +9083,7 @@ If migration fails:
 
 **Supervisor Specification:** Full details of supervisor registration, failure notification delivery, the high-priority supervision ingress, restart protocols, and the required `Supervisor` trait are specified in **§15.4 Supervision and Fault Tolerance**. A supervisor can also forward a report of every child exit to a report sink actor (§15.4.10.5).
 
-**Root actors.** An actor or supervisor that has no supervisor, such as a root supervisor started by `main`, writes the line `[silica] root actor exited (no supervisor)` to standard error (the console on the ESP32-S3) when it ends, in addition to its failure report. When a `FailureReporter` is registered the line is written before the report is handed over, because the reporter may end the program; otherwise it follows the report.
+**Root actors.** An actor or supervisor that has no supervisor, such as a root supervisor started by `main`, writes the line `[silica] root actor exited (no supervisor)` to standard error (the console, on a board such as the ESP32-S3) when it ends, in addition to its failure report. When a `FailureReporter` is registered the line is written before the report is handed over, because the reporter may end the program; otherwise it follows the report.
 
 #### 15.1.4 Actor Identity
 Each actor has a unique identity. The built-in function `self()` returns the current actor's reference:
@@ -9219,8 +9218,7 @@ Silica provides BEAM-like actor crash containment in a compiled, native binary r
 - The system continues execution after an actor failure, subject to the containment gate (§15.4.4).
 - No VM is involved: Silica compiles to native binaries.
 - The language is functionally pure and memory-safe by construction.
-- Primary target architecture: AArch64; x86-64 is also supported (FFI containment via MPK — §15.4.13.5).
-- Hardware memory safety relies on ARM Memory Tagging Extension (MTE) on AArch64; Memory Protection Keys (MPK) on x86-64.
+- Crash containment uses the hardware memory protection the target offers, and is only as strong as that hardware (§15.4.3.2, §15.4.13.5). Primary target architecture: AArch64, which relies on the ARM Memory Tagging Extension (MTE); x86-64 is also supported, with FFI containment designed around Memory Protection Keys (MPK).
 
 This section specifies:
 
@@ -9512,7 +9510,7 @@ Rules:
 - The `[runtime dispatch frame]` sentinel marks the boundary between user frames and runtime internals; the runtime frames themselves are not shown.
 - `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown` (`:limit_reached` appears in a `DOWN` message when the target is at its watch limit (§15.4.8.7); `:noproc` appears in a `DOWN` message and as the explicit reason `(:explicit, :noproc)` of an actor whose `link` target had already ended (§15.4.8.5)).. A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
 - `fault_addr` is present only on the trap path; it is omitted (not shown as zero) on the orderly path.
-- `region_dumps` appears only when `FailureReporter.region_dump_limit()` returns a value greater than zero (§15.4.13.4). One entry per region handle the actor held at time of death. Each entry shows up to `region_dump_limit()` bytes. On AArch64 with MTE, the tag for each 16-byte granule is appended as `[tags: N N N ...]` (one nibble per granule, decimal). On x86-64 the tag annotation is absent.
+- `region_dumps` appears only when `FailureReporter.region_dump_limit()` returns a value greater than zero (§15.4.13.4). One entry per region handle the actor held at time of death. Each entry shows up to `region_dump_limit()` bytes. Where the target has memory tagging (AArch64 with MTE), the tag for each 16-byte granule is appended as `[tags: N N N ...]` (one nibble per granule, decimal). Where it has none (x86-64) the tag annotation is absent.
 - The delimiters `=== Silica Actor Failure ===` and `=== End Silica Actor Failure ===` are literal strings, enabling reliable extraction from log streams.
 
 **Implementation status (2026-10-16, updated 2026-10-24).** The runtimes write a shorter report than the format above, the same on every target apart from the pointer spelling:
@@ -10194,8 +10192,8 @@ An implementation **may realize** the **typed** layer **in milestones**: (**a**)
 
 **Implementation status (2026-10-16).**
 - The reporter is an ordinary cast-only actor, not an implementation of the `FailureReporter` trait. Its behavior takes the report as its message, `fn reporter(report: string, state: S) -> (:no_reply, S)`, and `main` registers it with `register_failure_reporter(reporter: actor_ref) -> atom` (§15.4.13.4 above). The module that registers it also defines `region_dump_limit() -> int64`, which the runtime calls once at registration. The `region_dumps` argument of `handle_report` is not delivered; region data appears only in the report text. The compiler rejects a reporter whose behavior is call-only (E2237, §16.2.6.3).
-- Reports are delivered asynchronously. A report block is freed once the reporter has handled it. When `main` returns, the runtime waits for reports already handed over to be handled, for at most two seconds on the hosted targets and about one second on the ESP32-S3, then writes any report still pending to standard error or the console, oldest first.
-- Without a registered reporter the runtime writes each report to standard error (the console on the ESP32-S3) as it is produced.
+- Reports are delivered asynchronously. A report block is freed once the reporter has handled it. When `main` returns, the runtime waits for reports already handed over to be handled, for at most two seconds on the hosted targets and about one second on a board (the ESP32-S3), then writes any report still pending to standard error or the console, oldest first.
+- Without a registered reporter the runtime writes each report to standard error (the console, on a board such as the ESP32-S3) as it is produced.
 
 **Trait errors (E2090).** The `FailureReporter` trait declares exactly two required methods: `region_dump_limit() -> int` (no parameters, returns `int` or `int64`) and `handle_report(report: String, region_dumps: [(atom, Bytes)]) -> :ok` (two parameters of these types, returns `:ok`). Any other shape is E2090. A module that registers a reporter defines `region_dump_limit()` itself (E2090, `register_failure_reporter needs fn region_dump_limit()`). The call and argument errors are E2005 and E2003 (§15.1.1.3).
 
@@ -12562,7 +12560,7 @@ Actors compose without synchronization overhead:
 ```
 
 #### 18.5.3 Hardware Utilization
-Direct mapping to AArch64 concurrency features:
+On AArch64 the ports map the ordering guarantees directly onto the hardware's concurrency features (§18.2.3):
 
 ```
 load acquire  → LDAR (load-acquire)
@@ -15551,7 +15549,8 @@ fn fresh_key() -> int64 {
 - **Count.** `n` is an `int64` with `0 <= n <= N`. A literal `n` larger than a literal `N` is E2314 at compile time. A run-time `n` out of range ends the actor with `(:explicit, :buf_bounds)` (in `main`, the process abort of §12.3.3), as for an out-of-range index. `n = 0` writes nothing.
 - **Effects.** The sequence declares `mem(Space)` of the buffer and `entropy` (§9.1.1): a missing `entropy` is E3014, a missing `mem` is E3002, an unused `entropy` is E3010.
 - **Source failure.** When the entropy source fails, the actor whose code made the call ends with `(:explicit, :entropy_unavailable)`, which its supervisor sees like any other failure; in `main` the process aborts with the message "the random source is unavailable". No weak or partial bytes are ever returned.
-- **Sources** are listed in §9.1.1. On ESP32-S3_raw the source cannot report failure and is not a true random generator unless the RF subsystem or the SAR ADC entropy source is enabled (§9.1.1, known limitation).
+- **Sources.** The bytes come from the operating system's entropy source on a hosted target and from the chip's hardware random number generator on a board. By port: macOS: `getentropy`; Linux, AArch64 and x86-64: the `getrandom` system call; STM32-L476RG_raw: the RNG peripheral, clocked at 48 MHz from PLLSAI1, which is started on the first use, with the data-ready flag polled, and the seed and clock error flags, a timeout, and two equal consecutive words from the continuous test counted as source failures; ESP32-S3_raw: the RNG data register `RNG_DATA_REG`.
+- **Known limitation, ESP32-S3_raw.** The ESP32-S3 RNG data register has no status or health bit, so the runtime cannot detect a failure of the source: `random_bytes` there never ends the actor with `:entropy_unavailable`. The register is a hardware random number generator only while the RF subsystem (Wi-Fi or Bluetooth) or the SAR ADC entropy source is enabled; otherwise it delivers pseudo-random values. The Silica runtime does not yet enable either source, so on that board `random_bytes` must not be relied on for keys or other secrets. This limitation is accepted and documented (Lee, 2026-12-08); a program that needs key-grade randomness on the ESP32-S3 must enable the RF subsystem or the SAR ADC entropy source itself.
 
 **Errors.** `random_bytes` takes three arguments, `(region, buf, n)`: another count is **E2005**. A result bound to another type than an atom is **E2003**. The buffer argument is a `buf(R, Space, uint8, N)`: any other is **E2010**. A literal `n` larger than the buffer's literal length is **E2314**.
 
