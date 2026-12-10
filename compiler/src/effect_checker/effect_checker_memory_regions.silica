@@ -161,7 +161,51 @@ fn list_string_nth(lst: List[string, mem(normal)], n: int64) -> string {
 // that is not a built-in (the list once held "build") would give a user function of that name the
 // mem effect of an allocation.
 fn is_region_builtin_fn(fn_name: string) -> boolean {
-    fn_name == "alloc_region" or fn_name == "alloc_region_on_numa_node" or fn_name == "alloc_ref" or fn_name == "alloc_buf" or fn_name == "alloc_buf_retained" or fn_name == "read_ref" or fn_name == "write_ref" or fn_name == "read_buf" or fn_name == "write_buf" or fn_name == "buf_load" or fn_name == "buf_store" or fn_name == "alloc_rec" or fn_name == "retire" or fn_name == "ref_eq" or fn_name == "random_bytes" or fn_name == "zeroize" or fn_name == "con_time_buf_eq" or buf_word_call_width(fn_name) > 0 or fn_name == "copy_buf" or fn_name == "xor_buf" or fn_name == "fill_buf"
+    fn_name == "alloc_region" or fn_name == "alloc_region_on_numa_node" or fn_name == "alloc_ref" or fn_name == "alloc_buf" or fn_name == "alloc_buf_retained" or fn_name == "read_ref" or fn_name == "write_ref" or fn_name == "read_buf" or fn_name == "write_buf" or fn_name == "buf_load" or fn_name == "buf_store" or fn_name == "alloc_rec" or fn_name == "retire" or fn_name == "ref_eq" or fn_name == "random_bytes" or fn_name == "zeroize" or fn_name == "con_time_buf_eq" or buf_word_call_width(fn_name) > 0 or fn_name == "copy_buf" or fn_name == "xor_buf" or fn_name == "fill_buf" or fn_name == "view_buf" or fn_name == "view_view" or length_bytes(view_call_counterpart(fn_name)) > 0
+}
+
+// The built-ins on a view (specification §22.3.8). Each *_view built-in mirrors one *_buf built-in and
+// has exactly its effects: this is the *_buf name, "" for every other name
+// (type_checker_memory_regions@view_call_counterpart).
+fn view_word_ending(prefix: string, ending: string) -> string {
+    case ending == "le16" or ending == "be16" or ending == "le32" or ending == "be32" or ending == "le64" or ending == "be64" of {
+        true -> concat(prefix, ending);
+        false -> ""
+    }
+}
+
+fn view_call_counterpart(name: string) -> string {
+    case name of {
+        "read_view" -> "read_buf";
+        "write_view" -> "write_buf";
+        "copy_view" -> "copy_buf";
+        "xor_view" -> "xor_buf";
+        "fill_view" -> "fill_buf";
+        "con_time_view_eq" -> "con_time_buf_eq";
+        "random_bytes_view" -> "random_bytes";
+        _: string -> case length_bytes(name) == 14 and starts_with(name, "read_view_") of {
+            true -> view_word_ending("read_buf_", substring(name, 10, 14));
+            false -> case length_bytes(name) == 15 and starts_with(name, "write_view_") of {
+                true -> view_word_ending("write_buf_", substring(name, 11, 15));
+                false -> ""
+            }
+        }
+    }
+}
+
+// The built-in whose effect rule a call follows: a *_view built-in follows its *_buf mirror; view_buf
+// and view_view follow read_buf, mem(Space) of the buffer or view they are given (making a view can
+// end the actor as an out-of-bounds index does and may read the buffer's length, and every use of the
+// view needs that mem(Space) anyway); every other name is its own.
+fn region_call_effect_op(fn_name: string) -> string {
+    c: string <- view_call_counterpart(fn_name);
+    case length_bytes(c) > 0 of {
+        true -> c;
+        false -> case fn_name == "view_buf" or fn_name == "view_view" of {
+            true -> "read_buf";
+            false -> fn_name
+        }
+    }
 }
 
 // The byte-order word built-ins on a uint8 buffer (read_buf_le16 ... write_buf_be64): the width of the
@@ -215,6 +259,14 @@ fn extract_space_from_region_type(type_str: string) -> (boolean, string) {
 
 // Extract inner content of region type: "region(R, normal)" -> "R, normal"
 fn extract_region_type_inner(type_str: string) -> (boolean, string) {
+    // buf_view(R, Space, T, N): the space is the buffer's, in the same place.
+    case starts_with(type_str, "buf_view(") of {
+        true -> (true, substring(type_str, 9, length_bytes(type_str) - 1));
+        false -> extract_region_type_inner_not_view(type_str)
+    }
+}
+
+fn extract_region_type_inner_not_view(type_str: string) -> (boolean, string) {
     case length_bytes(type_str) >= 10 and substring(type_str, 0, 10) == "atomic_ref" of {
         true -> case length_bytes(type_str) >= 11 and substring(type_str, 10, 11) == "(" of {
             true -> (true, substring(type_str, 11, length_bytes(type_str) - 1));
@@ -268,6 +320,11 @@ fn space_from_alloc_region_arg(first_arg: { nodes: List[{ kind: int64, value: st
    is given the same rule by effect_checker_propagation@second_buffer_call_effects.
    Returns (true, effects) if handled, (false, empty) if not a region op or Space unknown. -}
 fn get_region_call_effects(fn_name: string, first_arg: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, first_arg_type: string, binding_type: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> (boolean, List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) {
+    get_region_op_effects(region_call_effect_op(fn_name), first_arg, first_arg_type, binding_type, location)
+}
+
+// The rule of one built-in, by the name region_call_effect_op gives.
+fn get_region_op_effects(fn_name: string, first_arg: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, first_arg_type: string, binding_type: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> (boolean, List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) {
     sequence
         zero: { file: string, line: int64, column: int64, offset: int64 } <- parser_ast@zero_location();
         loc: { file: string, line: int64, column: int64, offset: int64 } <- case length_bytes(location.file) > 0 of { true -> location; false -> zero };

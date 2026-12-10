@@ -60,9 +60,9 @@ export xt_cmp_flag/3;
 export xt_cmp_set/4;
 export xt_cmp_mask/4;
 export xt_zero_bytes/2;
-export xt_buf_eq_mask/4;
-export xt_buf_move/5;
-export xt_buf_fill/3;
+export xt_buf_eq_mask/5;
+export xt_buf_move/6;
+export xt_buf_fill/4;
 export xt_load_word_bytes/5;
 export xt_store_word_bytes/5;
 export xt_cmp_branch/4;
@@ -826,7 +826,10 @@ fn xt_zero_bytes(p: string, n: string) -> string {
 // difference a9 stays 1 and no element is read. Every pair is read with the element's width, a uint64
 // element as its two 32-bit words, and its XOR is ORed into a9; no branch looks at a9 or at an
 // element. The mask is NSAU of a9 (32 only when a9 is 0) shifted down to 0 / 1 and negated.
-fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
+// view_count is "" for two buffers. For two views it is their element count as decimal text (a view has
+// no length word; its length is the literal of its type, and the two view types have one length), and
+// the walk starts from it with no length test.
+fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64, view_count: string) -> string {
     case xt_vr@vr_is_phys(a) and xt_vr@vr_is_phys(b) of {
         false -> "    .error \"con_time_buf_eq: the buffer operands must be in machine registers\"\n";
         true -> {
@@ -848,7 +851,10 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
             };
             count_a: string <- concat(op3("addi", "a8", ra, "-8"), xt_vr@xt_ins("l32i", "a2, a8, 0"));
             count_b: string <- concat(op3("addi", "a8", rb, "-8"), xt_vr@xt_ins("l32i", "a3, a8, 0"));
-            lengths: string <- concat(concat(count_a, count_b), concat(movi_line("a9", 1), xt_vr@xt_ins("bne", "a2, a3, 91f")));
+            lengths: string <- case length_bytes(view_count) > 0 of {
+                true -> movi_line("a2", string_parse@string_to_int64(view_count));
+                false -> concat(concat(count_a, count_b), concat(movi_line("a9", 1), xt_vr@xt_ins("bne", "a2, a3, 91f")))
+            };
             head: string <- concat(concat(movi_line("a9", 0), xt_vr@xt_ins("beqz", "a2, 91f")), to_bytes);
             pair_a: string <- concat(op3("add", "a8", ra, "a2"), xt_vr@xt_ins(load_op, "a8, a8, 0"));
             pair_b: string <- concat(op3("add", "a3", rb, "a2"), xt_vr@xt_ins(load_op, "a3, a3, 0"));
@@ -857,6 +863,25 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
             concat(concat(concat(lengths, head), concat(body, mask)), put_result(dst, "a8", "a9"))
         }
     }
+}
+
+// copy_buf / xor_buf on two views of view_count elements each (decimal text), rd and rs the machine
+// registers that hold the two windows' addresses. The two windows may be one window (the same first
+// element, and so the same last): copy then changes nothing and xor clears it. Any other overlap is
+// refused, once, before the loop: the windows overlap when the distance between their first elements
+// is less than their length in bytes, which is a constant here (the count * the element size). Only
+// the two addresses are read, never an element. a8 = the distance, a3 = the length in bytes. The
+// failure is a call to abort_entry, inline (prims_memory emit_abort_when).
+fn view_overlap_check(rd: string, rs: string, shift: int64, abort_entry: string, view_count: string) -> string {
+    elem_bytes: int64 <- case shift of {
+        0 -> 1;
+        1 -> 2;
+        2 -> 4;
+        _: int64 -> 8
+    };
+    distance: string <- concat(concat(op3("sub", "a8", rd, rs), xt_vr@xt_ins("beqz", "a8, 96f")), concat(xt_vr@xt_ins("bgeu", concat(rd, concat(", ", concat(rs, ", 97f")))), concat(op2("neg", "a8", "a8"), "97:\n")));
+    test: string <- concat(movi_line("a3", string_parse@string_to_int64(view_count) * elem_bytes), concat(xt_vr@xt_ins("bgeu", "a8, a3, 96f"), xt_call(abort_entry)));
+    concat(concat(distance, test), "96:\n")
 }
 
 // copy_buf / xor_buf: every element of the buffer d takes the element of the buffer s at the same index
@@ -870,7 +895,10 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
 // written. A piece is the element, or one of the two 32-bit words of an 8-byte element; each is read
 // whole before it is written and no piece depends on another, so d and s may be one buffer. No branch
 // looks at a piece.
-fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entry: string) -> string {
+// view_count is "" for two buffers. For two views it is their element count as decimal text (the
+// literal length of the view types, which have one length): there is no length word to read or
+// compare, and the two windows are first held to one window or two windows apart (view_overlap_check).
+fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entry: string, view_count: string) -> string {
     case xt_vr@vr_is_phys(d) and xt_vr@vr_is_phys(s) of {
         false -> "    .error \"copy_buf / xor_buf: the buffer operands must be in machine registers\"\n";
         true -> {
@@ -897,7 +925,10 @@ fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entr
             };
             count_d: string <- concat(op3("addi", "a8", rd, "-8"), xt_vr@xt_ins("l32i", "a2, a8, 0"));
             count_s: string <- concat(op3("addi", "a8", rs, "-8"), xt_vr@xt_ins("l32i", "a3, a8, 0"));
-            lengths: string <- concat(concat(count_d, count_s), concat(xt_vr@xt_ins("beq", "a2, a3, 1f"), concat(xt_call(abort_entry), "1:\n")));
+            lengths: string <- case length_bytes(view_count) > 0 of {
+                true -> concat(view_overlap_check(rd, rs, shift, abort_entry, view_count), movi_line("a2", string_parse@string_to_int64(view_count)));
+                false -> concat(concat(count_d, count_s), concat(xt_vr@xt_ins("beq", "a2, a3, 1f"), concat(xt_call(abort_entry), "1:\n")))
+            };
             head: string <- concat(xt_vr@xt_ins("beqz", "a2, 95f"), to_bytes);
             from_s: string <- concat(op3("add", "a8", rs, "a2"), xt_vr@xt_ins(load_op, "a8, a8, 0"));
             fold: string <- case with_xor of {
@@ -917,7 +948,8 @@ fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entr
 // is read, not written, as v is (through a3 / a9 when it has no registers of its own). a2 = the bytes
 // left (the element written is the one at offset a2, from the last to the first), a8 = its address; a
 // count of 0 stores nothing.
-fn xt_buf_fill(p: string, v: string, shift: int64) -> string {
+// view_count is "" for a buffer (its length word); for a view it is the element count as decimal text.
+fn xt_buf_fill(p: string, v: string, shift: int64, view_count: string) -> string {
     case xt_vr@vr_is_phys(p) of {
         false -> "    .error \"fill_buf: the buffer operand must be in a machine register\"\n";
         true -> {
@@ -947,7 +979,10 @@ fn xt_buf_fill(p: string, v: string, shift: int64) -> string {
                 true -> xt_vr@xt_ins("s32i", concat(vhi, ", a8, 4"));
                 false -> ""
             };
-            count: string <- concat(op3("addi", "a8", rp, "-8"), xt_vr@xt_ins("l32i", "a2, a8, 0"));
+            count: string <- case length_bytes(view_count) > 0 of {
+                true -> movi_line("a2", string_parse@string_to_int64(view_count));
+                false -> concat(op3("addi", "a8", rp, "-8"), xt_vr@xt_ins("l32i", "a2, a8, 0"))
+            };
             head: string <- concat(xt_vr@xt_ins("beqz", "a2, 95f"), to_bytes);
             stores: string <- concat(concat(op3("add", "a8", rp, "a2"), xt_vr@xt_ins(store_op, concat(vlo, ", a8, 0"))), high_word);
             body: string <- concat(concat("94:\n", op3("addi", "a2", "a2", step)), concat(stores, xt_vr@xt_ins("bnez", "a2, 94b")));

@@ -69,9 +69,9 @@ export x86_csel/4;
 export x86_cmp_set/4;
 export x86_cmp_mask/4;
 export x86_zero_bytes/2;
-export x86_buf_eq_mask/4;
-export x86_buf_move/5;
-export x86_buf_fill/3;
+export x86_buf_eq_mask/5;
+export x86_buf_move/6;
+export x86_buf_fill/4;
 export x86_byte_swap/3;
 export x86_cmp_branch/4;
 export x86_cmp_select/6;
@@ -724,7 +724,10 @@ fn x86_zero_bytes(p: string, n: string) -> string {
 // are compared first: on a difference rdx stays 1 and no element is read. Every pair is read with the
 // element's width and ORed into rdx; no branch looks at rdx or at an element. The mask is the borrow
 // of rdx - 1 spread by SBB (set only when rdx is 0). a and b are read, not written.
-fn x86_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
+// count is "" for two buffers. For two views it is their element count as decimal text (a view has
+// no length word; its length is the literal of its type, and the two view types have one length), and
+// the walk starts from it with no length test.
+fn x86_buf_eq_mask(dst: string, a: string, b: string, shift: int64, count: string) -> string {
     at: string <- case shift of {
         0 -> " + rcx - 1]";
         1 -> " + rcx*2 - 2]";
@@ -740,11 +743,34 @@ fn x86_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
         _: int64 -> concat(ins2("mov", "r13", concat("QWORD PTR ", ma)), ins2("xor", "r13", concat("QWORD PTR ", mb)))
     };
     load: string <- concat(concat(load64(a, "rax"), load64(b, "r12")), concat(ins1("push", "rcx"), ins1("push", "rdx")));
-    lengths: string <- concat(concat(ins2("mov", "rcx", "QWORD PTR [rax - 8]"), ins2("mov", "edx", "1")), concat(ins2("cmp", "rcx", "QWORD PTR [r12 - 8]"), ins1("jne", "91f")));
+    lengths: string <- case length_bytes(count) > 0 of {
+        true -> ins2("mov", "rcx", count);
+        false -> concat(concat(ins2("mov", "rcx", "QWORD PTR [rax - 8]"), ins2("mov", "edx", "1")), concat(ins2("cmp", "rcx", "QWORD PTR [r12 - 8]"), ins1("jne", "91f")))
+    };
     head: string <- concat(ins2("mov", "edx", "0"), concat(ins2("test", "rcx", "rcx"), ins1("jz", "91f")));
     body: string <- concat("90:\n", concat(concat(pair, ins2("or", "rdx", "r13")), concat(ins2("sub", "rcx", "1"), ins1("jnz", "90b"))));
     mask: string <- concat("91:\n", concat(concat(ins2("cmp", "rdx", "1"), ins2("sbb", "rax", "rax")), concat(ins1("pop", "rdx"), ins1("pop", "rcx"))));
     concat(concat(concat(load, lengths), concat(head, body)), concat(mask, x86_vr@x86_put64(dst, "rax")))
+}
+
+// copy_buf / xor_buf on two views of `count` elements each (decimal text), rax = d, r12 = s. The two
+// windows may be one window (the same first element, and so the same last): copy then changes nothing
+// and xor clears it. Any other overlap is refused, once, before the walk: the windows overlap when
+// the distance between their first elements is less than their length in bytes, which is a constant
+// here (count * the element size). Only the two addresses are read, never an element. r13 = the
+// distance; rax is saved around the load of the constant and restored before the jump (pop and mov
+// leave the flags), so the failure path leaves with nothing pushed.
+fn x86_view_overlap_check(shift: int64, fail: string, count: string) -> string {
+    elem_bytes: int64 <- case shift of {
+        0 -> 1;
+        1 -> 2;
+        2 -> 4;
+        _: int64 -> 8
+    };
+    span: string <- itos(string_parse@string_to_int64(count) * elem_bytes);
+    distance: string <- concat(concat(ins2("mov", "r13", "rax"), ins2("sub", "r13", "r12")), concat(concat(ins1("jz", "96f"), ins1("jnc", "97f")), concat(ins1("neg", "r13"), "97:\n")));
+    test: string <- concat(concat(ins1("push", "rax"), ins2("mov", "rax", span)), concat(concat(ins2("cmp", "r13", "rax"), ins1("pop", "rax")), ins1("jb", fail)));
+    concat(concat(distance, test), "96:\n")
 }
 
 // copy_buf / xor_buf: every element of the buffer d takes the element of the buffer s at the same index
@@ -756,7 +782,10 @@ fn x86_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
 // and nothing is read or written. Each element is read whole before it is written and no element
 // depends on another, so d and s may be one buffer. No branch looks at an element. d and s are read,
 // not written.
-fn x86_buf_move(with_xor: boolean, d: string, s: string, shift: int64, fail: string) -> string {
+// count is "" for two buffers. For two views it is their element count as decimal text (the literal
+// length of the view types, which have one length): there is no length word to read or compare, and
+// the two windows are first held to one window or two windows apart (x86_view_overlap_check).
+fn x86_buf_move(with_xor: boolean, d: string, s: string, shift: int64, fail: string, count: string) -> string {
     at: string <- case shift of {
         0 -> " + rcx - 1]";
         1 -> " + rcx*2 - 2]";
@@ -782,7 +811,10 @@ fn x86_buf_move(with_xor: boolean, d: string, s: string, shift: int64, fail: str
         false -> ""
     };
     load: string <- concat(load64(d, "rax"), load64(s, "r12"));
-    lengths: string <- concat(concat(ins2("mov", "r13", "QWORD PTR [rax - 8]"), ins2("cmp", "r13", "QWORD PTR [r12 - 8]")), ins1("jne", fail));
+    lengths: string <- case length_bytes(count) > 0 of {
+        true -> concat(x86_view_overlap_check(shift, fail, count), ins2("mov", "r13", count));
+        false -> concat(concat(ins2("mov", "r13", "QWORD PTR [rax - 8]"), ins2("cmp", "r13", "QWORD PTR [r12 - 8]")), ins1("jne", fail))
+    };
     head: string <- concat(concat(ins1("push", "rcx"), ins2("mov", "rcx", "r13")), concat(ins2("test", "rcx", "rcx"), ins1("jz", "95f")));
     body: string <- concat("94:\n", concat(concat(concat(ins2("mov", reg, ms), fold), ins2("mov", md, reg)), concat(ins2("sub", "rcx", "1"), ins1("jnz", "94b"))));
     concat(concat(concat(load, lengths), concat(head, body)), concat("95:\n", ins1("pop", "rcx")))
@@ -791,8 +823,9 @@ fn x86_buf_move(with_xor: boolean, d: string, s: string, shift: int64, fail: str
 // fill_buf: every element of the buffer p takes the value v. shift = log2 of the element size (0 to 3);
 // the store is of the element's width, the low bytes of v. rax = p, r13 = v, r12 = the elements left
 // (the element written is the one at r12 - 1); a count of 0 stores nothing. p and v are read, not
-// written.
-fn x86_buf_fill(p: string, v: string, shift: int64) -> string {
+// written. count is "" for a buffer (its length word); for a view it is the element count as decimal
+// text.
+fn x86_buf_fill(p: string, v: string, shift: int64, count: string) -> string {
     m: string <- case shift of {
         0 -> "BYTE PTR [rax + r12 - 1]";
         1 -> "WORD PTR [rax + r12*2 - 2]";
@@ -806,7 +839,11 @@ fn x86_buf_fill(p: string, v: string, shift: int64) -> string {
         _: int64 -> "r13"
     };
     load: string <- concat(load64(p, "rax"), load64(v, "r13"));
-    head: string <- concat(ins2("mov", "r12", "QWORD PTR [rax - 8]"), concat(ins2("test", "r12", "r12"), ins1("jz", "95f")));
+    count_load: string <- case length_bytes(count) > 0 of {
+        true -> ins2("mov", "r12", count);
+        false -> ins2("mov", "r12", "QWORD PTR [rax - 8]")
+    };
+    head: string <- concat(count_load, concat(ins2("test", "r12", "r12"), ins1("jz", "95f")));
     body: string <- concat("94:\n", concat(ins2("mov", m, reg), concat(ins2("sub", "r12", "1"), ins1("jnz", "94b"))));
     concat(concat(load, head), concat(body, "95:\n"))
 }

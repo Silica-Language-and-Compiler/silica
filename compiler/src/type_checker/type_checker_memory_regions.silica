@@ -40,6 +40,21 @@ export buf_word_call_width/1;
 export buf_word_call_is_write/1;
 export buf_word_call_type/1;
 export is_buf_bulk_call/1;
+export is_buf_view_type/1;
+export extract_element_type_from_view/1;
+export extract_length_from_view/1;
+export view_type_to_region_type/1;
+export view_type_from_parent/2;
+export is_view_make_call/1;
+export view_call_counterpart/1;
+export buf_call_view_name/1;
+export buf_family_op/1;
+export is_view_family_call/1;
+export family_element_type/2;
+export family_length/2;
+export family_region_type/2;
+export family_type_word/1;
+export family_other_kind_hint/2;
 export check_sequence_return_lifetime/2;
 export lifetime_text_has_carrier/1;
 export lifetime_map_is_conflict/1;
@@ -193,11 +208,18 @@ fn is_memory_region_type(type_str: string) -> boolean {
     is_region: boolean <- length_bytes(type_str) >= 7 and substring(type_str, 0, 6) == "region" and substring(type_str, 6, 7) == "(";
     is_buf: boolean <- length_bytes(type_str) >= 4 and substring(type_str, 0, 3) == "buf" and substring(type_str, 3, 4) == "(";
     is_atomic: boolean <- length_bytes(type_str) >= 11 and substring(type_str, 0, 10) == "atomic_ref" and substring(type_str, 10, 11) == "(";
-    is_ref or is_ref_q or is_region or is_buf or is_atomic
+    is_ref or is_ref_q or is_region or is_buf or is_atomic or starts_with(type_str, "buf_view(")
 }
 
-// Extract constructor name (ref, region, buf, atomic_ref) and inner params
+// Extract constructor name (ref, region, buf, buf_view, atomic_ref) and inner params
 fn parse_memory_region_type(type_str: string) -> (string, string) {
+    case starts_with(type_str, "buf_view(") of {
+        true -> ("buf_view", substring(type_str, 9, length_bytes(type_str) - 1));
+        false -> parse_memory_region_type_not_view(type_str)
+    }
+}
+
+fn parse_memory_region_type_not_view(type_str: string) -> (string, string) {
     case length_bytes(type_str) >= 10 and substring(type_str, 0, 10) == "atomic_ref" of {
         true -> case length_bytes(type_str) >= 11 and substring(type_str, 10, 11) == "(" of {
             true -> ("atomic_ref", substring(type_str, 11, length_bytes(type_str) - 1));
@@ -255,6 +277,10 @@ fn validate_memory_region_type(type_str: string, location: { file: string, line:
                 "buf" -> case n == 4 of {
                     true -> validate_buf_params(params, location);
                     false -> type_checker_core@type_check_err("E2010", location, "buf(R, Space, T, N) requires 4 parameters", "sect4.4.3")
+                };
+                "buf_view" -> case n == 4 of {
+                    true -> validate_buf_view_params(params, location);
+                    false -> type_checker_core@type_check_err("E2010", location, "buf_view(R, Space, T, N) requires 4 parameters", "sect22.3.8")
                 };
                 "atomic_ref" -> case n == 3 of {
                     true -> validate_atomic_ref_params(params, location);
@@ -572,7 +598,7 @@ fn get_space_from_region_type(region_type: string) -> string {
 
 // True if call_name is a region built-in (alloc_region, alloc_ref, read_ref, write_ref, alloc_buf, alloc_buf_retained, buf_load, buf_store, read_buf, write_buf, fresh_lifetime)
 fn is_region_builtin_call(call_name: string) -> boolean {
-    call_name == "alloc_region" or call_name == "alloc_ref" or call_name == "alloc_rec" or call_name == "read_ref" or call_name == "write_ref" or call_name == "alloc_buf" or call_name == "alloc_buf_retained" or call_name == "buf_load" or call_name == "buf_store" or call_name == "read_buf" or call_name == "write_buf" or call_name == "fresh_lifetime" or call_name == "ref_eq" or call_name == "retire" or call_name == "random_bytes" or call_name == "zeroize" or call_name == "con_time_buf_eq" or buf_word_call_width(call_name) > 0 or is_buf_bulk_call(call_name)
+    call_name == "alloc_region" or call_name == "alloc_ref" or call_name == "alloc_rec" or call_name == "read_ref" or call_name == "write_ref" or call_name == "alloc_buf" or call_name == "alloc_buf_retained" or call_name == "buf_load" or call_name == "buf_store" or call_name == "read_buf" or call_name == "write_buf" or call_name == "fresh_lifetime" or call_name == "ref_eq" or call_name == "retire" or call_name == "random_bytes" or call_name == "zeroize" or call_name == "con_time_buf_eq" or buf_word_call_width(call_name) > 0 or is_buf_bulk_call(call_name) or is_view_make_call(call_name) or is_view_family_call(call_name)
 }
 
 // The whole-buffer built-ins (specification §12.3.3): copy_buf(dst, src), xor_buf(dst, src) and
@@ -675,7 +701,10 @@ fn collect_lifetime_ids_from_ref_types(type_str: string) -> List[string, mem(nor
                     true -> collect_from_buf(t);
                     false -> case length_bytes(t) >= 4 and substring(t, 0, 3) == "ref" and substring(t, 3, 4) == "(" of {
                         true -> collect_from_ref(t);
-                        false -> collect_from_tuple_or_union(t)
+                        false -> case starts_with(t, "buf_view(") of {
+                            true -> collect_from_view(t);
+                            false -> collect_from_tuple_or_union(t)
+                        }
                     }
                 }
             }
@@ -863,7 +892,7 @@ fn union_list_string(a: List[string, mem(normal)], b: List[string, mem(normal)])
 //
 // A substitution is a string of entries "~K=V" (callee lifetime K := caller lifetime V); "" is the empty
 // substitution. A conflict is "!K|V1|V2". The lifetime is the first parameter of a carrier: ref(, ref?(,
-// region(, buf(, atomic_ref(, device_window( (spec §4.4.2, §12.1).
+// region(, buf(, buf_view(, atomic_ref(, device_window( (spec §4.4.2, §12.1).
 //
 // lifetime_unify walks the formal and the actual side by side over their space-free texts: equal text
 // advances both; two carriers at a token start bind the formal's lifetime to the actual's; where the texts
@@ -1066,7 +1095,10 @@ fn lt_carrier_at(s: string, i: int64) -> string {
                                     true -> "atomic_ref(";
                                     false -> case lt_has_at(s, i, "device_window(") of {
                                         true -> "device_window(";
-                                        false -> ""
+                                        false -> case lt_has_at(s, i, "buf_view(") of {
+                                            true -> "buf_view(";
+                                            false -> ""
+                                        }
                                     }
                                 }
                             }
@@ -1370,3 +1402,217 @@ fn lifetime_ident_chars_ok_lm(s: string, i: int64) -> boolean {
     }
 }
 
+// ---- Buffer views (specification §22.3.8; Lee 2026-12-10) ----------------------------------------
+//
+// buf_view(R, Space, T, N) is a window onto N elements of a buffer of region R: R, Space and T are the
+// buffer's, N is always an integer literal. A view copies nothing and is never apart from its buffer.
+// It is made by view_buf(buffer, offset, N) or view_view(view, offset, N), and used only through the
+// *_view built-ins, each the mirror of one *_buf built-in with the same typing, effect, error and
+// bounds rules, its indexes and byte offsets counted from the window's start and checked against N.
+// No built-in takes both a buffer and a view.
+
+fn is_buf_view_type(type_str: string) -> boolean {
+    starts_with(trim_type(type_str), "buf_view(")
+}
+
+// Element type T of buf_view(R, Space, T, N). "" if not a view type.
+fn extract_element_type_from_view(view_type: string) -> string {
+    (ctor: string, inner: string) <- parse_memory_region_type(view_type);
+    case ctor == "buf_view" of {
+        true -> {
+            params: List[string, mem(normal)] <- reverse_list_string(split_params_at_top_level(inner));
+            trim_type(list_string_nth(params, 2))
+        };
+        false -> ""
+    }
+}
+
+// Length N of buf_view(R, Space, T, N). "" if not a view type.
+fn extract_length_from_view(view_type: string) -> string {
+    (ctor: string, inner: string) <- parse_memory_region_type(view_type);
+    case ctor == "buf_view" of {
+        true -> {
+            params: List[string, mem(normal)] <- reverse_list_string(split_params_at_top_level(inner));
+            trim_type(list_string_nth(params, 3))
+        };
+        false -> ""
+    }
+}
+
+// region(R, Space) of buf_view(R, Space, T, N). "" if not a view type.
+fn view_type_to_region_type(view_type: string) -> string {
+    (ctor: string, inner: string) <- parse_memory_region_type(view_type);
+    case ctor == "buf_view" of {
+        true -> {
+            params: List[string, mem(normal)] <- reverse_list_string(split_params_at_top_level(inner));
+            r: string <- trim_type(list_string_nth(params, 0));
+            space: string <- trim_type(list_string_nth(params, 1));
+            concat(concat(concat(concat("region(", r), ", "), space), ")")
+        };
+        false -> ""
+    }
+}
+
+// The type of a view of `length_text` elements made from a buffer or from a view: the parent's
+// region, space and element type with the new length. "" when the parent is neither.
+fn view_type_from_parent(parent_type: string, length_text: string) -> string {
+    (ctor: string, inner: string) <- parse_memory_region_type(trim_type(parent_type));
+    case ctor == "buf" or ctor == "buf_view" of {
+        true -> {
+            params: List[string, mem(normal)] <- reverse_list_string(split_params_at_top_level(inner));
+            r: string <- trim_type(list_string_nth(params, 0));
+            space: string <- trim_type(list_string_nth(params, 1));
+            t: string <- trim_type(list_string_nth(params, 2));
+            concat(concat(concat(concat(concat(concat(concat(concat("buf_view(", r), ", "), space), ", "), t), ", "), length_text), ")")
+        };
+        false -> ""
+    }
+}
+
+// view_buf(buffer, offset, N) and view_view(view, offset, N): the two built-ins that make a view.
+fn is_view_make_call(name: string) -> boolean {
+    name == "view_buf" or name == "view_view"
+}
+
+fn view_word_ending(prefix: string, ending: string) -> string {
+    case ending == "le16" or ending == "be16" or ending == "le32" or ending == "be32" or ending == "le64" or ending == "be64" of {
+        true -> concat(prefix, ending);
+        false -> ""
+    }
+}
+
+// The *_buf built-in that a *_view built-in mirrors; "" for every other name. read_view_le16 ...
+// write_view_be64 mirror the byte-order word built-ins with the same endings.
+fn view_call_counterpart(name: string) -> string {
+    case name of {
+        "read_view" -> "read_buf";
+        "write_view" -> "write_buf";
+        "copy_view" -> "copy_buf";
+        "xor_view" -> "xor_buf";
+        "fill_view" -> "fill_buf";
+        "con_time_view_eq" -> "con_time_buf_eq";
+        "random_bytes_view" -> "random_bytes";
+        _: string -> case length_bytes(name) == 14 and starts_with(name, "read_view_") of {
+            true -> view_word_ending("read_buf_", substring(name, 10, 14));
+            false -> case length_bytes(name) == 15 and starts_with(name, "write_view_") of {
+                true -> view_word_ending("write_buf_", substring(name, 11, 15));
+                false -> ""
+            }
+        }
+    }
+}
+
+// The *_view built-in that mirrors a buffer built-in; "" when it has none (zeroize, the allocations).
+fn buf_call_view_name(name: string) -> string {
+    case name of {
+        "read_buf" -> "read_view";
+        "buf_load" -> "read_view";
+        "write_buf" -> "write_view";
+        "buf_store" -> "write_view";
+        "copy_buf" -> "copy_view";
+        "xor_buf" -> "xor_view";
+        "fill_buf" -> "fill_view";
+        "con_time_buf_eq" -> "con_time_view_eq";
+        "random_bytes" -> "random_bytes_view";
+        _: string -> case buf_word_call_width(name) > 0 of {
+            false -> "";
+            true -> case length_bytes(name) == 14 of {
+                true -> concat("write_view_", substring(name, 10, 14));
+                false -> concat("read_view_", substring(name, 9, 13))
+            }
+        }
+    }
+}
+
+// The operation of a buffer or view built-in: the *_buf name, which a *_buf built-in is itself.
+fn buf_family_op(name: string) -> string {
+    c: string <- view_call_counterpart(name);
+    case length_bytes(c) > 0 of {
+        true -> c;
+        false -> name
+    }
+}
+
+fn is_view_family_call(name: string) -> boolean {
+    length_bytes(view_call_counterpart(name)) > 0
+}
+
+// The operand type's parts as the built-in `name` sees them: a *_view built-in reads them off a view
+// type only, every other built-in off a buf type only. "" when the type is of the other family or of
+// neither, which is how a view given to a *_buf built-in, and a buffer given to a *_view built-in, is
+// refused.
+fn family_element_type(name: string, t: string) -> string {
+    case is_view_family_call(name) of {
+        true -> extract_element_type_from_view(t);
+        false -> extract_element_type_from_buf(t)
+    }
+}
+
+fn family_length(name: string, t: string) -> string {
+    case is_view_family_call(name) of {
+        true -> extract_length_from_view(t);
+        false -> extract_length_from_buf(t)
+    }
+}
+
+fn family_region_type(name: string, t: string) -> string {
+    case is_view_family_call(name) of {
+        true -> view_type_to_region_type(t);
+        false -> buf_type_to_region_type(t)
+    }
+}
+
+// The head of the operand type the built-in `name` takes, for a message: "buf_view" or "buf".
+fn family_type_word(name: string) -> string {
+    case is_view_family_call(name) of {
+        true -> "buf_view";
+        false -> "buf"
+    }
+}
+
+// What to add to the message when the operand is of the other family: the built-in to use instead.
+// "" when the operand is of neither family or the message needs no addition.
+fn family_other_kind_hint(name: string, t: string) -> string {
+    case is_view_family_call(name) of {
+        true -> case length_bytes(extract_element_type_from_buf(t)) > 0 of {
+            true -> concat(concat("; the argument is a buf, which ", view_call_counterpart(name)), " takes");
+            false -> ""
+        };
+        false -> case is_buf_view_type(t) of {
+            false -> "";
+            true -> case length_bytes(buf_call_view_name(name)) > 0 of {
+                true -> concat(concat("; the argument is a buf_view, which ", buf_call_view_name(name)), " takes");
+                false -> concat(concat("; the argument is a buf_view and ", name), " takes whole buffers only")
+            }
+        }
+    }
+}
+
+fn validate_buf_view_params(params: List[string, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    r: string <- trim_type(list_string_nth(params, 0));
+    space: string <- trim_type(list_string_nth(params, 1));
+    t: string <- trim_type(list_string_nth(params, 2));
+    n: string <- trim_type(list_string_nth(params, 3));
+    case length_bytes(r) == 0 of {
+        true -> type_checker_core@type_check_err("E2010", location, "buf_view: region identifier R cannot be empty", "sect22.3.8");
+        false -> case is_valid_memory_space(space) of {
+            false -> type_checker_core@type_check_err("E2010", location, concat(concat("buf_view: invalid memory space '", space), "'"), "sect4.4.1");
+            true -> case length_bytes(t) == 0 of {
+                true -> type_checker_core@type_check_err("E2010", location, "buf_view: element type T cannot be empty", "sect22.3.8");
+                false -> case is_nonnegative_integer_literal(n) of {
+                    true -> type_checker_core@type_check_ok();
+                    false -> type_checker_core@type_check_err("E2010", location, concat(concat("buf_view: length N must be a non-negative integer literal, got '", n), "'; a view's length is always known at compile time"), "sect22.3.8")
+                }
+            }
+        }
+    }
+}
+
+fn collect_from_view(type_str: string) -> List[string, mem(normal)] {
+    inner: string <- substring(type_str, 9, length_bytes(type_str) - 1);
+    params: List[string, mem(normal)] <- reverse_list_string(split_params_at_top_level(inner));
+    case list_string_length(params) < 4 of {
+        true -> nil_list_string();
+        false -> cons_string(trim_type(list_string_nth(params, 0)), nil_list_string())
+    }
+}

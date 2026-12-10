@@ -27,6 +27,9 @@ export is_region_builtin/1;
 export buf_word_call_width/1;
 export buf_word_call_type/1;
 export is_buf_bulk_call/1;
+export is_view_make_call/1;
+export view_call_counterpart/1;
+export buf_family_op/1;
 export build_buf_bulk_prim_from_sir/5;
 export build_region_prim_from_sir/4;
 
@@ -37,7 +40,53 @@ fn is_valid_memory_space(space: string) -> boolean {
 
 // True if call_name is a region built-in
 fn is_region_builtin(call_name: string) -> boolean {
-    call_name == "alloc_region" or call_name == "alloc_ref" or call_name == "alloc_rec" or call_name == "read_ref" or call_name == "write_ref" or call_name == "retire" or call_name == "alloc_buf" or call_name == "alloc_buf_retained" or call_name == "buf_load" or call_name == "buf_store" or call_name == "read_buf" or call_name == "write_buf" or call_name == "fresh_lifetime" or call_name == "ref_eq" or call_name == "random_bytes" or call_name == "zeroize" or call_name == "con_time_buf_eq" or buf_word_call_width(call_name) > 0 or is_buf_bulk_call(call_name)
+    call_name == "alloc_region" or call_name == "alloc_ref" or call_name == "alloc_rec" or call_name == "read_ref" or call_name == "write_ref" or call_name == "retire" or call_name == "alloc_buf" or call_name == "alloc_buf_retained" or call_name == "buf_load" or call_name == "buf_store" or call_name == "read_buf" or call_name == "write_buf" or call_name == "fresh_lifetime" or call_name == "ref_eq" or call_name == "random_bytes" or call_name == "zeroize" or call_name == "con_time_buf_eq" or buf_word_call_width(call_name) > 0 or is_buf_bulk_call(call_name) or is_view_make_call(call_name) or length_bytes(view_call_counterpart(call_name)) > 0
+}
+
+// The built-ins on a view (specification §22.3.8). view_buf(buffer, offset, N) and
+// view_view(view, offset, N) make a view; they are lowered to the one prim view_make (inner = the
+// parent buffer or view, right = the offset; the node's type is the view type, whose N is the window's
+// length). Every *_view built-in mirrors one *_buf built-in (view_call_counterpart: the *_buf name, ""
+// for any other name) and is lowered to that built-in's prim: the operation is the same, and the type
+// of the first operand, a buf or a buf_view, is what tells an emitter where the length comes from
+// (the buffer's own length word, or the literal N of the view type).
+fn is_view_make_call(name: string) -> boolean {
+    name == "view_buf" or name == "view_view"
+}
+
+fn view_word_ending(prefix: string, ending: string) -> string {
+    case ending == "le16" or ending == "be16" or ending == "le32" or ending == "be32" or ending == "le64" or ending == "be64" of {
+        true -> concat(prefix, ending);
+        false -> ""
+    }
+}
+
+fn view_call_counterpart(name: string) -> string {
+    case name of {
+        "read_view" -> "read_buf";
+        "write_view" -> "write_buf";
+        "copy_view" -> "copy_buf";
+        "xor_view" -> "xor_buf";
+        "fill_view" -> "fill_buf";
+        "con_time_view_eq" -> "con_time_buf_eq";
+        "random_bytes_view" -> "random_bytes";
+        _: string -> case length_bytes(name) == 14 and starts_with(name, "read_view_") of {
+            true -> view_word_ending("read_buf_", substring(name, 10, 14));
+            false -> case length_bytes(name) == 15 and starts_with(name, "write_view_") of {
+                true -> view_word_ending("write_buf_", substring(name, 11, 15));
+                false -> ""
+            }
+        }
+    }
+}
+
+// The *_buf name of a buffer or view built-in (a *_buf name is its own).
+fn buf_family_op(name: string) -> string {
+    c: string <- view_call_counterpart(name);
+    case length_bytes(c) > 0 of {
+        true -> c;
+        false -> name
+    }
 }
 
 // The whole-buffer built-ins copy_buf(dst, src), xor_buf(dst, src) and fill_buf(buffer, value). The SIR
@@ -112,6 +161,14 @@ fn extract_space_from_region_type(type_str: string) -> (boolean, string) {
 }
 
 fn extract_region_type_inner(type_str: string) -> (boolean, string) {
+    // buf_view(R, Space, T, N): the space is the buffer's, in the same place.
+    case starts_with(type_str, "buf_view(") of {
+        true -> (true, substring(type_str, 9, length_bytes(type_str) - 1));
+        false -> extract_region_type_inner_not_view(type_str)
+    }
+}
+
+fn extract_region_type_inner_not_view(type_str: string) -> (boolean, string) {
     case length_bytes(type_str) >= 10 and substring(type_str, 0, 10) == "atomic_ref" of {
         true -> case length_bytes(type_str) >= 11 and substring(type_str, 10, 11) == "(" of {
             true -> (true, substring(type_str, 11, length_bytes(type_str) - 1));

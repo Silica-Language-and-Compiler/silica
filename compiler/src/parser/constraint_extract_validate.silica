@@ -34,6 +34,8 @@ export validate_no_unused_scope_bindings/1;
 export validate_max_tuple_decompose_bindings/1;
 export validate_function_literal_return_types/1;
 export validate_buffer_regions/1;
+export validate_buffer_views/2;
+export slots_have_buffer_view_keyword/1;
 
 
 
@@ -1202,7 +1204,7 @@ fn bfr_base(name: string) -> string {
 }
 
 fn bfr_is_buffer_op(base: string) -> boolean {
-    base == "read_buf" or base == "write_buf" or base == "buf_load" or base == "buf_store" or base == "random_bytes" or base == "zeroize" or base == "con_time_buf_eq" or base == "copy_buf" or base == "xor_buf" or base == "fill_buf" or bfr_is_buf_word_op(base)
+    base == "read_buf" or base == "write_buf" or base == "buf_load" or base == "buf_store" or base == "random_bytes" or base == "zeroize" or base == "con_time_buf_eq" or base == "copy_buf" or base == "xor_buf" or base == "fill_buf" or bfr_is_buf_word_op(base) or base == "view_buf"
 }
 
 // The byte-order word built-ins on a uint8 buffer: read_buf_ or write_buf_, then le or be, then 16, 32
@@ -1442,6 +1444,295 @@ fn validate_buffer_regions(program: { declarations: List[{ tag: int64, name: str
     (found: boolean, err_loc: { file: string, line: int64, column: int64, offset: int64 }, msg: string) <- bfr_decls_error(program.declarations, foreign_fns);
     case found of {
         true -> parser_core@parse_err("E2323", err_loc, msg, "sect12.3.3");
+        false -> parser_core@parse_ok(program)
+    }
+}
+
+// --- Buffer views: E2323 for a view, E2324 BufferViewNotAllowedHere (Lee 2026-12-10) ---------------
+// A view, buf_view(L, Space, T, N), is a window onto part of a buffer. It may be bound to a name of
+// its own in a sequence and be a parameter of a named function, and nowhere else: it is not returned,
+// not stored in a record, tuple, list, sum, ref or buffer element, not a type argument and not part
+// of a function literal. Every type of the program is written in it, so the rule is a rule on the
+// written types and is checked on the parsed program:
+//   signature  a return type that names a view is E2324; a parameter type that names a view and is
+//              not exactly one view type is E2324; a foreign fn (tag 9) takes no view (E2324); a
+//              signature with buf_view(L, ...) must name region(L, ...) too (E2323, the rule of a
+//              buffer parameter).
+//   body       a binding whose type names a view and is not exactly one view type, a tuple pattern
+//              element or function literal parameter that names a view, and a view type written in
+//              any other place of a body (a type argument, a literal's type, a function literal) are
+//              E2324.
+// The values that carry no written type, a message and a spawn's initial state, are the type
+// checker's (E2325, type_checker_expressions_actor_concurrency). `buf_view` is a keyword, so the word
+// in a type text is always the head of a view type; a string literal's text is not a type and is
+// skipped by its node kind.
+
+fn bfv_none() -> (boolean, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    (false, parser_ast@zero_location(), "")
+}
+
+// True when the word buf_view starts at i, with no name character on either side of it.
+fn bfv_word_at(t: string, i: int64) -> boolean {
+    case bfr_head_at(t, i, "buf_view") of {
+        false -> false;
+        true -> case bfr_is_name_char(bfr_char(t, i + 8)) of {
+            true -> false;
+            false -> true
+        }
+    }
+}
+
+// The number of view heads in the type text t from i.
+fn bfv_count(t: string, i: int64, acc: int64) -> int64 {
+    case i >= length_bytes(t) of {
+        true -> acc;
+        false -> case bfv_word_at(t, i) of {
+            true -> bfv_count(t, i + 8, acc + 1);
+            false -> bfv_count(t, i + 1, acc)
+        }
+    }
+}
+
+// The cheap test first: contains is a builtin search.
+fn bfv_has(t: string) -> boolean {
+    case contains(t, "buf_view") of {
+        false -> false;
+        true -> bfv_count(t, 0, 0) > 0
+    }
+}
+
+// The index of the closer that brings the bracket depth from `depth` to zero, from i; -1 when none.
+fn bfv_closer(t: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(t) of {
+        true -> -1;
+        false -> {
+            c: string <- bfr_char(t, i);
+            case c == "(" or c == "[" or c == "{" of {
+                true -> bfv_closer(t, i + 1, depth + 1);
+                false -> case c == ")" or c == "]" or c == "}" of {
+                    true -> case depth == 1 of {
+                        true -> i;
+                        false -> bfv_closer(t, i + 1, depth - 1)
+                    };
+                    false -> bfv_closer(t, i + 1, depth)
+                }
+            }
+        }
+    }
+}
+
+// True when t is exactly one view type: buf_view( ... ) with its own closer the last character and no
+// second view inside it.
+fn bfv_is_whole(t: string) -> boolean {
+    s0: int64 <- bfr_skip_spaces(t, 0);
+    case bfv_word_at(t, s0) and bfv_count(t, 0, 0) == 1 of {
+        false -> false;
+        true -> {
+            lp: int64 <- bfr_skip_spaces(t, s0 + 8);
+            case bfr_char(t, lp) == "(" of {
+                false -> false;
+                true -> {
+                    rp: int64 <- bfv_closer(t, lp + 1, 1);
+                    case rp < 0 of {
+                        true -> false;
+                        false -> bfr_skip_spaces(t, rp + 1) >= length_bytes(t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The lifetime names of every view head in the type text t.
+fn bfv_labels(t: string, i: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= length_bytes(t) of {
+        true -> acc;
+        false -> case bfv_word_at(t, i) of {
+            true -> {
+                lp: int64 <- bfr_skip_spaces(t, i + 8);
+                bfv_labels(t, lp + 1, bfr_cons(bfr_label_at(t, lp + 1), acc))
+            };
+            false -> bfv_labels(t, i + 1, acc)
+        }
+    }
+}
+
+fn bfv_params_have(params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> boolean {
+    case params.is_nil of {
+        true -> false;
+        false -> case contains(params.head.type_name, "buf_view") of {
+            true -> true;
+            false -> bfv_params_have(params.tail)
+        }
+    }
+}
+
+// The first parameter that names a view where it may not: any view in a foreign fn's signature, or a
+// view that is a part of a larger type.
+fn bfv_param_error(decl_name: string, tag: int64, params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> (boolean, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    case params.is_nil of {
+        true -> bfv_none();
+        false -> case bfv_has(params.head.type_name) of {
+            false -> bfv_param_error(decl_name, tag, params.tail);
+            true -> case tag == 9 of {
+                true -> (true, params.head.location, concat(concat(concat(concat("parameter '", params.head.name), "' of the foreign fn '"), decl_name), "' is a view: a buf_view cannot be passed to foreign code; pass the whole buffer"));
+                false -> case bfv_is_whole(params.head.type_name) of {
+                    true -> bfv_param_error(decl_name, tag, params.tail);
+                    false -> (true, params.head.location, concat(concat(concat(concat(concat(concat("parameter '", params.head.name), "' of '"), decl_name), "' has type "), params.head.type_name), ": a buf_view may be the whole type of a parameter, never a part of another type (a record field, a tuple, list or sum member, a ref or buffer element, a function type)"))
+                }
+            }
+        }
+    }
+}
+
+// The location of the first parameter whose type names a view of lifetime label.
+fn bfv_label_location(params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], label: string, fallback: { file: string, line: int64, column: int64, offset: int64 }) -> { file: string, line: int64, column: int64, offset: int64 } {
+    case params.is_nil of {
+        true -> fallback;
+        false -> case bfr_has(bfv_labels(params.head.type_name, 0, bfr_nil()), label) of {
+            true -> params.head.location;
+            false -> bfv_label_location(params.tail, label, fallback)
+        }
+    }
+}
+
+// (found, the error code, where, the message): E2324 for a view where no view may be written, E2323
+// for a view whose region is not in the signature.
+fn bfv_signature_error(decl: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }) -> (boolean, string, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    case bfv_has(decl.return_type_name) of {
+        true -> (true, "E2324", decl.return_type_location, concat(concat(concat(concat("'", decl.name), "' returns "), decl.return_type_name), ": a buf_view cannot be returned from a function, alone or inside another value; a view lives in the sequence that makes it and in the functions it is passed to"));
+        false -> case bfv_params_have(decl.parameters) of {
+            false -> (false, "", parser_ast@zero_location(), "");
+            true -> {
+                (p_found: boolean, p_loc: { file: string, line: int64, column: int64, offset: int64 }, p_msg: string) <- bfv_param_error(decl.name, decl.tag, decl.parameters);
+                case p_found of {
+                    true -> (true, "E2324", p_loc, p_msg);
+                    false -> {
+                        sig: string <- bfr_params_text(decl.parameters, "");
+                        missing: string <- bfr_missing_label(bfv_labels(sig, 0, bfr_nil()), bfr_labels(sig, 0, "region(", bfr_nil()));
+                        case length_bytes(missing) == 0 of {
+                            true -> (false, "", parser_ast@zero_location(), "");
+                            false -> (true, "E2323", bfv_label_location(decl.parameters, missing, decl.return_type_location), concat(concat(concat(concat(concat(concat("the signature of '", decl.name), "' has buf_view("), missing), ", ...) but no region("), missing), ", S): a function that takes a view must carry the region of the view's buffer; add the region to the same signature as a parameter r: region(L, S)"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A tuple pattern element or a function literal parameter that names a view.
+fn bfv_bindings_error(bs: List[{ name: string, path: string, type_str: string }, mem(normal)], loc: { file: string, line: int64, column: int64, offset: int64 }) -> (boolean, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    case bs.is_nil of {
+        true -> bfv_none();
+        false -> case bfv_has(bs.head.type_str) of {
+            true -> (true, loc, concat(concat(concat(concat("'", bs.head.name), "' has type "), bs.head.type_str), ": a buf_view cannot be an element of a tuple pattern or a parameter of a function literal; bind a view to a name of its own from view_buf or view_view, or pass it to a named function"));
+            false -> bfv_bindings_error(bs.tail, loc)
+        }
+    }
+}
+
+// The root of e: the type text a node carries (a binding's type, a literal's type, a call's type
+// arguments, a function literal's type), then its pattern bindings. Integer, identifier, atom,
+// boolean and string nodes (kinds 0, 1, 5, 7, 8) carry no type text.
+fn bfv_node_error(e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> (boolean, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(e);
+    k: int64 <- node.kind;
+    typed: boolean <- case k == 0 or k == 1 or k == 5 or k == 7 or k == 8 of {
+        true -> false;
+        false -> bfv_has(node.value)
+    };
+    case typed of {
+        false -> case node.pattern_bindings.is_nil of {
+            true -> bfv_none();
+            false -> bfv_bindings_error(node.pattern_bindings, node.location)
+        };
+        true -> case k == 6 of {
+            true -> case bfv_is_whole(node.value) of {
+                true -> bfv_none();
+                false -> (true, node.location, concat(concat(concat(concat("'", node.name), "' has type "), node.value), ": a buf_view cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element) or be part of a function type; a view may only be bound to a name of its own or be a parameter"))
+            };
+            false -> (true, node.location, concat(concat("the view type cannot be used here (", node.value), "): a buf_view may only be the whole type of a binding or of a named function's parameter; it cannot be a type argument, part of a literal's type or part of a function literal"))
+        }
+    }
+}
+
+fn bfv_child_error(e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, idx: int64) -> (boolean, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    case expr_child_is_absent(e.root, idx) == 1 of {
+        true -> bfv_none();
+        false -> bfv_body_error(parser_ast@expr_at(e, idx))
+    }
+}
+
+fn bfv_body_error(e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> (boolean, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    case e.root < 0 of {
+        true -> bfv_none();
+        false -> {
+            (h_found: boolean, h_loc: { file: string, line: int64, column: int64, offset: int64 }, h_msg: string) <- bfv_node_error(e);
+            case h_found of {
+                true -> (true, h_loc, h_msg);
+                false -> {
+                    (i_found: boolean, i_loc: { file: string, line: int64, column: int64, offset: int64 }, i_msg: string) <- bfv_child_error(e, parser_ast@expr_root_inner(e));
+                    case i_found of {
+                        true -> (true, i_loc, i_msg);
+                        false -> bfv_child_error(e, parser_ast@expr_root_right(e))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// (found, the error code, where, the message) for one declaration: its signature, then its body.
+fn bfv_decl_error(decl: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }) -> (boolean, string, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    (s_found: boolean, s_code: string, s_loc: { file: string, line: int64, column: int64, offset: int64 }, s_msg: string) <- bfv_signature_error(decl);
+    case s_found of {
+        true -> (true, s_code, s_loc, s_msg);
+        false -> case decl.tag == 0 or decl.tag == 7 of {
+            false -> (false, "", parser_ast@zero_location(), "");
+            true -> case decl_skips_body_walk(decl.tag, decl.body.root) == 1 of {
+                true -> (false, "", parser_ast@zero_location(), "");
+                false -> {
+                    (b_found: boolean, b_loc: { file: string, line: int64, column: int64, offset: int64 }, b_msg: string) <- bfv_body_error(decl.body);
+                    (b_found, "E2324", b_loc, b_msg)
+                }
+            }
+        }
+    }
+}
+
+fn bfv_decls_error(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> (boolean, string, { file: string, line: int64, column: int64, offset: int64 }, string) {
+    case decls.is_nil of {
+        true -> (false, "", parser_ast@zero_location(), "");
+        false -> {
+            (found: boolean, code: string, loc: { file: string, line: int64, column: int64, offset: int64 }, msg: string) <- bfv_decl_error(decls.head);
+            case found of {
+                true -> (true, code, loc, msg);
+                false -> bfv_decls_error(decls.tail)
+            }
+        }
+    }
+}
+
+// True when some token of the unit is the keyword buf_view: a unit without it has no view and its
+// program is not walked.
+fn slots_have_buffer_view_keyword(slots: List[{ token: { kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, possible_roles: List[int64, mem(normal)] }, mem(normal)]) -> boolean {
+    case slots.is_nil of {
+        true -> false;
+        false -> case slots.head.token.lexeme == "buf_view" of {
+            true -> true;
+            false -> slots_have_buffer_view_keyword(slots.tail)
+        }
+    }
+}
+
+fn validate_buffer_views(program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, has_view_keyword: boolean) -> { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    (found: boolean, code: string, err_loc: { file: string, line: int64, column: int64, offset: int64 }, msg: string) <- case has_view_keyword of {
+        true -> bfv_decls_error(program.declarations);
+        false -> (false, "", parser_ast@zero_location(), "")
+    };
+    case found of {
+        true -> parser_core@parse_err(code, err_loc, msg, "sect22.3.8");
         false -> parser_core@parse_ok(program)
     }
 }
