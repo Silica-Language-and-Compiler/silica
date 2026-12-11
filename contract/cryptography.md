@@ -52,7 +52,7 @@ authentication, no encryption and no peer identity (see `compiler/stdlib/dangero
 |---|---|---|---|
 | random_bytes | Specification §22.3.3. macOS: `getentropy`. Linux AArch64 and x86-64: the `getrandom` system call. STM32-L476RG_raw: the RNG peripheral, a hardware generator, with its seed and clock error flags checked. ESP32-S3_raw: `RNG_DATA_REG`, which has no health bit and is a hardware generator only while the radio or the SAR ADC entropy source is on. A failed source ends the actor with `(:explicit, :entropy_unavailable)`; no weak bytes are returned | Every program that asks for random bytes; the language's only random source | the five runtimes (CBOM evidence) |
 | esp_fill_random | `esp_random()` combined with `RNG_DATA_REG` | The ESP32-S3 radio spike only (`board/spike_r1`): bytes for Espressif's closed libraries. Not reached by the compiler's output | `compiler/src/emitter/ESP32-S3_raw/board/spike_r1/wifi_shim.c` |
-| SHA-256 | FIPS 180-4, by `sha256sum` or `shasum -a 256` | Build tooling only: the keys of the unit cache and of CI's build cache. Nothing is verified against them | `compiler/tools/unit_cache.sh`, `compiler/src/Makefile`, `.github/workflows/compiler.yml` |
+| SHA-256 | FIPS 180-4, by `sha256sum` or `shasum -a 256` | The release checksums; and in build tooling, the keys of the unit cache and of CI's build cache, which nothing is verified against | `.github/workflows/compiler.yml`, `compiler/tools/unit_cache.sh`, `compiler/src/Makefile` |
 | SHA-512 | FIPS 180-4 | Mutual-TLS example: the fingerprint of each peer certificate | `examples/transport_pairs/ethernet_direct_mtls/net/silica_tls.c` |
 | Ed25519 | RFC 8032 | Mutual-TLS example: node keys, certificate self-signatures, handshake signatures | `examples/transport_pairs/ethernet_direct_mtls/net/silica_tls.c` |
 | RAND_bytes | OpenSSL's generator | Mutual-TLS example: the 16-byte serial number of a node certificate | `examples/transport_pairs/ethernet_direct_mtls/net/silica_tls.c` |
@@ -71,6 +71,7 @@ Silica's own code keeps no key. A program's keys are its own, or its extensions'
 | Ed25519 node key | Private key | Mutual-TLS example: the operator's `~/.ssh/id_ed25519`, read where it lies; the seed is taken out in memory and never written | `examples/transport_pairs/ethernet_direct_mtls/net/silica_tls.c` |
 | Ed25519 node public key | Public key | Mutual-TLS example: in the node certificate | `examples/transport_pairs/ethernet_direct_mtls/net/silica_tls.c` |
 | Accepted peer fingerprints | SHA-512 digests | Mutual-TLS example: of the certificates in `~/.silica_mtls/peers/` | `examples/transport_pairs/ethernet_direct_mtls/net/silica_tls.c` |
+| Release checksums | SHA-256 digests | `SHA256SUMS` on each GitHub release, one line for every other asset | `.github/workflows/compiler.yml` |
 | Unit cache key | SHA-256 digests | The build's unit cache | `compiler/tools/unit_cache.sh` |
 
 ## 5. Certificates
@@ -83,7 +84,7 @@ Silica's own code keeps no key. A program's keys are its own, or its extensions'
 
 | Item | Cryptography | Source |
 |---|---|---|
-| Compilers and specification on each GitHub release | None: no checksum file and no signature | `.github/workflows/compiler.yml` |
+| Compilers, specification, `silica.bom` and this CBOM on each GitHub release (vX.Y.Z) | `SHA256SUMS`, the SHA-256 of every asset; no signature | `.github/workflows/compiler.yml` |
 | macOS compiler and program binaries | The Apple linker's ad-hoc code signature, which Apple silicon requires to run a binary; it names no signer | macOS's linker |
 
 ## 7. Owners
@@ -104,4 +105,4 @@ Silica's own code keeps no key. A program's keys are its own, or its extensions'
 | Bluetooth LE link | Radio | Carrier traffic between two devices | One connection | Yes: a recorded link can be decrypted by anyone who later breaks ECDH P-256 |
 | Wi-Fi passphrase | In the board's flash image | Access to the network | Until the image is replaced | Not applicable; it authenticates |
 | Mutual-TLS example | Network | Carrier traffic between two nodes | One connection | Depends on OpenSSL's default key exchange, which the example does not set |
-| Release download | Public | Nothing: no checksum or signature | Each release, indefinitely | Not applicable |
+| Release checksums | Public | Integrity of a download against the checksum file of the same release; no signature, so not who made it | Each release, indefinitely | Not applicable; no signature |
