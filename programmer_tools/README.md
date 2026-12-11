@@ -189,5 +189,6 @@ cannot run anything. The ESP32-S3 board's app runner is a separate script,
 
 ## The jsonld files
 
-`silica-builder.jsonld`, `silica-compaid.jsonld` and `silica-error-code-scheme.jsonld` are tool
-definitions rather than scripts, and are not run from here.
+`silica-builder.jsonld` and `silica-compaid.jsonld` are tool definitions rather than scripts, and are
+not run from here. The error codes have no separate catalogue: `compiler/design_documents/silica-specification.md`
+section 1.6 lists the code ranges, and the section each error cites (`specSection`) states the rule and names the code.

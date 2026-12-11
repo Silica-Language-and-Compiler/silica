@@ -26,7 +26,7 @@ today" is that position, not the present one). Where each piece lives now:
 | 1 `register_rwr` effect | `effect_checker/effect_checker_core.silica` (`is_builtin_effect`; a `sequence proc[register_rwr] ... produces pure ... end` does not discharge it, so callers must declare it) |
 | 2 lexer and parser surface | keywords `spawn_device`, `spawn_device_registered`, `device_actor_ref`, `device_window`; register markers absorbed at the postfix choke point |
 | 3 built-in trait files | `compiler/stdlib/DeviceDescription.silica`, `Register8.silica` to `Register64.silica` (an app lists them in its `extra_sources.txt`) |
-| 4, 5, 8 descriptions, prim checks, write-one-to-clear warning | `type_checker/device/type_checker_device_descriptions.silica`, `type_checker/expressions/type_checker_expressions_device.silica`; codes E2201 to E2215, E2219 (device access in `main`), warning W2201 ([error_codes.md](../../error_codes.md)) |
+| 4, 5, 8 descriptions, prim checks, write-one-to-clear warning | `type_checker/device/type_checker_device_descriptions.silica`, `type_checker/expressions/type_checker_expressions_device.silica`; codes E2201 to E2215, E2219 (device access in `main`), warning W2201 (`silica-specification.md` §1.6) |
 | 6, 7 device workers, module rules | `module_checker/module_checker_device.silica`; E2216, E2217, E2223 to E2225, E2230 to E2233 |
 | 9 SIR lowering | `sir_generator/terms/sir_device_calls.silica` (casts lower as `actor_cast_device` / `actor_cast_device_registered`, spawns as `spawn_device` / `spawn_device_registered`) |
 | 10, 11 capability query and rejection pass | `emitter_core@unsupported_prim_reason` in each of the four emitters; `sir_generator/sir_target_verify.silica` reports E2220 and stops the driver before `emit_module` |

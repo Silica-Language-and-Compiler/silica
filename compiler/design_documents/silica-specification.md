@@ -21,7 +21,7 @@ Platform-specific runtime notes are added as Silica grows to support each target
 ## 1. Introduction
 
 ### 1.1 Overview
-Silica is a functional systems programming language designed for AArch64 architectures. It emphasizes explicit effect tracking, message-passing concurrency through actors, and memory safety through region-based ownership without garbage collection.
+Silica is a functional systems programming language designed for modern chip architectures (the supported targets are listed in §1.4). It emphasizes explicit effect tracking, message-passing concurrency through actors, and memory safety through region-based ownership without garbage collection.
 
 ### 1.2 Design Principles
 **Important: transport is a full and equal citizen of Silica.** Data transport is a full behavior of modern computing devices, so it is built into the language and its compiler and checked by the effect system (the `transport` effect, §9.1.1), as actors and regions are; it is not an add-on library.
@@ -182,35 +182,86 @@ TypeError error at
 test_undeclared_function.silica
  line: 3
  column: 5
-E2005
+E2007
 
-unknown or unsupported function: undeclared_function
-See specification: spec:sect6
+unknown function: undeclared_function
+See specification: spec:sect10.3.3
 
 <!-- SILICA-ERROR-METADATA
-errorCode: E2005
+errorCode: E2007
 errorType: error
 file: test_undeclared_function.silica
 line: 3
 column: 5
 offset: 60
-specSection: sect6
+specSection: sect10.3.3
 -->
 ```
 
-#### 1.6.4 Error Categories
+The `spec:` anchor names a section of this specification, written `sectN` for section N. The cited section states the rule the program broke and names the code. This specification is the only reference for error codes; there is no separate catalogue. A section may also appear in the message text as `(spec N)` or `(§N)`; it is the same section.
 
-- **Lexical Errors**: Invalid tokens, unterminated strings, etc.
-- **Syntax Errors**: Invalid grammar, missing tokens, etc.
-- **Type Errors**: Type mismatches, missing implementations, etc.
-- **Effect Errors**: Missing effect declarations, invalid effect usage
-- **Pattern Matching Errors**: Non-exhaustive boolean, atom or sum-type patterns; type mismatches; an integer or `string` case without a trailing catch-all arm (E2008)
-- **Module Errors**: Missing imports, circular dependencies, etc.
-- **Lifetime Errors (E21xx)**: Reference outlives region, region not in scope. See spec:§12.1.4.
-- **Region Isolation Errors (E21xx)**: Region mismatch (ref(L1, ...) used with region(L2, ...) when L1 ≠ L2). See spec:§12.4.1.
-- **Bounds Errors (E21xx)**: Buffer index out of bounds. See spec:§12.3.3.
+#### 1.6.4 Error Code Ranges and the Sections That Explain Them
 
-Each error category has a specific error code range and includes relevant metadata for LLM parsing. Memory region errors follow the format in §1.6.1 with `spec:§12.1.4`, `spec:§12.4.1`, or `spec:§12.3.3` as appropriate.
+A code identifies one rule. The first digits give the phase that reports it. Each row below lists the range, the phase and the sections that state the rules; each of those sections names its codes.
+
+| Range | Phase | Sections |
+| --- | --- | --- |
+| E0001 to E0007 | Lexer: characters, literals, comments | §2.1, §2.2, §2.3.2, §2.5 |
+| E1000 to E1073 | Parser: statements, blocks, declarations, literals, sequences | §3.10 (every code listed), §3.3.3, §3.3.5, §3.3.6, §3.4, §3.4.1, §3.4.2, §9.3.1, §15.4.8.5; the groupings of syntax errors are in §1.6.6 |
+| E1009 to E1011, E4005 to E4019 | Module checker: `use`, `export`, module names, traits, files listed in `silica.config` | §19.6.1 to §19.6.3 |
+| E1084, W4002, E9001 to E9003 | Build set-up and compiler defects: a missing `silica.config`, a failed interface extract, a compiler crash | §1.6.5 |
+| E1080, E4020 to E4026, W4001 | Parser and module checker: `dangerous_*` modules and foreign declarations | §26.3.3 |
+| E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
+| E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
+| E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
+| E2000 to E2020 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
+| E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
+| E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
+| E2236, E2241, E2243 | Failure reporter start order, ending the calling actor, supervisor operation names | §15.4.13.4, §15.1.2.3, §15.4.8.3 |
+| E2100 | Two rules share this number: a reference that outlives its region (§12.1.4) and external-danger data in a produced value (§26.3.7) | §12.1.4, §26.3.7 |
+| E2101 to E2103, E2406 | External-danger taint | §26.3.7 |
+| E2110 to E2114 | Foreign declaration types and adapters | §26.3.6 |
+| E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
+| E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
+| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for device prims on a target without devices and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
+| E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
+| E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
+| E2313, E2314, E2323 to E2326 | Buffer lengths, offsets, views; E2326 is a view passed to foreign code | §12.3.3, §22.3.8, §26.3.6 |
+| E2318 | Comparison of regions, references, buffers | §12.2.4 |
+| E2321, W2300, E4037, E4039 | State release proof | §15.1.1.2 |
+| E2401 to E2418, W2401 | Wire transport, carriers, links; E2003 and E2005 for the transport built-ins | §16.4.1 to §16.4.11, §22.19 |
+| E3000 to E3014 | Effect checker | §9.3.1, §9.3.3 |
+| E4001 | Internal check in the SIR generator; a program does not cause it | §1.6.4 |
+| E4036, E4038 | Pinned FFI actors | §26.3.8 |
+| E4040 to E4049 | FFI worker actors | §26.3.4 |
+| E4030 to E4034 | Sidecar metadata and link manifest | §26.3.5 |
+
+E2100 is the one number two rules share: a reference that outlives its region (§12.1.4) and external-danger data in a produced value (§26.3.7). The message tells them apart. The range E21xx is not reserved for lifetime errors: lifetime errors use E2100, and region binding errors use E2311 in the E23xx range.
+
+An error without a code is a defect, so every message the compiler prints carries one. Every error and every warning uses the structured format of §1.6.1, with the metadata block. The class word in the first line names the kind of defect: `LexicalError`, `ParseError`, `TypeError`, `EffectError`, `CodegenError`, `ModuleError`, `InternalError` and `ModuleWarning`. `InternalError` is the class of the E9xxx range: a defect in the compiler, not in the program. `ModuleWarning` is the class of a warning from the module checker (W4002); a warning prints `warning` as its `errorType`. The messages that report the build or the compiler itself are explained in §1.6.5.
+
+#### 1.6.5 Build and Compiler Messages
+
+These messages report the build, not a construct in the source. Each uses the structured format of §1.6.1, with the file and line given below. The first two and the last are about the build; E9001 to E9003 report a defect in the compiler.
+
+- **E1084, `silica.config` not found or empty** (`ModuleError`). The message reads `silica.config not found or empty. Create silica.config with one .silica file per line.` A build is the list of files in `silica.config`, one per line (§19.4.5). Run the compiler in the directory that holds `silica.config`. The location is `silica.config`, line 0.
+- **E4019, a listed file does not exist** (`ModuleError`, §19.6.1). The message reads `File not found: <file>. Check silica.config - the file listed does not exist.` Every line of `silica.config` names a file that exists. The location is the missing file, line 0.
+- **E4012, two modules with one name** (`ModuleError`, §19.6.1). The message reads `two modules named <name>: <file> and <file>. Every file in a build needs a distinct module name (spec 19.3.1).` Rename one of the files (§19.3.1).
+- **E9001, internal parse table missing a file** (`InternalError`). The message reads `internal parse table missing file <path>`. The compiler lost a file it had already parsed. The program is not at fault.
+- **E9002, the compiler crashed while compiling units** (`InternalError`). The message reads `the compiler crashed while compiling these units (recorded as failed):` and lists one unit per line. This is a compiler defect; keep the listed files, they reproduce it. The location is `silica.config`, line 0.
+- **E9003, the compiler crashed while compiling one unit** (`InternalError`). The message reads `the compiler crashed while compiling <unit>; the unit is recorded as failed and skipped`. The compiler goes on with the other units. The location is the unit, line 0.
+- **W4002, interface extract failed** (`ModuleWarning`, a warning). The message reads `iface extract failed for <module>`. The compiler could not write the interface of that module. The location is the module's source file, line 0.
+
+#### 1.6.6 Syntax Defects With No Specific Rule
+
+The parser groups its errors by the construct it was reading. The code names the group; the message names the defect and the place.
+
+- **E1000 to E1073, statements and declarations.** A statement, block, binding, `case`, `sequence`, function or type declaration that does not have the form §3 gives. Each code is listed with its rule in §3.10 and the sections it points to. The message gives the token where the parser stopped.
+- **E1040, a missing separator.** The parser expected `;` after a statement before the next statement. Look at the end of the previous statement.
+- **E1058, a reserved word used as a name.** A binding named `region` or another keyword (§2.2.1).
+- **E1081 to E1083, declarations with their own form.** `carried_on` (§16.4.9), `inline_fn` (§3.4.1.2) and `con_time_fn` (§3.4.1.3).
+- **E1000, a syntax defect with no specific rule.** The parser found a defect that none of the other codes describes. The location is the position before the defect: the defect is on the line before the reported line, or at the end of it. Read the construct there against its form in §3. A defect that shows up here often enough gets a code of its own, so E1000 reports a missing description, not a rule of the language.
+- **E1001, a parse failure with no code.** The unit is not valid Silica; read the form of the construct at the reported place (§3.10.6).
 
 ## 2. Lexical Structure
 
@@ -518,6 +569,8 @@ fn log_example(msg: string) -> atom {
     logger@write(msg)     // regular module call — same syntax
 }
 ```
+
+A call to a name that is both a built-in and a function of the calling module is **E2020**: call the module's function as `module@name(...)` (§19.3.3).
 
 #### 3.3.3 Case Expressions
 ```
@@ -1393,6 +1446,8 @@ This judgment holds when:
   - Either `v` matches some `pi` and `gi` evaluates to `true` for `v`
   - Or `v` matches no `pi`, or all matching `pi` have `gi` evaluating to `false`, and the catch-all pattern exists
 
+**Syntax errors in `case`.** A `case` writes `of` after its scrutinee (**E1073**). A case arm that holds several statements is wrapped in `{ ... }` (**E1064**). A `sequence ... produces pure ... end` block is not written directly after `->` in an arm; wrap the arm in `{ ... }` (**E1057**).
+
 #### 3.3.4 List Pattern Matching
 
 Lists support pattern matching with explicit element type annotations. The pattern matching syntax for lists is:
@@ -1453,7 +1508,123 @@ fn build_list(count: int64) -> List[int64] {
 }
 ```
 
-#### 3.3.4 Sequence Expressions
+#### 3.3.5 Conditional logic: `if` only in case guards
+
+Silica has **no** standalone conditional expression or statement using `if` with `else`, and **no** `if` … `then` … `else` expression form. Independent `if`/`else` is not part of the language surface.
+
+The keyword **`if`** appears **only** in **case branch guards**, after a pattern and before `->`:
+
+```
+case_branch ::= pattern ["if" expression] "->" expression ";"
+```
+
+The guard expression must have type `boolean`. It is evaluated only after the pattern matches; the branch runs only if the guard is `true`.
+
+To branch on a condition (for example a comparison), use a **`case`** on a boolean or on the scrutinee you are dispatching on, with as many branches as needed. For example, instead of a hypothetical `if`/`else` on `divisor == 0`, write:
+
+```silica
+case divisor == 0 of {
+    true -> -1;
+    false -> 100 / divisor
+}
+```
+
+Use additional patterns, guards, or nested `case` expressions for more structure. Implementations may lower guards to efficient control flow internally; that does not add `if`/`else` as user-facing syntax.
+
+Using `if` outside a case-arm guard is **E1066**: branch with `case ... of { ... }`.
+
+#### 3.3.6 Function Literals
+```
+function_literal ::= "fn" parameter_list "->" type "{" statement_list "}"
+```
+
+The return type is required and is written with `->`, as in a function declaration. A literal without one is
+rejected (error E1071); its type is not inferred.
+
+Example:
+```silica
+fn(x: int, y: int) -> int { x + y }
+fn(msg: Message) -> atom {
+    sequence proc[device_io]
+        print(msg)
+    produces
+        pure :ok
+    end
+}
+```
+
+**Implementation status (2026-10-16).** Closure environments are not implemented. A function literal may capture (use) a binding of its enclosing scope only when the compiler can see that the binding holds an integer literal where the literal is written: a binding of an integer type (`int8` to `int64`, `uint8` to `uint64`) whose value is an integer literal, as in `n: int64 <- 3`. The literal's value is built into a small wrapper function, so the capturing literal can then be bound to a name, passed as an argument, called, or sent as the message of a `call` or `cast` (trial `actors_addition/actor_message_capturing_fn_literal`). Capturing anything else is rejected with error E1072: a function parameter, a computed value (`m: int64 <- n * 2`), a binding of a non-integer literal (a float, boolean, string or atom), a name that a later binding or a case pattern rebinds, or a formal of an enclosing function literal. Pass such a value to the literal as a parameter instead. A capturing literal cannot be returned from the function that owns the captured bindings either: that is rejected with E1067. The examples in §3.4.1 that return a capturing literal (`make_multiplier`, `create_function_tuple`) show the intended design and are rejected today.
+
+A function literal that captures a local binding may not be returned from the function that owns the binding: **E1067**. Closure environments are not supported, so pass the values as parameters. A literal may capture only names bound to integer literals (E1072, §3.10).
+
+#### 3.3.7 Struct Literals
+Record values are written only as struct literals—there is no separate named `struct` declaration form (§3.4.2).
+
+```
+struct_literal ::= "{" field_initializer {"," field_initializer} "}"
+                 | identifier "{" [field_initializer {"," field_initializer}] "}"
+
+field_initializer ::= identifier ":" expression
+```
+
+Examples:
+```silica
+{ x: 42, y: 23 }
+Point { x: 10, y: 20 }
+```
+
+The form `identifier "{" … "}"` is a **value** (a struct literal with a leading name where permitted by the grammar), not a type declaration. Anonymous struct literals `{ … }` are the usual form for inline record values that match an inline record type.
+
+A field whose value has another type than the field's declared type is **E2003** (`field has type string, expected int64`). A field the type does not have is E2005 (`no field val on this type`).
+
+#### 3.3.8 Field Access
+```
+field_access ::= expression "." identifier
+```
+
+Example:
+```silica
+point.x
+point.y
+```
+
+#### 3.3.9 Tuple Literals
+```
+tuple_literal ::= "(" expression {"," expression} ")"
+```
+
+Example:
+```silica
+(1, 2, 3)
+(42, "hello")
+```
+
+#### 3.3.10 Constructor Calls
+```
+constructor_call ::= identifier "::" identifier ["(" expression ")"]
+```
+
+**Note:** Sum-type variants are constructed **without** a type-name qualifier (e.g. `Some(42)`, `None`); there are no custom type names to place before `::` (§3.4.2). The `::` form remains available where the grammar uses module or namespace qualification, not for user-defined type aliases.
+
+Example:
+```silica
+Some(42)
+Ok(100)
+```
+
+**Note**: Constructor calls do not use generic type parameters. The enclosing **inline** sum type (e.g. `Some(int) | None`, `Ok(int) | Error(string)`) is determined from the context of the expression—there is no separate type name to qualify (§3.4.2).
+
+#### 3.3.11 Cast Expressions
+```
+cast_expression ::= "cast" "(" expression "," expression ")"
+```
+
+Example:
+```silica
+cast(actor_ref, message)
+```
+
+#### 3.3.12 Sequence Expressions
 ```
 sequence_expression ::= "sequence" ["proc" "[" effect_list "]"] {statement} "produces" "pure" expression "end"
 statement          ::= pattern "<-" expression ";"
@@ -1488,6 +1659,8 @@ fn read_and_process(path: string) -> int64 {
 
 ### 3.4 Declarations
 
+**Declaration errors.** A function declaration starts with `fn` (**E1045**), has a return type written `-> <type>` (**E1042**), closes its parameter list with `)` (**E1065**) and has a body that parses (**E1069**, for example a call whose function name is a keyword such as `link`).
+
 #### 3.4.1 Function Declarations
 ```
 function_declaration ::= "fn" identifier parameter_list [":" type] "{" statement_list "}"
@@ -1506,7 +1679,7 @@ If you need to define a helper function that is only used within another functio
 - **Move the function to top-level**: Declare it at the module level and pass any needed context as parameters
 - **Use function literals (lambdas)**: Anonymous functions created with `fn(...) { ... }` can be used within expressions and can capture variables from their enclosing scope
 
-**Restriction: A function may have at most 8 parameters.** The AArch64 architecture provides 8 argument registers (X0–X7) per procedure call. Arguments beyond the first 8 must be passed on the stack, which is less efficient than register passing. Silica enforces this limit at parse time (error E1070) so that all parameters are passed in registers and code generation remains efficient. Functions requiring more than 8 arguments should be refactored to use tuples or records to group related parameters.
+**Restriction: A function takes at most 8 parameters.** A function with more than 8 parameters is error E1070 (`function '<f>' has more than 8 parameters; a function takes at most 8 parameters: group related parameters into a record or a tuple`). The parser reports it. Group related parameters into a record or a tuple.
 
 **Example - Invalid (nested function):**
 ```silica
@@ -1627,6 +1800,8 @@ fn main() -> int64 {
 
 **Note:** If a function literal uses operations requiring effects (such as `print_string`, `print_int`, `cast`, `spawn`, etc.), it must contain a sequence block that declares those effects (e.g., `sequence proc[device_io]`). Effectful operations may not appear outside sequence blocks.
 
+**Declaration errors.** A function has at most 8 parameters (E1070). A return type written as an OR of atoms (`:ok | ResultState`) must be a list of atom literals; an OR that mixes in a type name is E2003 (`invalid OR return type`). A return type that is a malformed inline record type is E2003. `main` returns an integer, a float or an atom (E2019, §10.3.6).
+
 #### 3.4.1.1 Function Effect Declaration Rules
 
 **Critical Rule: Function signatures do NOT declare effects.** All effect declarations must appear on `sequence` blocks within the function body. This applies to **all** functions, including behavior functions.
@@ -1700,7 +1875,7 @@ inline_fn twice(x: uint64, k: uint64) -> uint64 {
 **Meaning.** The compiler replaces every call of an `inline_fn` by a copy of its body, at the SIR level, so the call costs no call frame, no argument registers and no return. The result of a program is the result it would have if the same function were an ordinary `fn`; `inline_fn` changes the cost and nothing else. The rules are:
 
 - **Arguments are evaluated exactly once, from left to right, before the body runs**, as for an ordinary call, even when the body uses a parameter twice or not at all. An argument that prints, for example, prints once, in call order.
-- **Across modules.** An exported `inline_fn` (`export mix/2;`) is inlined into the modules that call it as `module@mix(...)`. The body travels in the exporting module's `.iface` file on `inline_fn=` lines; an imported record that cannot be parsed is E4004.
+- **Across modules.** An exported `inline_fn` (`export mix/2;`) is inlined into the modules that call it as `module@mix(...)`. The body travels in the exporting module's `.iface` file on `inline_fn=` lines; an interface that carries no usable body for a function a program calls is E4051.
 - **Also out of line.** Every `inline_fn` is emitted as an ordinary function as well, so its name may be used as a function value (`apply(mix, 5, 9)`); a call through a function value is an ordinary call.
 - Everything else about a function declaration (parameters, return type, at most 8 parameters) is as in §3.4.1. An `inline_fn` has no effects: it contains no `sequence` block (E4027).
 
@@ -1746,7 +1921,7 @@ con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
 | E1083 | `con_time_fn` is not followed by a function name (for example, it is written where a function type is expected). |
 | E4052 | The body holds a `case`, also one that comes in with the body of an `inline_fn` it calls. Use `con_time_select`. |
 | E4053 | The function is recursive, directly or through other `con_time_fn` functions; the message lists the functions in the cycle. |
-| E4054 | The body uses `/` or `%`, which take a data-dependent time on the M4, the Xtensa core and x86-64. |
+| E4054 | The body uses `/` or `%`. Integer division and remainder are not constant-time operations: the time they take can depend on their operands. Use shifts, masks or `con_time_select`. |
 | E4055 | The body calls something that is not a `con_time_fn`, an `inline_fn`, an allowed operator or conversion, or a `con_time_*` builtin (for example an ordinary `fn`). |
 | E4056 | The body is not pure: it holds a `sequence proc[...]` block. |
 | E4057 | The body uses `and` or `or`, which are short-circuit operators and compile to a branch. Combine masks with `band` and `bor`. |
@@ -1757,7 +1932,7 @@ con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
 **Two facts that are public by design.**
 
 - *Stack-growth guard.* The prologue of a `con_time_fn` that is not a leaf (one that calls another function) holds the standard stack-growth check (§15.1.2). It branches on the stack pointer only, so its timing depends on the stack depth at the call and never on a value of the body.
-- *64-bit shifts on the 32-bit boards.* On the ESP32-S3 and the STM32-L476RG a `uint64` or `int64` shift or rotate (`shl`, `shr`, `sar`, `rotl`, `rotr`) is a helper whose time depends on the shift **amount**, never on the value shifted. A `con_time_fn` that applies these to a secret value must therefore use a public amount (a literal, or a value that is not secret). The compiler does not restrict amounts.
+- *64-bit shifts on targets with 32-bit registers.* On such a target (today the ESP32-S3 and the STM32-L476RG) a `uint64` or `int64` shift or rotate (`shl`, `shr`, `sar`, `rotl`, `rotr`) is a helper whose time depends on the shift **amount**, never on the value shifted. A `con_time_fn` that applies these to a secret value must therefore use a public amount (a literal, or a value that is not secret). The compiler does not restrict amounts.
 
 `zeroize` (§22.3.4) needs a `sequence` and is not allowed in a `con_time_fn` (E4056); call it from the ordinary function that owns the buffer.
 
@@ -1774,6 +1949,8 @@ The identifiers `int64`, `string`, `atom`, and other **built-in** names are pred
 **Ill-formed:** any declaration of the form `type Name = …` or `struct Name { … }` or `enum Name { … }` as a user-defined type definition.
 
 **Note:** Some later sections use `type … =` only as **expository shorthand** for built-in or runtime concepts, or as non-normative sketches; they are **not** valid user source for introducing names (§3.4.2). Any example that looks like a `type` alias for application data should be read as the corresponding **inline** type instead.
+
+A named `struct` or type alias declaration is **E1047** and a named struct construction is **E1061**; write the record inline. The variants of one sum type that are records give a shared field the same type: otherwise **E2009** (`record variants of the sum type {x:int64}|{x:string} give the field x different types`). A malformed inline record type, with unbalanced braces, is E2003.
 
 #### 3.4.3 Effect Declarations
 ```
@@ -1928,6 +2105,8 @@ export trait ActorMessage;
 impl (:window_event, int64);
 impl (:mouse_click, int64, int64);
 ```
+
+An `impl` of the `Supervisor` trait without `fn init/1` is **E2092** (§15.4.13).
 
 #### 3.4.9 Implementation Declarations
 
@@ -2209,116 +2388,6 @@ variant_pattern   ::= identifier [pattern]
 pattern_alternative ::= pattern "|" pattern {"|" pattern}
 ```
 
-#### 3.3.5 Conditional logic: `if` only in case guards
-
-Silica has **no** standalone conditional expression or statement using `if` with `else`, and **no** `if` … `then` … `else` expression form. Independent `if`/`else` is not part of the language surface.
-
-The keyword **`if`** appears **only** in **case branch guards**, after a pattern and before `->`:
-
-```
-case_branch ::= pattern ["if" expression] "->" expression ";"
-```
-
-The guard expression must have type `boolean`. It is evaluated only after the pattern matches; the branch runs only if the guard is `true`.
-
-To branch on a condition (for example a comparison), use a **`case`** on a boolean or on the scrutinee you are dispatching on, with as many branches as needed. For example, instead of a hypothetical `if`/`else` on `divisor == 0`, write:
-
-```silica
-case divisor == 0 of {
-    true -> -1;
-    false -> 100 / divisor
-}
-```
-
-Use additional patterns, guards, or nested `case` expressions for more structure. Implementations may lower guards to efficient control flow internally; that does not add `if`/`else` as user-facing syntax.
-
-#### 3.3.6 Function Literals
-```
-function_literal ::= "fn" parameter_list "->" type "{" statement_list "}"
-```
-
-The return type is required and is written with `->`, as in a function declaration. A literal without one is
-rejected (error E1071); its type is not inferred.
-
-Example:
-```silica
-fn(x: int, y: int) -> int { x + y }
-fn(msg: Message) -> atom {
-    sequence proc[device_io]
-        print(msg)
-    produces
-        pure :ok
-    end
-}
-```
-
-**Implementation status (2026-10-16).** Closure environments are not implemented. A function literal may capture (use) a binding of its enclosing scope only when the compiler can see that the binding holds an integer literal where the literal is written: a binding of an integer type (`int8` to `int64`, `uint8` to `uint64`) whose value is an integer literal, as in `n: int64 <- 3`. The literal's value is built into a small wrapper function, so the capturing literal can then be bound to a name, passed as an argument, called, or sent as the message of a `call` or `cast` (trial `actors_addition/actor_message_capturing_fn_literal`). Capturing anything else is rejected with error E1072: a function parameter, a computed value (`m: int64 <- n * 2`), a binding of a non-integer literal (a float, boolean, string or atom), a name that a later binding or a case pattern rebinds, or a formal of an enclosing function literal. Pass such a value to the literal as a parameter instead. A capturing literal cannot be returned from the function that owns the captured bindings either: that is rejected with E1067. The examples in §3.4.1 that return a capturing literal (`make_multiplier`, `create_function_tuple`) show the intended design and are rejected today.
-
-#### 3.3.7 Struct Literals
-Record values are written only as struct literals—there is no separate named `struct` declaration form (§3.4.2).
-
-```
-struct_literal ::= "{" field_initializer {"," field_initializer} "}"
-                 | identifier "{" [field_initializer {"," field_initializer}] "}"
-
-field_initializer ::= identifier ":" expression
-```
-
-Examples:
-```silica
-{ x: 42, y: 23 }
-Point { x: 10, y: 20 }
-```
-
-The form `identifier "{" … "}"` is a **value** (a struct literal with a leading name where permitted by the grammar), not a type declaration. Anonymous struct literals `{ … }` are the usual form for inline record values that match an inline record type.
-
-#### 3.3.8 Field Access
-```
-field_access ::= expression "." identifier
-```
-
-Example:
-```silica
-point.x
-point.y
-```
-
-#### 3.3.9 Tuple Literals
-```
-tuple_literal ::= "(" expression {"," expression} ")"
-```
-
-Example:
-```silica
-(1, 2, 3)
-(42, "hello")
-```
-
-#### 3.3.10 Constructor Calls
-```
-constructor_call ::= identifier "::" identifier ["(" expression ")"]
-```
-
-**Note:** Sum-type variants are constructed **without** a type-name qualifier (e.g. `Some(42)`, `None`); there are no custom type names to place before `::` (§3.4.2). The `::` form remains available where the grammar uses module or namespace qualification, not for user-defined type aliases.
-
-Example:
-```silica
-Some(42)
-Ok(100)
-```
-
-**Note**: Constructor calls do not use generic type parameters. The enclosing **inline** sum type (e.g. `Some(int) | None`, `Ok(int) | Error(string)`) is determined from the context of the expression—there is no separate type name to qualify (§3.4.2).
-
-#### 3.3.11 Cast Expressions
-```
-cast_expression ::= "cast" "(" expression "," expression ")"
-```
-
-Example:
-```silica
-cast(actor_ref, message)
-```
-
 ### 3.6 Pattern Matching Semantics
 
 #### 3.6.1 Pattern Matching Judgment
@@ -2384,6 +2453,8 @@ For each field fᵢ: pᵢ in the record pattern,
 ─────────────────────────────────────────────────────────────
 ρ ⊢ Constructor(p) ⇓ Constructor(v) ⇒ ρ'
 ```
+
+**Pattern errors.** A `case` pattern whose type is not the scrutinee's type is **E2005** (`case pattern does not match scrutinee type`); a `case` on a boolean covers `true` and `false` or has a wildcard arm. A guard that uses none of the names its pattern binds is **E2014**; move the condition before the `case`.
 
 #### 3.6.3 Exhaustiveness Checking
 
@@ -3081,6 +3152,65 @@ From highest to lowest precedence:
 
 Parentheses can be used to override precedence.
 
+### 3.10 Syntax Errors
+
+The parser stops at the first syntax error and reports one code. Each subsection states the rule, names the codes it covers and says what to change. Sequence-block errors (E1048 to E1054, E1056) are in §9.3.1; the other parser codes are in the section of the construct they check: §3.3.3 (E1057, E1064, E1073), §3.3.5 (E1066), §3.3.6 (E1071, E1072), §3.4 (E1042, E1045, E1065, E1067, E1069), §3.4.1 (E1070), §3.4.2 (E1047, E1061), §15.4.8.5 (E1068).
+
+#### 3.10.1 Separators and Delimiters
+
+- **E1040.** A statement in a block ends with `;` when another statement follows it. Add the `;` the message points to.
+- **E1041.** The last expression of a block is the block's value and takes no `;`. Remove the `;`.
+- **E1046.** A record literal or record type ends at its `}`. A `.` after the last field is not a separator; remove it.
+- **E1060.** Every `{` has a matching `}`. The message reports a `{` with no `}` before the end of the file.
+
+#### 3.10.2 Spacing in Names and Atoms
+
+- **E1043.** In a variable declaration the name and its `:` are adjacent, with no whitespace between them: `n: int64 <- 1;`, not `n : int64 <- 1;`. The parser reads `name:` as the start of a declaration.
+- **E1044.** An atom literal is `:` followed at once by the atom's name: `:ok`, not `: ok` (§2.2.3).
+
+#### 3.10.3 Unused Variables
+
+- **E1055.** A name bound with `name: Type <- expr;` must be used later in its scope: read in an expression, passed to a function, returned, or put in a value the scope produces. A binding whose value is wanted only for its effect binds to `_` (`_: int8 <- println("x");`). The check is made after the whole function is parsed; the error names the first binding that is never read.
+
+#### 3.10.4 Incomplete List Types
+
+- **E1062.** A function that returns a list writes the whole type, `-> List[T, mem(S)]`. A bare `List` or `List[T]` before the body's `{` is rejected (§4.2.4).
+- **E1063.** The `[` of `List[` is closed by a matching `]`.
+
+#### 3.10.5 Reserved Words as Names
+
+- **E1058.** A reserved word (§2.2.1) is not a variable name. Choose another name. `region` is a reserved word.
+- **E1059.** A reserved word is not a record field name either.
+
+#### 3.10.6 Syntax Defects With No Specific Rule
+
+- **E1000.** The parser found a syntax defect that none of the more specific codes describes. The message gives the location before the defect; look at the line before the reported line.
+- **E1001.** A parse failure that carries no more specific code is reported as E1001. The unit is not valid Silica; read §3 for the form of the construct at the reported place.
+
+#### 3.10.7 Declaration, Case and Sequence Errors
+
+Each rule is stated with its construct; this list names the code and the change to make.
+
+- **E1042.** A function declaration has a return type: write `-> <type>` before the body (§3.4.1).
+- **E1045.** A function declaration starts with `fn`: `fn <name>(...) -> <type> { ... }` (§3.4.1).
+- **E1065.** The parameter list of a function declaration is closed with `)` before the body.
+- **E1069.** A function whose body cannot be parsed, for example a call whose function name is a keyword such as `link`, is rejected (§3.4.1). Rename the function.
+- **E1047.** A named `struct` or type alias declaration does not exist. Records and types are written inline where they are used (§3.4.2).
+- **E1061.** A named struct construction does not exist. Write an anonymous record `{ field: value }` (§3.4.2).
+- **E1057.** A `sequence ... produces pure ... end` block is not the right-hand side of `->` in a case arm. Wrap the arm in `{ ... }` (§3.3.3).
+- **E1064.** A case arm that holds several statements is wrapped in `{ ... }` (§3.3.3).
+- **E1073.** A `case` writes `of` after its scrutinee: `case <expression> of { <pattern> -> <expression>; ... }` (§3.3.3).
+- **E1066.** `if` appears only as a case-arm guard. Branch with `case ... of { ... }` (§3.3.5).
+- **E1068.** `link`, `monitor` and `demonitor` are actor intrinsics; a module function or export cannot have one of these names (§15.4.8.5).
+- **E1048.** `produces` appears without a preceding `sequence`.
+- **E1049.** A sequence block has no `produces`.
+- **E1050.** The `produces` clause lacks `pure`: write `produces pure <expr> end`.
+- **E1051.** A sequence block has no closing `end`.
+- **E1052.** The keyword `sequence` is written twice in one block.
+- **E1053.** The keyword `produces` is written twice in one block.
+- **E1054.** An extra `end` follows a sequence block. A sequence block closes with one `end`; a function closes with `}`.
+- **E1056.** A sequence with no effects omits `proc`: write `sequence produces pure <expr> end`, not `sequence proc[] ...` (§9.3.1).
+
 ## 4. Built-in Types
 
 ### 4.1 Primitive Types
@@ -3235,8 +3365,8 @@ Two atoms are equal if and only if they have the same name. Atom comparison is O
 :ok != :error        // true
 ```
 
-**AArch64 Representation:**
-Atoms are represented as 64-bit integer indices into the atom table. The atom table is generated at compile time and stored in a read-only data section. Atom comparison compiles to a single `CMP` instruction on the integer index.
+**Representation:**
+Atoms are represented as integer indices into the atom table. The atom table is generated at compile time and stored in read-only data. Atom comparison is one integer comparison of the two indices. The index width and the comparison instruction are chosen by each port: for example, the AArch64 ports use 64-bit indices and compare with a single `CMP` instruction (§26.1).
 
 ### 4.2 Compound Types
 
@@ -3298,6 +3428,10 @@ The reason is type-directed copying of messages (Q18): the copier follows only r
 
 See [recursive_tuple_specification.md](recursive_tuple_specification.md) for full design.
 
+**Tuple type errors.** A tuple decomposition `(a, b, c) <- expr;` has as many names as `expr` has elements, with matching types; a mismatch is **E2005** (`tuple decomposition pattern type (int64,int64,int64) does not match RHS type (int64, int64)`). A tuple has at least two elements (E2006) and a decomposition binds at most 14 names (E2012; §10.3.6).
+
+**`rec` and `alloc_rec` errors (E2010).** `rec` outside a tuple type is E2010, as above. A recursive tuple type must also have a base: at least one element that is not `rec`; `unguarded recursive tuple type lacks a non-recursive base` is E2010. `alloc_rec` takes a recursive tuple type and returns `ref(R, Space, T)`; an element type with no `rec`, or a result that is not a `ref`, is E2010 (`alloc_rec element type must be a recursive tuple`). A `ref?(R, Space, T)` written with other than three parameters is E2010.
+
 #### 4.2.3 Record Types
 Record types have the form `{field1: Type1, field2: Type2, ..., fieldN: TypeN}`.
 
@@ -3333,7 +3467,9 @@ Examples:
 
 **Head Operations Only**: All list modification operations work only on the head of the list. There are no operations to remove elements from the middle or end of a list.
 
-**Internal Representation**: Lists are composed of sets of buffers. The buffers are sized to match the vector processing units found on the target chip architecture (e.g., 128-bit or 256-bit buffers for NEON/SVE on AArch64). When a non-primitive type is stored in a list, a reference to a Silica region is placed in the buffer at the correct location relative to existing region references. This design enables efficient vectorized operations on list elements and aligns with AArch64 vector processing capabilities.
+**Internal Representation**: Lists are composed of sets of buffers. The buffer size is chosen by the implementation, not by the program, and is not part of the language's rules. An implementation may size the buffers to the vector processing units of its target so that list operations can be vectorized: for example, 128-bit or 256-bit buffers for NEON/SVE on AArch64 (§21.1, §21.2). When a non-primitive type is stored in a list, a reference to a Silica region is placed in the buffer at the correct location relative to existing region references.
+
+A `List` type names its memory space, `List[T, mem(S)]`; `List[int64]` is **E2015** (§10.3.7).
 
 #### 4.2.5 Variant Types
 Variant types represent sum types with the form `Constructor1 [Type1] | Constructor2 [Type2] | ...`.
@@ -3355,6 +3491,8 @@ proc[concurrency] actor_ref          // computation spawning an actor
 
 ### 4.4 Region and Memory Types
 
+A type that is not one of the memory constructors (`region`, `ref`, `ref?`, `buf`, `buf_view`, `atomic_ref`) in a memory position is **E2010** (`invalid memory region type`, `unknown memory region constructor`). The parameter rules of each constructor are in §4.4.1 to §4.4.5.
+
 #### 4.4.1 Lifetime Type and Lifetime Identifiers
 
 **Lifetime Type:** The built-in type `lifetime` represents a lifetime identifier. Values of type `lifetime` are obtained from the built-in function `fresh_lifetime()` (see §22.1). Each call to `fresh_lifetime()` returns a unique lifetime value.
@@ -3362,6 +3500,8 @@ proc[concurrency] actor_ref          // computation spawning an actor
 **Lifetime Identifiers (L*):** Region types use lifetime identifiers (e.g. `L1`, `L2`) to track region scope. The first parameter of `region`, `ref`, and `buf` types is a lifetime identifier. Programmers obtain lifetime values via `fresh_lifetime()` and pass them to region-allocating functions. This ensures unique lifetimes when composing multiple regions in the same scope.
 
 **Allocation Scope:** Region allocation (`alloc_region`, `alloc_ref`, `alloc_buf`) is permitted only within sequence blocks (`sequence ... produces pure ... end`), not at function scope or in other expression positions outside such blocks.
+
+**Errors (E2010).** `region(R, Space) requires 2 parameters`; `region: region identifier R cannot be empty`; `region: invalid memory space '<s>', expected normal/normal_writeback/normal_writethrough/normal_noncacheable/atomic/device`. A type constructor the compiler does not know in a memory position is `unknown memory region constructor` and `invalid memory region type`.
 
 #### 4.4.2 Region Types
 Region types represent memory regions: `region(L, Space)` where L is a lifetime identifier and Space is a memory space.
@@ -3401,12 +3541,16 @@ The lifetime identifier (e.g. `L1`) is obtained from `fresh_lifetime()` and must
 
 **Region Handle Move Semantics:** Region handles are move-only; they cannot be copied. When a region handle is passed to any function, ownership transfers (the handle is moved). The function must return it if the caller is to keep it; a parameter that is neither returned nor moved is dropped and released at the end of the body. This ensures exactly one handle exists per region at any time. See §12.1.5 for the special case of `spawn`, and §12.1.6 when a region (or related resources) is carried **inside an actor message** (`call`, `cast`).
 
+A region type of a built-in whose result is bound to another type than `region(L, Space)` is **E2003**. The malformed forms are E2010 (§4.4.1).
+
 #### 4.4.3 Reference Types
 Reference types represent pointers to memory: `ref(L, Space, T)`.
 
 ```
 ref(L1, normal, int)                  // reference to int in region with lifetime L1
 ```
+
+**Errors (E2010).** `ref(R, Space, T) requires 3 parameters`; `ref: region identifier R cannot be empty`; `ref: element type T cannot be empty`; `ref: invalid memory space '<s>'`. `ref` and `buf` need a lifetime identifier as first parameter (§4.4.1).
 
 #### 4.4.4 Buffer Types
 Buffer types represent contiguous arrays: `buf(L, Space, T, N)`. `N` may be either a non-negative integer literal or a runtime-sized identifier whose value has type `int64` in the current type-checking context. Runtime-sized buffers are useful for region-backed collections whose capacity is chosen by a constructor argument.
@@ -3418,6 +3562,12 @@ buf(L1, normal, int64, capacity)      // buffer sized by runtime int64 value `ca
 
 Region-backed collections grow functionally: allocate a fresh region and larger `buf`, copy the live elements, and return a record containing the new region handle, capacity, and buffer. Code that needs a runtime size after effectful buffer operations should bind the size to a local value before the operations and use that saved value in the returned record.
 
+**Errors (E2010).** `buf(R, Space, T, N) requires 4 parameters`; `buf: region identifier R cannot be empty`; `buf: element type T cannot be empty`; `buf: invalid memory space '<s>'`; `buf: length N must be non-negative`; `buf: length N must be a non-negative integer literal or runtime int64 identifier`; `buf: runtime length identifier '<n>' is not in scope`; `buf: runtime length identifier '<n>' must have type int64`. A buffer argument of a buffer built-in that is not a `buf(R, Space, T, N)` is E2010 as well (§22.3.3 to §22.3.7).
+
+**Lifetime mismatch (E2003).** A buffer travels with the region it was made in: its lifetime `L` is the region's. A buffer of lifetime `L1` where a buffer of lifetime `L2` is expected is E2003 and cites this section. The message names the buffer's lifetime, the lifetime expected and, for a call argument, the parameter by position: `type mismatch: b is a buffer of lifetime L1, but parameter 1 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass b together with that region`. Pass the buffer together with the region it was made in (§10.3.1).
+
+A **buffer view**, `buf_view(L, Space, T, N)`, names a window of `N` elements of a buffer or view without copying it. `N` is a non-negative integer literal. Its rules, its built-ins and where a view may and may not go are in §22.3.8.
+
 #### 4.4.5 Atomic memory space
 
 Atomic-capable cells use **`ref(L, atomic, T)`**. The **`atomic`** memory space (second parameter) selects hardware atomic-capable backing; there is no separate **`atomic_ref`** type name. **`alloc_ref(r, initial)`** produces **`ref(R, atomic, T)`** (see §22).
@@ -3426,12 +3576,14 @@ Atomic-capable cells use **`ref(L, atomic, T)`**. The **`atomic`** memory space 
 ref(L1, atomic, int)                  // reference in atomic memory space
 ```
 
+An atomic cell written with a type that does not have three parameters, or with an empty region identifier, element type or invalid memory space, is E2010 (`atomic_ref(R, Space, T) requires 3 parameters`).
+
 #### 4.4.6 Device window type
 
-`device_window(L, D)` is the mapped register range of one device. `L` is a lifetime identifier and `D` is a **device tag**, a one-atom tagged tuple type such as `(:esp32s3_uart)` that names the device's description. It is created only by `map_device` (§9.2.2), is move-only like a region handle, and is accepted only by `peek` and `poke`; `alloc_ref`, `alloc_buf`, `read_ref`, `write_ref`, and the other region prims reject it. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7, §4.9.
+`device_window(L, D)` is the mapped register range of one device. `L` is a lifetime identifier and `D` is a **device tag**, a one-atom tagged tuple type such as `(:my_uart)` that names the device's description. It is created only by `map_device` (§9.2.2), is move-only like a region handle, and is accepted only by `peek` and `poke`; `alloc_ref`, `alloc_buf`, `read_ref`, `write_ref`, and the other region prims reject it. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7, §4.9.
 
 ```
-device_window(L1, (:esp32s3_uart))    // mapped registers of the device tagged :esp32s3_uart
+device_window(L1, (:my_uart))    // mapped registers of the device tagged :my_uart
 ```
 
 ### 4.5 Actor Types
@@ -3568,7 +3720,7 @@ Print a string to stdout. `println` appends a newline. Returns `:ok` on success.
 
 `println_stderr(value: string) -> atom proc[device_io]` writes the string and a newline to standard error in the same way.
 
-A line written by `println` is not split by the output of other actors. Hosted targets write the text and its newline with one system call (`writev`); the ESP32-S3 console routines hold one console lock from the text to its newline.
+A line written by `println` is not split by the output of other actors. Each port guarantees this by its own means: the hosted targets write the text and its newline with one system call (`writev`); the ESP32-S3 console routines hold one console lock from the text to its newline.
 
 #### 5.1.2 Numeric Printing
 ```
@@ -3610,6 +3762,8 @@ Print boolean, character and atom values to stdout. Returns `:ok` on success.
 ### 5.2 File I/O Functions
 
 All file I/O functions (read, write, directory operations) require the `device_io` effect.
+
+A target that has no file system rejects a file I/O built-in with **E2220** at compile time. A bare-metal board has none, so `read_lines`, `file_exists`, `delete_file` and `append_file` are rejected there: `the prim 'main.read_lines' cannot be compiled for STM32-L476RG_raw: ... file io is not supported on this target (no filesystem on bare metal)`. The message names the module, the function and the prim.
 
 #### 5.2.1 File Reading
 ```
@@ -3696,6 +3850,8 @@ contains(s: string, substr: string) -> boolean
 
 Check string prefixes, suffixes, and containment.
 
+Each predicate answers `boolean`. A result bound to another type is **E2003** (`starts_with returns boolean, got expected type string`).
+
 ### 5.4 Process Execution
 
 #### 5.4.1 Program Arguments
@@ -3755,6 +3911,8 @@ fn main() -> int64 {
 ```
 
 **Implementation status (2026-12-07).** `program_args` is not yet implemented.
+
+`program_args` called in an actor behavior is **E2244**; only `main` reads the arguments and passes them on in a message. A wrong argument count is E2005.
 
 #### 5.4.2 Command Execution
 ```
@@ -3856,14 +4014,6 @@ empty_flag: boolean <- is_empty[string](my_list);  // false
 empty_list: List[string] <- empty[string]();
 ```
 
-### 5.5 System Information
-
-```
-get_cpu_topology_info() -> string proc[device_io]
-```
-
-Get CPU topology information as a JSON string. Requires the `device_io` effect.
-
 ### 5.7 Checked Integer Arithmetic
 
 ```
@@ -3879,6 +4029,8 @@ These are pure built-ins (no effects). Each computes a signed 64-bit result and 
 - `(false, _)` when the operation overflows. The second element is then unspecified and must not be used.
 
 `checked_int64_add1(a)` is `checked_int64_add(a, 1)`. `checked_int64_byte_size(count, element_size)` computes the byte size `count × element_size` of a buffer; it also returns `false` when either argument is negative. The runtime uses the same checks when it sizes buffers (`alloc_buf`).
+
+A checked built-in returns `(boolean, int64)`. Binding its result to another type is **E2003** (`checked int64 built-in returns (boolean, int64), got <type>`). Both arguments are `int64`.
 
 ## 6. Language Features
 
@@ -4256,6 +4408,8 @@ con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
 }
 ```
 
+**Errors.** A `con_time_eq`, `con_time_lt` or `con_time_select` call with the wrong number of arguments is **E2005** (`con_time_eq expects 2 argument(s)`). Every operand and the result are of one type among `uint8`, `uint16`, `uint32` and `uint64`; any other operand or result type is **E2003** (`con_time_eq works on uint8, uint16, uint32 or uint64 values, every operand and the result of one type`). `to_int64` and `to_uint64` take a named integer value (E2003).
+
 ### 7.4 Comparison Expressions
 Comparison operators return boolean values:
 
@@ -4269,6 +4423,8 @@ u >= v      // greater than or equal
 ```
 
 The six comparison operators are also defined on the actor reference types (`actor_ref`, `dangerous_actor_ref`, `device_actor_ref`, `supervisor_ref`). They compare actor identities as the pair (position, child number) (§15.1.4). Both operands must have the same reference type; mixing reference types is an error (`E2003`). The built-in functions `actor_ref_equal` and `actor_ref_not_equal` (§22.4) are equivalent to `==` and `!=`.
+
+The comparison built-ins take two operands of one type; a wrong operand count is **E2005** and a result position of another type is E2003.
 
 ### 7.5 Logical Expressions
 Logical operators work on booleans:
@@ -4668,7 +4824,7 @@ fn example() -> atom {
 - **Trait-Based Polymorphism**: Types must have explicit `impl fn` entries in the trait file to be compatible
 - **Explicit vs. Implicit**: Trait implementation is explicit, structural subtyping is implicit
 
-#### 8.2.4 Trait Composition and Design Patterns
+#### 8.2.5 Trait Composition and Design Patterns
 
 Trait-based polymorphism enables powerful design patterns. Types can participate in multiple traits by having `impl fn` declarations in each respective trait file.
 
@@ -4905,8 +5061,12 @@ fn example() -> int64 {
 
 ### 8.3 Type Declarations
 
+A variable binding without a type annotation is **E2018**: write `name: <type> <- ...` (§8.3.1).
+
 #### 8.3.1 Explicit Type Requirements
 All types must be explicitly declared in Silica. There is no type inference - every variable binding, function parameter, and return type must have an explicit type annotation. However, when using trait-constrained function parameters (e.g., `x: Display`), the type checker verifies trait implementations rather than inferring types. This trait-based type checking enables polymorphism while maintaining explicit type annotations.
+
+A binding without a type is **E2018**: `variable binding 'v' must have an explicit type annotation; write 'name: <type> <- ...'`.
 
 #### 8.3.2 Type Annotation Rules
 1. Function parameters must have explicit types: `fn add(x: int64, y: int64) -> int64`
@@ -4944,13 +5104,12 @@ Silica defines several built-in effects that track different kinds of side effec
 - `atomic` - Atomic memory operations
 - `device_io` - Limited to: print (stdout), read from file, write to file, read from console
 - `network_io` - Network communications of all kinds (sockets, HTTP, etc.), reached through Fifi wrappers (§20.4)
-- `hot_swap` - Code loading (dynamic loading, JIT, self-modifying code). On AArch64, requires `ISB` barrier to ensure instruction fetch sees code writes.
-- `register_rwr` - Direct device register (MMIO) access. On AArch64, requires `DSB SY` before and `ISB` after for device ordering. This effect authorizes **execution** of the poke prims `map_device`, `peek`, and `poke` (§9.2.2) inside a **device worker** behavior installed by `spawn_device` / `spawn_device_registered`; it does **not** authorize `main`, ordinary `spawn` behaviors, or the spawn install site. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md). Named exceptions (reset, early panic, IRQ enqueue) are listed in that document §7.
-- `external_danger` - Outbound calls to `dangerous_*` FFI wrapper modules inside an FFI worker actor's `external_danger` sequence. This effect authorizes **execution** of foreign calls inside the worker behavior installed by `spawn_dangerous`; it does **not** authorize callers at the `spawn_dangerous` install site. Full rules: [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4. On macOS, same-process guarded-FFI crash handling is best-effort and platform-specific; see [macos_crash_handling_for_silica.md](macos_crash_handling_for_silica.md). Other platform-specific crash-handling notes will be added as Silica expands to support those targets.
+- `hot_swap` - Code loading (dynamic loading, JIT, self-modifying code). Code written by the program must be visible to instruction fetch before it runs; the implementation makes it so, and the program never issues a barrier itself. (AArch64 does it with an `ISB` barrier, §18.2.3.2.)
+- `register_rwr` - Direct device register (MMIO) access. Register accesses happen in program order and are not merged, reordered or elided; the implementation supplies whatever ordering the target needs and the program never issues a barrier itself. (AArch64 uses `DSB SY` before and `ISB` after, §18.2.3.2.) This effect authorizes **execution** of the poke prims `map_device`, `peek`, and `poke` (§9.2.2) inside a **device worker** behavior installed by `spawn_device` / `spawn_device_registered`; it does **not** authorize `main`, ordinary `spawn` behaviors, or the spawn install site. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md). Named exceptions (reset, early panic, IRQ enqueue) are listed in that document §7.
+- `external_danger` - Outbound calls to `dangerous_*` FFI wrapper modules inside an FFI worker actor's `external_danger` sequence. This effect authorizes **execution** of foreign calls inside the worker behavior installed by `spawn_dangerous`; it does **not** authorize callers at the `spawn_dangerous` install site. Full rules: [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md) §4. Same-process guarded-FFI crash handling is best-effort and differs by platform. The per-platform notes are separate documents: macOS is in [macos_crash_handling_for_silica.md](macos_crash_handling_for_silica.md), and notes for other platforms will be added as Silica expands to support them.
 - `transport` - Wire transport (§16.4): the derived calls `encode`, `decode` and `recreate`, and the byte-string builtins `byte_at`, `byte_slice`, `bytes_of` and `join_bytes` (§22.19). A sequence that calls one of them declares `transport` **beside** its allocation effect: `sequence proc[mem(normal), transport]`. The allocation effect may be any `mem(...)` kind (`mem(normal)` is not special; `mem(normal_noncacheable)`, `mem(atomic)`, ... satisfy it); `transport` alone is enough for `byte_at` and `recreate`, which allocate nothing. A transport operation in a sequence without `transport` is E3013; without any `mem(...)` it is the ordinary E3002; a declared `transport` that no operation in the block needs is E3010. Like every effect it is local to its sequence (§9.3.1 rule 4): a caller of a function that encodes needs no `transport` of its own.
 - `entropy` - Random bytes from the system entropy source (§22.3.3): the builtin `random_bytes(region, buf, n)`. A sequence that calls it declares `entropy` **beside** the buffer's allocation effect: `sequence proc[mem(normal), entropy]`, where `mem(Space)` is the space of the buffer. `random_bytes` without `entropy` is E3014; without the `mem(Space)` of the buffer it is the ordinary E3002 (reported first); a declared `entropy` that nothing in the block needs is E3010. Like every effect it is local to its sequence (§9.3.1 rule 4): a caller of a function that fills a buffer needs no `entropy` of its own.
-  - **Sources.** macOS: `getentropy`. Linux (AArch64 and x86-64): the `getrandom` system call. STM32-L476RG_raw: the RNG peripheral (clocked at 48 MHz from PLLSAI1, which is started on the first use; the data-ready flag is polled; the seed and clock error flags, a timeout, and two equal consecutive words from the continuous test are source failures). ESP32-S3_raw: the RNG data register (`RNG_DATA_REG`).
-  - **Known limitation, ESP32-S3_raw.** The ESP32-S3 RNG data register has no status or health bit, so the runtime cannot detect a failure of the source: `random_bytes` there never ends the actor with `:entropy_unavailable`. The register is a hardware random number generator only while the RF subsystem (Wi-Fi or Bluetooth) or the SAR ADC entropy source is enabled; otherwise it delivers pseudo-random values. The Silica runtime does not yet enable either source, so on that board `random_bytes` must not be relied on for keys or other secrets. This limitation is accepted and documented (Lee, 2026-12-08); a program that needs key-grade randomness on the ESP32-S3 must enable the RF subsystem or the SAR ADC entropy source itself.
+  - **Sources.** The bytes come from the operating system's entropy source on a hosted target and from the chip's hardware random number generator on a board. A source that fails ends the actor with `:entropy_unavailable`; a source that cannot report failure is a documented limit of its port. The per-target sources and limits are in §22.3.3.
 
 **Memory effect guarantees (hosting; normative at this time):** The **distinct hardware behaviors** associated with each `mem(Space)` and region `Space` (write-back, write-through, non-cacheable normal, device, and atomic backing rules in **§12.1.1** and following) are **fully supported and guaranteed only on OS-free executions**—for example bare-metal **boards**, firmware, or any environment where the **Silica runtime and linker script control** how memory regions are mapped and which **cacheability / ordering attributes** apply. On **OS-hosted** programs—**macOS**, **Linux**, **Windows**, **Solaris**, and comparable multiprogramming systems—application memory is exposed through the **traditional flat virtual address model** historically rooted in Unix and the **PDP-11** view of a process: ordinary allocations receive **uniform, OS-chosen** attributes, not a portable, per-allocation choice of Silica memory spaces. Because the **operating system controls and shares physical RAM** among processes, that model **cannot be sidestepped** by a portable application runtime to obtain, for all Silica regions, the same per-space **page-table / MAIR-class** distinctions the language describes. On OS-hosted targets, `mem(Space)` and `region(R, Space)` remain in the **type and effect system** for static discipline, documentation, and integration with **non-portable** or **driver-mediated** buffers where available, but **this specification does not guarantee**, at this time, that each memory space maps to **different hardware attributes** on those OSes. See **§12.1.1.0**.
 
@@ -4958,6 +5117,8 @@ Silica defines several built-in effects that track different kinds of side effec
 1. Function parameter types (behavior functions receive typed messages)
 2. The `ActorMessage` trait (all message types must satisfy this trait via explicit `impl`; see §16.3.2)
 3. Compile-time type checking
+
+An effect named in a declaration that is not a built-in, built-in alias or user-defined effect is **E3005** (§9.3.3).
 
 #### 9.1.2 Effect Aliases
 Effects can be aliased for convenience and abstraction:
@@ -4973,6 +5134,8 @@ effect register_rwr_eff = [register_rwr]
 
 **Note**: Message type safety for actors is meant to be ensured through function parameter types and the `ActorMessage` rules in §16.3.2. The check of a sent message against the receiver's behaviour is not yet implemented; see the known limitation in §16.3.2.
 
+An alias given a parameter it does not take is **E3007** (§9.3.3).
+
 #### 9.1.3 User-Defined Effects
 New effects can be declared for domain-specific side effects:
 
@@ -4980,6 +5143,8 @@ New effects can be declared for domain-specific side effects:
 effect logging = []        // pure effect for logging framework
 effect database = [mem(normal), device_io]  // database operations
 ```
+
+A user-defined effect given a parameter it does not take is **E3007** (§9.3.3).
 
 ### 9.2 Effect Composition
 
@@ -5015,13 +5180,82 @@ poke(window: device_window(R, D), register: atom, value: T) -> atom proc[registe
 
 `D` is a device tag (§4.4.6). Every device needs a **device description**: the programmer's implementation of the built-in `DeviceDescription` trait for that tag, listing each register's name, offset, width, and access mode (`:read_write`, `:read_only`, `:write_only`, `:write_one_to_clear`). The compiler reads it as data and checks every access against it; a `map_device` whose tag has no description is a compile-time error.
 
-`map_device((:esp32s3_uart), base)` binds the device's registers at `base` (a bind, not an allocation); the window's size comes from the description. `peek` is one volatile load and `poke` one volatile store of a register named by an atom literal, never by offset. The programmer states every access width with one of four closed built-in marker traits, `Register8`, `Register16`, `Register32`, and `Register64`, each implemented only by `uint8`, `uint16`, `uint32`, or `uint64` respectively. The marker is required: `peek(uart, :status) impl Register32 {}` and `poke(uart, :fifo, value impl Register32 {})`. The marked expression's type must be the marker's type, and the marker's width must be the register's described width. A `poke` to a read-only register or a `peek` of a write-only one is a compile-time error. Every `peek` is performed even when its result is unused; a read done only for its effect binds to `_`. There is no read-modify-write prim.
+`map_device((:my_uart), base)` binds the device's registers at `base` (a bind, not an allocation); the window's size comes from the description. `peek` is one volatile load and `poke` one volatile store of a register named by an atom literal, never by offset. The programmer states every access width with one of four closed built-in marker traits, `Register8`, `Register16`, `Register32`, and `Register64`, each implemented only by `uint8`, `uint16`, `uint32`, or `uint64` respectively. The marker is required: `peek(uart, :status) impl Register32 {}` and `poke(uart, :fifo, value impl Register32 {})`. The marked expression's type must be the marker's type, and the marker's width must be the register's described width. A `poke` to a read-only register or a `peek` of a write-only one is a compile-time error. Every `peek` is performed even when its result is unused; a read done only for its effect binds to `_`. There is no read-modify-write prim.
 
 - **Where they may appear:** only in a `register_rwr` sequence of a device-worker behavior installed by `spawn_device` / `spawn_device_registered`, in a `device_*` module.
 - **Names:** `map_device`, `peek`, and `poke` are not reserved words, but they are builtins, so the builtin-name rule of §19.3.3 applies: an unqualified call is always the prim (and is rejected where it is not allowed, as above), and a module's own function with one of these names is called only module-qualified (`m@peek(...)`), never unqualified.
-- **Targets:** every port checks these rules the same way. An OS-hosted target rejects each call at compile time in its code generator, naming the module, function, and prim.
+- **Targets:** every port checks these rules the same way. A target that reaches no device rejects each call with **E2220** at compile time, naming the module, function, and prim: `the prim 'peek' cannot be compiled for linux_aarch64: ...`. The rule is that `map_device`, `peek` and `poke` compile only for a board target. The pin built-ins have the same rule (§9.2.2.5).
 
 Full rules (markers, device descriptions, access modes, handle movement, enforcement): [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7–§4.9, §10, §11.
+
+##### 9.2.2.1 Device Modules
+
+A module that calls the device prims (`map_device`, `peek`, `poke`) or the board pin built-ins, that uses `register_rwr`, or that names `device_actor_ref`, `device_window`, `spawn_device`, `spawn_device_registered`, `cast_device` or `cast_device_registered`, has a name that begins with `device_`. A module that uses a `device_*` module has the `device_` prefix too, so the requirement reaches the application root along `use`, as `dangerous_` does for foreign code (§26.3.3).
+
+- **E2232.** A device-only name (the list above) appears in a module whose name does not begin with `device_`. Rename the module or move the code into a `device_*` module.
+- **E2230.** A module uses a `device_*` module but does not start with `device_`. Rename it.
+- **E2231.** A module depends on both a `device_*` module and a `dangerous_*` module, or a `device_*` module uses a `dangerous_*` module or the reverse. A device worker never calls foreign code and an FFI worker never touches device registers. Split the module.
+- **E2216.** `map_device`, `peek`, `poke` or a pin built-in is called in a module that is not a `device_*` module. The name then resolves to no function, so the message points here instead of reporting an unknown function (§19.3.3).
+- **E2217.** A `device_*` module defines a function named `map_device`, `peek` or `poke`. In such a module the name is the prim. Rename the function, or call it module-qualified from another module.
+- **E2219.** `sequence proc[register_rwr]` appears in `main`. `main` is not a device worker; device access runs in a device worker started with `spawn_device` (§15.1.1).
+
+##### 9.2.2.2 Device Descriptions
+
+Every device a program accesses has one description that lists its registers. A device the board pack lists is described only by the board pack. Any other device is described by the programmer: an `impl fn registers(device: (:tag))` of the built-in `DeviceDescription` trait, written in a `device_*` module that has `use devicedescription;`.
+
+The body is one list literal of record literals `{ name: atom, offset: uint64, width: uint64, access: atom }` whose fields are literals. No call, binding, conditional or arithmetic appears in it. The compiler reads the description as data.
+
+- **E2210.** `impl fn registers(device: (:tag))` appears outside a `device_*` module.
+- **E2201.** A second description for one device tag. A program has one description per tag.
+- **E2202.** The body is not a single list literal of literal records with these four fields.
+- **E2203.** A register name appears twice in one description.
+- **E2204.** A register's `width` is not 8, 16, 32 or 64.
+- **E2205.** A register's `offset` is not a multiple of its width in bytes.
+- **E2206.** Two registers overlap.
+- **E2207.** `access` is not `:read_write`, `:read_only`, `:write_only` or `:write_one_to_clear`.
+- **E2208.** The description lists no registers.
+- **E2209.** `map_device` names a tag that has no description visible from the calling module. Write the `impl fn registers` in that module or in a module it `use`s.
+- **E2239.** The program describes a device that the board pack already describes. The board pack's description is the only one; use the board pack's module, for example `device_esp32s3_uart_registers`.
+
+The window of a device is as large as its highest `offset + width / 8`. The base address is not in the description; it is the second argument of `map_device` and, for a board-pack device, must be a base the board pack lists for that tag.
+
+##### 9.2.2.3 Peek and Poke
+
+`peek(window, :register)` is one volatile read and `poke(window, :register, value)` one volatile write of a register named by an atom literal. Each access carries a width marker, `impl Register8`, `impl Register16`, `impl Register32` or `impl Register64` (§9.2.2).
+
+- **E2211.** A `peek` or a `poke` value has no `RegisterN` marker.
+- **E2212.** The marked expression has another type than the marker's: `impl Register32 {}` needs a `uint32`.
+- **E2213.** The first argument of `map_device` is not a device tag such as `(:my_uart)`, the first argument of `peek` or `poke` is not a `device_window`, or the register is not an atom literal that the device's description lists.
+- **E2214.** The marker's width differs from the register's described width.
+- **E2215.** A `poke` to a `:read_only` register, or a `peek` of a `:write_only` register.
+- **W2201 (warning).** A `poke` writes back the value a `peek` of the same `:write_one_to_clear` register returned. That clears every bit that was set. Poke only the bits to clear.
+
+`map_device` returns `device_window(R, D)` for the tag `D` it was given: a binding of another window type is **E2003**. `map_device`, `peek` and `poke` called with the wrong number of arguments are **E2005**.
+
+##### 9.2.2.4 Device Actors: Spawn and Messages
+
+A device worker is a cast-only actor started with `spawn_device` or `spawn_device_registered` (§15.1.1). Only a device worker uses `register_rwr` and the device prims. Clients reach it with `cast_device` and `cast_device_registered`.
+
+- **E2223.** `spawn` or `spawn_registered` starts a behavior that uses `register_rwr` or the device prims. Use `spawn_device` (or `spawn_device_registered`) and bind the result as `device_actor_ref`.
+- **E2224.** `spawn_device` or `spawn_device_registered` starts a behavior that uses `external_danger` or `dangerous_*` code. A device worker and an FFI worker are different actors (§26.3.4).
+- **E2225.** `cast`, `call` or `send` names a `device_actor_ref`. Use `cast_device` or `cast_device_registered`. There is no `call` to a device worker.
+- **E2233.** A name registered for a device worker begins with `:device_`. `spawn_device_registered` and `cast_device_registered` require that spelling, and `cast_registered` rejects it. The device registry is separate from the ordinary one.
+
+A completed `register_rwr` sequence produces pure values only: it never produces a `device_window`.
+
+##### 9.2.2.5 Board Pin Built-ins
+
+On a board target, `pin_mode(pin, mode)`, `pin_pull(pin, pull)`, `pin_write(pin, value)` and `pin_read(pin)` drive the board's general-purpose pins. They are device prims: they appear in a `device_*` module, inside a device worker's `register_rwr` sequence, with the same placement errors as `peek` and `poke` (E2216, E2217, E2219, E2223, E2232).
+
+- **E2226.** `pin_mode`'s mode is not one of the atom literals `:input`, `:output`, `:output_open_drain`, or `pin_pull`'s pull is not one of `:none`, `:up`, `:down`.
+- **E2221.** A literal pin number is not a pin of the board: `pin 60 is not a pin of the ST NUCLEO-L476RG`. Use a pin the board lists.
+- **E2222.** A literal pin is reserved on the board because the board's own hardware uses it (the message names the use). The pin built-ins never touch it.
+- **E2227.** A literal pin is read-only on the board, and the built-in is `pin_mode`, `pin_pull` or `pin_write`. Only `pin_read` uses a read-only pin.
+- **E2220.** The target has no pins at all (every OS-hosted target): `the prim 'pin_read' cannot be compiled for linux_aarch64: this target has no GPIO pins`. Compile for a board target.
+
+A pin number that is not a literal is checked when the program runs: a pin the board does not allow ends the program with an abort report that names the built-in, the pin and the place.
+
+A pin built-in called with the wrong number of arguments is **E2005** (`pin_read expects 1 argument: (pin: uint32)`); a result of the wrong type is **E2003**.
 
 #### 9.2.3 Process Composition
 Processes compose through monadic binding:
@@ -5474,6 +5708,8 @@ fn(msg: Response, state: EchoState) -> EchoState {
 
 Function literals must declare all effects they use, just like regular function declarations. If a function literal uses an effect but doesn't declare it, the effect checker reports E3001.
 
+**Sequence syntax errors.** `produces` without a `sequence` is **E1048**; a sequence block without `produces` is **E1049**; a `produces` clause without `pure` is **E1050**; a sequence block without its closing `end` is **E1051**; the keyword `sequence` twice in one block is **E1052**; `produces` twice is **E1053**; an extra `end` after a block is **E1054**; `proc[]` with no effects is **E1056** (omit `proc`). `proc[...]` on a function's return type is **E3009**. A nested `external_danger` sequence is **E3012**.
+
 #### 9.3.3 Effect Error Examples
 
 Silica's effect system requires explicit effect declarations. When effects are missing or mismatched, the compiler generates specific error messages. This section provides examples of common effect errors and their error messages.
@@ -5595,65 +5831,16 @@ fn caller() -> int64 {
 }
 ```
 
-**Example 3: Effect Mismatch in Function Call**
+**Example 3: A Call Whose Effect the Sequence Does Not Declare**
 
 **Code:**
 ```silica
-fn high_level() -> atom {
-    sequence
+fn report() -> int64 {
+    sequence proc[mem(normal)]
         print_string("Hello")
-    produces pure ()
+    produces
+        pure 0
     end
-}
-
-fn low_level() -> atom {
-    high_level()  // Error: device_io effect mismatch
-}
-```
-
-**Error Message:**
-```
-❌ Compilation error: 
-EffectError error at 
-example.silica
- line: 8
- column: 5
-E3003
-
-Function calls high_level() which requires [mem(normal), device_io] effects, but low_level() only declares [mem(normal)].
-Required effects: [mem(normal), device_io]
-Declared effects: [mem(normal)]
-Missing effects: [device_io]
-See specification: spec:sect9.3.1
-
-<!-- SILICA-ERROR-METADATA
-errorCode: E3003
-errorType: error
-file: example.silica
-line: 8
-column: 5
-offset: 112
-specSection: sect9.3.1
--->
-```
-
-**Fix:**
-```silica
-fn low_level() -> atom {
-    high_level()
-}
-```
-
-**Example 4: Missing Effect in Function Literal**
-
-**Code:**
-```silica
-fn create_actor() -> actor_ref {
-    behavior_fn: (Msg, State) -> State = fn(msg: Msg, state: State) -> State {
-        print_string("Received")  // Error: device_io effect not declared
-        state
-    };
-    spawn(initial_state, behavior_fn, stack_policy(0, :keep_last_message))
 }
 ```
 
@@ -5664,34 +5851,49 @@ EffectError error at
 example.silica
  line: 3
  column: 9
-E3004
+E3002
 
-Function literal uses device_io effect but does not declare it on sequence.
-Required effects: [device_io]
-Declared effects: []
+Effect not declared in caller: device_io
 See specification: spec:sect9.3.1
 
 <!-- SILICA-ERROR-METADATA
-errorCode: E3004
+errorCode: E3002
 errorType: error
 file: example.silica
 line: 3
 column: 9
-offset: 67
+offset: 49
 specSection: sect9.3.1
 -->
 ```
 
+A function declares no effects; only a `sequence` does. A call to an operation that needs an effect is accepted inside a sequence that declares it (E3002 names the first effect that is missing). The compiler emits no separate code for an effect mismatch between a caller and a callee: E3002 is the code for it.
+
 **Fix:**
+```silica
+fn report() -> int64 {
+    sequence proc[mem(normal), device_io]
+        print_string("Hello")
+    produces
+        pure 0
+    end
+}
+```
+
+**Example 4: Effect Used in a Function Literal**
+
+**Code:**
 ```silica
 fn create_actor() -> actor_ref {
     behavior_fn: (Msg, State) -> State = fn(msg: Msg, state: State) -> State {
-        print_string("Received")
+        print_string("Received")  // Error: effectful code outside a sequence block
         state
     };
-    spawn(initial_state, behavior_fn, stack_policy(0, :keep_last_message))
+    spawn(initial_state, behavior_fn, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
 }
 ```
+
+The function literal is checked as a function of its own (`main.__lam0` in the message). The compiler reports **E3001** (`Function '<owner>.__lam0' uses effect device_io but the effectful code is not inside a sequence block`). The compiler emits no separate code for a missing effect in a function literal: E3001 is the code. Put the effectful code in a `sequence proc[device_io] ... produces pure ... end` block inside the literal.
 
 **Example 5: Multiple Missing Effects (First One Reported)**
 
@@ -5756,8 +5958,7 @@ When encountering effect errors, consider:
 - **E3000**: Effect checker fallback code: an effect failure that carries no code of its own is reported as E3000
 - **E3001**: Missing effect declaration on sequence
 - **E3002**: Effect not declared in caller: an effect required by a called operation is not subsumed by the effects declared on the enclosing sequence (reported for the first such effect)
-- **E3003**: Effect mismatch in function call
-- **E3004**: Missing effect in function literal
+- **E3003, E3004**: not used. The compiler never emits them. An effect an operation needs but the sequence does not declare is E3002, also when the operation is in a call; effectful code in a function literal outside a sequence is E3001.
 - **E3005**: Undeclared effect: an effect named in a declaration is not a built-in effect, built-in alias, or user-defined effect/alias
 - **E3007**: Invalid parameter on an effect (a parameter given to an effect alias or user-defined effect that takes none)
 - **E3009**: Effect declared on a function's return type; functions never declare effects, `proc[...]` is allowed only directly after the `sequence` keyword
@@ -6110,25 +6311,64 @@ Effect declaration is well-formed
 
 ### 10.3 Type Errors
 
+The type checker reports the first rule a program breaks. Each rule below states what the compiler checks and names its code. A code is followed by the change that removes the error.
+
 #### 10.3.1 Type Mismatch
 ```
 Expected type τ_expected, but got τ_actual
 ```
+
+A value must have the type its position expects: the annotation of a binding, the declared type of a parameter, the return type of a function, the type of a record field.
+
+- **E2001.** A literal does not fit the type its position expects. A boolean literal needs a boolean position, a string literal a `string` position, an atom literal an atom position, and an integer or float literal a numeric position. The message reads `<kind> literal requires <type>, got <type>`. Change the literal or the annotation.
+- **E2003.** An expression has a type other than the one expected. The message names the binding or built-in (`type mismatch: x`, `print_int8 expects atom result, got int64`, `field has type string, expected int64`). A record literal's fields are each checked against the field's declared type (§3.3.7). Change the expression or the declared type.
+  **Lifetime mismatch.** A buffer, a view or a reference travels with the region it was made in. A `ref`, a `region` or a `device_window` of one lifetime is not a value of another lifetime. When two types are the same carrier and differ in the lifetime alone, the message names the value's lifetime, the lifetime expected and, for a call argument, the parameter by position: `type mismatch: r is a reference of lifetime L1, but parameter 2 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass r together with that region`. Outside a call argument it reads `type mismatch: r is a reference of lifetime L1, but lifetime L2 is expected here; a buffer, view or reference travels with the region it was made in: pass r together with that region`. The kind word is `buffer`, `view`, `reference`, `region` or `device window`. For a region argument the call form ends `pass the region the other arguments were made in`. A buffer cites §4.4.4 and a view cites §22.3.8. Pass the value together with the region it was made in.
+- **E2005.** The shape of an expression does not match the shape expected: a call with the wrong number of arguments (§10.3.4), a `case` pattern whose type is not the scrutinee's type (§3.6.2), a tuple decomposition pattern that does not match the right-hand side (§4.2.2), a record without the field named, a built-in given an argument of another kind. The message names the construct.
+- **E2011.** An integer literal is outside the range of the integer type it must have: `integer literal -1 is out of range for uint8`. The range of each type is in §4.1.3. Use a literal in range or a wider type.
+- **E2000.** A type error that carries no code of its own is reported as E2000. It marks a gap in the checker, not a rule; the message describes the failure.
 
 #### 10.3.2 Effect Mismatch
 ```
 Process requires effects [ε_required] but declares [ε_declared]
 ```
 
+The effect checker reports this class; its codes are in §9.3.1 and §9.3.3.
+
 #### 10.3.3 Unbound Variable
 ```
 Variable x is not in scope
 ```
 
+- **E2002.** A name is not bound where it is used: `undefined identifier: y_`. Bind it before use, spell it as bound, or import the module that defines it. The message adds a hint for common near misses (`bool is unknown, was boolean desired?`).
+- **E2007.** A call names a function that does not exist: `unknown function: my_apply`. A function of another module is called module-qualified, `module@name(...)` (§19.3.3), and the module needs a `use`.
+- **E2020.** A call is ambiguous because the name is both a built-in and a function of this module. Call the module's function as `module@name(...)` (§19.3.3).
+
 #### 10.3.4 Arity Mismatch
 ```
 Function expects n arguments, but got m
 ```
+
+- **E2005.** A call has a different number of arguments than the function takes: `f argument count mismatch`. A built-in reports its own form (`<name> requires 3 arguments`). Add or remove arguments. A behavior takes exactly two parameters, the message and the state (§15.2.1).
+- **E2004.** A binary operator is not known to the checker: `unknown operator: <op>`. Operators are in §7.3 to §7.5.
+
+#### 10.3.5 Operators
+
+- **E2013.** Unary minus is not part of the language. Write `negate_<type>(x)` where `<type>` is the operand's numeric type, for example `negate_int64(x)` (§7.3).
+- **E2318.** A comparison operator is not defined on `region`, `ref`, `ref?`, `buf`, `buf_view` and `device_window` values. They have no equality or ordering. Test a `ref?` against `:none` with a `case` (§12.2.4).
+
+#### 10.3.6 Declarations
+
+- **E2006.** A single-element tuple type `(T)` does not exist; a tuple has at least two elements. `unit` is not a return type (§4.1.1); a function returns a value.
+- **E2012.** A tuple decomposition binds at most 14 names (`tuple decomposition pattern has <n> elements; a tuple decomposition binds at most 14 names: split the tuple into nested tuples and decompose it in two steps`). Split a longer tuple into nested tuples and decompose in two steps (§4.2.2).
+- **E2014.** A guard in a `case` arm must use at least one name the arm's pattern binds: `Guard does not depend on pattern bindings`. A condition that does not depend on the pattern belongs before the `case` (§3.3.5).
+- **E2018.** A binding has an explicit type: `name: <type> <- ...` (§8.3.1).
+- **E2019.** `main` returns an integer, a float or an atom. It does not return a tuple, a record, a list or `unit`: `main must return an integer, float, or atom, got (int64, int64)`. Return the status as one integer or atom (§3.2).
+
+#### 10.3.7 Collections
+
+- **E2015.** A `List` type names its memory space: `List[T, mem(S)]`. The same holds for `OrderedSet` and `OrderedMap`, which name `mem(Space)` (§4.2.4).
+- **E2016.** A list operation whose element type is `Collectable` needs a concrete `List` type in context: a typed binding, a parameter or a return type (§8.2.4). `empty[Collectable, S]()` needs a typed binding on the left.
+- **E2017.** A collection declaration or lookup is malformed: a lookup that returns a status other than `:not_found | :found`, a constructor record with an unexpected field, a placeholder type with no collection declaration in scope, or a module that does not match the collection binding's type (§4.2.4, §8.2.4).
 
 ### 10.4 Effect Checking Examples
 
@@ -6202,7 +6442,7 @@ Each effect requires runtime capability checking:
 - `atomic` - Atomic memory operations
 - `device_io` - Device access permissions
 
-#### 9.2.2 Effect Tracking
+#### 11.2.2 Effect Tracking
 Effects are tracked through the execution stack:
 
 ```
@@ -7187,6 +7427,8 @@ The compiler analyzes region lifetimes across function boundaries:
 
 <a id="spec-region-handles-actor-spawn"></a>
 
+**E2100.** A function whose return type holds a `ref` or `buf` of a lifetime returns the region of that lifetime as well; otherwise the reference outlives its region: `reference outlives region: return type contains ref/buf for lifetime 'L' but region is not returned`. The same number is used for external-danger data in a produced value (§26.3.7).
+
 #### 12.1.5 Region Handles and Actor Spawn
 
 When a region handle is passed to an actor via `spawn(initial_state, behavior_fn)`, the region handle moves from spawn to the actor's initial state. The spawner passes ownership of the region to the actor.
@@ -7245,6 +7487,20 @@ r2: ref(R, normal, int) <- alloc_ref(r, 42)
 r1 ≠ r2    // different references, even with same value
 ```
 
+#### 12.2.4 Regions, References and Buffers Are Not Compared
+
+`==`, `!=`, `<`, `<=`, `>` and `>=` are not defined on `region`, `ref`, `ref?`, `buf`, `buf_view` or `device_window` values. These values name memory; they have no equality or ordering in the language, and two references are not compared for identity even though they are identity-based (§12.2.3). The compiler rejects the comparison with **E2318**: `comparison operator == is not defined on region(L, normal): region, ref, ref?, buf and device_window values have no equality or ordering`.
+
+To test an optional reference, match it against `:none` with a `case`. To compare the contents of two buffers, use `con_time_buf_eq` (§22.3.5) or read the elements.
+
+```
+r: ref?(L, normal, (int64, rec)) <- ...;
+case r of {
+    :none -> 0;
+    node: ref(L, normal, (int64, rec)) -> 1
+}
+```
+
 ### 12.3 Buffer Semantics
 
 #### 12.3.1 Buffer Types
@@ -7258,6 +7514,8 @@ buf(R, Space, T, N)    // buffer of N elements of type T
 
 Element sizes in a buffer, in bytes: `int8`, `uint8` 1; `int16`, `uint16`, `float16` 2; `int32`, `uint32`, `float32` 4; `int64`, `uint64`, `float64`, `boolean` and `atom` 8. The same size is used for allocation, indexing and the bounds check.
 
+A **buffer view**, `buf_view(R, Space, T, N)`, is a window of `N` consecutive elements of a buffer or of another view. It is defined with its operations in §22.3.8.
+
 #### 12.3.2 Buffer Operations
 Buffers support indexed access:
 
@@ -7269,6 +7527,10 @@ write_buf(buffer, index, value) -> atom proc[mem(Space)]
 The byte-order forms `read_buf_le16`, `read_buf_be32`, `write_buf_le64` and their siblings, which read and write a whole 2, 4 or 8 byte word in a `uint8` buffer, are defined in §22.3.6.
 
 The bulk operations `copy_buf`, `fill_buf` and `xor_buf`, which act on whole buffers, are defined in §22.3.7.
+
+A window of a buffer is read and written with the `*_view` forms of these operations (`read_view`, `write_view` and the byte-order forms), made with `view_buf` and `view_view`: §22.3.8.
+
+**Errors.** `read_buf` and `write_buf` take `(buffer, index)` and `(buffer, index, value)`: another argument count is **E2005**, a value or result of the wrong element type is **E2003**, and an argument that is not a `buf(R, Space, T, N)` is **E2010**.
 
 #### 12.3.3 Bounds Checking
 Buffer access is bounds-checked. The compiler emits bounds checks before every `buf_load` and `buf_store`:
@@ -7282,6 +7544,8 @@ dynamic: buf(L1, normal, int64, capacity) <- alloc_buf(r, capacity)
 x: int <- read_buf(buf, 5)           // ✓ valid index
 y: int <- read_buf(buf, 15)          // ✗ E2314 (literal index outside 0..9); with a run-time index, the actor ends with (:explicit, :buf_bounds)
 ```
+
+A length mismatch between two buffers (or views) that a built-in needs equal, when both lengths are literals, is **E2313** (§22.3.5, §22.3.7, §22.3.8). A literal offset, index or count outside a buffer is **E2314** (§22.3.3, §22.3.6, §22.3.8); the run-time form ends the actor as above.
 
 ### 12.4 Memory Safety Guarantees
 
@@ -7337,7 +7601,7 @@ Memory is zeroed when it is claimed and again when it is released. This is a nor
 
 **Scope.** The guarantee holds on every target, hosted and bare metal (apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw, and STM32-L476RG_raw), and in every build. A program cannot turn it off. An implementation may not skip either zeroing, not even when it could prove that the memory is already zero or unchanged.
 
-**Method.** The method is the implementation's choice. It may use word or paired stores, `DC ZVA` on AArch64, 128-bit PIE stores on the ESP32-S3, non-temporal stores, or any other means, and it may differ per target, per release kind and per size. Only the result is specified: every byte reads zero.
+**Method.** The method is the implementation's choice. It may use word or paired stores, wide or vector stores, non-temporal stores, a cache-line zeroing instruction where the target has one, or any other means, and it may differ per target, per release kind and per size. Only the result is specified: every byte reads zero.
 
 ## 13. Operational Semantics
 
@@ -7683,6 +7947,8 @@ The `initial_state` parameter must implement the `ActorState` trait (for named t
 
 **Supervisor Registration:** Actors supervised by a runtime-managed supervisor have an owning `supervisor_ref` recorded in runtime metadata; that supervisor is notified when the actor terminates (see §15.1.3).
 
+Errors for the spawn built-ins are in §15.1.1.3 (E2091, E2007, E2005, E2003, E2010); the rules for a pinned FFI actor are in §26.3.8 (E4036, E4038) and the state-release proof in §15.1.1.2 (E4037, E4039).
+
 #### 15.1.1.1 Handler Functions and Module System
 
 **Actor Definition**: Each actor is defined by a **handler function** in a module. Handler functions are ordinary Silica functions with the signature:
@@ -7740,6 +8006,27 @@ fn main() -> atom {
 **Region handles in initial state:** When `initial_state` contains a region handle, the handle is moved from `spawn` to the actor (see §4.4.2, §12.1.5). The region and all its contents are moved; the actor receives exclusive ownership. The spawner releases all access to the region after the spawn call.
 
 **Important**: `spawn()` creates and immediately starts executing the actor. The returned `actor_ref` is a handle to the running actor that can be used for message passing and control operations.
+
+#### 15.1.1.2 State Release Proof
+
+An actor's state lives in its own state area. When a dispatch ends, the runtime frees the parts of the old state that the new state no longer holds. The compiler proves, for each behavior, that it can name those parts exactly: every slot of the state is either kept, updated from its own old value along one chain, or dropped in a way the analysis can see. A behavior with this proof frees its old nodes exactly. A behavior without it takes a fallback: every dispatch copies the whole live state at its end, at a cost proportional to the state's size.
+
+The result of the analysis is reported as follows.
+
+- **W2300 (warning).** `state release not proven for behaviour '<name>': <reason>`. The program is correct and runs; each dispatch of this behavior copies the whole state. The reason is one of: a name aliases the old state and reaches the new state; a slot is updated twice from one version; a version is kept twice in the new state; a function is not a logging updater; a slot is replaced without an update; a pattern on a state value hides its parts; the result shape is not analysed. Restructure the behavior so the reason no longer holds.
+- **E2321 (error).** The same message as W2300, reported as an error by a module that declares `strict state_release;` after its `module` line. Use it to keep a behavior on the proven path.
+- **E4037 (error).** A behavior that allocates a buffer a foreign function keeps (`alloc_buf_retained`, §26.3.8) must have a proven release, because the fallback copy would move the buffer the foreign code holds. `behaviour '<name>' allocates a buffer C keeps (alloc_buf_retained) but its state release is not proven: <reason>`. Restructure the behavior until W2300 would not be reported for it.
+- **E4039 (error).** A behavior that allocates a buffer a foreign function keeps does not call `compact_state()`: compaction would move that buffer. A pinned actor never compacts its state area.
+
+#### 15.1.1.3 Actor Built-in Errors
+
+The actor built-ins (`spawn` and its forms, `call`, `cast`, `send`, `link`, the supervision calls and the failure-report accessors) are checked for placement, argument count and argument types.
+
+- **E2091.** A built-in is called where it is not allowed. `link`, `unlink` (§15.4.8.5), `monitor`, `demonitor` (§15.4.8.6), `stop_self`, `fail_self` (§15.1.2.3), `kill_abnormal`, `start_child`, `child_table_first_ref`, `child_table_row_ref` (§15.4.13.3), `failure_reason_tag`, `failure_reason_atom`, `failure_agent_type`, `failure_release` (§15.4.11), `supervision_ingress_enqueue` (§15.4.9) and `supervision_wait_and_drain_one` (§15.4.10) are called from an actor behavior function only. `wait_for_exit` is called from `main` only (§15.1.2.5). The parent of `add_child` is an `actor_ref` spawned from a state type that implements `Supervisor` (§15.4.13.3). `spawn_linked` is not part of the language surface; use `spawn_registered`, or `spawn_registered_supervisor` for a supervisor.
+- **E2007.** A spawn names a behavior function that does not exist: `spawn: unknown behavior function: <name>`.
+- **E2005.** A call has the wrong number of arguments or an argument of the wrong kind, for example a `spawn` whose behavior does not take exactly two parameters (the message and the state, §15.2.1), or a message that does not satisfy `ActorMessage` (§16.3.2).
+- **E2003.** An argument or a result has the wrong type: a reference, a failure reason or a child specification of another type than the built-in takes or returns.
+- **E2010.** The state of an actor, or a built-in's type, names a region or buffer type with a malformed parameter list (§4.4).
 
 #### 15.1.2 Actor Execution Model
 Each actor follows a **gen_server-style** model (cf. Erlang `gen_server`): a **non-recursive** behavior function is invoked **once per message** by the runtime. The **infinite loop** lives only in the runtime, not as a user-written tail-recursive receive loop.
@@ -7975,6 +8262,8 @@ fn server(msg: atom, state: int64) -> (:no_reply, int64) {
 }
 ```
 
+`stop_self` and `fail_self` called outside an actor behavior function are **E2091**; an argument that is not `:normal | (:explicit, atom)` for `stop_self`, or not an atom for `fail_self`, is E2005 or E2003.
+
 #### 15.1.2.5 Ending the Program: `wait_for_exit` and `cast_exit`
 
 A program's `main` starts its supervision tree, casts the first work into it, and waits in `wait_for_exit`. The wait
@@ -8044,6 +8333,8 @@ fn main() -> int64 {
 
 A supervised program starts its supervisor first, as in "Keep `main` small" of the language guide; `pipeline` is
 then one of its children.
+
+`wait_for_exit` called outside `main` is **E2091**; a wrong argument count is E2005 and a wrong type E2003.
 
 #### 15.1.2.1 AArch64 Runtime Integration
 
@@ -8485,7 +8776,7 @@ The runtime never decides on its own to migrate an actor (Actor Pinning Policy, 
 
 **NUMA Topology Detection:**
 
-The runtime detects NUMA topology using AArch64 system registers and kernel interfaces, and exposes it to programs through the topology queries (§22.10):
+The runtime detects NUMA topology from the target's own topology interfaces (on AArch64, system registers and kernel interfaces), and exposes it to programs through the topology queries (§22.10):
 
 ```pseudocode
 function detect_numa_topology():
@@ -8594,7 +8885,7 @@ The runtime provides the following behavioral guarantees for every move a progra
 2. **Message Delivery**: Messages continue to be delivered correctly during and after migration, regardless of NUMA placement
 3. **State Consistency**: Actor state remains consistent during migration - no partial state visible across NUMA boundaries
 4. **Memory Access**: Memory access remains valid, but latency may increase for cross-NUMA access
-5. **Cache Coherency**: Cache coherency is maintained across NUMA boundaries via AArch64 cache coherency protocols
+5. **Cache Coherency**: Cache coherency is maintained across NUMA boundaries by the target's hardware cache coherency protocol (on AArch64, the AArch64 coherency protocols)
 
 **NUMA Migration Decision Factors:**
 
@@ -8792,7 +9083,7 @@ If migration fails:
 
 **Supervisor Specification:** Full details of supervisor registration, failure notification delivery, the high-priority supervision ingress, restart protocols, and the required `Supervisor` trait are specified in **§15.4 Supervision and Fault Tolerance**. A supervisor can also forward a report of every child exit to a report sink actor (§15.4.10.5).
 
-**Root actors.** An actor or supervisor that has no supervisor, such as a root supervisor started by `main`, writes the line `[silica] root actor exited (no supervisor)` to standard error (the console on the ESP32-S3) when it ends, in addition to its failure report. When a `FailureReporter` is registered the line is written before the report is handed over, because the reporter may end the program; otherwise it follows the report.
+**Root actors.** An actor or supervisor that has no supervisor, such as a root supervisor started by `main`, writes the line `[silica] root actor exited (no supervisor)` to standard error (the console, on a board such as the ESP32-S3) when it ends, in addition to its failure report. When a `FailureReporter` is registered the line is written before the report is handed over, because the reporter may end the program; otherwise it follows the report.
 
 #### 15.1.4 Actor Identity
 Each actor has a unique identity. The built-in function `self()` returns the current actor's reference:
@@ -8845,6 +9136,8 @@ conversions between a reference and its word.
 - Sending to such a reference behaves as §16.1 specifies. The runtime must never read the ended actor's released memory to do so.
 
 **Named actors** compare by identity, never by name. A name is only a lookup (§20.3.1). When a supervised child registered under a name is restarted, the name refers to the new actor, and the new actor's identity differs from the old one's.
+
+A call to an identity built-in with the wrong number of arguments is **E2005**, and an argument or result of the wrong type is **E2003**.
 
 ### 15.2 Actor Behavior Functions
 
@@ -8914,6 +9207,8 @@ cast(actor2, "ping")    // actor2 continues normally
 
 ---
 
+The supervision built-ins have the placement rules (**E2091**) and the argument rules (E2005, E2003) of §15.1.1.3.
+
 #### 15.4.1 Overview
 
 Silica provides BEAM-like actor crash containment in a compiled, native binary runtime:
@@ -8923,8 +9218,7 @@ Silica provides BEAM-like actor crash containment in a compiled, native binary r
 - The system continues execution after an actor failure, subject to the containment gate (§15.4.4).
 - No VM is involved: Silica compiles to native binaries.
 - The language is functionally pure and memory-safe by construction.
-- Primary target architecture: AArch64; x86-64 is also supported (FFI containment via MPK — §15.4.13.5).
-- Hardware memory safety relies on ARM Memory Tagging Extension (MTE) on AArch64; Memory Protection Keys (MPK) on x86-64.
+- Crash containment uses the hardware memory protection the target offers, and is only as strong as that hardware (§15.4.3.2, §15.4.13.5). Primary target architecture: AArch64, which relies on the ARM Memory Tagging Extension (MTE); x86-64 is also supported, with FFI containment designed around Memory Protection Keys (MPK).
 
 This section specifies:
 
@@ -9216,7 +9510,7 @@ Rules:
 - The `[runtime dispatch frame]` sentinel marks the boundary between user frames and runtime internals; the runtime frames themselves are not shown.
 - `reason` is one of the variants of the inline sum type defined in §15.4.11.2: `:normal | :language_error | :memory_fault | (:explicit, atom) | :foreign_fault | :noproc | :limit_reached | :unknown` (`:limit_reached` appears in a `DOWN` message when the target is at its watch limit (§15.4.8.7); `:noproc` appears in a `DOWN` message and as the explicit reason `(:explicit, :noproc)` of an actor whose `link` target had already ended (§15.4.8.5)).. A dash-separated detail string may follow for additional context (e.g. `memory_fault — MTE tag mismatch at 0x0000_7fff_dead_beef`).
 - `fault_addr` is present only on the trap path; it is omitted (not shown as zero) on the orderly path.
-- `region_dumps` appears only when `FailureReporter.region_dump_limit()` returns a value greater than zero (§15.4.13.4). One entry per region handle the actor held at time of death. Each entry shows up to `region_dump_limit()` bytes. On AArch64 with MTE, the tag for each 16-byte granule is appended as `[tags: N N N ...]` (one nibble per granule, decimal). On x86-64 the tag annotation is absent.
+- `region_dumps` appears only when `FailureReporter.region_dump_limit()` returns a value greater than zero (§15.4.13.4). One entry per region handle the actor held at time of death. Each entry shows up to `region_dump_limit()` bytes. Where the target has memory tagging (AArch64 with MTE), the tag for each 16-byte granule is appended as `[tags: N N N ...]` (one nibble per granule, decimal). Where it has none (x86-64) the tag annotation is absent.
 - The delimiters `=== Silica Actor Failure ===` and `=== End Silica Actor Failure ===` are literal strings, enabling reliable extraction from log streams.
 
 **Implementation status (2026-10-16, updated 2026-10-24).** The runtimes write a shorter report than the format above, the same on every target apart from the pointer spelling:
@@ -9424,6 +9718,8 @@ unlink(target: actor_ref) -> :ok  proc[concurrency]
 - When an actor's state area has no room above its edge at the call, its own half is added at its next dispatch boundary.
 - Trials: `links_addition`, `failure_reason_values_addition`; the memory an ended actor returns is covered by `actor_end_memory_addition` (hosts) and `state_copy_exhaustion_addition` (boards).
 
+`link`, `monitor` and `demonitor` are actor intrinsics. A module function or export with one of these names is **E1068**; rename it.
+
 ##### 15.4.8.6 Monitors (`monitor`, `demonitor`)
 
 ```
@@ -9513,6 +9809,8 @@ A call by any other caller ends the caller with `:language_error` and changes no
 - **Atoms.** `:limit_reached` and `:link_refused` join a program's atom table when it calls the builtin.
 - **Effect.** A target with a limit keeps nothing for a refused request, so a flood of monitors and links does not grow its state area; trial `watch_limit_addition/flood_does_not_grow_state_area`.
 
+A wrong argument count or kind for `set_actor_watch_limit` is **E2005**.
+
 ##### 15.4.8.8 Links vs. Monitors — When to Use Each
 
 **Implementation status (2026-11-29).** Monitors (§15.4.8.6) and links (§15.4.8.5) are implemented on all five targets.
@@ -9527,6 +9825,8 @@ A call by any other caller ends the caller with `:language_error` and changes no
 ---
 
 #### 15.4.9 High-Priority Supervision Ingress
+
+`supervision_ingress_enqueue` called outside an actor behavior function is **E2091** (§15.1.1.3).
 
 ##### 15.4.9.1 Motivation
 
@@ -9563,6 +9863,8 @@ The runtime guarantees:
 #### 15.4.10 Exit Notification for Supervised Children
 
 When a supervised child dies, the runtime delivers exactly **one** exit notification to the owning supervisor's supervision ingress. The delivery mechanism is identical regardless of how the child died — there is no separate "orderly path" and "trap path" at the notification level.
+
+`supervision_wait_and_drain_one` called outside an actor behavior function is **E2091**; its argument errors are E2005 and E2003 (§15.1.1.3).
 
 ##### 15.4.10.1 Unified Delivery
 
@@ -9618,6 +9920,8 @@ exit_report ::= {
 
 #### 15.4.11 Failure Payload
 
+`failure_reason_tag`, `failure_reason_atom`, `failure_agent_type` and `failure_release` are called from an actor behavior function only, otherwise **E2091**; an argument that is not a failure reason is E2005 or E2003.
+
 ##### 15.4.11.1 Required Fields
 
 Every failure notification delivered to a supervisor's supervision ingress carries:
@@ -9652,6 +9956,8 @@ The failure reason is an **inline sum type** — a built-in language construct, 
 **Implementation status (2026-11-29).** The rules above are implemented on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw (trial `failure_reason_values_addition`).
 
 **Note**: `:oom` is intentionally absent. Actor stacks grow without bound unless the program lowers the reserve (§15.1.2.2); successful growth does not produce a supervision notification. A growth that cannot get memory ends the actor with `(:explicit, :out_of_memory)`, which is the reason an actor reports for it, and the host's own out-of-memory handling may act first.
+
+A `case` over a `failure_reason` has a catch-all arm that is last (E2008, §3.6.3); a value of another type where a `failure_reason` is expected is **E2003**, and a call with the wrong argument count is E2005.
 
 ##### 15.4.11.4 Unwind Report Delivery
 
@@ -9708,6 +10014,8 @@ Restart policies are declared via `supervisor_flags.strategy` in the `Supervisor
 
 The `Supervisor` trait is the **required** mechanism for defining a supervisor implementation. A module implementing `Supervisor` defines which children to start, the restart strategy, and per-child restart behaviour through `init/1`. The runtime uses the values returned from `init` to spawn declared children and enforce restart policy. The programmer does not provide the supervisor behavior function.
 
+**Trait errors.** A declaration of the `Supervisor` trait that does not have exactly one required method, `init`, is **E2090**; an `impl` of `Supervisor` without `fn init/1` is **E2092**. The placement and argument errors of the supervision built-ins are E2091, E2005 and E2003 (§15.1.1.3).
+
 ##### 15.4.13.1 Required Callback
 
 ```silica
@@ -9720,6 +10028,8 @@ trait Supervisor {
 ```
 
 `init` is called exactly once when `spawn_registered_supervisor(supervisor_impl_type, initial_state, name, stack_policy, state_policy)` starts the supervisor. It takes the supervisor's initial state as its single parameter. It returns the supervisor's restart strategy and the list of children to start. The runtime spawns each child in the returned list using its internal supervisor child-spawn operation and appends a **row** to the **heap-allocated internal child table** (§15.4.13.3), recording the `child_ref` and the `child_spec` data needed for restarts. Additional table rows may be created later by `call_supervisor(..., { op: :add_child, child: spec })`.
+
+`init` takes exactly one parameter of type `ActorState` and returns `(supervisor_flags, List[child_spec, ...])`, a tuple of the flags and the static child list. A declaration without `init`, with another parameter list, or with another return type is **E2092**; the `Supervisor` trait declared with other required methods is E2090 (§15.4.13).
 
 ##### 15.4.13.2 Supporting Types
 
@@ -9770,6 +10080,8 @@ child_spec ::= {
 
 The same policy applies when the supervisor itself ends: it shuts down every live child before it ends (§15.4.8.4, §15.4.12.2).
 
+**Child specification errors.** `agent_type` is `:worker` or `:supervisor` (**E2093** for another value). A child with flavor `:dangerous` has an id that begins with `:dangerous_` (**E2094**) and a cast-type behavior that returns `(:no_reply, State)` (**E2095**). A `child_spec` carries a `state_policy` field after `flavor`, and the `init` return type lists `supervisor_flags` and every `child_spec` field: a missing one is **E2092**.
+
 ##### 15.4.13.3 Internal child table: heap layout, declarative and dynamic children
 
 **Representation.** For each supervisor actor, the runtime maintains an **internal child table** that is **heap-allocated** and **growable** (explicit pointer, length, and capacity, or equivalent). The table is not required to live inside a fixed-size inline control block; the actor control block stores at least a **pointer** to the table and metadata needed to find it. Implementation may reallocate the buffer when the number of **supervised** children grows. This matches the usual Erlang/OTP model where the supervisor process holds a variable-size structure for its child specs, while still allowing a compact fixed header for schedulers and fast paths.
@@ -9818,6 +10130,8 @@ The runtime must:
 `call_supervisor(..., { op: :add_child, ... })` is the Silica analogue of Erlang/OTP's dynamic child-start operation: one operation records policy and spawns. There is no public `spawn_linked` path and no ad-hoc linked child that bypasses the child table.
 
 **`:one_for_all` and `:rest_for_one`.** For strategies that require iterating or ordering children, the runtime **walks the internal child table** (in a defined order: declaration order, including `init` rows first in `init` order, then dynamic rows in append order from `:add_child`, unless an implementation document specifies a different stable ordering; **`:rest_for_one`** may require that `id` or spawn order is recorded so “started after” is defined). See the development plan for staged implementation of full strategy semantics.
+
+`start_child`, `child_table_first_ref` and `child_table_row_ref` called outside an actor behavior function are **E2091**. A wrong argument count is E2005 and a wrong type E2003.
 
 ##### 15.4.13.4 FailureReporter Trait
 
@@ -9878,8 +10192,10 @@ An implementation **may realize** the **typed** layer **in milestones**: (**a**)
 
 **Implementation status (2026-10-16).**
 - The reporter is an ordinary cast-only actor, not an implementation of the `FailureReporter` trait. Its behavior takes the report as its message, `fn reporter(report: string, state: S) -> (:no_reply, S)`, and `main` registers it with `register_failure_reporter(reporter: actor_ref) -> atom` (§15.4.13.4 above). The module that registers it also defines `region_dump_limit() -> int64`, which the runtime calls once at registration. The `region_dumps` argument of `handle_report` is not delivered; region data appears only in the report text. The compiler rejects a reporter whose behavior is call-only (E2237, §16.2.6.3).
-- Reports are delivered asynchronously. A report block is freed once the reporter has handled it. When `main` returns, the runtime waits for reports already handed over to be handled, for at most two seconds on the hosted targets and about one second on the ESP32-S3, then writes any report still pending to standard error or the console, oldest first.
-- Without a registered reporter the runtime writes each report to standard error (the console on the ESP32-S3) as it is produced.
+- Reports are delivered asynchronously. A report block is freed once the reporter has handled it. When `main` returns, the runtime waits for reports already handed over to be handled, for at most two seconds on the hosted targets and about one second on a board (the ESP32-S3), then writes any report still pending to standard error or the console, oldest first.
+- Without a registered reporter the runtime writes each report to standard error (the console, on a board such as the ESP32-S3) as it is produced.
+
+**Trait errors (E2090).** The `FailureReporter` trait declares exactly two required methods: `region_dump_limit() -> int` (no parameters, returns `int` or `int64`) and `handle_report(report: String, region_dumps: [(atom, Bytes)]) -> :ok` (two parameters of these types, returns `:ok`). Any other shape is E2090. A module that registers a reporter defines `region_dump_limit()` itself (E2090, `register_failure_reporter needs fn region_dump_limit()`). The call and argument errors are E2005 and E2003 (§15.1.1.3).
 
 ##### 15.4.13.5 FFI Fault Containment
 
@@ -10385,6 +10701,8 @@ error: cannot call() a cast-only actor
   - use cast() instead, or create a separate actor with a call-only behavior
 ```
 
+A `call` whose result is bound to a type other than the callee's reply type is **E2003** (`call returns int64, expected string`).
+
 #### 16.2.6.3 Cast Type Checking
 
 **Rule**: `cast(actor_ref, message)` is only valid if `actor_ref` was spawned with a cast-only behavior (returns `(:no_reply, ...)` exclusively).
@@ -10560,6 +10878,8 @@ fn client(peer: actor_ref, reply: actor_ref) -> atom {
 
 The `impl ActorMessage {}` suffix is required on each message operand unless a matching `impl ConcreteType;` entry in `actormessage.silica` is already registered for that payload type. The `{}` is empty because `ActorMessage` defines no methods.
 
+A message that does not satisfy `ActorMessage` is **E2005** (`message must satisfy ActorMessage (§16.3.2); use expr impl ActorMessage {}`).
+
 #### 16.3.2.0.1 ActorMessage Marker Syntax Quick Reference
 
 **Usual Pattern (at `call` and `cast` call sites):**
@@ -10728,6 +11048,10 @@ decode(F, bytes: string, { ... }, r: region(L, normal)) -> (:ok, T) | (:rejected
   marker traits `Transportable` and `Recreatable` are not part of the language, and an `impl` of either is
   E2411. `decode` and the FFI wrapper specification's `recreate` (§7.7 there) are one mechanism: the same
   type-directed walk, the same limits, the same rejection atoms and the same call-site rule.
+
+**Errors.** `encode`, `decode` and `recreate` take a format tag and a value, and `decode` may add a limits record as a third argument; another argument count is **E2005**. The result type of `decode` comes from its binding (E2403, §16.4.10).
+
+An `encode` or `recreate` whose result type cannot be taken from its binding is **E2003**; give the binding a type.
 
 #### 16.4.2 Transportable types
 
@@ -11026,7 +11350,6 @@ C UART on the STM32-L476RG_raw; D network links on boards, later.
 | E2413 | a link tag the language does not name |
 | E2414 | the link cannot carry the carrier's kind (`:tcp` on `(:uart, 1, 115200)`) |
 | E2415 | two carrier declarations, in one module or across the modules of a compile, claim the same exclusive hardware: a UART or USB CDC instance, a serial port path, or the USB-Serial-JTAG controller |
-| E2416 | reserved: the link needs a board configuration function that is not defined (phase D; nothing reaches it yet) |
 | E2417 | a link parameter is not a literal, is of the wrong kind, is missing or is one too many, a baud is not positive, or the pack rejects the baud |
 | E2418 | a `(:tcp)` or `(:udp)` carrier on a link the target serves (`(:loopback)`, `(:interface, name)`, `(:ethernet, n)`, `(:wifi, n)`) is opened by a `cast(x, (:open, owner, "<address>"))` whose address literal the link refuses: `"listen:any:<port>"` under any of them, or `"listen:<ipv4>:<port>"` outside 127.0.0.0/8 under `(:loopback)`; for `(:udp)`, a local part `any:<port>` under any of them, or `<ipv4>:<port>` outside 127.0.0.0/8 under `(:loopback)`; a literal that is not a strict dotted quad gets no E2418 and ends `(:explicit, :bad_address)` at run time; `x` is bound in the same function by `spawn_dangerous_carrier`. An address the checker cannot see (a variable, a function's result) is refused at run time instead: the carrier tells its owner `(:link_down, :fault)` and ends `(:explicit, :link_unavailable)` **Status 2026-11-19:** IPv6 listen literals are judged as the IPv4 ones are (`bbd6eccbd1`). |
 
@@ -11034,18 +11357,19 @@ C UART on the STM32-L476RG_raw; D network links on boards, later.
 
 | Code | Check |
 | --- | --- |
-| E2401 | a component of `T` at an `encode` or `decode` call cannot cross; names the path |
+| E2401 | a component of `T` at an `encode`, `decode` or `recreate` call cannot cross; names the path. `recreate` re-creates only a scalar or a string; a record, tuple, list or sum is rejected |
 | E2402 | a variable-sized `T` decoded without `max_bytes`; a limits argument that is not a literal record; a region argument for a type without slots, or none for a type with slots |
 | E2403 | `decode`'s result type cannot be resolved from context |
 | E2404 | two variants of a sum in `T` share one wire form |
-| E2405 | two built-in implementations for one protocol or carrier tag (the compiler's own tree) |
 | E2406 | `decode` on external-danger-touched bytes outside an `external_danger` block or an FFI result-cast handler |
 | E2408 | a protocol tag that is not a literal, or that the language does not name |
 | E2409 | a program `impl` of `WireFormat` or `Carrier` |
 | E2410 | a protocol or carrier tag the build's target does not provide |
 | E2411 | an `impl Transportable` or `impl Recreatable` declaration |
-| E2412 to E2418 | carrier link diagnostics, with E1081 for a malformed `carried_on` line: §16.4.9 |
+| E2412 to E2415, E2417, E2418 | carrier link diagnostics, with E1081 for a malformed `carried_on` line or a `spawn_dangerous_carrier` of a name that is not a `carried_on` declaration of the module: §16.4.9 |
 | W2401 | advisory: a decoder was derived; foreign bytes become values here |
+
+E2405 and E2416 are not used: the compiler does not emit them. The numbers stay unassigned.
 
 #### 16.4.11 Storage carriers
 
@@ -11150,7 +11474,7 @@ Atomic operations work in designated memory spaces:
 alloc_ref(r: region(L, atomic), initial_value) -> ref(L, atomic, T) proc[mem(atomic), atomic]   // no alloc_atomic (Q8)
 ```
 
-Decided by Lee, 2026-10-23 (region memory safety design Q8, §9.2): `read_ref`/`write_ref` on an atomic ref mean `:seq_cst`; the four builtins are `atomic_load`, `atomic_store`, `atomic_fetch_add` (integer cells only) and `atomic_compare_exchange`; the ordering is an atom literal (E2317 if it is not legal for the operation); an `atomic_*` call on a non-atomic ref is E2315. On the ESP32-S3, 64-bit cells take the runtime spinlock, so one program means one thing on every target. The function-level barriers formerly added by `mem(atomic)` are removed once each operation carries its ordering.
+Decided by Lee, 2026-10-23 (region memory safety design Q8, §9.2): `read_ref`/`write_ref` on an atomic ref mean `:seq_cst`; the four builtins are `atomic_load`, `atomic_store`, `atomic_fetch_add` (integer cells only) and `atomic_compare_exchange`; the ordering is an atom literal that must be legal for the operation. **Implementation status (2026-12-10).** The `atomic_*` built-ins and orderings are specified here but the compiler has none of them yet, so it emits neither an ordering error nor an error for an `atomic_*` call on a non-atomic ref; the codes E2315 and E2317 that an earlier design reserved for these two checks are not assigned. On the ESP32-S3, 64-bit cells take the runtime spinlock, so one program means one thing on every target. The function-level barriers formerly added by `mem(atomic)` are removed once each operation carries its ordering.
 
 ### 17.2 Memory Ordering Semantics
 
@@ -12227,7 +12551,7 @@ Atomic operations enable lock-free data structures:
 // MPSC queue: lock-free, wait-free for producers
 ```
 
-#### 16.5.2 Composable Concurrency
+#### 18.5.2 Composable Concurrency
 Actors compose without synchronization overhead:
 
 ```
@@ -12236,7 +12560,7 @@ Actors compose without synchronization overhead:
 ```
 
 #### 18.5.3 Hardware Utilization
-Direct mapping to AArch64 concurrency features:
+On AArch64 the ports map the ordering guarantees directly onto the hardware's concurrency features (§18.2.3):
 
 ```
 load acquire  → LDAR (load-acquire)
@@ -12260,7 +12584,7 @@ Modules are implicitly created from source file names. A file named `math_utils.
   - `collections.silica` → module `collections`
   - `io_network.silica` → module `io_network`
 
-#### 17.1.3 File Organization
+#### 19.1.3 File Organization
 Modules are organized through file system structure and search paths:
 
 ```
@@ -12440,7 +12764,7 @@ fn main() -> int {
 }
 ```
 
-#### 17.4.2 Compilation Process
+#### 19.4.2 Compilation Process
 The compiler handles multi-module programs as follows:
 
 1. **Module Discovery**: Scan all source files and extract module names from filenames
@@ -12710,18 +13034,32 @@ silica-comp -I modules -I stdlib main.silica
 ### 19.6 Module Validation and Errors
 
 #### 19.6.1 Module Resolution Errors
-- **Module Not Found**: When a `use module_name;` declaration cannot locate `module_name.silica` in any search path
+- **Module Not Found** (E1009): A `use module_name;` declaration cannot locate `module_name.silica` in any search path
 - **Invalid Module Name**: Module names must be valid identifiers
 - **Circular Dependencies**: Import cycles between modules
+- **E4005**: a `use` appears after a function definition. All `use` declarations come first (§19.3.1).
+- **E4006**: a `module` declaration does not match the file's module name (§19.1.2).
+- **E4007**: a file declares its module twice (§19.1).
+- **E4008**: a module imports itself (§19.4).
+- **E4009**: a file names the same module in two `use` declarations (§19.3.1).
+- **E4012**: two files of one build have the same module name (§19.3.1): `two modules named <name>: <file> and <file>`. Rename one of the files (§1.6.5).
+- **E4016**: a module defines no `main/0`, exports no function and exports no trait (§19.1, §3.4.8).
+- **E4019**: a file listed in `silica.config` does not exist: `File not found: <file>. Check silica.config - the file listed does not exist.` Every line of `silica.config` names an existing file (§19.4.5). The message locates the missing file at line 0.
 
 #### 19.6.2 Export Validation Errors
-- **Undefined Export**: Exporting a function that doesn't exist in the module
-- **Wrong Arity**: Export arity doesn't match the actual function definition
-- **Duplicate Exports**: Same function exported multiple times
+- **Undefined Export** (E4010): Exporting a function that doesn't exist in the module
+- **Wrong Arity** (E4010): Export arity doesn't match the actual function definition
+- **Duplicate Exports** (E4013): Same function exported multiple times
+- **E4014**: an export arity is not a non-negative decimal number.
+- **E4015**: two functions of one module have the same name and arity.
+- **E4011**: a function definition has the name of an imported or earlier function (§19.3.2).
+- **E4017**: the name of an exported trait differs from the file's name (§3.4.8).
+- **E4018**: a module has more than one `export trait` declaration (§19.2.2).
 
 #### 19.6.3 Import Validation Errors
-- **Unknown Module in Qualified Call**: Using `module_name@function_name(args)` where `module_name` has not been imported with `use`
-- **Unknown Function in Qualified Call**: Using `module_name@function_name(args)` where `function_name` is not exported by `module_name`
+- **Unknown Module in `use`** (E1009): `use name;` names a module that does not exist (`unknown module in use: name`).
+- **Unknown Module in Qualified Call** (E1010): Using `module_name@function_name(args)` where `module_name` has not been imported with `use`
+- **Unknown Function in Qualified Call** (E1011): Using `module_name@function_name(args)` where `function_name` is not exported by `module_name`
 - **Invalid Module Reference**: Importing a module that fails to parse or type-check
 
 #### 19.6.4 Error Examples
@@ -12846,6 +13184,16 @@ fn tail_int64(list: List[int64, normal]) -> List[int64, normal]
 ```
 
 **Note:** There is no separate `ListInt` / `Cons` / `Nil` variant family in the surface language; immutability and structural sharing follow §4.2.4.
+
+#### 20.1.4 Collection Declarations and Support Built-ins
+
+The standard collection modules (ordered sets, ordered maps, heaps and graphs) and list indexing use a few built-ins whose types the compiler checks. A program that writes its own collection module uses the same rules.
+
+- **`list_at(list, index)` and `list_nth`.** They take two arguments, the list and an `int64` index, and return the element type. A call with another argument count is **E2005** (`list_at expects 2 arguments`); a result bound to a type other than the element type is **E2003** (`list_at yields <type>`). An out-of-range index ends the actor with `(:explicit, :list_index)` (§12.3.3).
+- **List operations on `List[Collectable, Space]`.** A list operation whose element type is the placeholder `Collectable` needs a concrete `List` type in context, from a typed binding, a parameter or a return type; if there is none, the operation is **E2016** (`cannot resolve List[Collectable, Space] for length without a concrete List type in context`).
+- **Collection declarations.** `OrderedSet` and `OrderedMap` declare `mem(Space)` (E2015). The collection's constructor record has exactly the fields its declaration names, and its comparison function's type witnesses the item type; a lookup returns the status atoms `:not_found | :found`. A violation is **E2017** (`constructor record has unexpected field extra_field`, `collection lookup status must be :not_found | :found`, `module <m> does not match collection binding type <t>`).
+- **Comparator results.** `comparator_result_validate(r: atom) -> atom` and `comparator_result_valid(r: atom) -> boolean` check the atom a comparison function returns. The argument is an atom. A result position of another type is **E2003** (`comparator_result_valid returns boolean, got <type>`), and any other name in this family is **E2005** (`unknown collection result built-in`).
+- **Ordering identities.** `ordering_identity_fresh_env() -> int64`, `ordering_identity_materialize(f) -> int64`, `ordering_identity_same(a, b) -> boolean` and the bundle built-ins give a comparison function an identity that two collections can compare. The identity is an `int64`; a result position of another type is **E2003**; the argument of `ordering_identity_materialize` must be a function value, otherwise **E2010** (`ordering_identity_materialize: argument must be a function value`); an unknown name in this family is **E2005**.
 
 ### 20.2 Core Functions
 
@@ -15130,6 +15478,8 @@ sequence proc[mem(normal)]
 produces pure () end
 ```
 
+**Errors.** A region or reference built-in called with the wrong number of arguments is **E2005**; an argument or result of the wrong type is **E2003**; a malformed `region`, `ref` or `buf` type is **E2010** (§4.4).
+
 ### 22.2 Reference Operations
 ```
 read_ref(reference) -> T proc[mem(space)]
@@ -15160,9 +15510,20 @@ write_buf_be64(buffer, offset, value) -> atom proc[mem(space)]
 copy_buf(dst, src) -> atom proc[mem(space_dst), mem(space_src)]
 fill_buf(buffer, value) -> atom proc[mem(space)]
 xor_buf(dst, src) -> atom proc[mem(space_dst), mem(space_src)]
+view_buf(buffer, offset, N) -> buf_view(R, space, T, N) proc[mem(space)]
+view_view(view, offset, N) -> buf_view(R, space, T, N) proc[mem(space)]
+read_view(view, index) -> T proc[mem(space)]
+write_view(view, index, value) -> atom proc[mem(space)]
+read_view_le16(view, offset) -> uint16 proc[mem(space)]     // also le32, le64, be16, be32, be64
+write_view_le16(view, offset, value) -> atom proc[mem(space)]     // also le32, le64, be16, be32, be64
+copy_view(dst, src) -> atom proc[mem(space_dst), mem(space_src)]
+xor_view(dst, src) -> atom proc[mem(space_dst), mem(space_src)]
+fill_view(view, value) -> atom proc[mem(space)]
+con_time_view_eq(region, view_a, view_b) -> uint64 proc[mem(space)]
+random_bytes_view(region, view, n) -> atom proc[mem(space), entropy]
 ```
 
-`random_bytes` is described in §22.3.3, `zeroize` in §22.3.4, `con_time_buf_eq` in §22.3.5, the byte-order loads and stores in §22.3.6 and the bulk buffer operations in §22.3.7.
+`random_bytes` is described in §22.3.3, `zeroize` in §22.3.4, `con_time_buf_eq` in §22.3.5, the byte-order loads and stores in §22.3.6, the bulk buffer operations in §22.3.7 and buffer views, with the `*_view` forms of the operations above, in §22.3.8.
 
 #### 22.3.3 Random Bytes
 
@@ -15188,8 +15549,10 @@ fn fresh_key() -> int64 {
 - **Count.** `n` is an `int64` with `0 <= n <= N`. A literal `n` larger than a literal `N` is E2314 at compile time. A run-time `n` out of range ends the actor with `(:explicit, :buf_bounds)` (in `main`, the process abort of §12.3.3), as for an out-of-range index. `n = 0` writes nothing.
 - **Effects.** The sequence declares `mem(Space)` of the buffer and `entropy` (§9.1.1): a missing `entropy` is E3014, a missing `mem` is E3002, an unused `entropy` is E3010.
 - **Source failure.** When the entropy source fails, the actor whose code made the call ends with `(:explicit, :entropy_unavailable)`, which its supervisor sees like any other failure; in `main` the process aborts with the message "the random source is unavailable". No weak or partial bytes are ever returned.
-- **Sources** are listed in §9.1.1. On ESP32-S3_raw the source cannot report failure and is not a true random generator unless the RF subsystem or the SAR ADC entropy source is enabled (§9.1.1, known limitation).
+- **Sources.** The bytes come from the operating system's entropy source on a hosted target and from the chip's hardware random number generator on a board. By port: macOS: `getentropy`; Linux, AArch64 and x86-64: the `getrandom` system call; STM32-L476RG_raw: the RNG peripheral, clocked at 48 MHz from PLLSAI1, which is started on the first use, with the data-ready flag polled, and the seed and clock error flags, a timeout, and two equal consecutive words from the continuous test counted as source failures; ESP32-S3_raw: the RNG data register `RNG_DATA_REG`.
+- **Known limitation, ESP32-S3_raw.** The ESP32-S3 RNG data register has no status or health bit, so the runtime cannot detect a failure of the source: `random_bytes` there never ends the actor with `:entropy_unavailable`. The register is a hardware random number generator only while the RF subsystem (Wi-Fi or Bluetooth) or the SAR ADC entropy source is enabled; otherwise it delivers pseudo-random values. The Silica runtime does not yet enable either source, so on that board `random_bytes` must not be relied on for keys or other secrets. This limitation is accepted and documented (Lee, 2026-12-08); a program that needs key-grade randomness on the ESP32-S3 must enable the RF subsystem or the SAR ADC entropy source itself.
 
+**Errors.** `random_bytes` takes three arguments, `(region, buf, n)`: another count is **E2005**. A result bound to another type than an atom is **E2003**. The buffer argument is a `buf(R, Space, uint8, N)`: any other is **E2010**. A literal `n` larger than the buffer's literal length is **E2314**.
 
 #### 22.3.4 Zeroize
 
@@ -15216,6 +15579,8 @@ fn wipe_key() -> int64 {
 - **Argument types.** The second argument must be a buffer; any other type is E2010. The region argument types as `region(R, Space)` for the region and space of the buffer.
 - **Never removed.** The compiler never removes, merges, reorders away or shortens a `zeroize` call, including a call whose buffer is not read afterwards (the purpose of the call is to leave no secret behind in memory). The compiler's work-avoidance rules never apply to it: a call is not a redundant store, a dead write or a repeated computation of the same value (the rules of `silica-specification-additional.md` 3.2 to 3.8, none of which is implemented yet, are to treat `zeroize` as exempt when they are).
 - `zeroize` clears the buffer's elements only. It does not clear copies the program has already made, such as values read into variables, registers or other buffers.
+
+**Errors.** `zeroize` takes two arguments, `(region, buf)`: another count is **E2005**. A result bound to another type than an atom is **E2003**. An argument that is not a `buf(R, Space, T, N)` (a `buf_view` included) is **E2010**.
 
 #### 22.3.5 Constant-Time Buffer Comparison
 
@@ -15302,6 +15667,69 @@ fn absorb_block(r: region(L1, normal), state: buf(L1, normal, uint64, 25), block
 - **Timing.** The running time depends only on the length of the buffers, never on their contents.
 - **Zeroizing.** `fill_buf(b, 0)` is an ordinary write that an optimiser may remove if the buffer is not read again. To wipe secrets use `zeroize` (§22.3.4), which is never removed.
 - **Context.** The calls need a sequence with `mem`, so a `con_time_fn` cannot hold them (E4056, as for `read_buf`).
+
+#### 22.3.8 Buffer Views
+
+```
+buf_view(L, Space, T, N)
+view_buf(b: buf(R, Space, T, M), offset: int64, N) -> buf_view(R, Space, T, N) proc[mem(Space)]
+view_view(v: buf_view(R, Space, T, M), offset: int64, N) -> buf_view(R, Space, T, N) proc[mem(Space)]
+```
+
+A buffer view is a window of `N` consecutive elements of a buffer. It names part of a buffer without copying it. The type is `buf_view(L, Space, T, N)`: the lifetime `L`, the memory space and the element type are those of the buffer, and `N` is the length of the window. `N` is a non-negative integer literal and is part of the type; a view's length is always known at compile time. `buf_view` is a keyword.
+
+`view_buf(b, offset, N)` makes a view of `N` elements of the buffer `b` that starts at element `offset`. `view_view(v, offset, N)` makes a view inside the view `v` in the same way; the offset counts from the first element of `v`. `N` is written as an integer literal in the call. `offset` is an `int64` and may be a run-time value. The call needs `mem(Space)` of its parent: it can end the actor with a bounds failure and it reads the buffer's length, so a `con_time_fn` cannot make a view (E4056, §3.4.1.3).
+
+```silica
+fn first_word(r: region(L1, normal), b: buf(L1, normal, uint8, 64)) -> uint32 {
+    sequence proc[mem(normal)]
+        w: buf_view(L1, normal, uint8, 8) <- view_buf(b, 16, 8);
+        x: uint32 <- read_view_be32(w, 0)
+    produces
+        pure x
+    end
+}
+```
+
+**Bounds are checked once, when the view is made.** The compiler rejects a view that cannot lie inside its parent when the parent's length is a literal: `N` larger than the parent's length, or a literal `offset` with `offset + N` beyond it, is E2314 (`buffer view out of range: view_buf asks for 20 elements but buf(L1, normal, uint8, 16) has length 16`). A negative literal `offset` is E2314 too (`buffer view out of range: view_buf at literal offset -1 starts before element 0 of buf(L1, normal, uint8, 16)`). When the parent's length is a name or the offset is a run-time value, the check runs when the view is made: a view that does not fit, or a negative run-time offset, ends the actor with `(:explicit, :buf_bounds)` (abort 71 in `main`), as an out-of-range `read_buf` does (§12.3.3). A later access through the view is checked against `N`.
+
+**Accessing a view.** The `*_view` built-ins act on a view the way their `*_buf` counterparts act on a buffer. Each takes one kind of value: a `*_buf` built-in takes a buffer and a `*_view` built-in takes a view. Giving a view to any `*_buf` built-in is E2010 and cites this section (`read_buf: first argument must have buf(R, Space, T, N) type; the argument is a buf_view, which read_view takes`), and the reverse is E2010 too. A built-in's other rules (element types, argument counts, effects) are those of its counterpart; a wrong argument count is E2005 and a wrong result type E2003.
+
+| View built-in | Buffer counterpart | Section of the counterpart |
+| --- | --- | --- |
+| `read_view(v, i)` | `read_buf` | §12.3.2 |
+| `write_view(v, i, x)` | `write_buf` | §12.3.2 |
+| `read_view_le16`, `le32`, `le64`, `be16`, `be32`, `be64` | `read_buf_le16` and the others | §22.3.6 |
+| `write_view_le16`, `le32`, `le64`, `be16`, `be32`, `be64` | `write_buf_le16` and the others | §22.3.6 |
+| `copy_view(dst, src)` | `copy_buf` | §22.3.7 |
+| `xor_view(dst, src)` | `xor_buf` | §22.3.7 |
+| `fill_view(v, x)` | `fill_buf` | §22.3.7 |
+| `con_time_view_eq(r, a, b)` | `con_time_buf_eq` | §22.3.5 |
+| `random_bytes_view(r, v, n)` | `random_bytes` | §22.3.3 |
+| none | `zeroize` | §22.3.4 |
+
+An index outside the view's `N` elements, even when the buffer has an element there, is a bounds failure at run time (`(:explicit, :buf_bounds)`, abort 71 in `main`). `copy_view`, `xor_view` and `con_time_view_eq` require two views of the same length: two different literal lengths are E2313 (`buffer length mismatch: copy_view ...`). The byte-order forms read and write a whole word in a view of `uint8` elements.
+
+**No `zeroize` for views.** `zeroize` takes a whole buffer only. A wipe of a window would leave the rest of the buffer, which may hold the same secret, unwiped. To wipe, call `zeroize` on the buffer; `zeroize` given a view is E2010 (`zeroize: second argument must have buf(R, Space, T, N) type; the argument is a buf_view and zeroize takes whole buffers only`).
+
+**Overlap in `copy_view` and `xor_view`.** The two windows may be the same window, in which case `copy_view` changes nothing and `xor_view` clears the window. Two windows of one buffer that overlap in part are not allowed: the call ends with a bounds failure at run time, `(:explicit, :buf_bounds)` in an actor and abort 71 in `main`. The compiler does not detect a partial overlap at compile time; the run-time check is the only check. Windows that do not overlap, or windows of different buffers, copy normally.
+
+**Where a view may go.** A view lives in the sequence that makes it and in the functions it is passed to. It may be bound to a name of its own (`w: buf_view(L1, normal, uint8, 8) <- view_buf(b, 0, 8);`) and may be a parameter of a named function, as the whole type of the parameter. It may be passed as an argument and made in the call: `bump(r, view_buf(b, 6, 4))`. A function that takes a view carries the region of the view's buffer as a `region(L, Space)` parameter of the same signature. Nothing else is allowed:
+
+- **E2324.** A view is returned from a function, alone or inside another value; is a field of a record, an element of a tuple, list or sum, the target of a `ref` or an element of a buffer; is part of a function type; is a parameter of a foreign function (a foreign function declared with a view parameter); is an element of a tuple pattern or a parameter of a function literal; or is used as a type argument or part of a literal's type. The message states which. Bind a view to a name of its own, or pass it to a named function, and return the buffer or the numbers you read from it.
+  The type checker also reports E2324 for a tuple, list or record literal that holds a view, even when no type is written. The message is `this <tuple|list|record> literal is a value that holds a view: a buf_view cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element); a view may only be bound to a name of its own or be passed whole to a named function`, located at the literal. The rule holds for a literal given as an argument, bound to a name (including `_`), used as a case-arm value or used as a function's tail expression. When a call passes its own check with such a literal as an argument, the message is `<callee>: an argument is a literal that holds a view: a buf_view cannot be stored inside another value (...); a view may only be bound to a name of its own or be passed whole to a named function`, located at the call.
+- **E2326.** A view, or a value that holds one, is an argument to a foreign function: `<callee>: an argument is a view or holds one; a buf_view cannot be passed to foreign code: it has no length word and foreign code could reach outside the window; pass the whole buffer`. A pointer-plus-length pair is no exception. A foreign function declared with a view parameter is E2324, not E2326 (§26.3.6). A helper may take a view and pass something else to foreign code, for example an element read from the view with `read_view`, or the whole buffer.
+- **E2003.** A view name where a type that is not a view is expected: the value given to `write_buf`, `write_ref`, `alloc_ref` or `prepend`, or a tail expression or case-arm value of a function that does not return a view. A view given as a field value in a record literal is E2324, reported at the literal, as for any literal that holds a view. The message is `type mismatch: <name> is a buf_view and <expected type> is expected here; a view is not a buffer and cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element): it may only be bound to a name of its own or be passed whole to a named function that takes a buf_view`, and it cites this section.
+- **E2003 (lifetime).** A view travels with the region it was made in. A view of lifetime `L1` where lifetime `L2` is expected is E2003 and cites this section: `type mismatch: v is a view of lifetime L1, but parameter 1 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass v together with that region`. Outside a call argument the text is `type mismatch: v is a view of lifetime L1, but lifetime L2 is expected here; ...`. Pass the view together with the region it was made in (§10.3.1).
+- **E2325.** A view or a value that holds one is an argument to an actor built-in (`cast`, `call`, `send`, `spawn`, `spawn_*`, `move`): a view cannot be sent in a message, be a spawn's initial state or cross to another actor. Send the buffer's contents or send the buffer with its region (§12.1.6).
+- **E2323.** The signature of a function has `buf_view(L, ...)` but no `region(L, S)` parameter. Add the region to the same signature as a parameter `r: region(L, S)`.
+- **E2318.** Two views are compared with `==` or another comparison operator: `comparison operator == is not defined on ...: region, ref, ref?, buf, buf_view and device_window values have no equality or ordering` (§12.2.4).
+- **E2100.** A nested `sequence` block produces a view. A view cannot leave the sequence that made it (§12.1.4).
+- **E1072.** A function literal captures a name that is a view. A literal captures only names bound to integer literals (§3.3.6).
+- **E2010.** A `buf_view` type with other than four parameters, an empty region or element type, a length that is not a non-negative integer literal, or an `offset` or `length` of `view_buf` or `view_view` that is not accepted: `view_buf: the length must be a non-negative integer literal; a view's length is part of its type`.
+- **E2005**, **E2003.** `view_buf` and `view_view` take three arguments, `(buffer|view, offset, length)`, and return a `buf_view`; another argument count is E2005 and a result bound to another type is E2003.
+
+A view does not exist after its sequence ends: its buffer's region may be released, and a view holds no length word of its own. Make the view where you use it.
 
 ### 22.4 Actor Operations
 
@@ -15693,6 +16121,8 @@ random_int(min: int, max: int) -> int proc[]
 hash<T>(value: T) -> int               // stable hash function
 ```
 
+A runtime operation called with the wrong number of arguments is **E2005**, with an argument or result of the wrong type **E2003**. A `call_with_timeout`, `call` or `cast` to an actor whose calling convention does not match is E2237 or E2238 (§16.2.6).
+
 #### 22.14.1 Clocks
 ```
 monotonic_time() -> int64   proc[concurrency]   // nanoseconds since an arbitrary origin
@@ -15772,6 +16202,8 @@ actor_ref_bits(a: actor_ref) -> int64,  actor_ref_of_word(w: int64) -> actor_ref
 
 The byte builtins answer `int64`, not `uint8`, because arithmetic on the result is what every decoder does
 next.
+
+**Errors.** A call with another argument count than the signature has is **E2005** (`byte_at expects 2 argument(s)`). `to_int64` and `to_uint64` take an integer value bound to a typed name; any other argument type, or an expression whose type the compiler does not infer, is **E2003** (`to_int64 expects an integer argument bound to a typed name; got string`). A result position of another type than the built-in returns is **E2003** (`byte_at returns int64, got expected type string`). The `con_time_*` built-ins have their own rules in §7.3.2.
 ## 23. Runtime System
 
 ### 23.1 Execution Environment
@@ -15820,7 +16252,7 @@ Runtime enforces effect capabilities:
 - **Dynamic Checking**: Effect violations caught at runtime with clear errors
 - **Performance**: Capability checks optimized for common cases
 
-#### 21.2.2 Memory Capabilities
+#### 23.2.2 Memory Capabilities
 Memory access requires appropriate capabilities:
 
 ```
@@ -15912,7 +16344,7 @@ The compiler must ensure:
 - **Memory Safety**: No dangling pointers or use-after-free
 - **Concurrency Safety**: No data races or invalid message casts
 
-#### 22.1.2 Optimization Requirements
+#### 24.1.2 Optimization Requirements
 The compiler should perform:
 
 - **Effect Checking**: Verify all effects are explicitly declared
@@ -15964,7 +16396,7 @@ Implementations must pass:
 - **Safety Tests**: No memory corruption or race conditions
 - **Performance Tests**: Reasonable performance characteristics
 
-#### 22.3.2 Runtime Conformance
+#### 24.3.2 Runtime Conformance
 Runtime implementations must:
 
 - **Preserve Semantics**: Match operational semantics
@@ -16260,7 +16692,7 @@ Integration with OS memory facilities:
 
 The Silica compiler's outbound foreign-function interface layer is named **Fifi**. Think of Fifi as a cute, cuddly-looking poodle that will bite you when you try to pet it: **non-Silica code loaded and run by Silica applications** looks approachable from the outside, but it remains outside Silica's memory and type guarantees and can fail in ways pure Silica cannot. The language and compiler surface that risk through the wrapper-first contract below rather than pretending the boundary is safe to touch casually.
 
-Outbound calls to C-compatible wrapper libraries are specified in [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md). That document covers:
+The rules the compiler enforces for foreign code, with the error code of each, are in §26.3.3 (dangerous modules and declarations), §26.3.4 (FFI worker actors), §26.3.5 (sidecar files and the link manifest), §26.3.6 (types and adapters), §26.3.7 (external-danger taint) and §26.3.8 (pinned actors and retained buffers). Outbound calls to C-compatible wrapper libraries are specified in full in [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md). That document covers:
 
 - `dangerous_*` modules and `foreign c_wrapper` declarations
 - Explicit `wrapper_meta` sidecar references and link-time symbol validation
@@ -16287,6 +16719,92 @@ Dynamic loading of Silica modules:
 - **Version Compatibility**: Module version checking
 - **Dependency Resolution**: Automatic dependency loading
 - **Security**: Module signature verification
+
+#### 26.3.3 Dangerous Modules and Foreign Declarations
+
+A foreign function is declared in a module whose name begins with `dangerous_`. The requirement propagates: a module that uses a `dangerous_*` module is itself named `dangerous_*`, up to the application root. A module with no `dangerous_*` module among its dependencies keeps any name.
+
+A foreign binding has the form
+
+```silica
+wrapper_meta "dangerous_exposure_source/legacy/silica_legacy_math_wrapper.meta";
+
+foreign c_wrapper "silica_legacy_math_add_int64" [meta "path"]
+fn add_raw(left: int64, right: int64) -> int64;
+```
+
+The `wrapper_meta` path (or a `meta` path on the binding) names the sidecar file of §26.3.5. A binding is never exported. The module exports ordinary Silica functions with bodies (adapters) that call the bindings.
+
+- **W4001 (warning).** Every module that uses a foreign wrapper prints a security warning naming the wrapper and the foreign symbol. It is not an error; it records that the program leaves Silica's memory and type guarantees at this boundary.
+- **E1080.** A `foreign c_wrapper` declaration is malformed. The form is `foreign c_wrapper "symbol" [meta "path"] fn name(...) -> Type;`.
+- **E4020.** A module that declares or exposes foreign functions does not begin with `dangerous_`. Rename it.
+- **E4021.** A module imports or uses a `dangerous_*` module but does not begin with `dangerous_`. Rename it, or stop using the module.
+- **E4022.** A raw `foreign c_wrapper` binding is exported. Export an adapter instead.
+- **E4025.** An exported function of a `dangerous_*` module has no body. Only an ordinary function with a body is a valid export.
+- **E4023.** A module that declares foreign bindings gives no `wrapper_meta` path, and its bindings carry no `meta` path.
+- **E4024.** A `wrapper_meta` or `meta` path is not under `dangerous_exposure_source` at the root of the Silica project.
+- **E2326.** A call to a foreign function passes a view, or a value that holds one (§22.3.8, §26.3.6).
+- **E4026.** `spawn_dangerous`, `spawn_dangerous_registered` or `dangerous_actor_ref` appears in a module that does not begin with `dangerous_`.
+
+A module that uses both `dangerous_*` and `device_*` modules is E2231 (§9.2.2.1).
+
+#### 26.3.4 FFI Worker Actors
+
+Foreign calls run only in an FFI worker: a cast-only actor started by `spawn_dangerous` (or `spawn_dangerous_registered`) whose behavior holds a `sequence proc[external_danger] ... produces pure ... end` block. Application actors do not call foreign code; they send the worker a `cast`, and the worker casts its result to the receiver named in the request. The worker's reference has the type `dangerous_actor_ref`, distinct from `actor_ref` (§4.5.1).
+
+- **E4040.** An actor that initiates foreign work uses a behavior that is not cast-only. A call to a foreign adapter needs a cast-only behavior.
+- **E4041.** An `external_danger` sequence is not directly in the cast-only behavior installed by `spawn_dangerous`.
+- **E4042.** A call to a function of a `dangerous_*` module is not in the sequence portion of an `external_danger` block inside an FFI worker behavior.
+- **E4043.** `spawn_registered` starts a behavior that uses dangerous code. Use `spawn_dangerous_registered` with an atom that begins with `dangerous_`.
+- **E4044.** `spawn` starts a behavior that uses `external_danger` or `dangerous_*` code. Use `spawn_dangerous` and bind the result as `dangerous_actor_ref`.
+- **E4045.** `spawn_dangerous` starts a behavior that uses neither `external_danger` nor `dangerous_*` code. Use `spawn`.
+- **E4046.** `spawn_dangerous_registered` is given an atom that does not begin with `:dangerous_`.
+- **E4047.** A sequence block that calls `spawn_dangerous` declares `external_danger`. The effect is valid only inside the worker behavior.
+- **E4048.** `cast_registered` names a registry name that begins with `:dangerous_`. Use `cast_dangerous_registered`. The dangerous registry is separate from the ordinary one.
+- **E4049.** `cast_dangerous_registered` is given a name that does not begin with `:dangerous_`.
+- **E3012.** An `external_danger` sequence is nested. It is valid only as the root body of a function (§9.3.1).
+
+A worker never uses `register_rwr` or the device prims (E2223 and E2224 in §9.2.2.4 are the matching errors for the device side).
+
+#### 26.3.5 Sidecar Metadata and the Link Manifest
+
+Each foreign binding is described by a sidecar file, read when the compiler runs. It names the C wrapper symbol, its result convention (`scalar`, `tagged_result` or `struct`), the library to link (`link_library`), the parameters the wrapper retains, and an error domain. The archive for a `link_library` named `<name>` is `dangerous_exposure_source/lib/lib<name>.a`. After all units compile, the compiler writes `silica.link` with the libraries, archives and symbols of the program. The linker resolves the symbols; the compiler does not run it.
+
+- **E4030.** A sidecar file named by `wrapper_meta` or `meta` does not exist.
+- **E4031.** The sidecar has no wrapper entry for the foreign symbol of a binding.
+- **E4032.** The sidecar lacks a required field such as `link_library`.
+- **E4033.** A sidecar wrapper entry retains a parameter that the foreign binding does not have.
+- **E4034.** A prebuilt archive named by the manifest does not exist under `dangerous_exposure_source/lib/`. `silica.link` is not written.
+
+#### 26.3.6 Foreign Declaration Types and Adapters
+
+A raw binding crosses the C boundary with fixed-width scalars, `boolean`, and inline non-recursive records. A Silica `string` does not cross: the raw binding takes a pointer and a length (a `uint8` pointer and a `uint64`), and the exported adapter takes and returns `string`.
+
+- **E2110.** A raw binding takes or returns a Silica `string`. Use a pointer-plus-length argument pair, and a result record with pointer and length fields.
+- **E2111.** A raw binding has more than eight Silica-level arguments after lowering.
+- **E2112.** A raw binding uses a type that does not cross: only fixed-width scalars, `boolean` and inline non-recursive records do.
+- **E2113.** The sidecar's result convention does not match the binding's return type: `scalar` needs a scalar return type, `tagged_result` needs `{ tag: int64, value: int64, error_code: int64 }`, `struct` needs an inline record.
+- **E2114.** An adapter that takes or returns a `string` calls a raw binding that does not use the pointer-plus-length form.
+- **E2326.** A view, or a value that holds one, is an argument to a foreign function. A foreign function takes whole buffers only: a view has no length word and foreign code could reach outside the window. Pass the whole buffer. The rule and the message are in §22.3.8. A foreign function declared with a view parameter is E2324 (§22.3.8).
+
+#### 26.3.7 External-Danger Taint
+
+Data touched inside a `sequence proc[external_danger]` block is tainted: the foreign code may have made it. Tainted data leaves the worker only in a form the compiler can prove safe.
+
+- **E2100.** A `sequence proc[external_danger]` produces a value that holds tainted data. The block must produce only pure Silica values. (The same number is also used for a reference that outlives its region, §12.1.4.)
+- **E2101.** A region created, changed or used inside an `external_danger` block appears, at any depth, in an ordinary call reply or cast payload. Only an FFI result cast from the worker to its designated receiver carries such a region.
+- **E2102.** A region from an `external_danger` block moves out of the worker behavior, other than as an actor-state-owned region reference returned as state or delivered by an FFI result cast.
+- **E2103.** Tainted data is used inside a sequence that declares `device_io`, `network_io`, `hot_swap` or `register_rwr`.
+- **E2406.** `decode` is applied to tainted bytes outside an `external_danger` block or the handler that receives an FFI result cast (§16.4.4, §16.4.10).
+
+#### 26.3.8 Pinned FFI Actors and Retained Buffers
+
+A foreign function that keeps a pointer to a Silica buffer past the call needs a buffer that does not move. The buffer is made with `alloc_buf_retained`, and the actor that owns it is pinned: its state area is never compacted or moved.
+
+- **E2300.** A buffer lives in a frame, but a foreign function retains its parameter past the call. Allocate it with `alloc_buf_retained`.
+- **E4036.** A behavior allocates a buffer a foreign function keeps, and its `spawn_dangerous` does not write `state_policy(:keep_state_area)`.
+- **E4038.** The initial state given to `spawn_dangerous` holds a buffer. The child creates its own buffers inside its own dangerous sequence.
+- **E4037** and **E4039**: the state release proof a pinned behavior needs (§15.1.1.2).
 
 ### 26.4 Performance Characteristics
 
@@ -16825,7 +17343,7 @@ Silica compiles all modules in a program together:
 - **Import Resolution**: `use` declarations register modules for qualified calls (`module_name@function_name`); the linker verifies that all referenced module/function pairs can be satisfied
 - **Link-Time Verification**: Ensures all qualified calls resolve to valid exported functions
 
-#### 25.3.2 Hardware-Aware Linking
+#### 27.3.2 Hardware-Aware Linking
 
 **Address Space Optimization:**
 Traditional linkers focus on symbol resolution. Silica's linker:
@@ -16849,7 +17367,7 @@ Runtime module loading leverages AArch64 capabilities:
 
 ### 27.4 Performance Profiling and Adaptation
 
-#### 25.4.1 Hardware Performance Counters
+#### 27.4.1 Hardware Performance Counters
 
 **PMU Integration:**
 Direct access to AArch64 Performance Monitoring Unit:

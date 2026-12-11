@@ -28,6 +28,7 @@
 
 use type_checker_core;
 use type_checker_expressions_helpers;
+use type_checker_tuple_decompose_helpers;
 use type_checker_expressions_device;
 use type_checker_expressions_ident_match;
 use type_checker_expressions_dispatch_direct;
@@ -66,6 +67,54 @@ fn check_collection_trait_let_cb(expr: { nodes: List[{ kind: int64, value: strin
     type_checker_expressions_dispatch_collections@check_collection_trait_let(expr, expected_type, context, bind_type, world, check_surface, check_typed)
 }
 
+// E2324 for a tuple, list or record literal that holds a view (specification 22.3.8; Lee 2026-12-10).
+// The rule on written types (parser, bfv_decl_error) cannot see a literal: it has no written type.
+// The literal is rejected here, before its elements are checked, wherever it stands: an argument, a
+// binding's value, a case arm, a function's result.
+fn view_literal_guard(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, k: int64, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case type_checker_tuple_decompose_helpers@literal_holds_view(expr, context) of {
+        false -> type_checker_core@type_check_ok();
+        true -> type_checker_core@type_check_err("E2324", type_checker_expressions_helpers@expr_loc(expr), view_literal_message(k), "sect22.3.8")
+    }
+}
+
+fn view_literal_message(k: int64) -> string {
+    word: string <- case k == 20 of {
+        true -> "list";
+        false -> case k == 21 of {
+            true -> "record";
+            false -> "tuple"
+        }
+    };
+    concat(concat("this ", word), " literal is a value that holds a view: a buf_view cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element); a view may only be bound to a name of its own or be passed whole to a named function")
+}
+
+// The result of a checked call, with the two view rules a call's own check does not state:
+//   E2326 BufferViewToForeignCode  a call to a foreign binding with an argument that is a view or
+//          holds one. No foreign parameter type can accept a view, so such a call always fails its
+//          check; the failure is reported as this rule instead of the mismatch it happened to meet
+//          (the pointer-plus-length pair of a buffer argument included).
+//   E2324  a call that passed its check with a literal argument that holds a view (a built-in that
+//          takes any value).
+fn call_view_guard(r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case r.is_ok of {
+        true -> case type_checker_tuple_decompose_helpers@call_literal_arg_holds_view(expr, context) of {
+            false -> r;
+            true -> type_checker_core@type_check_err("E2324", type_checker_expressions_helpers@expr_loc(expr), concat(type_checker_expressions_helpers@expr_name(expr), ": an argument is a literal that holds a view: a buf_view cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element); a view may only be bound to a name of its own or be passed whole to a named function"), "sect22.3.8")
+        };
+        false -> case r.error_code == "E2326" or r.error_code == "E2325" of {
+            true -> r;
+            false -> case type_checker_core@env_names_foreign_binding(context.env, type_checker_core@user_call_base_function_name(type_checker_expressions_helpers@expr_name(expr))) of {
+                false -> r;
+                true -> case type_checker_tuple_decompose_helpers@expr_holds_view(type_checker_expressions_helpers@expr_child_inner(expr), context) or type_checker_tuple_decompose_helpers@expr_holds_view(type_checker_expressions_helpers@expr_child_right(expr), context) of {
+                    false -> r;
+                    true -> type_checker_core@type_check_err("E2326", type_checker_expressions_helpers@expr_loc(expr), type_checker_core@foreign_view_message(type_checker_expressions_helpers@expr_name(expr)), "sect22.3.8")
+                }
+            }
+        }
+    }
+}
+
 fn check_expr(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_type: int64, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }, world: List[{ module_name: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) {
     k: int64 <- type_checker_expressions_helpers@expr_kind(expr);
     case k == 2 of {
@@ -76,12 +125,15 @@ fn check_expr(expr: { nodes: List[{ kind: int64, value: string, name: string, lo
         false -> {
             seq_ok: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case k == 11 of {
                 true -> type_checker_expressions_device@check_register_rwr_sequence_allowed(expr, context);
-                false -> type_checker_core@type_check_ok()
+                false -> case k == 9 or k == 20 or k == 21 of {
+                    true -> view_literal_guard(expr, k, context);
+                    false -> type_checker_core@type_check_ok()
+                }
             };
             case seq_ok.is_ok of {
                 false -> (seq_ok, context);
                 true -> case k == 4 of {
-                    true -> (type_checker_expressions_user_call_check@check_call(expr, expected_type, context, world, check_expr_surface, check_expr), context);
+                    true -> (call_view_guard(type_checker_expressions_user_call_check@check_call(expr, expected_type, context, world, check_expr_surface, check_expr), expr, context), context);
                     false -> case is_ops_kind(k) of {
                         true -> type_checker_expressions_dispatch_ops@check_ops(expr, expected_type, context, world, check_expr_surface, check_expr);
                         false -> case is_data_kind(k) of {

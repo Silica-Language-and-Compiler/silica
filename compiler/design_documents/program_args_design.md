@@ -1,7 +1,7 @@
 # Program arguments: `program_args`
 
 Status: accepted; spec text in §5.4.1 of `silica-specification.md` (signature also in §22.8), error E2244 in
-`error_codes.md`. Implemented on all five targets (2026-12-09); trials pass on macOS and STM32-L476RG,
+`silica-specification.md` §1.6. Implemented on all five targets (2026-12-09); trials pass on macOS and STM32-L476RG,
 not yet run on Linux x86-64, Linux AArch64 or ESP32-S3.
 
 ## Decisions taken

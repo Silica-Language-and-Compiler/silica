@@ -102,7 +102,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_memory_prim(name: string) -> boolean {
-    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes" or name == "zeroize" or name == "con_time_buf_eq" or buf_word_prim_width(name) > 0 or is_buf_bulk_prim(name)
+    name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "read_ref" or name == "write_ref" or name == "alloc_buf" or name == "alloc_buf_retained" or name == "buf_load" or name == "buf_store" or name == "read_buf" or name == "write_buf" or name == "fresh_lifetime" or name == "ref_eq" or name == "retire" or name == "random_bytes" or name == "zeroize" or name == "con_time_buf_eq" or buf_word_prim_width(name) > 0 or is_buf_bulk_prim(name) or name == "view_make"
 }
 
 // ref_eq(a, b): X1 = ref A, X2 = ref B -> boolean in dest (pointer identity).
@@ -300,8 +300,8 @@ fn emit_write_ref(term: { nodes: List[{ kind: int64, type_name: string, value: s
 // alloc_buf(region, N): bump-allocate buffer of N elements within region.
 // Operands: X1 = region, X2 = N (element count). Rejects negative N, byte-size overflow, and arena overflow.
 fn elem_size_shift_from_buf_type(buf_type: string) -> int64 {
-    case length_bytes(prims_tuple@buf_elem_type(buf_type)) > 0 of {
-        true -> case prims_tuple@buf_elem_bytes(buf_type) of {
+    case length_bytes(prims_tuple@window_elem_type(buf_type)) > 0 of {
+        true -> case prims_tuple@buf_elem_bytes_of(prims_tuple@window_elem_type(buf_type)) of {
             1 -> 0;
             2 -> 1;
             4 -> 2;
@@ -444,12 +444,72 @@ fn int64_to_str(n: int64) -> string {
     }
 }
 
-// Bounds check before every buf_load / buf_store (spec §12.3.3): X1 = buffer, X2 = index. The
-// element count is the word below element 0 (emit_alloc_buf). One unsigned compare rejects both an
+// ---- the operand of a buffer prim: a buffer or a view (specification §22.3.8) ----------------------
+//
+// Every buffer prim (buf_load, buf_store, the byte-order word prims, random_bytes, con_time_buf_eq,
+// copy_buf, xor_buf, fill_buf) takes its first operand as a buffer, buf(L, S, T, N), or as a view,
+// buf_view(L, S, T, N): the SIR type of the operand's node says which. Both are the address of
+// element 0 and the elements lie the same way, so the element access is one code for the two. They
+// differ in one thing, where the element count comes from: a buffer keeps it in the word below
+// element 0 (emit_alloc_buf); a view has no such word (it may start anywhere inside a buffer) and its
+// count is the literal N of its type (prims_tuple@view_length_text). These functions are the only
+// place that difference is decided.
+
+// The type of the prim's first operand.
+fn prim_operand_type(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name
+}
+
+// reg <- the element count of the operand held in the VR `base`, whose type is operand_type: the
+// literal N of a view type, else the word below element 0 of a buffer.
+fn emit_window_len(reg: string, base: string, operand_type: string) -> string {
+    n: string <- prims_tuple@view_length_text(operand_type);
+    case length_bytes(n) > 0 of {
+        true -> arm_isa@xt_movi_text(reg, n);
+        false -> arm_mem@xt_ldr(reg, concat(concat("[", base), ", #-8]"))
+    }
+}
+
+// The element count of a view type as the decimal text the arm_isa buffer loops take, "" for a buffer
+// (they then read the length word).
+fn window_count_text(operand_type: string) -> string {
+    prims_tuple@view_length_text(operand_type)
+}
+
+// view_make (view_buf(buffer, offset, N) and view_view(view, offset, N)): X1 = the parent, a buffer or
+// a view; X2 = the offset in elements; the node's type is the new view's, whose N is the window's
+// length. The window must lie inside the parent: offset + N <= M, M the parent's element count
+// (emit_window_len: a buffer's length word, or the literal length of a parent view, so a view of a
+// view is held to the parent view, never to the buffer under it). Tested as M >= N and
+// offset <= M - N, both unsigned, so no sum can wrap and a negative offset is rejected with the rest.
+// One check, here, where the view is made; the failure is silica_rt_buf_bounds_failed, the path of an
+// out-of-bounds index, inline (emit_abort_when). The value is the address of the window's first
+// element, X1 + offset * the element size: nothing is copied and nothing is allocated. X17 is scratch
+// (emit_buf_bounds_check).
+fn emit_view_make(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    parent_type: string <- prim_operand_type(term);
+    view_n: string <- prims_tuple@view_length_text(sir_term_root_node(term).type_name);
+    case length_bytes(prims_tuple@window_elem_type(parent_type)) > 0 and length_bytes(view_n) > 0 of {
+        false -> ".error \"view_make: the operand is not a buffer or a view, or the result is not a view type\"\n";
+        true -> {
+            shift: int64 <- elem_size_shift_from_buf_type(parent_type);
+            imm_text: string <- concat("#", view_n);
+            check: string <- concat(concat(emit_window_len("X17", "X1", parent_type), emit_abort_when("LO", "X17", imm_text, "silica_rt_buf_bounds_failed")), concat(arm_isa@xt_sub("X17", "X17", imm_text), emit_abort_when("HI", "X2", "X17", "silica_rt_buf_bounds_failed")));
+            address: string <- case shift > 0 of {
+                true -> concat(arm_isa@xt_lsl("X17", "X2", concat("#", int64_to_str(shift))), arm_isa@xt_add(dest, "X1", "X17"));
+                false -> arm_isa@xt_add(dest, "X1", "X2")
+            };
+            concat(check, address)
+        }
+    }
+}
+
+// Bounds check before every buf_load / buf_store (spec §12.3.3): X1 = buffer or view, X2 = index. The
+// element count is the operand's (emit_window_len: a buffer's length word, a view's literal length). One unsigned compare rejects both an
 // index at or past the length and a negative index. X17 is scratch here: nothing is live in it
 // across a buffer access. The abort is inline (emit_abort_when), never a branch out of the section.
-fn emit_buf_bounds_check(_term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, _outer_reg: string, _label_sfx: string) -> string {
-    concat(arm_mem@xt_ldr("X17", "[X1, #-8]"), emit_abort_when("HS", "X2", "X17", "silica_rt_buf_bounds_failed"))
+fn emit_buf_bounds_check(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, _outer_reg: string, _label_sfx: string) -> string {
+    concat(emit_window_len("X17", "X1", prim_operand_type(term)), emit_abort_when("HS", "X2", "X17", "silica_rt_buf_bounds_failed"))
 }
 
 fn memory_type_contains_from(h: string, needle: string, i: int64) -> boolean {
@@ -479,7 +539,7 @@ fn w_reg_from_gpr(reg: string) -> string {
 // prims_tuple@buf_elem_type, the one source of element sizes), or `fallback` when that operand's type is not a
 // buffer spelling.
 fn buf_access_elem_type(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fallback: string) -> string {
-    e: string <- prims_tuple@buf_elem_type(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name);
+    e: string <- prims_tuple@window_elem_type(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name);
     case length_bytes(e) == 0 of {
         true -> fallback;
         false -> e
@@ -489,7 +549,7 @@ fn buf_access_elem_type(term: { nodes: List[{ kind: int64, type_name: string, va
 // buf_store's width as emit_buf_store names it: the buffer operand's element type when it is narrower
 // than a word (a narrow integer, float16, float32), else int64 (a wider element is one 8-byte word); `fallback` when the operand's type is not a buffer spelling.
 fn buf_store_width_type(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fallback: string) -> string {
-    e: string <- prims_tuple@buf_elem_type(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name);
+    e: string <- prims_tuple@window_elem_type(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name);
     case length_bytes(e) == 0 of {
         true -> fallback;
         false -> case prims_tuple@buf_elem_bytes_of(e) < 8 of {
@@ -593,14 +653,15 @@ fn buf_word_prim_big_endian(name: string) -> boolean {
 }
 
 // Bounds check of a word access: X1 = buffer, X2 = byte offset, width = the word's bytes. The element
-// count N is the word below element 0 (emit_alloc_buf; a uint8 buffer, so bytes). The access is in
+// count N is the operand's (emit_window_len: a buffer's length word, a view's literal length; uint8
+// elements, so bytes). The access is in
 // range when offset + width <= N, tested as N >= width and offset <= N - width, both unsigned, so no
 // sum can wrap and a negative offset is rejected with the rest. One check for the whole word; the
 // failure is silica_rt_buf_bounds_failed, the path of an out-of-bounds index, inline
 // (emit_abort_when). X17 is scratch (emit_buf_bounds_check).
-fn emit_buf_word_bounds_check(width: int64) -> string {
+fn emit_buf_word_bounds_check(width: int64, operand_type: string) -> string {
     imm_text: string <- concat("#", int64_to_str(width));
-    concat(concat(arm_mem@xt_ldr("X17", "[X1, #-8]"), emit_abort_when("LO", "X17", imm_text, "silica_rt_buf_bounds_failed")), concat(arm_isa@xt_sub("X17", "X17", imm_text), emit_abort_when("HI", "X2", "X17", "silica_rt_buf_bounds_failed")))
+    concat(concat(emit_window_len("X17", "X1", operand_type), emit_abort_when("LO", "X17", imm_text, "silica_rt_buf_bounds_failed")), concat(arm_isa@xt_sub("X17", "X17", imm_text), emit_abort_when("HI", "X2", "X17", "silica_rt_buf_bounds_failed")))
 }
 
 // read_buf_le16 ... read_buf_be64 (buffer, offset): X1 = buffer, X2 = byte offset. The Cortex-M4's LDRH
@@ -621,7 +682,7 @@ fn emit_buf_word_load(term: { nodes: List[{ kind: int64, type_name: string, valu
         true -> arm_isa@xt_byte_swap(width, dest, dest);
         false -> ""
     };
-    concat(concat(emit_buf_word_bounds_check(width), load), swap)
+    concat(concat(emit_buf_word_bounds_check(width, prim_operand_type(term)), load), swap)
 }
 
 // write_buf_le16 ... write_buf_be64 (buffer, offset, value): X1 = buffer, X2 = pointer to
@@ -642,7 +703,7 @@ fn emit_buf_word_store(term: { nodes: List[{ kind: int64, type_name: string, val
         4 -> arm_mem@xt_str("W3", "[X1, X2]");
         _: int64 -> arm_mem@xt_str("X3", "[X1, X2]")
     };
-    concat(concat(operand_asm, emit_buf_word_bounds_check(width)), concat(swap, store))
+    concat(concat(operand_asm, emit_buf_word_bounds_check(width, prim_operand_type(term))), concat(swap, store))
 }
 
 // The store prims the emitter stages alike (X1 = buffer, X2 = pointer to tuple(index or offset, value)):
@@ -685,14 +746,15 @@ fn emit_buf_store_element(term: { nodes: List[{ kind: int64, type_name: string, 
     concat(concat(concat(ldr_val, ldr_idx), bounds), str_asm)
 }
 
-// random_bytes(region, buf, n) (specification §22.14): X1 = the buffer, X2 = the byte count n. The
-// buffer's element count is the word below element 0 (emit_alloc_buf; a uint8 buffer, so bytes): one
+// random_bytes(region, buf, n) (specification §22.14): X1 = the buffer or view, X2 = the byte count n.
+// The operand's element count is emit_window_len's (a buffer's length word, a view's literal length;
+// uint8 elements, so bytes): one
 // unsigned compare rejects a count past the length and a negative count (silica_rt_buf_bounds_failed,
 // the path of an out-of-bounds index), n = length is allowed. silica_rt_random_bytes (board/runtime/rt_support.S)
 // fills the bytes from the chip's hardware random number generator; it returns only when every byte is
 // filled. Result unit, as buf_store: nothing is written to the destination.
-fn emit_random_bytes() -> string {
-    check: string <- concat(arm_mem@xt_ldr("X17", "[X1, #-8]"), emit_abort_when("HI", "X2", "X17", "silica_rt_buf_bounds_failed"));
+fn emit_random_bytes(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    check: string <- concat(emit_window_len("X17", "X1", prim_operand_type(term)), emit_abort_when("HI", "X2", "X17", "silica_rt_buf_bounds_failed"));
     concat(check, concat(arm_isa@xt_mov("X0", "X1"), concat(arm_isa@xt_mov("X1", "X2"), arm_isa@xt_call("silica_rt_random_bytes"))))
 }
 
@@ -729,9 +791,9 @@ fn emit_zeroize(term: { nodes: List[{ kind: int64, type_name: string, value: str
 // the accumulator without a branch. X1 and X2 are kept.
 fn emit_con_time_buf_eq(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
     buf_type: string <- sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
-    case length_bytes(prims_tuple@buf_elem_type(buf_type)) > 0 of {
+    case length_bytes(prims_tuple@window_elem_type(buf_type)) > 0 of {
         false -> ".error \"con_time_buf_eq: the operand's type is not a buffer type\"\n";
-        true -> arm_isa@xt_buf_eq_mask(dest, "X1", "X2", elem_size_shift_from_buf_type(buf_type))
+        true -> arm_isa@xt_buf_eq_mask(dest, "X1", "X2", elem_size_shift_from_buf_type(buf_type), window_count_text(buf_type))
     }
 }
 
@@ -754,13 +816,13 @@ fn is_buf_bulk_prim(name: string) -> boolean {
 fn emit_buf_bulk(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
     name: string <- sir_term_root_node(term).name;
     buf_type: string <- sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
-    case length_bytes(prims_tuple@buf_elem_type(buf_type)) > 0 of {
+    case length_bytes(prims_tuple@window_elem_type(buf_type)) > 0 of {
         false -> concat(concat(".error \"", name), ": the operand's type is not a buffer type\"\n");
         true -> case name == "fill_buf" of {
-            true -> arm_isa@xt_buf_fill("X1", "X2", elem_size_shift_from_buf_type(buf_type));
+            true -> arm_isa@xt_buf_fill("X1", "X2", elem_size_shift_from_buf_type(buf_type), window_count_text(buf_type));
             false -> {
                 with_xor: boolean <- name == "xor_buf";
-                arm_isa@xt_buf_move(with_xor, "X1", "X2", elem_size_shift_from_buf_type(buf_type), "silica_rt_buf_bounds_failed")
+                arm_isa@xt_buf_move(with_xor, "X1", "X2", elem_size_shift_from_buf_type(buf_type), "silica_rt_buf_bounds_failed", window_count_text(buf_type))
             }
         }
     }
@@ -824,7 +886,7 @@ fn emit_alloc_rec_region(term: { nodes: List[{ kind: int64, type_name: string, v
 // A buffer access aborts inline (emit_buf_bounds_check), so reading a buffer the module was passed
 // counts as region use for the same reason an allocation does: the gates below report it.
 fn is_buf_access_prim(name: string) -> boolean {
-    name == "buf_load" or name == "read_buf" or name == "buf_store" or name == "write_buf" or name == "random_bytes" or buf_word_prim_width(name) > 0 or name == "copy_buf" or name == "xor_buf"
+    name == "buf_load" or name == "read_buf" or name == "buf_store" or name == "write_buf" or name == "random_bytes" or buf_word_prim_width(name) > 0 or name == "copy_buf" or name == "xor_buf" or name == "view_make"
 }
 
 // Descends into the children of every kind rather than a list of the kinds that were expected to
@@ -953,12 +1015,13 @@ fn emit_provided_prim_op(term: { nodes: List[{ kind: int64, type_name: string, v
         "fresh_lifetime" -> emit_fresh_lifetime(dest);
         "ref_eq" -> emit_ref_eq(dest);
         "retire" -> emit_retire(term);
-        "random_bytes" -> emit_random_bytes();
+        "random_bytes" -> emit_random_bytes(term);
         "zeroize" -> emit_zeroize(term);
         "con_time_buf_eq" -> emit_con_time_buf_eq(term, dest);
         "copy_buf" -> emit_buf_bulk(term);
         "xor_buf" -> emit_buf_bulk(term);
         "fill_buf" -> emit_buf_bulk(term);
+        "view_make" -> emit_view_make(term, dest);
         _: string -> case is_buf_word_read_prim(sir_term_root_node(term).name) of {
             true -> emit_buf_word_load(term, dest);
             false -> case is_buf_word_write_prim(sir_term_root_node(term).name) of {

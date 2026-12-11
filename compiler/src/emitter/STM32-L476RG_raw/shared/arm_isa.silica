@@ -61,9 +61,9 @@ export xt_cmp_flag/3;
 export xt_cmp_set/4;
 export xt_cmp_mask/4;
 export xt_zero_bytes/2;
-export xt_buf_eq_mask/4;
-export xt_buf_move/5;
-export xt_buf_fill/3;
+export xt_buf_eq_mask/5;
+export xt_buf_move/6;
+export xt_buf_fill/4;
 export xt_byte_swap/3;
 export xt_cmp_branch/4;
 export xt_branch_below_frame/2;
@@ -836,7 +836,10 @@ fn xt_zero_bytes(p: string, n: string) -> string {
 // read. Every pair is read with the element's width, a uint64 element as its two 32-bit words, and its
 // XOR is ORed into r11; no branch looks at r11 or at an element, and there is no IT block. The mask is
 // the borrow of r11 - 1 spread over the word by SBC (set only when r11 is 0).
-fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
+// view_count is "" for two buffers. For two views it is their element count as decimal text (a view has
+// no length word; its length is the literal of its type, and the two view types have one length), and
+// the walk starts from it with no length test.
+fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64, view_count: string) -> string {
     case arm_vr@vr_is_phys(a) and arm_vr@vr_is_phys(b) of {
         false -> "    .error \"con_time_buf_eq: the buffer operands must be in machine registers\"\n";
         true -> {
@@ -856,7 +859,10 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
                 true -> op3("lsl", "r8", "r8", concat("#", arm_vr@xt_itos(shift)));
                 false -> ""
             };
-            lengths: string <- concat(concat(ins("ldr", concat("r8, [", concat(ra, ", #-8]"))), ins("ldr", concat("r10, [", concat(rb, ", #-8]")))), concat(concat(ins("mov", "r11, #1"), ins("cmp", "r8, r10")), ins("bne.w", "91f")));
+            lengths: string <- case length_bytes(view_count) > 0 of {
+                true -> movi_line("r8", string_parse@string_to_int64(view_count));
+                false -> concat(concat(ins("ldr", concat("r8, [", concat(ra, ", #-8]"))), ins("ldr", concat("r10, [", concat(rb, ", #-8]")))), concat(concat(ins("mov", "r11, #1"), ins("cmp", "r8, r10")), ins("bne.w", "91f")))
+            };
             head: string <- concat(concat(ins("mov", "r11, #0"), ins("cmp", "r8, #0")), concat(ins("beq.w", "91f"), to_bytes));
             pair: string <- concat(ins(load_op, concat("r10, [", concat(ra, ", r8]"))), ins(load_op, concat("r12, [", concat(rb, ", r8]"))));
             body: string <- concat(concat("90:\n", op3("sub", "r8", "r8", step)), concat(concat(pair, concat(ins("eor", "r10, r10, r12"), ins("orr", "r11, r11, r10"))), concat(ins("cmp", "r8, #0"), ins("bne.w", "90b"))));
@@ -864,6 +870,25 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
             concat(concat(concat(lengths, head), concat(body, mask)), put_result(dst, "r10", "r11"))
         }
     }
+}
+
+// copy_buf / xor_buf on two views of view_count elements each (decimal text), rd and rs the machine
+// registers that hold the two windows' addresses. The two windows may be one window (the same first
+// element, and so the same last): copy then changes nothing and xor clears it. Any other overlap is
+// refused, once, before the loop: the windows overlap when the distance between their first elements
+// is less than their length in bytes, which is a constant here (the count * the element size). Only
+// the two addresses are read, never an element. r10 = the distance, r12 = the length in bytes; no IT
+// block. The failure is a call to abort_entry, inline (prims_memory emit_abort_when).
+fn view_overlap_check(rd: string, rs: string, shift: int64, abort_entry: string, view_count: string) -> string {
+    elem_bytes: int64 <- case shift of {
+        0 -> 1;
+        1 -> 2;
+        2 -> 4;
+        _: int64 -> 8
+    };
+    distance: string <- concat(concat(op3("subs", "r10", rd, rs), ins("beq.w", "96f")), concat(ins("bhs.w", "97f"), concat(ins("rsb", "r10, r10, #0"), "97:\n")));
+    test: string <- concat(movi_line("r12", string_parse@string_to_int64(view_count) * elem_bytes), concat(concat(ins("cmp", "r10, r12"), ins("bhs.w", "96f")), xt_call(abort_entry)));
+    concat(concat(distance, test), "96:\n")
 }
 
 // copy_buf / xor_buf: every element of the buffer d takes the element of the buffer s at the same index
@@ -876,7 +901,10 @@ fn xt_buf_eq_mask(dst: string, a: string, b: string, shift: int64) -> string {
 // emit_abort_when), and nothing is read or written. A piece is the element, or one of the two 32-bit
 // words of an 8-byte element; each is read whole before it is written and no piece depends on another,
 // so d and s may be one buffer. No branch looks at a piece, and there is no IT block.
-fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entry: string) -> string {
+// view_count is "" for two buffers. For two views it is their element count as decimal text (the
+// literal length of the view types, which have one length): there is no length word to read or
+// compare, and the two windows are first held to one window or two windows apart (view_overlap_check).
+fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entry: string, view_count: string) -> string {
     case arm_vr@vr_is_phys(d) and arm_vr@vr_is_phys(s) of {
         false -> "    .error \"copy_buf / xor_buf: the buffer operands must be in machine registers\"\n";
         true -> {
@@ -904,7 +932,10 @@ fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entr
             at_d: string <- concat("[", concat(rd, ", r8]"));
             at_s: string <- concat("[", concat(rs, ", r8]"));
             counts: string <- concat(ins("ldr", concat("r8, [", concat(rd, ", #-8]"))), ins("ldr", concat("r10, [", concat(rs, ", #-8]"))));
-            lengths: string <- concat(concat(counts, concat(ins("cmp", "r8, r10"), ins("beq.w", "1f"))), concat(xt_call(abort_entry), "1:\n"));
+            lengths: string <- case length_bytes(view_count) > 0 of {
+                true -> concat(view_overlap_check(rd, rs, shift, abort_entry, view_count), movi_line("r8", string_parse@string_to_int64(view_count)));
+                false -> concat(concat(counts, concat(ins("cmp", "r8, r10"), ins("beq.w", "1f"))), concat(xt_call(abort_entry), "1:\n"))
+            };
             head: string <- concat(concat(ins("cmp", "r8, #0"), ins("beq.w", "95f")), to_bytes);
             fold: string <- case with_xor of {
                 true -> concat(ins(load_op, concat("r12, ", at_d)), ins("eor", "r10, r10, r12"));
@@ -923,7 +954,8 @@ fn xt_buf_move(with_xor: boolean, d: string, s: string, shift: int64, abort_entr
 // is read, not written, as v is (through r10 / r11 when it has no registers of its own). r8 = the bytes
 // left (the element written is the one at offset r8, from the last to the first), r12 = the address of
 // an 8-byte element; a count of 0 stores nothing.
-fn xt_buf_fill(p: string, v: string, shift: int64) -> string {
+// view_count is "" for a buffer (its length word); for a view it is the element count as decimal text.
+fn xt_buf_fill(p: string, v: string, shift: int64, view_count: string) -> string {
     case arm_vr@vr_is_phys(p) of {
         false -> "    .error \"fill_buf: the buffer operand must be in a machine register\"\n";
         true -> {
@@ -953,7 +985,10 @@ fn xt_buf_fill(p: string, v: string, shift: int64) -> string {
                 true -> concat(op3("add", "r12", rp, "r8"), ins("str", concat(vhi, ", [r12, #4]")));
                 false -> ""
             };
-            count: string <- ins("ldr", concat("r8, [", concat(rp, ", #-8]")));
+            count: string <- case length_bytes(view_count) > 0 of {
+                true -> movi_line("r8", string_parse@string_to_int64(view_count));
+                false -> ins("ldr", concat("r8, [", concat(rp, ", #-8]")))
+            };
             head: string <- concat(concat(ins("cmp", "r8, #0"), ins("beq.w", "95f")), to_bytes);
             stores: string <- concat(ins(store_op, concat(concat(vlo, ", ["), concat(rp, ", r8]"))), high_word);
             body: string <- concat(concat("94:\n", op3("sub", "r8", "r8", step)), concat(stores, concat(ins("cmp", "r8, #0"), ins("bne.w", "94b"))));
