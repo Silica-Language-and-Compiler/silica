@@ -4,6 +4,14 @@
 # artifact. A push to main (a merge, or a commit pushed straight to main)
 # builds the same compilers and publishes them as a GitHub release.
 #
+# Releases have semantic versions, vX.Y.Z: each takes the newest vX.Y.Z tag with its patch
+# number raised, or [package].version in silica.bom when that is higher. Raise that for a new
+# minor or major version. Beside the compilers and the specification, a release carries
+# silica.bom and contract/cbom.cdx.json with its version stamped in, one of each for every target
+# holding only what applies to it (tools/split_bom.py: silica-<target>.bom, cbom-<target>.cdx.json),
+# contract/cryptography.md, and SHA256SUMS over every asset. Asset names carry no version; silica-cli picks the latest
+# release and finds compilers by asset name, so the tag's form does not matter to it.
+#
 # The workflow only starts for a push or pull request that changes a file under
 # compiler/, trials/ or binaries/ (trigger-level paths filters), other than
 # compiler/design_documents/ and compiler/tutorials_and_howtos/. Any other change
@@ -334,7 +342,53 @@ jobs:
     permissions:
       actions: read
       contents: write
+    # Two merges in a row must not both take the same version number.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     steps:
+      - name: Check out silica.bom and the CBOM
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            silica.bom
+            contract
+            tools/split_bom.py
+          sparse-checkout-cone-mode: false
+
+      - name: Choose the version
+        # Semantic versions, as in the extension template: the newest vX.Y.Z tag with its patch
+        # number raised, or [package].version in silica.bom when that is higher (the first release
+        # takes it). Raise [package].version for a new minor or major version. A rerun of a commit
+        # that already has a vX.Y.Z tag reuses that tag and replaces its assets.
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          floor="v$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' silica.bom | head -n 1 | sed 's/^v//')"
+          if ! [[ "${floor}" =~ ${semver} ]]; then
+            echo "silica.bom [package].version must look like 1.2.3 (got \"${floor#v}\")" >&2
+            exit 1
+          fi
+          tags="$(git ls-remote --tags origin 'refs/tags/v*' | sed -n 's#^\([0-9a-f]*\)[[:space:]]*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$#\1 \2#p')"
+          here="$(printf '%s\n' "${tags}" | awk -v sha="${GITHUB_SHA}" '$1 == sha { print $2 }' | sort -V | tail -n 1)"
+          if [ -n "${here}" ]; then
+            tag="${here}"
+            echo "${GITHUB_SHA} is already released as ${tag}; its assets are replaced"
+          else
+            latest="$(printf '%s\n' "${tags}" | awk '{ print $2 }' | grep -E "${semver}" | sort -V | tail -n 1 || true)"
+            if [ -z "${latest}" ]; then
+              tag="${floor}"
+            else
+              IFS=. read -r major minor patch <<< "${latest#v}"
+              tag="$(printf '%s\n%s\n' "v${major}.${minor}.$((patch + 1))" "${floor}" | sort -V | tail -n 1)"
+            fi
+          fi
+          echo "Releasing ${tag}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -408,11 +462,52 @@ jobs:
           fi
           cp "${spec_zips[0]}" "${flat}/silica-specification.zip"
 
-          tag="compiler-${GITHUB_SHA}"
-          short="${GITHUB_SHA:0:7}"
+          tag="${{ steps.version.outputs.tag }}"
+          version="${tag#v}"
+
+          # The bill of materials and the cryptography bill of materials, with the release version
+          # stamped in where the repository says "unreleased" (silica-cli's format, as packages have).
+          for name in silica.bom cbom.cdx.json cryptography.md; do
+            if [ -e "${flat}/${name}" ]; then
+              echo "a specification file is named ${name}, as a bill of materials is" >&2
+              exit 1
+            fi
+          done
+          sed "s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"[^\"]*\"/\1\"${version}\"/" silica.bom > "${flat}/silica.bom"
+          sed "s/\"version\": \"unreleased\"/\"version\": \"${version}\"/" contract/cbom.cdx.json > "${flat}/cbom.cdx.json"
+          cp contract/cryptography.md "${flat}/cryptography.md"
+          if ! grep -q "^version = \"${version}\"" "${flat}/silica.bom" \
+            || ! grep -q "\"version\": \"${version}\"" "${flat}/cbom.cdx.json"; then
+            echo "could not stamp ${version} into silica.bom and cbom.cdx.json" >&2
+            exit 1
+          fi
+          # One BOM and one CBOM for each target, holding only what applies to it
+          # (silica-<target>.bom, cbom-<target>.cdx.json), split from the stamped copies.
+          split="${RUNNER_TEMP}/split"
+          python3 -I tools/split_bom.py --out "${split}" "${flat}/silica.bom" "${flat}/cbom.cdx.json"
+          for file in "${split}"/*; do
+            if [ -e "${flat}/$(basename "${file}")" ]; then
+              echo "a specification file is named $(basename "${file}"), as a per-target bill of materials is" >&2
+              exit 1
+            fi
+            mv "${file}" "${flat}/"
+          done
+
+          # One SHA-256 line for every asset, in sha256sum's format, under the asset's own name.
+          sums="${RUNNER_TEMP}/checksums"
+          mkdir -p "${sums}"
+          for asset in "${compiler_assets[@]}" "${flat}/"*; do
+            (cd "$(dirname "${asset}")" && sha256sum "$(basename "${asset}")")
+          done > "${sums}/SHA256SUMS"
+
           notes="$(mktemp)"
           {
-            echo "Compilers built from \`${GITHUB_SHA}\`."
+            echo "Silica ${tag}, built from \`${GITHUB_SHA}\`."
+            echo
+            echo "\`SHA256SUMS\` holds the SHA-256 of every other asset (\`sha256sum -c SHA256SUMS\`)."
+            echo "\`silica.bom\` is the bill of materials and \`cbom.cdx.json\` the cryptography bill of"
+            echo "materials (CycloneDX 1.6), with this version stamped in; \`cryptography.md\` is its readable view."
+            echo "\`silica-<target>.bom\` and \`cbom-<target>.cdx.json\` hold only what applies to one target."
             echo
             echo "Each compiler asset is named the same way as the files in \`binaries/\`."
             echo "\`<platform>\` is the machine the binary runs on."
@@ -435,12 +530,14 @@ jobs:
           } > "${notes}"
 
           if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${tag}" "${compiler_assets[@]}" "${flat}/"* \
+            gh release upload "${tag}" "${compiler_assets[@]}" "${flat}/"* "${sums}/SHA256SUMS" \
               --clobber --repo "${GITHUB_REPOSITORY}"
           else
-            gh release create "${tag}" "${compiler_assets[@]}" "${flat}/"* \
+            # Creates the tag at the commit that was built. A tag made with GITHUB_TOKEN does not
+            # start another workflow run.
+            gh release create "${tag}" "${compiler_assets[@]}" "${flat}/"* "${sums}/SHA256SUMS" \
               --repo "${GITHUB_REPOSITORY}" \
               --target "${GITHUB_SHA}" \
-              --title "Compiler ${short}" \
+              --title "Silica ${tag}" \
               --notes-file "${notes}"
           fi
