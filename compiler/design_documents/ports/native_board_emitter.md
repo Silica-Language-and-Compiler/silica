@@ -263,6 +263,8 @@ Per slice:
 5. **PQC modules.** At the end of slice 2, and again after each later slice, the modules in PQC's `kem_actor_kat` and `session_actor_kat` images are built and their known-answer tests run on the physical Nucleo. The measure is the link map size, against 970,507 bytes (`kem_actor_kat`) and 1,250,849 bytes (`session_actor_kat`).
 6. **One run at a time.** All board runs are on the physical boards, one run at a time, announced first.
 
+**Sizing trials for the Nucleo.** Self tail-call loops run in constant stack and should run in constant memory; `tail_loop_tuple_param` covers a known Nucleo defect where a self tail-call loop rebuilding a tuple parameter runs out of memory after about 120 iterations (to be fixed). Mutual recursion grows the stack by one frame pair per call, so trials that use it are sized for the Nucleo's main stack: `tail_loop_tuple_result` runs 25 iterations of the `run`/`run_next` pair, since 30 fit and 100 do not.
+
 **Merge gate.** Before a PR to main, the full STM32 trial set passes on the physical Nucleo against every non-assembly golden (`.scout`, `.golden_fail`, `.golden_warn` and the like). `.sams` and `.ascomp` comparisons are exempt. Per-slice runs cover the affected suites; the full run is at the end.
 
 Expected results (estimates, not measurements): 15 to 25% of today's bytes for scalar and buffer code (the `steps` example is 12 instructions for 144; `fill_tag16` about 150 to 250 B for 1.5 KB), less gain where a function is mostly runtime calls. For PQC's session image (1,170 KB of extension and runtime today) about 250 to 350 KB.
