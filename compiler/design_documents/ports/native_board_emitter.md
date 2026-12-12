@@ -1,0 +1,256 @@
+# Native Thumb-2 board emitter (PQC request item 20, stage (d))
+
+**Status:** Design, 2026-12-11. Nothing is built. This is a design record for one piece of work, not a specification; where it disagrees with [silica-specification.md](../silica-specification.md), the specification wins.
+
+**Decisions taken by Lee (2026-12-11):**
+
+| Question | Decision |
+| --- | --- |
+| How is the size problem fixed | Go straight to a **native emitter** that walks SIR and writes Thumb-2 directly. |
+| Stage (b), out-of-line aux-stack entries | **Dropped.** It would be thrown away by the native emitter. |
+| Stage (a), "the body is emitted twice" | **No change.** `L_tcob_<fn>` is a label, not a second body (section 2.3). |
+| Order of work | Slice by slice, with a **per-function fallback** to today's VR path (section 7). |
+| Call protocol | **Step 1** keeps today's boundary convention, so native and VR functions mix. **Step 2** only once every function is native. |
+| Code layout | The ISA-independent part is written **once**, against a machine layer. Cortex-M4 first, Xtensa (ESP32-S3) later. |
+
+**Related documents**
+
+| Document | Role here |
+| --- | --- |
+| [target_platform_packs_design.md](../target_platform_packs_design.md) | The ISA layer and platform pack split this design plugs into |
+| [esp32s3_xtensa_port.md](esp32s3_xtensa_port.md) | The Xtensa port; the second user of the shared part |
+| `emitter/STM32-L476RG_raw/board/README.md` | Today's VR model, frame and runtime |
+| PQC `docs/needed-silica-changes.md`, items 12 and 20 | The request and PQC's measurements |
+
+---
+
+## 1. Purpose and measured problem
+
+PQC's AES-256-GCM module is about 101 KB of Cortex-M4 code. AES-256-GCM is usually a few KB. The cause is general: every module is several times larger than it needs to be.
+
+PQC's measurements (2026-12-09 to 2026-12-11):
+
+- A function whose body is one call costs about 870 bytes.
+- One `read_buf` / `write_buf` pair is 300 to 600 bytes.
+- A ten-line function, `fill_tag16`, is 1.5 KB: 156 `ldr.w`, 101 `str.w` and 11 calls to `silica_rt_aux_grow`.
+- The `session_actor_kat` image is 1,250,849 bytes against 1,048,576 bytes of flash. Without the test's own modules, the extension and runtime are 1,170,366 bytes, about 122 KB too many.
+- Silica's own Nucleo trials had to be split to link: three existing trials (76 to 102 KB of `.text`) and three new ones of 430 to 510 lines each (85 to 93 KB).
+
+Baseline from the yardstick script (`.text` bytes per function, STM32-L476RG_raw, main at 8c734989c6):
+
+| Sample | Function | `.text` bytes |
+| --- | --- | --- |
+| tag16 | `load_tag16` | 592 |
+| tag16 | `fill_tag16` | 1,532 |
+| tag16 | `set_tag16` | 528 |
+| tag16 | `show_tag16` | 280 |
+| tag16 | `show_all16` | 1,060 |
+| tag16 | `main` | 1,664 |
+| tag16 | total | 5,716 |
+| train_int16_recur_0004 | `steps` (a two-arm case, one tail call) | 568 |
+| train_int16_recur_0004 | total | 1,476 |
+| bulk_keccak_style_absorb | total | 19,432 |
+| view_read_write | total | 6,576 |
+| byte_order_read_values | total | 7,240 |
+
+`steps` is 144 instruction lines today. A hand-written Thumb-2 version is about 12.
+
+What PQC asks for (item 20): real register allocation for the 32-bit target, 32-bit index arithmetic on it, and hoisted bounds checks (item 12). The run-time check stays wherever the compiler cannot prove the index in range.
+
+## 2. Today's model and why it is large
+
+### 2.1 The model
+
+The board emitters are the ESP32-S3 emitter with its Xtensa helper layer replaced. Every emitter site names AArch64-style virtual registers (VRs: X0-X30, W, D/S/H, SP, X29) as strings. It calls 86 exported helpers of `shared/arm_{isa,mem,float,frame}.silica` (909 call sites). Each helper returns finished Thumb-2 text for one AArch64-style instruction. No pass sees a whole function at the VR level.
+
+- Every X-class VR is a 64-bit `(lo, hi)` pair.
+- Homes: X0-X2 and X9 in r0-r7; X3-X8 and D0-D7 in the register block that r9 points to (TP); everything else, including the emitter's X16/X17 scratch, in 8-byte frame slots `SVR_Xnn`.
+- r8, r10, r11 and r12 are helper scratch.
+- SP is the auxiliary stack pointer, a word in the TP block. The emitter parks operands and call arguments on it with AArch64-style pushes.
+- Every reservation, release and restore of SP compares against the chunk limit or top and may call `silica_rt_aux_grow` or `silica_rt_aux_release`.
+
+### 2.2 Why it is large
+
+1. Every value is two words, so every operation is two loads, an operation on each half, and two stores.
+2. Operands move through fixed roles (X9, X10, X16, X17, X0). The moves stay even when a value is already in a register.
+3. Operands and arguments are parked on the auxiliary stack. A reservation (`SUB SP,#16`) is 38 bytes, a release (`ADD SP,#k`) is 26 bytes, a restore (`MOV SP,<saved>`) is 28 bytes. In a corpus of committed goldens (356,521 instruction lines) there are 7,026 reservations, 6,684 releases and 3,926 restores: about 551 KB of roughly 1.25 MB of text.
+4. A buffer index is a 64-bit pair, compared as a pair, with its own inline abort call behind a materialised flag.
+
+`n - 1` on an int16 loads the X19 slot, moves into X9, stores a constant into the X10 slot (two stores), reloads X10, subtracts, stores X16 (two stores), reloads X16 (two loads), and pushes to the auxiliary stack (38 bytes).
+
+### 2.3 What is not the cause
+
+PQC read "a tail-recursive body is emitted twice" from `nm` and objdump. It is not. `tco_body_label` puts the label `L_tcob_<fn>:` between the prologue and the one body. `tco_restart_stub` puts the stub `L_tco_<fn>:` after the epilogue (reset SP and floor, move the parameters to their homes, `b L_tcob_<fn>`). The body text is concatenated once. The two labels are not `.L` locals, so they are ordinary ELF symbols, and the function symbol has no `.size`. Tools therefore show one function as two or three symbols, with most bytes under `L_tcob_<fn>`. The baseline measurement confirms that calls in a tail-recursive function appear once. Nothing is removed from `.text`, and no change is made. (Making the labels `.L` locals and adding `.size` would change about 12,000 `st_nucleo` goldens for no size gain.)
+
+### 2.4 Why a smaller fix does not work
+
+Stage (b) was to keep every aux-stack check but move it out of line, with one `bl` per push or pop: about 38 to 4 bytes per reservation. It is behaviour-identical but costs a call and return per push on the hot path, and the pushes remain. The native emitter does not park values on the auxiliary stack at all, so (b) would be removed again. It is dropped.
+
+"Reserve the function's maximum once at entry" is not sound under the chunk-15 memory model. SP moves for more than the function's own pushes: `silica_rt_dyn_alloc` puts frame allocations under the transient pushes, `silica_rt_adopt` makes the callee's frame part of this one, and a user call can return with SP lowered. Also the release side cannot be dropped: a grow moves SP to a new chunk and the chunk is popped by the matching release. Changing this is a redesign of the grow, mirror and pop protocol on two runtimes. It is out of scope.
+
+A register allocator inside the VR layer (option (i) of the notes) was weighed and not chosen. The helpers would return VR-level instructions and a linear-scan pass would assign machine registers. Estimate: 2,500 to 3,500 lines for about a 2x gain. The stream stays AArch64-shaped (operands through X9/X10/X16/X17, pair arithmetic, pushes), width inference is weak at that level (a pointer is loaded with an X-form `LDR`), and every helper's hidden scratch assumption would have to be rediscovered, with failures found one trial at a time. It has no path to the step 2 call convention.
+
+## 3. The design
+
+A new emitter walks SIR directly and writes Thumb-2 for 32-bit registers. It sits behind today's call boundary and the runtime, which do not change in step 1.
+
+### 3.1 Value classes
+
+Every SIR value node carries its `type_name`, so the width of every value is known at emission. Each value gets one class.
+
+| Class | Types | Held in |
+| --- | --- | --- |
+| W | bool, atom, int8..int32, uint8..uint32, and every pointer (string, list, record, tuple, buf, region, actor_ref, closure) | one core register |
+| P | int64, uint64 | a register pair |
+| F | float32 | an FPU S register (FPv4-SP) |
+| D | float64 | a register pair, soft float (`__aeabi_*`) as today |
+
+Narrow integers are kept in registers in the width and extension of their type. Arithmetic on int8, int16 and uint8, uint16 narrows after the operation, as the type requires.
+
+### 3.2 Memory layout does not change
+
+Layouts stay the hosted ones: 8-byte fields, 24-byte list cells and string headers. The runtime's copier, descriptors, state chains and message buffers (262 `silica_rt_*` entries, 15,904 lines of `.S`) depend on them. A W value is stored to its 8-byte field as one word plus a high word, and loaded as one word. What the high word must be is open question 1 in section 12.
+
+### 3.3 Allocation
+
+SIR is a tree with explicit lets, so two bindings interfere exactly when one is a lexical ancestor of the other. The analysis for this already exists as `ra_last_use` and `ra_colour_at` in `apple_silicon_mac/emitter_core.silica` (RA1/RA2, never wired into codegen). The native emitter walks the let tree, so it reuses it directly: a binding's colour is the smallest colour not held by a live lexical ancestor. It is a bitmask over bindings identified by node index, delivered out of band.
+
+- Colours map to r4-r8, r10 and r11 (seven; r9 stays TP) for W, and to two colours for P.
+- A colour past the registers is a 4- or 8-byte slot in the machine frame at `[sp, #off]`.
+- A binding live across a user call gets a frame-slot colour in step 1, because every register is caller-saved at the boundary (section 3.5). A binding not live across a call gets a register.
+
+This is an assumption to be checked in slice 1: that the existing analysis, written for the Apple Silicon emitter, needs no change beyond reading its results.
+
+### 3.4 Temporaries
+
+Expression temporaries use r0-r3, r12 and lr, assigned by Sethi-Ullman order. An operand that must survive a call is stored in a frame slot the function already owns. It is never pushed on the auxiliary stack. That is what removes the checks of stage (b) altogether.
+
+### 3.5 Frames and the chunk-15 memory model
+
+The native emitter keeps the chunk-15 contract unchanged:
+
+- `FRAME_ENTER n` and `FRAME_LEAVE`, the machine-stack check against `VRG_MLIMIT` and `silica_rt_stack_grow`.
+- The frame record at `SFP` (entry SP, caller's floor, pre-call SP).
+- Aggregates in node-indexed frame regions off X29; frame allocation, adoption and evacuation calls as today.
+- The per-function `.rodata.silica_fnames` record and the `FRAME_ENTER` stack check stay. Both are runtime contracts.
+
+The auxiliary stack is then touched only by frame allocations, adoption and evacuation, which are runtime calls already. Frame size shrinks because the 8-byte `SVR_Xnn` slots go; the machine-frame slots are 4 or 8 bytes by class.
+
+### 3.6 Calls
+
+**Step 1: today's boundary convention, exactly.** Arguments as pairs in X0-X7 (r0:r1, r2:r3, r4:r5, then the TP block), everything caller-saved, the same frame record and floor, the same FRAME_ENTER/LEAVE and adoption protocol. A W argument is passed as a pair with the high word set by the rule of open question 1. Native and VR functions call each other freely. The runtime and its entries are untouched. A function is emitted natively only when every node kind and primitive in it is supported; otherwise it goes through the VR path (section 3.9). No callee-saved pushes are needed.
+
+**Step 2: only once every function is native.**
+
+- One-word arguments in single registers (AAPCS: r0-r3, then the stack).
+- r4-r8, r10 and r11 callee-saved, pushed and popped in the prologue and epilogue.
+- Runtime entries take one-word arguments. This changes the entry stubs, and can be done per entry family.
+- The `SVR_LC` save around a libgcc call disappears, because live values are in callee-saved registers.
+
+Step 2 is not started while any function can still fall back, because a VR function cannot honour the new convention.
+
+### 3.7 Buffers and bounds-check hoisting (item 12 built in)
+
+Today (`terms/prims/prims_memory.silica`) the index is evaluated as a 64-bit pair into X2, the buffer into X1, the length word loaded into X17 (a frame slot) or a view's literal length, `xt_cmp_flag HS` is run on 64-bit pairs into r10, then `cmp r10,#0; beq.w; bl silica_rt_buf_bounds_failed`, then `[X1, X2, LSL #s]`.
+
+In the native emitter the access is built in two parts.
+
+**One-word index and check (no analysis).** A buffer length on a board is below 2^32. So `idx <u len` on 64-bit pairs is `idx.hi == 0 and idx.lo <u len.lo`. The check becomes one `cmp` and `bhs` to a single shared out-of-line abort stub per function, and the address uses the low word only. When the index's SIR type is already a one-word integer, the high-word test goes too. A signed one-word index is checked as unsigned, which also catches negatives.
+
+**Hoisting (needs a range fact).** Sources of a provable range, in order of cost:
+
+1. A literal index against a literal length (`read_buf(b, 3)` on `buf(.., 10)`): decided at compile time, no check. This alone removes the checks of every written-out access (Keccak lanes, S-box tables, PQC's field loads).
+2. The type's length parameter: `buf(L, m, t, N)` with literal N and an index that is `band`-masked or `% N`.
+3. The self-tail-call loop shape `case i >= N of { true -> ..; false -> f(.., i + 1) }` with `i` starting at a literal. In the false arm `0 <= i < N`. `tco_tail_self_calls` already finds the loop. A negative start cannot be excluded for a parameter, so the fact is `i < N` signed and the check shrinks to a sign test, or the function gets a checked entry and an unchecked loop body.
+
+A small "index range" helper over SIR, shared by the emitters, supplies the facts. The run-time check stays wherever none applies. A range fact carried across calls (for example PQC's `set_tag16(r, b, i, ..)` called from a loop) needs inlining (item 2) or a fact in the callee's signature. That is not proposed here.
+
+Order: one-word check, then fact 1, then fact 3, then fact 2. All are behaviour-identical for programs that do not abort. `silica_rt_buf_bounds_failed` still receives the same arguments, so abort reporting is unchanged.
+
+### 3.8 Machine layer interface
+
+The walker, value classes, colouring, call protocol and chunk-15 frame logic are ISA-independent. They are written once, in a shared module, against a small machine layer with physical registers. Estimated interface (the exact list is part of slice 1):
+
+- Register file description: allocatable registers, those kept across a call, those not, temporaries, TP.
+- `mov`, load constant, load symbol address.
+- add, sub, and, or, xor, shifts, multiply, each with an immediate or register operand, on a word.
+- Load and store of a word, half and byte at `reg + off`, signed and unsigned.
+- Compare and branch to a label (Xtensa has no flags; Thumb-2 has).
+- Call (direct, indirect), return.
+- Pair operations: add, sub with carry, compare.
+- Frame slot access at `[sp, #off]`.
+- Encoding choice (16- or 32-bit Thumb forms) stays inside the layer.
+
+Estimate: about 1,200 to 1,800 lines per ISA. This is the ISA layer of the target-platform-packs design, with the board pack supplying the frame and runtime entry conventions. Per that design the ISA layer is reviewed closely by a human. The shared part lives once, not copied per tree as the term emitters are today.
+
+### 3.9 Fallback
+
+Per function. The native emitter first checks the function's SIR: every node kind and every primitive must be on its supported list. If any is not, the function is emitted by the VR path unchanged. The decision is made before any text is written, so a function is never half native.
+
+- The supported list is a single table in the emitter, and the number of functions that fall back is reported (a build option prints each fallback and its reason). The goal is zero.
+- The boundary convention (step 1) is the only thing the two paths share, so each path is tested by the existing suites.
+- A function containing something unsupported may still contain a supported call to a native function; the call crosses the boundary like any other.
+
+### 3.10 What is reused and what is rewritten
+
+Reused unchanged: the SIR helpers, type predicates (`reg_conventions`), atom and literal tables, module linkage, descriptors, the copier interface (`term_message_copy`), record layout, the per-function analyses in `emitter_core` (`tco_tail_self_calls`, `rp_call_nodes`, `dr_call_nodes`, `agg_offset_table`, the sret rules), the frame macros in `control.silica`, and the whole runtime.
+
+Rewritten: the term emitters (`terms/*.silica`, 24,470 lines today, mostly AArch64 register choreography), as an estimated 10,000 to 14,000 lines. They cover const, var and let; case and patterns; calls and tail calls; arithmetic and comparison per class; aggregates in frame regions; buffers; and the actor, string and list primitives (mostly argument marshalling for runtime calls).
+
+## 4. Slices
+
+Each slice is merged only when its gates pass. A function that uses anything from a later slice falls back.
+
+**Slice 1: scalars, let, case, calls, tail calls.**
+Covers: const, var, let; integer and bitwise arithmetic and comparisons on every width (including P class); case on scalars and atoms; direct calls under the step 1 convention; self tail calls (the `L_tcob_` / `L_tco_` shape stays); the machine layer for Thumb-2; the colouring wired to codegen. Estimate: 6,000 to 8,000 lines including the machine layer. First measurable result: `train_int16_recur_0004_steps` (568 B) and the `tag16` functions that have no buffer access.
+
+**Slice 2: buffers, with item 12 built in.**
+Covers: `read_buf`, `write_buf`, views, the byte-order word prims; the one-word index and shared abort stub; hoisting facts 1, 3, 2 (in that order). First measurable result: `fill_tag16`, `set_tag16`, `bulk_keccak_style_absorb`, `view_read_write`, `byte_order_read_values`.
+
+**Slice 3: aggregates in frame regions.**
+Covers: tuples, records, sum records and their patterns; node-indexed frame regions off X29; moves of aggregate arguments and the promote-before-the-pointer-leaves-the-frame rule; sret returns. These carry the chunk-15 invariants and are the most likely place for defects.
+
+**Slice 4 and after: the rest, until nothing falls back.**
+Actor, string and list primitives (argument marshalling for runtime calls), closures and higher-order calls, float32 (F class) and float64 (D class, soft float). Order by how often each appears in PQC's modules and the trials.
+
+**Step 2** (section 3.6) starts only when the fallback count is zero over all trials and PQC's modules.
+
+Estimates: the machine layer 1.5K lines; the full term set 10 to 14K lines. These are estimates from line counts of the current emitters, not measured.
+
+### 4.1 Verification
+
+Per slice:
+
+1. **STM32 suites in QEMU.** The Nucleo trials (`TRIAL_TARGET`, STM32 QEMU pool) run with the native path on, and every golden output (`.scout`) must match. Trials are compared on output, not on assembly: the native emitter changes every `.ascomp` of a native function, which are refreshed under the usual golden rule once the `.sout` matches. Both paths mix in the same image, so suites must pass with the fallback list at its current size and with each slice's functions forced to the VR path (a switch) to isolate defects.
+2. **A new trial per construct** that the slice adds, each in its own directory if it is a compile-defect trial (a rejected unit aborts a suite's batch). Where a gap has no covering trial, one is written before the code.
+3. **Size against the baseline yardstick.** `item20/measure.sh` is run on the fixed samples (tag16, bulk_keccak_style_absorb, view_read_write, byte_order_read_values, train_int16_recur_0004) and compared with the table in section 1. Each slice reports the per-function change and the fallback count.
+4. **Hosted trials** are unaffected (different emitters), but a slice that changes shared code (the colouring, the index range helper) runs the hosted suites too.
+5. **PQC modules.** At the end of slice 2, and again after each later slice, the modules in PQC's `kem_actor_kat` and `session_actor_kat` images are built and their known-answer tests run in QEMU. The measure is the link map size, against 970,507 bytes (`kem_actor_kat`) and 1,250,849 bytes (`session_actor_kat`).
+6. **Boards.** Hardware-only suites run on the Nucleo, one run at a time, announced first.
+
+Expected results (estimates, not measurements): 15 to 25% of today's bytes for scalar and buffer code (the `steps` example is 12 instructions for 144; `fill_tag16` about 150 to 250 B for 1.5 KB), less gain where a function is mostly runtime calls. For PQC's session image (1,170 KB of extension and runtime today) about 250 to 350 KB.
+
+## 5. What the ESP32-S3 shares
+
+- The walker, value classes, colouring, step 1 and step 2 call protocols, the chunk-15 frame logic, the buffer check and hoisting, the fallback mechanism: one copy, shared.
+- Per ISA: the machine layer (about 1,200 to 1,800 lines) and the register file description. Xtensa has no flags (compare-and-branch only; pair arithmetic uses explicit carry compare). The windowed `call8` gives the callee a fresh a8-a15, so its kept-across-call registers differ (a2-a7 in the caller's window). The allocator needs only "n registers kept across a call, m not".
+- The Xtensa emitter is later work. It is not a gate for the Cortex-M4 slices. The machine layer's interface is reviewed against Xtensa's limits (no flags, windowed calls) in slice 1 so that no Thumb-only assumption leaks into the shared part.
+
+## 6. Risks
+
+- **Miscompilations found one trial at a time.** The emitter is new code in the part of the compiler that has produced the hardest defects (SP corruption, scratch clobber, sret, aggregate arguments). Mitigation: per-function fallback and a switch to force the VR path; a trial per construct; slices small enough to bisect.
+- **Boundary mismatch.** A bug in the step 1 convention shows only when native meets VR code. Mitigation: mixed images are the normal case from slice 1, and the suites run in both modes.
+- **The existing colouring was never wired into codegen.** It may have gaps. Mitigation: slice 1 tests it on the trials first, and a mismatch is a defect in the analysis, fixed in both trees.
+- **Memory layout drift.** Any difference in the high word of a stored W value breaks the copier and generic comparisons. Mitigation: open question 1, pinned before slice 1 stores a value.
+- **Size of the work.** 10 to 14K lines of new term emitter plus the machine layer is large (estimate). The first gains arrive after slice 1 and 2, which is why they are ordered first.
+- **The fallback never reaches zero.** A rare primitive may stay on the VR path for a long time, which blocks step 2. Mitigation: the fallback report names each reason and its count; a primitive that appears in any PQC module is slice work, not a leftover.
+- **Two trees to keep in step.** The Apple Silicon-derived trees differ by tens to a few hundred lines per file. The shared module removes this for the new code only; the VR emitters stay as they are until they are deleted.
+- **Hoisting soundness.** A wrong range fact removes a check that was needed. Mitigation: facts are derived from SIR forms that are listed here and nothing else; each has a trial that must still abort when the index is out of range.
+- **Frame-slot cost across calls.** Step 1 forces values live across a call into frame slots, so call-heavy code gains less. Step 2 fixes this.
+
+## 7. Open questions
+
+1. **The high word of a one-word value in an 8-byte field.** Zero always, or sign extension for negative narrow integers. The copier and generic comparisons read both words. To be pinned from the hosted emitters' existing rule, and from arm_isa's W-write rule ("a W write zeroes the high word"), so that layouts stay identical. Not decided here. Slice 1 does not store a value to a field until this is pinned.
+2. **Whether call-protocol step 2 is wanted on the ESP32-S3.** Its windowed ABI already gives callee-kept registers, so the gain may be small and the change to the Xtensa runtime entries is cost. Open. It does not affect the Cortex-M4 work.
+
+Settled, not open (from the notes): the `.rodata.silica_fnames` record and the `FRAME_ENTER` stack check are kept (section 3.5).

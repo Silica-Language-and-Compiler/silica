@@ -70,7 +70,7 @@ fi
 list_units() {
   {
     # ./build: a build directory placed inside src (the Makefile's is compiler/build, outside it).
-    find . \( -path './_wd_probe' -o -path './emitter' -o -path './build' -o -path './build_flavor' \) -prune -o -type f -name '*.silica' -print
+    find . \( -path './_wd_probe' -o -path './emitter' -o -path './emitter_shared' -o -path './build' -o -path './build_flavor' \) -prune -o -type f -name '*.silica' -print
     find ./emitter -maxdepth 1 -type f -name '*.silica' -print 2>/dev/null || true
     # Exactly one build flavor (normal or trial); the two trees define the same module.
     find ./build_flavor/"$FLAVOR" -type f -name '*.silica' -print
@@ -78,6 +78,12 @@ list_units() {
     # board programs and samples, each built and run on their own, never linked into the compiler.
     find ./emitter/"$TARGET" \( -path "./emitter/$TARGET/board" -o -path "./emitter/$TARGET/ladder" \) -prune \
       -o -type f -name '*.silica' -print 2>/dev/null || true
+    # emitter_shared/ holds emitter code written once for several targets (the ISA-independent native
+    # emitter, PQC item 20 stage d). A target takes it by having a machine layer for it, the directory
+    # emitter/<TARGET>/native/; every other target's unit list is unchanged.
+    if [[ -d "./emitter/$TARGET/native" ]]; then
+      find ./emitter_shared -type f -name '*.silica' -print 2>/dev/null || true
+    fi
     find ./lib -type f -name '*.silica' -print 2>/dev/null || true
   } | sed 's|^\./||' \
     | grep -v '_struct_parse_test' \
