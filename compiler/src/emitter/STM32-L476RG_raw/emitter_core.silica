@@ -2863,8 +2863,52 @@ fn native_fn_names(fns: List[{ name: string, return_type: string, effects: strin
     }
 }
 
+fn native_nil_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        result: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure result
+    end
+}
+
+// "|lexeme=index" for a list of lexemes (as the record_shape scanners return them). Atoms get the
+// index the VR path gives them (atoms/const_atoms.silica: first-added order, 0 for a lexeme the table
+// lacks, `:none` among them); record shapes (`shapes`) their shape number, and no entry when the
+// table lacks one.
+fn native_lexeme_entries(lexemes: List[string, mem(normal)], table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, shapes: boolean) -> string {
+    case lexemes.is_nil of {
+        true -> "";
+        false -> {
+            others: string <- native_lexeme_entries(lexemes.tail, table, shapes);
+            index: int64 <- case shapes of {
+                true -> atom_table@atom_lexeme_to_index(table, lexemes.head);
+                false -> atom_table@lexeme_to_index_first_added_order(table, lexemes.head)
+            };
+            case index < 0 and shapes of {
+                true -> others;
+                false -> {
+                    index_str: string <- case index >= 0 of {
+                        true -> atom_table@int64_to_decimal_string(index);
+                        false -> "0"
+                    };
+                    concat(others, concat("|", concat(lexemes.head, concat("=", index_str))))
+                }
+            }
+        }
+    }
+}
+
+// The entries of the atoms and record shapes a type names (a case's scrutinee type, the type of a
+// tuple or record arm): what the native emitter's tuple and record patterns compare against
+// (emitter_shared/native_emitter.silica pat_guards, lex_cmp).
+fn native_type_lexemes(type_str: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
+    concat(native_lexeme_entries(record_shape@atom_lexemes_in_type(type_str, native_nil_strings()), table, false),
+        native_lexeme_entries(record_shape@record_lexemes_in_type(type_str, native_nil_strings()), table, true))
+}
+
 // "|lexeme=index" for every atom constant and atom pattern of a body, with the index the VR path
-// gives it (atoms/const_atoms.silica).
+// gives it (atoms/const_atoms.silica), and for every atom and record shape that a case's scrutinee
+// type, a tuple or record arm's type and such an arm's pattern text name (native_type_lexemes).
 fn native_atom_map(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
     case nodes.is_nil of {
         true -> "";
@@ -2877,7 +2921,14 @@ fn native_atom_map(nodes: List[{ kind: int64, type_name: string, value: string, 
                     false -> ""
                 }
             };
-            others: string <- native_atom_map(nodes.tail, table);
+            named: string <- case h.kind == 3 of {
+                true -> native_type_lexemes(h.value, table);
+                false -> case h.kind == 8 and (h.value == "tuple" or h.value == "record") of {
+                    true -> concat(native_type_lexemes(h.type_name, table), native_lexeme_entries(record_shape@atom_lexemes_in_pattern(h.name, native_nil_strings()), table, false));
+                    false -> ""
+                }
+            };
+            others: string <- concat(native_atom_map(nodes.tail, table), named);
             case length_bytes(lexeme) == 0 of {
                 true -> others;
                 false -> {

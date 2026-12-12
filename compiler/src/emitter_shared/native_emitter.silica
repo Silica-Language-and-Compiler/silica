@@ -16,7 +16,7 @@
 -}
 
 // The native emitter: SIR to machine code for 32-bit targets, written once for every ISA.
-// PQC item 20 stage (d), slices 1 and 2 (design: design_documents/ports/native_board_emitter.md).
+// PQC item 20 stage (d), slices 1 to 3b (design: design_documents/ports/native_board_emitter.md).
 //
 // What it is. The board emitters translate AArch64-shaped virtual-register code (every value a 64-bit
 // (lo, hi) pair, most of them in 8-byte frame slots, operands parked on the auxiliary stack). This
@@ -72,6 +72,7 @@ use native_machine;
 use prims_tuple;
 use prims_record;
 use term_child_spec;
+use record_shape;
 
 export sig_ok/3;
 export emit_fn/5;
@@ -356,7 +357,7 @@ fn cls(t: string) -> string {
     c: string <- cls_scalar(t);
     case length_bytes(c) > 0 of {
         true -> c;
-        false -> case is_ptr_type(t) or is_agg_type(t) of {
+        false -> case is_ptr_type(t) or is_agg_type(t) or is_sum_type(t) of {
             true -> "W";
             false -> ""
         }
@@ -391,12 +392,162 @@ fn is_record_agg(t: string) -> boolean {
     is_agg_type(t) and substring(t, 0, 1) == "{"
 }
 
-// The class of a function's or a call's result: a scalar's, or W for a record or tuple.
+// The class of a function's or a call's result: a scalar's, or W for a record, a tuple or a sum.
 fn cls_res(t: string) -> string {
     c: string <- cls_scalar(t);
     case length_bytes(c) > 0 of {
         true -> c;
-        false -> case is_agg_type(t) of {
+        false -> case is_node_res(t) of {
+            true -> "W";
+            false -> ""
+        }
+    }
+}
+
+// A result that may name a node of the callee's frame (a record, a tuple, a sum with a record or
+// tuple variant): the caller adopts the callee's frame or evacuates the result (post_macro).
+fn is_node_res(t: string) -> boolean {
+    is_agg_type(t) or is_sum_type(t)
+}
+
+// --- slice 3b: sum types ---------------------------------------------------------------------
+//
+// A value of an inline sum type is one word, as on the VR path (reg_conventions
+// is_atom_option_type): the atom-table index of an atom variant, or the address of a tagged-tuple or
+// record variant. Two kinds are held:
+//   - a sum of atoms only (`:less | :equal | :greater`, a lone `:ok`): a scalar, like `atom`;
+//   - a sum with pointer variants (`:none | (:found, uint32)`, `:none | { id: uint32 }`,
+//     `{ x: int64 } | { y: int64 }`): every variant an atom, a tuple this emitter holds (is_agg_type)
+//     or a boxed record, and the first variant an atom, a tagged tuple or a record (the spellings the
+//     VR path takes for a sum). Such a value is a W pointer like a record or tuple; as a result it is
+//     never returned through the caller's buffer (not an sret type).
+// Any other spelling with a `|` (a ref option, a function type, a (:reply, ..) variant) is not held.
+
+// Type text without its spaces.
+fn nsp(t: string) -> string {
+    prims_record@strip_spaces_rt(t)
+}
+
+fn ident_ch(c: string) -> boolean {
+    length_bytes(c) == 1 and contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c)
+}
+
+fn ident_from(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> true;
+        false -> case ident_ch(substring(s, i, i + 1)) of {
+            true -> ident_from(s, i + 1);
+            false -> false
+        }
+    }
+}
+
+// A name a pattern may bind: identifier characters, not starting with a digit.
+fn is_ident(s: string) -> boolean {
+    case length_bytes(s) == 0 of {
+        true -> false;
+        false -> digits_only(substring(s, 0, 1), 0) == false and ident_from(s, 0)
+    }
+}
+
+// An atom literal used as a type: `:name`.
+fn is_atom_lit(t: string) -> boolean {
+    case length_bytes(t) >= 2 of {
+        false -> false;
+        true -> substring(t, 0, 1) == ":" and ident_from(t, 1)
+    }
+}
+
+// The first `|` of s from i on that is outside every bracket; -1 when there is none
+// (terms/term_case_patterns sum_bar_depth0).
+fn sum_bar(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "[" or c == "{" of {
+                true -> sum_bar(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "]" or c == "}" of {
+                    true -> sum_bar(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 of {
+                        true -> i;
+                        false -> sum_bar(s, i + 1, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The first variant of a sum spelled without spaces, and the variants after it ("" when none).
+fn sum_head(rest: string) -> string {
+    bar: int64 <- sum_bar(rest, 0, 0);
+    case bar < 0 of {
+        true -> rest;
+        false -> substring(rest, 0, bar)
+    }
+}
+
+fn sum_rest(rest: string) -> string {
+    bar: int64 <- sum_bar(rest, 0, 0);
+    case bar < 0 of {
+        true -> "";
+        false -> substring(rest, bar + 1, length_bytes(rest))
+    }
+}
+
+fn atom_alts_only(rest: string) -> boolean {
+    case length_bytes(rest) == 0 of {
+        true -> true;
+        false -> case is_atom_lit(sum_head(rest)) of {
+            true -> atom_alts_only(sum_rest(rest));
+            false -> false
+        }
+    }
+}
+
+// `:a`, `:a | :b`: a sum of atoms only.
+fn is_atom_sum(t0: string) -> boolean {
+    case length_bytes(t0) >= 2 of {
+        false -> false;
+        true -> case substring(t0, 0, 1) == ":" of {
+            false -> false;
+            true -> atom_alts_only(nsp(t0))
+        }
+    }
+}
+
+fn sum_alts_ok(rest: string) -> boolean {
+    case length_bytes(rest) == 0 of {
+        true -> true;
+        false -> case is_atom_lit(sum_head(rest)) or is_agg_type(sum_head(rest)) of {
+            true -> sum_alts_ok(sum_rest(rest));
+            false -> false
+        }
+    }
+}
+
+// A sum with at least one record or tuple variant (see above).
+fn is_sum_type(t0: string) -> boolean {
+    case contains(t0, "|") of {
+        false -> false;
+        true -> {
+            t: string <- nsp(t0);
+            head_ok: boolean <- starts_with_s(t, ":") or starts_with_s(t, "{") or starts_with_s(t, "(:");
+            case head_ok and sum_bar(t, 0, 0) >= 0 of {
+                false -> false;
+                true -> atom_alts_only(t) == false and sum_alts_ok(t)
+            }
+        }
+    }
+}
+
+// The class of a case scrutinee of type st: a scalar's, or W for a record, a tuple or a sum.
+fn case_cls(st: string) -> string {
+    c: string <- cls_scalar(st);
+    case length_bytes(c) > 0 of {
+        true -> c;
+        false -> case is_node_res(st) of {
             true -> "W";
             false -> ""
         }
@@ -407,11 +558,12 @@ fn is_agg_prim(name: string) -> boolean {
     name == "tuple_proj" or name == "record_proj" or name == "tuple_make" or name == "record_make"
 }
 
-// The scalar classes: "W", "P", or "" for a type that is not an integer, a boolean or an atom.
+// The scalar classes: "W", "P", or "" for a type that is not an integer, a boolean, an atom or a sum
+// of atoms.
 fn cls_scalar(t: string) -> string {
     case t == "int64" or t == "uint64" of {
         true -> "P";
-        false -> case is_int_type(t) or is_bool_type(t) or t == "atom" of {
+        false -> case is_int_type(t) or is_bool_type(t) or t == "atom" or is_atom_sum(t) of {
             true -> "W";
             false -> ""
         }
@@ -585,18 +737,111 @@ fn hi_word(n: int64) -> int64 {
 
 // --- the supported subset (checked before anything is emitted) -------------------------------
 
-fn types_ok(ptypes: string, n: int64) -> boolean {
+// Parameter types. SIR joins a function's parameter types with "|" (param_types), and a sum type
+// spells "|" itself, so a list with a sum-typed parameter does not split into one type a name. The
+// walker's own list is "\n"-terminated, one type a parameter (param_type_list):
+//   - as many "|" pieces as names: every piece is a type (no sum among them);
+//   - more pieces than names: each parameter's type is the type its variable nodes carry in the body,
+//     and it must be spelled at the parameter's place in param_types. A parameter the body never
+//     reads, or one whose name the body also binds with another type, leaves the function to the VR
+//     path ("!").
+fn types_ok(ptl: string, n: int64) -> boolean {
     case n <= 0 of {
         true -> true;
-        false -> length_bytes(cls(first_item(ptypes, "|"))) > 0 and types_ok(rest_items(ptypes, "|"), n - 1)
+        false -> length_bytes(cls(first_item(ptl, "\n"))) > 0 and types_ok(rest_items(ptl, "\n"), n - 1)
+    }
+}
+
+fn naive_ptypes(pt: string) -> string {
+    case length_bytes(pt) == 0 of {
+        true -> "";
+        false -> concat(first_item(pt, "|"), concat("\n", naive_ptypes(rest_items(pt, "|"))))
+    }
+}
+
+// The one type every variable node named `name` carries: "" when there is none, "!" when they differ.
+fn var_type_of(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], name: string, found: string) -> string {
+    case nodes.is_nil of {
+        true -> found;
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            case h.kind == 1 and bare_name(h.name) == name of {
+                false -> var_type_of(nodes.tail, name, found);
+                true -> case length_bytes(found) == 0 or found == h.type_name of {
+                    true -> var_type_of(nodes.tail, name, h.type_name);
+                    false -> "!"
+                }
+            }
+        }
+    }
+}
+
+// Type t is spelled at byte pos of pt and ends there (the list's end or the next separator).
+fn type_at(pt: string, pos: int64, t: string) -> boolean {
+    stop_i: int64 <- pos + length_bytes(t);
+    case stop_i > length_bytes(pt) of {
+        true -> false;
+        false -> substring(pt, pos, stop_i) == t and (stop_i == length_bytes(pt) or substring(pt, stop_i, stop_i + 1) == "|")
+    }
+}
+
+fn resolve_ptypes(names: string, pt: string, pos: int64, nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> string {
+    case length_bytes(names) == 0 of {
+        true -> case pos >= length_bytes(pt) of {
+            true -> "";
+            false -> "!"
+        };
+        false -> {
+            vt: string <- var_type_of(nodes, bare_name(first_item(names, "|")), "");
+            // a boolean variable is typed `bool`, its parameter `boolean`
+            decl: string <- case length_bytes(vt) == 0 or vt == "!" of {
+                true -> "";
+                false -> case type_at(pt, pos, vt) of {
+                    true -> vt;
+                    false -> case is_bool_type(vt) and type_at(pt, pos, "boolean") of {
+                        true -> "boolean";
+                        false -> ""
+                    }
+                }
+            };
+            case length_bytes(decl) == 0 of {
+                true -> "!";
+                false -> {
+                    others: string <- resolve_ptypes(rest_items(names, "|"), pt, pos + length_bytes(decl) + 1, nodes);
+                    case starts_with_s(others, "!") of {
+                        true -> "!";
+                        false -> concat(decl, concat("\n", others))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn param_type_list(param_names: string, param_types: string, nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> string {
+    case count_items(param_types, "|") == count_items(param_names, "|") of {
+        true -> naive_ptypes(param_types);
+        false -> resolve_ptypes(param_names, param_types, 0, nodes)
+    }
+}
+
+fn any_sum_param(ptl: string, n: int64) -> boolean {
+    case n <= 0 of {
+        true -> false;
+        false -> case is_sum_type(first_item(ptl, "\n")) of {
+            true -> true;
+            false -> any_sum_param(rest_items(ptl, "\n"), n - 1)
+        }
     }
 }
 
 // A function whose parameters (at most 8) are all W or P values and whose result is a scalar, a
-// record or a tuple.
+// record, a tuple or a sum. A parameter list that names a sum type is settled by emit_fn, which has
+// the body (param_type_list): this answers true for it.
 fn sig_ok(param_names: string, param_types: string, return_type: string) -> boolean {
     np: int64 <- count_items(param_names, "|");
-    length_bytes(cls_res(return_type)) > 0 and np <= 8 and types_ok(param_types, np)
+    plain: boolean <- count_items(param_types, "|") == np;
+    length_bytes(cls_res(return_type)) > 0 and np <= 8 and (plain == false or types_ok(naive_ptypes(param_types), np))
 }
 
 fn const_ok(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
@@ -845,12 +1090,17 @@ fn agg_prim_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string,
 
 fn branch_ok(br: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, st: string, fns: string) -> boolean {
     b: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(br);
+    // a `ref(..)`-typed arm is the VR path's present check of an optional reference: not held
+    plain: boolean <- starts_with_s(b.type_name, "ref") == false;
     pat: boolean <- case b.value of {
-        "wild" -> true;
-        "bind" -> true;
+        "wild" -> plain;
+        "bind" -> plain;
         "bool" -> is_bool_type(st);
         "int" -> is_int_type(st) and dec_ok(b.name);
-        "atom" -> st == "atom";
+        "atom" -> st == "atom" or is_atom_sum(st) or is_sum_type(st);
+        // slice 3b: the pattern's own text is checked by the walk (ev_pattern)
+        "tuple" -> is_tuple_agg(st) or is_sum_type(st);
+        "record" -> is_record_agg(st) or is_sum_type(st);
         _: string -> false
     };
     b.kind == 8 and pat and (b.inner < 0 or body_ok(term_sir_helpers@sir_term_at(br, b.inner), fns)) and body_ok(term_sir_helpers@sir_term_at(br, b.right_expr), fns)
@@ -875,7 +1125,7 @@ fn body_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                 0 -> const_ok(n);
                 1 -> length_bytes(cls(n.type_name)) > 0;
                 2 -> body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and body_ok(term_sir_helpers@sir_term_at(t, n.right_expr), fns);
-                3 -> length_bytes(cls_scalar(n.value)) > 0 and n.right_expr >= 0 and body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and branches_ok(term_sir_helpers@sir_term_at(t, n.right_expr), n.value, fns);
+                3 -> length_bytes(case_cls(n.value)) > 0 and n.right_expr >= 0 and body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and branches_ok(term_sir_helpers@sir_term_at(t, n.right_expr), n.value, fns);
                 4 -> call_ok(t, fns);
                 5 -> call_ok(t, fns);
                 6 -> case prim_ok(n.name) of {
@@ -1545,7 +1795,7 @@ fn ev_case(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     scrut: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     seq: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
-    sc: string <- cls_scalar(n.value);
+    sc: string <- case_cls(n.value);
     dn_l: string <- label_of(k, t.root, "d");
     case length_bytes(sc) == 0 of {
         true -> nfail("scrutinee type");
@@ -1597,7 +1847,7 @@ fn ev_branches(seq: { nodes: List[{ kind: int64, type_name: string, value: strin
             br: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(seq, s.inner);
             rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(seq, s.right_expr);
             b: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(br);
-            sc: string <- cls_scalar(st);
+            sc: string <- case_cls(st);
             is_last: boolean <- rest.root < 0;
             nx_l: string <- label_of(k, seq.root, "n");
             grd: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(br, b.inner);
@@ -1611,22 +1861,47 @@ fn ev_branches(seq: { nodes: List[{ kind: int64, type_name: string, value: strin
                     true -> native_machine@nm_cmpi_br("NE", d_lo(ts), string_parse@string_to_int64(b.name), nx_l);
                     false -> native_machine@nm_cmp2i_br("NE", d_lo(ts), d_hi(ts), string_parse@string_to_int64(b.name), nx_l)
                 };
-                "atom" -> native_machine@nm_cmpi_br("NE", d_lo(ts), atom_index(k.atoms, b.name), nx_l);
+                // a type the VR path takes for an optional (`:none|..` spelled without a space, `ref?(..)`):
+                // its `:none` arm is the word 0, and any other atom arm is left to the VR path
+                "atom" -> case starts_with_s(st, ":none|") or starts_with_s(st, "ref?(") of {
+                    true -> case b.name == ":none" or b.name == "none" of {
+                        true -> native_machine@nm_cmpi_br("NE", d_lo(ts), 0, nx_l);
+                        false -> nfail("atom arm of an optional type")
+                    };
+                    false -> native_machine@nm_cmpi_br("NE", d_lo(ts), atom_index(k.atoms, b.name), nx_l)
+                };
+                // slice 3b: the checks and bindings of a tuple or record pattern are ev_pattern's
+                "tuple" -> "";
+                "record" -> "";
                 _: string -> nfail("pattern")
             };
             bname: string <- bare_name(b.name);
             is_bind: boolean <- b.value == "bind" and length_bytes(bname) > 0 and (bname == "_") == false;
+            is_pat: boolean <- b.value == "tuple" or b.value == "record";
             guard_calls: boolean <- has_guard and has_call(grd, k);
-            breg: string <- case is_bind and has_call(body, k) == false and guard_calls == false of { true -> take_reg(hf, sc); false -> "" };
+            // register homes only for an arm with no returning call in its guard or body
+            use_regs: boolean <- has_call(body, k) == false and guard_calls == false;
+            breg: string <- case is_bind and use_regs of { true -> take_reg(hf, sc); false -> "" };
             in_slot: boolean <- is_bind and length_bytes(breg) == 0;
             bh: string <- case in_slot of { true -> slot_home(sc, off); false -> breg };
-            off2: int64 <- case in_slot of { true -> off + cls_bytes(sc); false -> off };
-            bcode: string <- case is_bind of {
-                false -> "";
-                true -> concat(store_home(bh, ts), case in_slot of { true -> ns_mark(off2); false -> "" })
+            off1: int64 <- case in_slot of { true -> off + cls_bytes(sc); false -> off };
+            px: { code: string, e: string, hf: string, off: int64 } <- case is_pat of {
+                true -> ev_pattern(br, d_lo(ts), st, nx_l, k, use_regs, mk_cx(e, tfg, hf, off));
+                false -> mk_px("", e, hf, off)
             };
-            e2: string <- case is_bind of { true -> env_bind_len(e, bname, bh, ""); false -> e };
-            hf2: string <- without(hf, breg);
+            bcode: string <- case is_pat of {
+                true -> px.code;
+                false -> case is_bind of {
+                    false -> "";
+                    true -> concat(store_home(bh, ts), case in_slot of { true -> ns_mark(off1); false -> "" })
+                }
+            };
+            e2: string <- case is_pat of {
+                true -> px.e;
+                false -> case is_bind of { true -> env_bind_len(e, bname, bh, ""); false -> e }
+            };
+            hf2: string <- case is_pat of { true -> px.hf; false -> without(hf, breg) };
+            off2: int64 <- case is_pat of { true -> px.off; false -> off1 };
             gcode: string <- case has_guard of {
                 false -> "";
                 // a call in the guard would lose a scrutinee kept in a temporary for the later branches
@@ -1736,8 +2011,8 @@ fn ev_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                     };
                     placed: string <- place_args(t, args, 0, na, lastc, k, mk_cx(e, "", hf, off));
                     sym: string <- module_linkage@asm_linkage_symbol_for_call(concat("X0|_lm=", k.md), n.name);
-                    call_code: string <- case is_agg_type(n.type_name) of {
-                        // a record or tuple result: the callee's frame is adopted or the result evacuated
+                    call_code: string <- case is_node_res(n.type_name) of {
+                        // a record, tuple or sum result: the callee's frame is adopted or the result evacuated
                         // by the site's macro (post_macro; the target's emitter_core defines it)
                         true -> native_machine@nm_call_user_agg(sym, tco_listed(k.dr, t.root), post_macro(t.root));
                         false -> case k.dyn == "1" of {
@@ -1856,16 +2131,16 @@ fn ev_tco(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
 // --- the function ----------------------------------------------------------------------------
 
 // Parameter homes, "|0=r4|1=SW0": registers in parameter order while a function without returning
-// calls has some free, frame slots otherwise.
+// calls has some free, frame slots otherwise. `ptypes`: one type a parameter (param_type_list).
 fn param_homes(ptypes: string, i: int64, n: int64, is_leaf: boolean, hf: string, off: int64) -> string {
     case i >= n of {
         true -> "";
         false -> {
-            c: string <- cls(first_item(ptypes, "|"));
+            c: string <- cls(first_item(ptypes, "\n"));
             hreg: string <- case is_leaf of { true -> take_reg(hf, c); false -> "" };
             case length_bytes(hreg) > 0 of {
-                true -> concat(concat("|", concat(itos(i), concat("=", hreg))), param_homes(rest_items(ptypes, "|"), i + 1, n, is_leaf, without(hf, hreg), off));
-                false -> concat(concat("|", concat(itos(i), concat("=", slot_home(c, off)))), param_homes(rest_items(ptypes, "|"), i + 1, n, is_leaf, hf, off + cls_bytes(c)))
+                true -> concat(concat("|", concat(itos(i), concat("=", hreg))), param_homes(rest_items(ptypes, "\n"), i + 1, n, is_leaf, without(hf, hreg), off));
+                false -> concat(concat("|", concat(itos(i), concat("=", slot_home(c, off)))), param_homes(rest_items(ptypes, "\n"), i + 1, n, is_leaf, hf, off + cls_bytes(c)))
             }
         }
     }
@@ -1927,34 +2202,43 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
     atoms: string <- fx.atoms;
     fns: string <- fx.fns;
     has_buf: boolean <- nodes_have_prim(body.nodes, "alloc_buf");
-    // a frame whose dynamic part is used (a frame buffer, a literal built there, the adopted or
-    // evacuated result of a call) records the pre-call SP at every call
-    allocates: boolean <- has_buf or nodes_need_dyn(body.nodes, fx.dag == "1");
     // a frame buffer is kept for the function's life, which a loop restart would have to settle
     alloc_ok: boolean <- has_buf == false or length_bytes(tco) == 0;
-    case alloc_ok and sig_ok(param_names, param_types, return_type) and body_ok(body, fns) of {
-        false -> case alloc_ok and sig_ok(param_names, param_types, return_type) of {
+    np: int64 <- count_items(param_names, "|");
+    // one type a parameter ("!" when a sum-typed parameter cannot be told from the body)
+    ptl: string <- param_type_list(param_names, param_types, body.nodes);
+    sig: boolean <- alloc_ok and sig_ok(param_names, param_types, return_type) and starts_with_s(ptl, "!") == false and types_ok(ptl, np);
+    // A sum-typed parameter can carry a pointer into this frame. The target's frame-free test splits
+    // param_types at every "|" and so can miss it; a loop with such a parameter keeps its dynamic part
+    // and builds its literals there, as a loop with a record or tuple parameter does.
+    sum_p: boolean <- sig and any_sum_param(ptl, np);
+    dag_s: string <- case fx.dag == "1" or (sum_p and length_bytes(tco) > 0) of { true -> "1"; false -> "0" };
+    tff_s: string <- case sum_p of { true -> "0"; false -> fx.tff };
+    // a frame whose dynamic part is used (a frame buffer, a literal built there, the adopted or
+    // evacuated result of a call) records the pre-call SP at every call
+    allocates: boolean <- has_buf or nodes_need_dyn(body.nodes, dag_s == "1");
+    case sig and body_ok(body, fns) of {
+        false -> case sig of {
             false -> "!signature or frame allocation";
             true -> "!subset"
         };
         true -> {
-            np: int64 <- count_items(param_names, "|");
             cf_flags: string <- call_flags(body.nodes, tco);
             is_leaf: boolean <- flag_at(cf_flags, body.root) == false;
             // the slot area: the frame regions of the record and tuple literals (rg_walk), the saved
             // result buffer of a function that returns one, the parameter slots, then the walk's own
-            rg: string <- case fx.dag == "1" of {
+            rg: string <- case dag_s == "1" of {
                 true -> "|#=0";
                 false -> rg_walk(body, 0, "|#=0")
             };
             aggb: int64 <- rg_next(rg);
             ret_agg: boolean <- is_agg_type(return_type);
             off0: int64 <- case ret_agg of { true -> aggb + 4; false -> aggb };
-            ph: string <- param_homes(param_types, 0, np, is_leaf, native_machine@nm_homes(), off0);
+            ph: string <- param_homes(ptl, 0, np, is_leaf, native_machine@nm_homes(), off0);
             hf: string <- homes_free(ph, 0, np, native_machine@nm_homes());
             off: int64 <- off0 + homes_slot_bytes(ph, 0, np);
             lp: string <- concat(".Ltco_", uid);
-            k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string } <- { md: md, tco: tco, lp: lp, atoms: atoms, uid: uid, cf: cf_flags, pn: param_names, ph: ph, strs: fx.strs, ok: fx.ok, dyn: case allocates of { true -> "1"; false -> "0" }, bb: bounds_label(uid), dr: fx.dr, dag: fx.dag, rg: rg, shp: fx.shp, tff: fx.tff };
+            k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string } <- { md: md, tco: tco, lp: lp, atoms: atoms, uid: uid, cf: cf_flags, pn: param_names, ph: ph, strs: fx.strs, ok: fx.ok, dyn: case allocates of { true -> "1"; false -> "0" }, bb: bounds_label(uid), dr: fx.dr, dag: dag_s, rg: rg, shp: fx.shp, tff: tff_s };
             rc: string <- cls_res(return_type);
             rd: string <- ret_d(rc);
             loop_head: string <- case length_bytes(tco) > 0 of { true -> native_machine@nm_label(lp); false -> "" };
@@ -2857,7 +3141,7 @@ fn nodes_need_dyn(nodes: List[{ kind: int64, type_name: string, value: string, n
         true -> false;
         false -> {
             h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
-            here: boolean <- ((h.kind == 4 or h.kind == 5) and is_agg_type(h.type_name)) or (dag and h.kind == 6 and (h.name == "tuple_make" or h.name == "record_make"));
+            here: boolean <- ((h.kind == 4 or h.kind == 5) and is_node_res(h.type_name)) or (dag and h.kind == 6 and (h.name == "tuple_make" or h.name == "record_make"));
             case here of {
                 true -> true;
                 false -> nodes_need_dyn(nodes.tail, dag)
@@ -3049,6 +3333,437 @@ fn ev_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                 false -> native_machine@nm_slot_addr(d, base)
             };
             concat(head, concat(stores, tail))
+        }
+    }
+}
+
+// =============================================================================================
+// Slice 3b: tuple and record patterns
+// =============================================================================================
+//
+// A case arm whose pattern is a tuple or a record (SIR branch kind 8, value "tuple" / "record")
+// keeps the pattern as text in the branch's name; its type is the scrutinee's, or for a sum-typed
+// scrutinee the variant the type checker chose for the arm. The match is the VR path's
+// (terms/term_case_patterns emit_tuple_case_pattern_asm, emit_record_case_pattern_asm), element by
+// element in pattern order, each mismatch a branch to the next arm:
+//   - a sum-typed value is first told from the sum's atom variants (its word equals none of their
+//     indices) and, when the sum has a record variant beside another pointer variant, from the other
+//     pointer variants by the first word behind the pointer: a tuple variant's tag atom, a record
+//     variant's shape number (pat_guards);
+//   - `_`, `_: T` match anything; an atom, boolean or integer literal is compared with the element
+//     (a narrow integer read at its width, as the VR path's emit_ldr_record_field); a nested tuple or
+//     record pattern is matched through the element's pointer, held in a temporary; a name binds the
+//     element.
+// A binding's home is a register when the arm's guard and body hold no returning call, a frame slot
+// otherwise, as for a `name: T` arm. A mismatch found after a binding was written leaves only a dead
+// home behind. What the VR path matches and this does not (a string or float literal element, a
+// record or tuple laid out by the actor runtime, a pattern the VR path answers with an unconditional
+// mismatch) emits a NATIVE_FAIL note, so the function is left to the VR path.
+// Atom indices and record shape numbers come from the target's list (fx.atoms), which names every
+// atom and record shape of the patterns' text and types; one that is missing fails the walk.
+
+fn mk_px(code: string, e: string, hf: string, off: int64) -> { code: string, e: string, hf: string, off: int64 } {
+    r: { code: string, e: string, hf: string, off: int64 } <- { code: code, e: e, hf: hf, off: off };
+    r
+}
+
+fn px_add(ps: { code: string, e: string, hf: string, off: int64 }, code: string) -> { code: string, e: string, hf: string, off: int64 } {
+    mk_px(concat(ps.code, code), ps.e, ps.hf, ps.off)
+}
+
+// What a pattern's parts share: the mismatch label, whether bindings may take registers, the
+// temporaries free for the pointers of nested patterns, and the arm (its guard and body).
+fn mk_pc(fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } } {
+    r: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } } <- { fl: fl, regs: regs, tf: tf, arm: arm };
+    r
+}
+
+// The index of an atom or record-shape lexeme in the target's list; -1 when the list lacks it.
+fn lex_index(k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, lexeme: string) -> int64 {
+    v: string <- kv_last(k.atoms, lexeme);
+    case length_bytes(v) == 0 of {
+        true -> 0 - 1;
+        false -> string_parse@string_to_int64(v)
+    }
+}
+
+// Branch to fl when the word in register r compares `cond` with the lexeme's index.
+fn lex_cmp(cond: string, r: string, lexeme: string, fl: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> string {
+    ix: int64 <- lex_index(k, lexeme);
+    case ix < 0 of {
+        true -> nfail(concat("unlisted atom or shape ", lexeme));
+        false -> native_machine@nm_cmpi_br(cond, r, ix, fl)
+    }
+}
+
+// --- the variant of a sum a pattern names (terms/term_case_patterns) --------------------------
+
+// Element idx of a pattern's inner text, the element count, and the name an element binds.
+fn tp_elem_at(inner: string, idx: int64) -> string {
+    c: int64 <- prims_tuple@tuple_pattern_next_comma(inner, 0, false, 0);
+    case idx <= 0 of {
+        true -> substring(inner, 0, c);
+        false -> case c < length_bytes(inner) of {
+            true -> tp_elem_at(substring(inner, c + 1, length_bytes(inner)), idx - 1);
+            false -> ""
+        }
+    }
+}
+
+fn tp_count(inner: string) -> int64 {
+    case length_bytes(inner) == 0 of {
+        true -> 0;
+        false -> {
+            c: int64 <- prims_tuple@tuple_pattern_next_comma(inner, 0, false, 0);
+            case c < length_bytes(inner) of {
+                true -> 1 + tp_count(substring(inner, c + 1, length_bytes(inner)));
+                false -> 1
+            }
+        }
+    }
+}
+
+fn tp_name_of(el: string) -> string {
+    p: int64 <- find_ch(el, ":", 0);
+    case p < 0 of {
+        true -> el;
+        false -> substring(el, 0, p)
+    }
+}
+
+// sum_tuple_variant_for: the tuple variant of element type et that sub-pattern el names, by tag atom
+// when the sub-pattern starts with one, else by arity; a type that is not a sum is itself.
+fn sum_tuple_variant(el: string, et: string) -> string {
+    inner: string <- substring(el, 1, length_bytes(el) - 1);
+    case sum_bar(et, 0, 0) < 0 of {
+        true -> et;
+        false -> sum_tuple_scan(tp_elem_at(inner, 0), tp_count(inner), et, "")
+    }
+}
+
+fn sum_tuple_scan(tag: string, arity: int64, rest: string, first_tuple: string) -> string {
+    bar: int64 <- sum_bar(rest, 0, 0);
+    h: string <- sum_head(rest);
+    is_tuple: boolean <- starts_with_s(h, "(") and length_bytes(h) >= 2;
+    tag_ok: boolean <- length_bytes(tag) == 0 or starts_with_s(tag, ":") == false or nsp(prims_tuple@tuple_type_nth_element(h, 0)) == tag;
+    first_seen: string <- case is_tuple and length_bytes(first_tuple) == 0 of { true -> h; false -> first_tuple };
+    case is_tuple and tag_ok and prims_tuple@count_type_elements(h) == arity of {
+        true -> h;
+        false -> case bar < 0 of {
+            true -> case length_bytes(first_seen) > 0 of { true -> first_seen; false -> rest };
+            false -> sum_tuple_scan(tag, arity, substring(rest, bar + 1, length_bytes(rest)), first_seen)
+        }
+    }
+}
+
+// record_pat_fields_in: every field the record pattern text names is a field of record type rec_t.
+fn rec_pat_fields_in(rem: string, rec_t: string) -> boolean {
+    rin: string <- nsp(rem);
+    case length_bytes(rin) == 0 of {
+        true -> true;
+        false -> {
+            (seg: string, rest: string) <- prims_record@record_case_field_step(rin);
+            (fname: string, sub: string) <- prims_record@record_field_segment_name_sub(seg);
+            case length_bytes(fname) > 0 and length_bytes(prims_record@find_field_type_in_record(rec_t, fname)) == 0 of {
+                true -> false;
+                false -> rec_pat_fields_in(rest, rec_t)
+            }
+        }
+    }
+}
+
+// sum_record_variant_for: the first record variant of et holding every field sub-pattern el names;
+// a type that is not a sum is itself.
+fn sum_record_variant(el: string, et: string) -> string {
+    case sum_bar(et, 0, 0) < 0 of {
+        true -> et;
+        false -> sum_record_scan(prims_record@record_case_inner_body(el), et)
+    }
+}
+
+fn sum_record_scan(rem: string, rest: string) -> string {
+    h: string <- sum_head(rest);
+    case prims_record@record_type_starts(h) and rec_pat_fields_in(rem, h) of {
+        true -> h;
+        false -> case sum_bar(rest, 0, 0) < 0 of {
+            true -> rest;
+            false -> sum_record_scan(rem, sum_rest(rest))
+        }
+    }
+}
+
+fn sum_has_record(rest: string) -> boolean {
+    case length_bytes(rest) == 0 of {
+        true -> false;
+        false -> case prims_record@record_type_starts(sum_head(rest)) of {
+            true -> true;
+            false -> sum_has_record(sum_rest(rest))
+        }
+    }
+}
+
+fn sum_ptr_count(rest: string, acc: int64) -> int64 {
+    case length_bytes(rest) == 0 of {
+        true -> acc;
+        false -> case length_bytes(sum_head(rest)) >= 2 and (starts_with_s(sum_head(rest), "(") or starts_with_s(sum_head(rest), "{")) of {
+            true -> sum_ptr_count(sum_rest(rest), acc + 1);
+            false -> sum_ptr_count(sum_rest(rest), acc)
+        }
+    }
+}
+
+// sum_variant_discriminator_emit: the lexeme of a pointer variant's first word: a record variant's
+// shape, a tuple variant's tag atom ("" when its first element is not one atom).
+fn sum_disc(variant_t: string) -> string {
+    v: string <- nsp(variant_t);
+    case prims_record@record_type_starts(v) of {
+        true -> record_shape@record_shape_lexeme(v);
+        false -> {
+            first: string <- case length_bytes(v) >= 2 and starts_with_s(v, "(") of {
+                true -> nsp(prims_tuple@tuple_type_nth_element(v, 0));
+                false -> ""
+            };
+            case length_bytes(first) >= 2 and starts_with_s(first, ":") and sum_bar(first, 0, 0) < 0 of {
+                true -> first;
+                false -> ""
+            }
+        }
+    }
+}
+
+// --- the checks ------------------------------------------------------------------------------
+
+// emit_sum_atom_guard_alts: a mismatch when the word in r is one of the sum's atom variants.
+fn pat_atom_guards(rest: string, r: string, fl: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> string {
+    case length_bytes(rest) == 0 of {
+        true -> "";
+        false -> {
+            h: string <- sum_head(rest);
+            one: string <- case length_bytes(h) >= 2 and starts_with_s(h, ":") of {
+                true -> lex_cmp("EQ", r, h, fl, k);
+                false -> ""
+            };
+            concat(one, pat_atom_guards(sum_rest(rest), r, fl, k))
+        }
+    }
+}
+
+// emit_sum_variant_guards: the value in r, of type scrut_t, is the pointer variant variant_t.
+fn pat_guards(scrut_t: string, variant_t: string, r: string, fl: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> string {
+    st: string <- nsp(scrut_t);
+    disc: string <- sum_disc(variant_t);
+    atoms: string <- pat_atom_guards(st, r, fl, k);
+    case sum_bar(st, 0, 0) >= 0 and sum_has_record(st) and sum_ptr_count(st, 0) > 1 and length_bytes(disc) > 0 of {
+        false -> atoms;
+        true -> concat(atoms, concat(native_machine@nm_memi(false, "w", native_machine@nm_s0(), r, 0), lex_cmp("NE", native_machine@nm_s0(), disc, fl, k)))
+    }
+}
+
+// How an element of type et is read (emit_ldr_record_field): a narrow integer of one or two bytes at
+// its width with its extension, anything else as a word.
+fn pat_kind(et: string) -> string {
+    case et of {
+        "int8" -> "sb";
+        "uint8" -> "b";
+        "int16" -> "sh";
+        "uint16" -> "h";
+        _: string -> "w"
+    }
+}
+
+// Registers x = the element of type et at byte boff behind the pointer in `base`.
+fn pat_load(et: string, x: string, base: string, boff: int64) -> string {
+    case d_cls(x) == "P" of {
+        true -> mem_const(false, "", x, base, boff);
+        false -> mem_const(false, pat_kind(et), x, base, boff)
+    }
+}
+
+// An integer literal against the element: one word, or both words of a pair.
+fn pat_int(lit: string, et: string, base: string, boff: int64, fl: string) -> string {
+    s0: string <- native_machine@nm_s0();
+    case is_int_type(et) and int_lit_ok(lit) of {
+        false -> nfail("pattern literal");
+        true -> case cls_scalar(et) == "P" of {
+            true -> concat(pat_load(et, scratch_d("P"), base, boff), native_machine@nm_cmp2i_br("NE", s0, native_machine@nm_s1(), int_lit_val(lit), fl));
+            false -> concat(pat_load(et, s0, base, boff), native_machine@nm_cmpi_br("NE", s0, int_lit_val(lit), fl))
+        }
+    }
+}
+
+fn pat_bool(lit: string, base: string, boff: int64, fl: string) -> string {
+    s0: string <- native_machine@nm_s0();
+    concat(native_machine@nm_memi(false, "w", s0, base, boff), native_machine@nm_cmpi_br("NE", s0, case lit == "true" of { true -> 1; false -> 0 }, fl))
+}
+
+// Whether anything below t may mean `name`: a variable node, or any other node that spells it as its
+// name or value (a call through a bound function value, an inner binding of the same name).
+fn names_use(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, name: string) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+            case bare_name(n.name) == name or bare_name(n.value) == name of {
+                true -> true;
+                false -> names_use(term_sir_helpers@sir_term_at(t, n.inner), name) or names_use(term_sir_helpers@sir_term_at(t, n.right_expr), name)
+            }
+        }
+    }
+}
+
+// The arm's guard or body may mean `name` (the branch node itself spells the pattern, not a use).
+fn arm_reads(br: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, name: string) -> boolean {
+    b: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(br);
+    names_use(term_sir_helpers@sir_term_at(br, b.inner), name) or names_use(term_sir_helpers@sir_term_at(br, b.right_expr), name)
+}
+
+// A name bound to the element: read into its home (a free home register, or the next frame slot).
+fn pat_bind(name: string, et: string, base: string, boff: int64, pc: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } }, ps: { code: string, e: string, hf: string, off: int64 }) -> { code: string, e: string, hf: string, off: int64 } {
+    c: string <- cls(et);
+    hreg: string <- case pc.regs and length_bytes(c) > 0 of { true -> take_reg(ps.hf, c); false -> "" };
+    in_slot: boolean <- length_bytes(hreg) == 0;
+    h: string <- case in_slot of { true -> slot_home(c, ps.off); false -> hreg };
+    x: string <- case in_slot of { true -> scratch_d(c); false -> hreg };
+    off2: int64 <- case in_slot of { true -> ps.off + cls_bytes(c); false -> ps.off };
+    // a name neither the guard nor the body reads needs no home (and may be of a type not held)
+    case arm_reads(pc.arm, name) == false of {
+    true -> ps;
+    false -> case length_bytes(c) == 0 or is_ident(name) == false of {
+        true -> px_add(ps, nfail("pattern binding"));
+        false -> mk_px(concat(ps.code, concat(pat_load(et, x, base, boff), case in_slot of {
+                true -> concat(store_home(h, x), ns_mark(off2));
+                false -> ""
+            })), env_bind_len(ps.e, name, h, ""), without(ps.hf, hreg), off2)
+    }
+    }
+}
+
+// A nested tuple or record pattern `el` over the element of type et: its pointer is read into a
+// temporary, which stays taken while the nested elements are matched.
+fn pat_nested(el: string, et: string, base: string, boff: int64, pc: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, ps: { code: string, e: string, hf: string, off: int64 }) -> { code: string, e: string, hf: string, off: int64 } {
+    tr: string <- take_reg(pc.tf, "W");
+    is_rec: boolean <- starts_with_s(el, "{");
+    vt: string <- case is_rec of { true -> sum_record_variant(el, et); false -> sum_tuple_variant(el, et) };
+    shape_ok: boolean <- case is_rec of { true -> is_record_agg(vt); false -> is_tuple_agg(vt) };
+    case length_bytes(tr) == 0 or shape_ok == false of {
+        true -> px_add(ps, nfail("nested pattern"));
+        false -> {
+            pc2: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } } <- mk_pc(pc.fl, pc.regs, without(pc.tf, tr), pc.arm);
+            ps2: { code: string, e: string, hf: string, off: int64 } <- px_add(ps, concat(native_machine@nm_memi(false, "w", tr, base, boff), pat_guards(et, vt, tr, pc.fl, k)));
+            case is_rec of {
+                true -> pat_record_rem(prims_record@record_case_inner_body(el), vt, tr, pc2, k, ps2);
+                false -> pat_tuple_elems(substring(el, 1, length_bytes(el) - 1), vt, tr, 0, pc2, k, ps2)
+            }
+        }
+    }
+}
+
+// emit_tuple_pat_elem: element idx of a tuple pattern over tuple type tup_t.
+fn pat_tuple_elem(el: string, tup_t: string, base: string, idx: int64, pc: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, ps: { code: string, e: string, hf: string, off: int64 }) -> { code: string, e: string, hf: string, off: int64 } {
+    et: string <- nsp(prims_tuple@tuple_type_nth_element(tup_t, idx));
+    boff: int64 <- prims_tuple@tuple_field_start_byte_offset(tup_t, idx);
+    s0: string <- native_machine@nm_s0();
+    case el == "_" or length_bytes(el) == 0 or starts_with_s(el, "_:") of {
+        true -> ps;
+        false -> case starts_with_s(el, "\"") of {
+            true -> px_add(ps, nfail("string pattern"));
+            false -> case starts_with_s(el, "(") or starts_with_s(el, "{") of {
+                true -> pat_nested(el, et, base, boff, pc, k, ps);
+                false -> case starts_with_s(el, ":") of {
+                    true -> px_add(ps, concat(native_machine@nm_memi(false, "w", s0, base, boff), lex_cmp("NE", s0, el, pc.fl, k)));
+                    false -> case el == "true" or el == "false" of {
+                        true -> px_add(ps, pat_bool(el, base, boff, pc.fl));
+                        false -> case string_parse@is_integer_literal_text(el) of {
+                            true -> px_add(ps, pat_int(el, et, base, boff, pc.fl));
+                            false -> case prims_tuple@tuple_pattern_elem_binds_name(el) of {
+                                true -> pat_bind(tp_name_of(el), et, base, boff, pc, ps);
+                                false -> px_add(ps, nfail("pattern element"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pat_tuple_elems(inner: string, tup_t: string, base: string, idx: int64, pc: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, ps: { code: string, e: string, hf: string, off: int64 }) -> { code: string, e: string, hf: string, off: int64 } {
+    case idx >= tp_count(inner) of {
+        true -> ps;
+        false -> pat_tuple_elems(inner, tup_t, base, idx + 1, pc, k, pat_tuple_elem(tp_elem_at(inner, idx), tup_t, base, idx, pc, k, ps))
+    }
+}
+
+// emit_record_field_subpat: sub-pattern `sub` of a field of type fty at byte fo.
+fn pat_record_field(sub: string, fty: string, base: string, fo: int64, pc: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, ps: { code: string, e: string, hf: string, off: int64 }) -> { code: string, e: string, hf: string, off: int64 } {
+    s0: string <- native_machine@nm_s0();
+    case sub == "_" of {
+        true -> ps;
+        false -> case prims_record@record_type_starts(sub) and prims_record@record_type_braces_balanced(sub) of {
+            true -> pat_nested(sub, fty, base, fo, pc, k, ps);
+            false -> case sub == "true" or sub == "false" of {
+                true -> case fty == "boolean" of {
+                    true -> px_add(ps, pat_bool(sub, base, fo, pc.fl));
+                    false -> px_add(ps, nfail("boolean pattern"))
+                };
+                false -> case string_parse@is_integer_literal_text(sub) of {
+                    true -> px_add(ps, pat_int(sub, fty, base, fo, pc.fl));
+                    false -> case starts_with_s(sub, ":") of {
+                        true -> px_add(ps, concat(pat_load(fty, s0, base, fo), lex_cmp("NE", s0, sub, pc.fl, k)));
+                        // a name binds the field; anything else (a string literal among them) is not held
+                        false -> pat_bind(sub, fty, base, fo, pc, ps)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// emit_record_case_rem: the fields a record pattern names, over record type type_t (boxed layout).
+fn pat_record_rem(rem: string, type_t: string, base: string, pc: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, ps: { code: string, e: string, hf: string, off: int64 }) -> { code: string, e: string, hf: string, off: int64 } {
+    rin: string <- nsp(rem);
+    case length_bytes(rin) == 0 of {
+        true -> ps;
+        false -> {
+            (seg: string, rest: string) <- prims_record@record_case_field_step(rin);
+            (fname: string, sub: string) <- prims_record@record_field_segment_name_sub(seg);
+            case length_bytes(fname) == 0 of {
+                true -> pat_record_rem(rest, type_t, base, pc, k, ps);
+                false -> {
+                    fo: int64 <- prims_record@offset_bytes_before_field(type_t, fname);
+                    fty: string <- nsp(prims_record@find_field_type_in_record(type_t, fname));
+                    case fo < 8 or length_bytes(fty) == 0 of {
+                        true -> px_add(ps, nfail("record pattern field"));
+                        false -> pat_record_rem(rest, type_t, base, pc, k, pat_record_field(nsp(sub), fty, base, fo, pc, k, ps))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The pattern of branch `br` against the scrutinee in register ts, of type st: the checks (each
+// mismatch branches to fl) and the bindings, with the walk state after them. cx: the arm's bindings
+// in scope, the temporaries free while the scrutinee is live, the free homes, the first free slot.
+fn ev_pattern(br: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, ts: string, st: string, fl: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, regs: boolean, cx: { e: string, tf: string, hf: string, off: int64 }) -> { code: string, e: string, hf: string, off: int64 } {
+    b: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(br);
+    pc: { fl: string, regs: boolean, tf: string, arm: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } } <- mk_pc(fl, regs, cx.tf, br);
+    ps0: { code: string, e: string, hf: string, off: int64 } <- mk_px("", cx.e, cx.hf, cx.off);
+    bt: string <- nsp(b.type_name);
+    case b.value == "record" of {
+        true -> case is_record_agg(bt) of {
+            false -> px_add(ps0, nfail("record pattern type"));
+            true -> pat_record_rem(prims_record@record_case_inner_body(b.name), bt, ts, pc, k, px_add(ps0, pat_guards(st, bt, ts, fl, k)))
+        };
+        false -> {
+            raw: string <- prims_tuple@tuple_pattern_strip_spaces(b.name, 0, "");
+            // a sum-typed scrutinee's arm carries the tuple variant it matches as its type
+            tup_t: string <- case starts_with_s(bt, "(") of { true -> bt; false -> nsp(st) };
+            wrapped: boolean <- length_bytes(raw) > 2 and starts_with_s(raw, "(") and substring(raw, length_bytes(raw) - 1, length_bytes(raw)) == ")";
+            case wrapped and is_tuple_agg(tup_t) of {
+                false -> px_add(ps0, nfail("tuple pattern type"));
+                true -> pat_tuple_elems(substring(raw, 1, length_bytes(raw) - 1), tup_t, ts, 0, pc, k, px_add(ps0, pat_guards(st, tup_t, ts, fl, k)))
+            }
         }
     }
 }
