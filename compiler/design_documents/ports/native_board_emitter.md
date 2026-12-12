@@ -1,6 +1,6 @@
 # Native Thumb-2 board emitter (PQC request item 20, stage (d))
 
-**Status:** Design, 2026-12-11. Nothing is built. This is a design record for one piece of work, not a specification; where it disagrees with [silica-specification.md](../silica-specification.md), the specification wins.
+**Status:** Design, 2026-12-11. Slices 1 and 2 are built (2026-12-12); sections 3.7 and 4 record what slice 2 does. This is a design record for one piece of work, not a specification; where it disagrees with [silica-specification.md](../silica-specification.md), the specification wins.
 
 **Decisions taken by Lee (2026-12-11):**
 
@@ -149,23 +149,46 @@ The auxiliary stack is then touched only by frame allocations, adoption and evac
 
 Step 2 is not started while any function can still fall back, because a VR function cannot honour the new convention.
 
-### 3.7 Buffers and bounds-check hoisting (item 12 built in)
+### 3.7 Buffers and bounds checks (item 12 built in)
 
-Today (`terms/prims/prims_memory.silica`) the index is evaluated as a 64-bit pair into X2, the buffer into X1, the length word loaded into X17 (a frame slot) or a view's literal length, `xt_cmp_flag HS` is run on 64-bit pairs into r10, then `cmp r10,#0; beq.w; bl silica_rt_buf_bounds_failed`, then `[X1, X2, LSL #s]`.
+Today's VR path (`terms/prims/prims_memory.silica`) evaluates the index as a 64-bit pair into X2, the buffer into X1, loads the length word into X17 (a frame slot) or uses a view's literal length, runs `xt_cmp_flag HS` on 64-bit pairs into r10, then `cmp r10,#0; beq.w; bl silica_rt_buf_bounds_failed`, then `[X1, X2, LSL #s]`.
 
-In the native emitter the access is built in two parts.
+**What slice 2 does.** The native emitter handles these buffer forms:
 
-**One-word index and check (no analysis).** A buffer length on a board is below 2^32. So `idx <u len` on 64-bit pairs is `idx.hi == 0 and idx.lo <u len.lo`. The check becomes one `cmp` and `bhs` to a single shared out-of-line abort stub per function, and the address uses the low word only. When the index's SIR type is already a one-word integer, the high-word test goes too. A signed one-word index is checked as unsigned, which also catches negatives.
+- Pointers (string, lifetime, region, buf and buf_view in the normal space with integer elements) are one-word W values as parameters, bindings and arguments. They are never the result of a call or of a function.
+- `read_buf` and `write_buf` on buffers and on views, the twelve byte-order word prims (`read_buf_le16`/`be16`/`le32`/`be32`/`le64`/`be64` and the matching `write_buf_*`), `view_buf`, `view_view`, `buf_length_check`, `xor_buf` and `copy_buf`.
+- In `main`: `fresh_lifetime`, `alloc_region(normal)` and `alloc_buf` with a literal count.
 
-**Hoisting (needs a range fact).** Sources of a provable range, in order of cost:
+**One-word index and one compare.** A buffer length on a board is below 2^32. So `idx <u len` on 64-bit pairs is `idx.hi == 0 and idx.lo <u len.lo`. The check is a test of the index's high word (dropped when the index's SIR type is one word), then one unsigned compare of the low word with the length. Both branch to one shared stub per function, `.Lbb_<fn>: bl silica_rt_buf_bounds_failed`, placed after the body and never fallen into. The address uses the low word only. A signed one-word index is compared as unsigned, which also catches negatives. `silica_rt_buf_bounds_failed` is called as before, so abort reporting is unchanged. The high-word test comes first in every form: the length word is not loaded into the index's high register before it.
 
-1. A literal index against a literal length (`read_buf(b, 3)` on `buf(.., 10)`): decided at compile time, no check. This alone removes the checks of every written-out access (Keccak lanes, S-box tables, PQC's field loads).
-2. The type's length parameter: `buf(L, m, t, N)` with literal N and an index that is `band`-masked or `% N`.
-3. The self-tail-call loop shape `case i >= N of { true -> ..; false -> f(.., i + 1) }` with `i` starting at a literal. In the false arm `0 <= i < N`. `tco_tail_self_calls` already finds the loop. A negative start cannot be excluded for a parameter, so the fact is `i < N` signed and the check shrinks to a sign test, or the function gets a checked entry and an unchecked loop body.
+**When a check is dropped.** Only where it cannot fail:
 
-A small "index range" helper over SIR, shared by the emitters, supplies the facts. The run-time check stays wherever none applies. A range fact carried across calls (for example PQC's `set_tag16(r, b, i, ..)` called from a loop) needs inlining (item 2) or a fact in the callee's signature. That is not proposed here.
+1. A literal index on a view. A view's length is its type's literal N by construction, `view_buf` and `view_view` check it when the view is made, and the type checker rejects a literal index at or past N (E2314).
+2. A literal index on a buffer bound in the same function by `alloc_buf` with a literal count.
 
-Order: one-word check, then fact 1, then fact 3, then fact 2. All are behaviour-identical for programs that do not abort. `silica_rt_buf_bounds_failed` still receives the same arguments, so abort reporting is unchanged.
+A buffer parameter whose type has a literal N is not a proof. The type checker accepts `b: buf(L, normal, uint8, 16) <- alloc_buf(r, n)` with a run-time `n` (E2313 fires only when both numbers are literals and differ), so the N in a type does not bound the run-time length.
+
+**Loop hoisting was not done.** Hoisting needs a range fact inside the function that holds the loop. A Silica loop is a self tail call whose index is a function parameter, so nothing about the index is provable inside one function: the entry value is unknown and a negative start cannot be excluded. The check that remains is the high-word test and one unsigned compare, which is already the whole check. Hoisting depends on an open question (section 7, item 3): a literal-N buffer type becoming a proof. A range fact carried across calls (for example PQC's `set_tag16(r, b, i, ..)` called from a loop) would need inlining (item 2) or a fact in the callee's signature. That is not proposed here.
+
+**Other forms in slice 2.** Shifts and rotates (`shl`, `shr`, `sar`, `rotl`, `rotr`, on one-word values with a literal or run-time amount, and on pairs with a literal amount), `bnot`, negation, the 64-bit multiply of a pair, width conversions, `byte_at`, and the integer, string and boolean prints (a string constant is a label and a byte length). A native `main` calls the three registry init functions first. A frame that allocates (`alloc_buf`) saves the pre-call SP at `[SFP+8]`, restores it after each call, and arms `dyn_release_asm` before a call listed in `dr_call_nodes`.
+
+**The generator is dropped.** `emitter_shared/native_emitter.silica` is edited directly. The template and `expand.py` used in slice 1 are stale and must not be run.
+
+**Fallback report.** `native_report_fallbacks()` in `emitter_core.silica` is a compile-time switch. It is false in the tree. When true, each refused function gets a `# native fallback` line with its reason in the `.sams`. It must stay false for any compiler whose output is compared with goldens.
+
+**What still falls back to the VR path** (per function, section 3.9):
+
+- floats (float32 and float64);
+- lists, records, tuples, closures and function-pointer constants, and actor primitives;
+- a call whose result is not an integer, a boolean or an atom;
+- string operations beyond constants, `byte_at` and print (for example `string_contains`, `concat`);
+- pair `/` and `%`, and pair shifts and rotates by a run-time amount;
+- `fill_buf`, `zeroize`, `random_bytes` and the constant-time prims;
+- buffers and regions outside the normal space, and buffers with non-integer elements;
+- `alloc_buf` with a run-time count, or inside a tail-recursive loop;
+- `print_char`, `print_atom` and the float prints;
+- a `main` whose body is a single call;
+- a frame of more than 1024 bytes of slots, and an expression that needs more than four temporaries.
 
 ### 3.8 Machine layer interface
 
@@ -204,8 +227,20 @@ Each slice is merged only when its gates pass. A function that uses anything fro
 **Slice 1: scalars, let, case, calls, tail calls.**
 Covers: const, var, let; integer and bitwise arithmetic and comparisons on every width (including P class); case on scalars and atoms; direct calls under the step 1 convention; self tail calls (the `L_tcob_` / `L_tco_` shape stays); the machine layer for Thumb-2; the colouring wired to codegen. Estimate: 6,000 to 8,000 lines including the machine layer. First measurable result: `train_int16_recur_0004_steps` (568 B) and the `tag16` functions that have no buffer access.
 
-**Slice 2: buffers, with item 12 built in.**
-Covers: `read_buf`, `write_buf`, views, the byte-order word prims; the one-word index and shared abort stub; hoisting facts 1, 3, 2 (in that order). First measurable result: `fill_tag16`, `set_tag16`, `bulk_keccak_style_absorb`, `view_read_write`, `byte_order_read_values`.
+**Slice 2: buffers, with item 12 built in. Done 2026-12-12.**
+Covers: `read_buf`, `write_buf`, views, the byte-order word prims, `xor_buf`, `copy_buf`, shifts and rotates, prints, and a native `main` (section 3.7); the one-word index and shared abort stub; checks dropped only where they cannot fail. Loop hoisting is not done: see section 3.7 and open question 3. The fallback list is in section 3.7.
+
+Measured `.text` bytes (STM32-L476RG_raw, `item20/measure.sh`):
+
+| Sample | Baseline | Slice 1 | Slice 2 |
+| --- | --- | --- | --- |
+| tag16 | 5,716 | 5,716 | 1,408 |
+| bulk_keccak_style_absorb | 19,432 | 19,432 | 3,412 |
+| view_read_write | 6,576 | 6,576 | 1,296 |
+| byte_order_read_values | 7,240 | 7,240 | 964 |
+| train_int16_recur_0004 | 1,476 | 788 | 788 |
+
+Every function of the four buffer samples is native (`fill_tag16` went from 1,532 to 268 bytes). The 15 suites of the slice run on the physical Nucleo (3,966 pass, 0 fail). New trials are in `trials/native_emitter_buffers_addition`.
 
 **Slice 3: aggregates in frame regions.**
 Covers: tuples, records, sum records and their patterns; node-indexed frame regions off X29; moves of aggregate arguments and the promote-before-the-pointer-leaves-the-frame rule; sret returns. These carry the chunk-15 invariants and are the most likely place for defects.
@@ -256,3 +291,4 @@ Expected results (estimates, not measurements): 15 to 25% of today's bytes for s
 2. **Whether call-protocol step 2 is wanted on the ESP32-S3.** Its windowed ABI already gives callee-kept registers, so the gain may be small and the change to the Xtensa runtime entries is cost. Open. It does not affect the Cortex-M4 work.
 
 Settled, not open (from the notes): the `.rodata.silica_fnames` record and the `FRAME_ENTER` stack check are kept (section 3.5).
+3. **Whether a literal N in a buffer type is a proof of the run-time length.** Today `b: buf(L, normal, uint8, 16) <- alloc_buf(r, n)` with a run-time `n` is accepted, so the type's N proves nothing. If that becomes an error (or a `buf_length_check`), every literal-N buffer type is a proof and bounds-check hoisting (an index known to lie below N) has something to stand on. Open for Lee. Until then slice 2 drops a check only for a literal index on a view or on a buffer allocated in the same function with a literal count.
