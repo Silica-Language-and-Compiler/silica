@@ -91,7 +91,9 @@ if [ -z "$gcc" ] || [ -z "$qemu" ]; then
     echo "toolchain or qemu did not unpack (gcc=${gcc:-missing} qemu=${qemu:-missing})" >&2
     exit 1
 fi
-chmod +x "$gcc" "$qemu" "$root/py/bin/esptool" "$root/py/bin/python"
+# The venv's python is a symlink to the runner's own interpreter, which this user may not chmod
+# ("Operation not permitted" on a hosted runner); venv already made it executable.
+chmod +x "$gcc" "$qemu" "$root/py/bin/esptool"
 
 if [ "$is_linux" = 1 ]; then
     # Espressif's Linux qemu-system-xtensa links these system libraries dynamically.
