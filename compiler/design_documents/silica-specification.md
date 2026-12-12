@@ -226,7 +226,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for device prims on a target without devices and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
-| E2313, E2314, E2323 to E2326 | Buffer lengths, offsets, views; E2326 is a view passed to foreign code | §12.3.3, §22.3.8, §26.3.6 |
+| E2313, E2314, E2323 to E2326 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
 | E2318 | Comparison of regions, references, buffers | §12.2.4 |
 | E2321, W2300, E4037, E4039 | State release proof | §15.1.1.2 |
 | E2401 to E2418, W2401 | Wire transport, carriers, links; E2003 and E2005 for the transport built-ins | §16.4.1 to §16.4.11, §22.19 |
@@ -3565,6 +3565,26 @@ Region-backed collections grow functionally: allocate a fresh region and larger 
 **Errors (E2010).** `buf(R, Space, T, N) requires 4 parameters`; `buf: region identifier R cannot be empty`; `buf: element type T cannot be empty`; `buf: invalid memory space '<s>'`; `buf: length N must be non-negative`; `buf: length N must be a non-negative integer literal or runtime int64 identifier`; `buf: runtime length identifier '<n>' is not in scope`; `buf: runtime length identifier '<n>' must have type int64`. A buffer argument of a buffer built-in that is not a `buf(R, Space, T, N)` is E2010 as well (§22.3.3 to §22.3.7).
 
 **Lifetime mismatch (E2003).** A buffer travels with the region it was made in: its lifetime `L` is the region's. A buffer of lifetime `L1` where a buffer of lifetime `L2` is expected is E2003 and cites this section. The message names the buffer's lifetime, the lifetime expected and, for a call argument, the parameter by position: `type mismatch: b is a buffer of lifetime L1, but parameter 1 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass b together with that region`. Pass the buffer together with the region it was made in (§10.3.1).
+
+**A buffer parameter that takes a buffer of any length.** When a function declares a parameter `p: buf(L, Space, T, n)` whose length `n` is an `int64` parameter of the same function, a call may pass a buffer whose length is spelled differently: a literal, or a name other than `n`. The lifetime, the memory space and the element type must still match the parameter's (a mismatch there is E2003, as before). The argument given for `n` in that call is the length the function is told, and the call holds it equal to the length of the buffer passed:
+
+```
+fn at(rm: region(LM, normal), msg_n: int64, msg: buf(LM, normal, uint8, msg_n), i: int64) -> uint8 { ... }
+
+at(r, 16, lit, 3)        // lit: buf(L1, normal, uint8, 16): two equal literals, accepted, nothing checked at run time
+at(r, n, dyn, 2)         // dyn: buf(L1, normal, uint8, n), n another name than msg_n: one run-time check
+at(r, given, lit, 3)     // literal-length buffer, a name for msg_n: one run-time check
+at(r, 15, lit, 3)        // ✗ E2313: lit has length 16, msg_n is 15 in this call
+at(r, k + 1, lit, 3)     // ✗ E2313: the argument for msg_n is neither a literal nor a name
+```
+
+The accepted shapes are these. The buffer's length is a literal or a name, and the argument for `n` is an integer literal or a plain name; the argument for `n` must not be any other expression, because the call reads it a second time to make the comparison and an expression with effects must not run twice. The rule holds for calls to functions of the same module and of other modules, for recursive calls and for calls in tail position, and for a function with several buffer parameters, each with its own length parameter.
+
+The comparison is made where the call is made. When the length argument and the buffer's length are both literals and differ, the call is rejected at compile time with E2313 (`buffer length mismatch: update is given a buffer of length 1568 for a parameter of length msg_n, and msg_n is 1024 in this call`, reported at the buffer argument); when they are equal literals nothing is checked at run time. When either is a name, the call compares the argument's value with the length stored with the buffer once, before the function runs, and a difference ends the actor with `(:explicit, :buf_bounds)` as an out-of-bounds index does, or aborts with status 71 in `main` (§12.3.1, §15.4.6). An argument for `n` that is neither a literal nor a name is E2313 as well (`buffer length: msg_n is the length of a buffer parameter of update and the buffer given has length 1568, so the argument for msg_n must be an integer literal or a name (it is compared with the buffer's length where the call is made)`, reported at the length argument). Inside the function `n` is the value passed, and for a call under this rule it equals the buffer's length.
+
+When the buffer passed has a length spelled exactly as the parameter's (`buf(L1, normal, uint8, msg_n)` for `buf(LM, normal, uint8, msg_n)`, as in a recursive call that passes its own parameters on), the call is accepted as before and no check is made. Buffer safety never depended on the check: every access to a buffer is tested against the length stored with the buffer, not against the type.
+
+Not covered: a buffer with a named length inside a tuple or record parameter type, in a return type, or in the type of a function value; a call through a function value; a call to a foreign binding (§26); a function with another function of the same name and arity; and a named length that is not an `int64` parameter of the function. In those places a buffer whose length is spelled differently from the parameter's is E2003, as before.
 
 A **buffer view**, `buf_view(L, Space, T, N)`, names a window of `N` elements of a buffer or view without copying it. `N` is a non-negative integer literal. Its rules, its built-ins and where a view may and may not go are in §22.3.8.
 
@@ -7545,7 +7565,7 @@ x: int <- read_buf(buf, 5)           // ✓ valid index
 y: int <- read_buf(buf, 15)          // ✗ E2314 (literal index outside 0..9); with a run-time index, the actor ends with (:explicit, :buf_bounds)
 ```
 
-A length mismatch between two buffers (or views) that a built-in needs equal, when both lengths are literals, is **E2313** (§22.3.5, §22.3.7, §22.3.8). A literal offset, index or count outside a buffer is **E2314** (§22.3.3, §22.3.6, §22.3.8); the run-time form ends the actor as above.
+A length mismatch between two buffers (or views) that a built-in needs equal, when both lengths are literals, is **E2313** (§22.3.5, §22.3.7, §22.3.8). A call that passes a buffer for a parameter whose length is a named `int64` parameter holds the argument given for that name equal to the buffer's length: two differing literals, or a length argument that is neither a literal nor a name, are **E2313** at compile time, and any other difference is found by one check at the call and ends the actor with `(:explicit, :buf_bounds)` like an out-of-bounds index (abort 71 in `main`) (§4.4.4). A literal offset, index or count outside a buffer is **E2314** (§22.3.3, §22.3.6, §22.3.8); the run-time form ends the actor as above.
 
 ### 12.4 Memory Safety Guarantees
 
