@@ -97,6 +97,7 @@ integrate-run:
 		exit 1; \
 	fi; \
 	rm -f *.sams *.iface silica.compile.order silica.needs_runtime silica.atoms silica.shapes silica.link __silica_runtime.sams; \
+	$(call INTEGRATE_TARGET_FAIL_TRIALS); \
 	echo "Compiling with silica-compiler..."; \
 	if ! { $(call RUN_SILICA_COMPILER_ISOLATING_WITH,$(abspath $(SILICA_COMPILER))); }; then \
 		echo "❌❌ $(MSG_PREFIX)compilation failed"; \
@@ -216,7 +217,7 @@ clean:
 		[ -f "$$s" ] || continue; \
 		$(call TRIAL_RM_UNTRACKED,"$${s%.sams}"); \
 	done
-	rm -f *.sams *.o *.iface silica.config silica.compile.order silica.needs_runtime silica.atoms silica.shapes silica.link .integrate_counts
+	rm -f *.cur_fail *.sams *.o *.iface silica.config silica.compile.order silica.needs_runtime silica.atoms silica.shapes silica.link .integrate_counts
 	rm -rf .trial_stdlib
 	@for sub in $(SUB_TRIALS); do [ -f "$(THIS_DIR)$$sub/Makefile" ] && $(MAKE) --no-print-directory -C "$(THIS_DIR)$$sub" clean; done; true
 	@echo "✅ $(MSG_PREFIX)Clean complete"

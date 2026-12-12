@@ -285,6 +285,44 @@ if [ -s silica.compile.rejected ]; then \
 fi
 endef
 
+# ---- a run trial that this target must reject: <stem>.<target>.golden_fail beside it ----------------
+# A run trial (it has a .scout) whose compile on one target is correctly an error -- e.g. a carrier kind
+# that target's transport pack does not list -- keeps <stem>.<target>.golden_fail (GOLDEN_FAIL_EXT, so
+# never on the Mac, where a plain <stem>.golden_fail is not looked at here). On that target the trial
+# is taken out of silica.config (a rejected unit would abort the batch), compiled alone as the
+# compile-failure trials are, its output captured to <stem>.cur_fail and compared with the golden:
+# one ok or one ko, like any error trial. Call after silica.config exists and before the batch compile;
+# the caller needs ok/ko/failed initialised, and MSG_PREFIX set. Empty (a no-op) on the Mac.
+define INTEGRATE_TARGET_FAIL_TRIALS
+if [ -n "$(GOLDEN_FAIL_EXT)" ]; then \
+for tf_gf in *$(GOLDEN_FAIL_EXT).golden_fail; do \
+	[ -f "$$tf_gf" ] || continue; \
+	tf_base=$${tf_gf%$(GOLDEN_FAIL_EXT).golden_fail}; \
+	[ -f "$$tf_base.silica" ] && [ -f "$$tf_base.scout" ] || continue; \
+	awk -v u="$$tf_base.silica" '$$0 != u' silica.config > silica.config.next && mv silica.config.next silica.config; \
+	tf_tmp=$$(mktemp -d); \
+	ln -s "$$PWD/$$tf_base.silica" "$$tf_tmp/$$tf_base.silica"; \
+	echo "$$tf_base.silica" > "$$tf_tmp/silica.config"; \
+	$(call TRIAL_SUPPORT_IN_TMP,$$tf_tmp,$$tf_base.silica); \
+	if grep -q ':etf' "$$tf_base.silica"; then ln -s "$(abspath $(_SILICA_COMPILER_MK_DIR)../compiler/stdlib/wire_etf.silica)" "$$tf_tmp/wire_etf.silica" && echo wire_etf.silica >> "$$tf_tmp/silica.config"; fi; \
+	for tf_m in WireFormat Carrier Link; do if grep -q "use $$tf_m;" "$$tf_base.silica"; then ln -s "$(abspath $(_SILICA_COMPILER_MK_DIR)../compiler/stdlib)/$$tf_m.silica" "$$tf_tmp/$$tf_m.silica" && echo $$tf_m.silica >> "$$tf_tmp/silica.config"; fi; done; \
+	if grep -q "use wireframe;" "$$tf_base.silica"; then ln -s "$(abspath $(_SILICA_COMPILER_MK_DIR)../compiler/stdlib/wireframe.silica)" "$$tf_tmp/wireframe.silica" && echo wireframe.silica >> "$$tf_tmp/silica.config"; fi; \
+	(cd "$$tf_tmp" && { $(call RUN_SILICA_COMPILER_QUIET_WITH,"$(abspath $(SILICA_COMPILER))"); }) > "$$tf_base.cur_fail" 2>&1 || true; \
+	rm -rf "$$tf_tmp"; \
+	if diff -q "$$tf_base.cur_fail" "$$tf_gf" > /dev/null 2>&1; then \
+		echo "✅✅ $(MSG_PREFIX)$$tf_base"; \
+		$(INTEGRATE_DOT_OK); \
+		ok=$$((ok + 1)); \
+	else \
+		echo "❌❌ $(MSG_PREFIX)$$tf_base: .cur_fail differs from $$tf_gf"; \
+		$(INTEGRATE_DOT_FAIL); \
+		diff "$$tf_base.cur_fail" "$$tf_gf" || true; \
+		ko=$$((ko + 1)); failed=1; \
+	fi; \
+done; \
+fi
+endef
+
 # $(call TRIAL_RM_UNTRACKED,<files>): remove build outputs, but never a file git tracks. Some built trial
 # executables (Mach-O) are tracked in the repository; a clean must not delete them. A tracked file that is
 # left behind is overwritten by the next successful link, and a trial whose assemble or link fails is
