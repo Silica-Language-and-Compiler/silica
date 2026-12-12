@@ -115,6 +115,11 @@ export nm_zero_fill/2;
 export nm_call_user_dyn/2;
 export nm_aux_sp/1;
 export nm_buf_move/3;
+export nm_slot_addr/2;
+export nm_x8_save/1;
+export nm_sret_copy/2;
+export nm_call_user_agg/3;
+export nm_dyn_reset/0;
 
 // --- register file ---------------------------------------------------------------------------
 
@@ -794,4 +799,60 @@ fn nm_aux_sp(d: string) -> string {
 // literal element count for two views.
 fn nm_buf_move(with_xor: boolean, sh: int64, view_count: string) -> string {
     arm_isa@xt_buf_move(with_xor, "X1", "X2", sh, "silica_rt_buf_bounds_failed", view_count)
+}
+
+// --- slice 3: aggregates ---------------------------------------------------------------------
+
+// d = the address of byte `off` of the frame's slot area (a record or tuple literal's frame region).
+fn nm_slot_addr(d: string, off: int64) -> string {
+    ins("XADDR", a2(d, arm_vr@xt_itos(off)))
+}
+
+// At entry of a function whose result is a record or tuple: the caller's result buffer (the low
+// word of X8, [r9, #40]; 0 for none) goes to the frame slot at `off`, before any call overwrites X8
+// (emitter_core sret_save_x8).
+fn nm_x8_save(off: int64) -> string {
+    concat(tp_word("ldr", "r12", 40), ins("XS32", a3("r12", arm_vr@xt_itos(off), "r10")))
+}
+
+fn sret_copy_words(i: int64, n: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            o: string <- concat("#", arm_vr@xt_itos(i * 4));
+            concat(concat(ins("ldr", concat("r1, [r0, ", concat(o, "]"))), ins("str", concat("r1, [r2, ", concat(o, "]")))), sret_copy_words(i + 1, n))
+        }
+    }
+}
+
+// At the end of such a function, the result's address in r0 (emitter_core sret_tuple_epilogue_copy):
+// with a buffer saved at `off` that is not the result itself, the result's `words` 8-byte words are
+// copied there and the buffer is the answer; with none (0) the result stays where the body built it,
+// in this frame, which the caller adopts or evacuates. r1 and r2 are free (the result is one word).
+fn nm_sret_copy(off: int64, words: int64) -> string {
+    head: string <- concat(concat(ins("XL32", a2("r2", arm_vr@xt_itos(off))), concat(ins("cmp", "r2, #0"), ins("beq.w", "84f"))), concat(ins("cmp", "r0, r2"), ins("beq.w", "84f")));
+    concat(head, concat(sret_copy_words(0, words * 2), concat(ins("mov", "r0, r2"), "84:\n")))
+}
+
+// A user call whose result is a record or tuple: X8 = 0 (no result buffer: the callee leaves its
+// result in its own frame), the pre-call SP saved in the frame record, the call, and then `post`, the
+// assembler macro the target's emitter_core defines for this call site with the text of
+// terms/call.silica call_post_sp_asm (the callee's frame is adopted, or the result is evacuated
+// through its type descriptor). The result's address is in r0. `release` as nm_call_user_dyn.
+fn nm_call_user_agg(sym: string, release: boolean, post: string) -> string {
+    x8: string <- concat(ins("movw", "r10, #0"), concat(tp_word("str", "r10", 40), tp_word("str", "r10", 44)));
+    drop: string <- case release of {
+        true -> arm_frame@dyn_release_asm();
+        false -> ""
+    };
+    savep: string <- concat(tp_word("ldr", "r11", arm_vr@vr_vsp_off()), ins("XS32", "r11, SFP+8, r10"));
+    concat(concat(drop, concat(savep, x8)), concat(arm_isa@xt_call(sym), ins(post, "")))
+}
+
+// Before the jump of a self tail call whose parameters are all frame-free scalars: the iteration's
+// dynamic part (frame allocations, adopted and evacuated results) is dropped, SP and the floor back
+// at the frame's entry SP (emitter_core tco_restart_stub; arm_frame dyn_release_asm, whose test
+// always holds in a native frame: it has no transient pushes).
+fn nm_dyn_reset() -> string {
+    arm_frame@dyn_release_asm()
 }

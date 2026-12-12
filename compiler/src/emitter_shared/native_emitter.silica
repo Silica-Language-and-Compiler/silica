@@ -69,6 +69,9 @@ use module_linkage;
 use emitter_effects;
 use term_sir_helpers;
 use native_machine;
+use prims_tuple;
+use prims_record;
+use term_child_spec;
 
 export sig_ok/3;
 export emit_fn/5;
@@ -353,11 +356,55 @@ fn cls(t: string) -> string {
     c: string <- cls_scalar(t);
     case length_bytes(c) > 0 of {
         true -> c;
-        false -> case is_ptr_type(t) of {
+        false -> case is_ptr_type(t) or is_agg_type(t) of {
             true -> "W";
             false -> ""
         }
     }
+}
+
+// --- slice 3: record and tuple types ---------------------------------------------------------
+//
+// A record or tuple value is one word, the address of its words: a W value like the pointers above.
+// The types handled are the ones returned through the caller's result buffer (prims_tuple
+// is_sret_aggregate_type): a plain tuple of two or more elements (not a sum, not a behaviour's
+// (:reply, ..) / (:no_reply, ..) result) and a record in the boxed layout (the shape word, then one
+// 8-byte word per field; not a sum, not one of the records the actor runtime lays out itself, not a
+// child spec). Layouts are the VR path's (terms/prims/prims_tuple, prims_record): element i of a
+// tuple at byte 8 * i; a record's field at prims_record offset_bytes_before_field.
+fn is_agg_type(t: string) -> boolean {
+    case length_bytes(t) < 2 of {
+        true -> false;
+        false -> case substring(t, 0, 1) of {
+            "(" -> prims_tuple@is_sret_aggregate_type(t) and prims_tuple@count_type_elements(t) >= 2;
+            "{" -> prims_tuple@is_sret_aggregate_type(t) and term_child_spec@is_child_spec_record_type(t) == false;
+            _: string -> false
+        }
+    }
+}
+
+fn is_tuple_agg(t: string) -> boolean {
+    is_agg_type(t) and substring(t, 0, 1) == "("
+}
+
+fn is_record_agg(t: string) -> boolean {
+    is_agg_type(t) and substring(t, 0, 1) == "{"
+}
+
+// The class of a function's or a call's result: a scalar's, or W for a record or tuple.
+fn cls_res(t: string) -> string {
+    c: string <- cls_scalar(t);
+    case length_bytes(c) > 0 of {
+        true -> c;
+        false -> case is_agg_type(t) of {
+            true -> "W";
+            false -> ""
+        }
+    }
+}
+
+fn is_agg_prim(name: string) -> boolean {
+    name == "tuple_proj" or name == "record_proj" or name == "tuple_make" or name == "record_make"
 }
 
 // The scalar classes: "W", "P", or "" for a type that is not an integer, a boolean or an atom.
@@ -545,10 +592,11 @@ fn types_ok(ptypes: string, n: int64) -> boolean {
     }
 }
 
-// A function whose parameters (at most 8) and result are all W or P values.
+// A function whose parameters (at most 8) are all W or P values and whose result is a scalar, a
+// record or a tuple.
 fn sig_ok(param_names: string, param_types: string, return_type: string) -> boolean {
     np: int64 <- count_items(param_names, "|");
-    length_bytes(cls_scalar(return_type)) > 0 and np <= 8 and types_ok(param_types, np)
+    length_bytes(cls_res(return_type)) > 0 and np <= 8 and types_ok(param_types, np)
 }
 
 fn const_ok(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
@@ -721,10 +769,77 @@ fn call_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
     na: int64 <- count_items(args, ",");
     case is_print(n.name) of {
         true -> print_ok(t, fns);
-        false -> length_bytes(cls_scalar(n.type_name)) > 0 and callee_known(n.name, fns) and na <= 8
+        false -> length_bytes(cls_res(n.type_name)) > 0 and callee_known(n.name, fns) and na <= 8
             and length_bytes(emitter_effects@barrier_before_call(n.value)) == 0
             and length_bytes(emitter_effects@barrier_after_call(n.value)) == 0
             and args_ok(t, args, 0, na, fns)
+    }
+}
+
+// --- slice 3: projections and literals of records and tuples ---------------------------------
+//
+// SIR shapes (sir_generator; terms/term_emit_kind_compound_part1): tuple_proj(inner = the tuple,
+// right = the index constant); record_proj(value = the field, inner = the record); a tuple literal
+// is a chain tuple_make(inner = element, right = the next link) whose last link's right is the last
+// element itself, the element count being the type's; a record literal is a chain
+// record_make(value = the field, inner = its value, right = the next link or nothing).
+
+// An operand of a literal: a value of a class this emitter holds.
+fn elem_ok(a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> boolean {
+    a.root >= 0 and length_bytes(cls(vtype(a))) > 0 and is_void_node(a) == false and body_ok(a, fns)
+}
+
+fn tuple_elems_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, left: int64, fns: string) -> boolean {
+    case left <= 1 of {
+        true -> elem_ok(t, fns);
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+            n.kind == 6 and n.name == "tuple_make" and n.inner >= 0 and n.right_expr >= 0
+                and elem_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and tuple_elems_ok(term_sir_helpers@sir_term_at(t, n.right_expr), left - 1, fns)
+        }
+    }
+}
+
+// Every link names a field of record type R whose type this emitter holds, with a value of that
+// class (a constant takes the class of its place).
+fn record_fields_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, R: string, fns: string) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.kind == 6 and n.name == "record_make" and n.inner >= 0 of {
+        false -> false;
+        true -> {
+            a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+            fty: string <- prims_record@find_field_type_in_record(R, n.value);
+            c: string <- cls(fty);
+            here: boolean <- length_bytes(fty) > 0 and prims_record@offset_bytes_before_field(R, n.value) >= 8 and length_bytes(c) > 0
+                and elem_ok(a, fns) and (cls(vtype(a)) == c or term_sir_helpers@sir_term_root_node(a).kind == 0);
+            here and (n.right_expr < 0 or record_fields_ok(term_sir_helpers@sir_term_at(t, n.right_expr), R, fns))
+        }
+    }
+}
+
+fn record_chain_len(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case t.root >= 0 and n.kind == 6 and n.name == "record_make" of {
+        true -> 1 + record_chain_len(term_sir_helpers@sir_term_at(t, n.right_expr));
+        false -> 0
+    }
+}
+
+fn agg_prim_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+    case n.name of {
+        "tuple_proj" -> {
+            ix: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.right_expr));
+            n.inner >= 0 and n.right_expr >= 0 and is_tuple_agg(vtype(a)) and ix.kind == 0 and length_bytes(ix.value) > 0 and length_bytes(ix.value) <= 4 and digits_only(ix.value, 0)
+                and string_parse@string_to_int64(ix.value) < prims_tuple@count_type_elements(vtype(a))
+                and length_bytes(cls(n.type_name)) > 0 and body_ok(a, fns)
+        };
+        "record_proj" -> n.inner >= 0 and is_record_agg(vtype(a)) and prims_record@offset_bytes_before_field(vtype(a), n.value) >= 8
+            and length_bytes(cls(n.type_name)) > 0 and body_ok(a, fns);
+        "tuple_make" -> is_tuple_agg(n.type_name) and tuple_elems_ok(t, prims_tuple@count_type_elements(n.type_name), fns);
+        "record_make" -> is_record_agg(n.type_name) and record_chain_len(t) == prims_record@count_record_fields(n.type_name) and record_fields_ok(t, n.type_name, fns);
+        _: string -> false
     }
 }
 
@@ -765,7 +880,10 @@ fn body_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                 5 -> call_ok(t, fns);
                 6 -> case prim_ok(n.name) of {
                     true -> body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and body_ok(term_sir_helpers@sir_term_at(t, n.right_expr), fns);
-                    false -> prim2_ok(t, fns)
+                    false -> case is_agg_prim(n.name) of {
+                        true -> agg_prim_ok(t, fns);
+                        false -> prim2_ok(t, fns)
+                    }
                 };
                 _: int64 -> false
             }
@@ -830,11 +948,11 @@ fn call_flags(nodes: List[{ kind: int64, type_name: string, value: string, name:
     }
 }
 
-fn has_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }) -> boolean {
+fn has_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> boolean {
     flag_at(k.cf, t.root)
 }
 
-fn is_tco_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }) -> boolean {
+fn is_tco_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> boolean {
     t.root >= 0 and term_sir_helpers@sir_term_root_node(t).kind == 4 and tco_listed(k.tco, t.root)
 }
 
@@ -953,7 +1071,7 @@ fn arg_d(i: int64, c: string) -> string {
     }
 }
 
-fn label_of(k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, idx: int64, tag: string) -> string {
+fn label_of(k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, idx: int64, tag: string) -> string {
     concat(".Ln", concat(itos(idx), concat(tag, concat("_", k.uid))))
 }
 
@@ -967,7 +1085,7 @@ fn atom_index(atoms: string, lexeme: string) -> int64 {
     }
 }
 
-fn const_val(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }) -> int64 {
+fn const_val(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> int64 {
     case is_bool_type(n.type_name) of {
         true -> case n.value == "true" of { true -> 1; false -> 0 };
         false -> case n.type_name == "atom" of {
@@ -987,11 +1105,11 @@ fn movi_d(d: string, v: int64) -> string {
 }
 
 // "L_str_<n>:<bytes>" of the string constant at node idx ("" when the target gave none).
-fn str_entry(k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, idx: int64) -> string {
+fn str_entry(k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, idx: int64) -> string {
     kv_last(k.strs, itos(idx))
 }
 
-fn ev_const(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }) -> string {
+fn ev_const(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case n.type_name == "string" of {
         false -> movi_d(d, const_val(n, k));
@@ -1033,7 +1151,7 @@ fn mk_cx(e: string, tf: string, hf: string, off: int64) -> { e: string, tf: stri
 //   tf   temporaries free for this subtree; hf: home registers free for bindings in it
 //   off  first free byte of the frame's slot area
 
-fn ev(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case n.kind of {
         0 -> ev_const(t, d, k);
@@ -1048,14 +1166,14 @@ fn ev(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: st
 }
 
 // ev into a register taken from a free list: none left means the function falls back.
-fn evx(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn evx(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     case length_bytes(d) == 0 of {
         true -> nfail("out of temporaries");
         false -> ev(t, d, k, e, tf, hf, off)
     }
 }
 
-fn ev_let(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_let(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     rhs: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -1100,7 +1218,7 @@ fn w_op(dop: string, isdiv: boolean, d: string, a: string, b: string) -> string 
 
 // One-word arithmetic: left into d, then the right operand (a constant, a register variable, or a
 // temporary). A right operand with a call in it runs with the left value parked in a frame slot.
-fn ev_arith_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mop: string, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_arith_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mop: string, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     lt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -1147,7 +1265,7 @@ fn p_op(mop: string, d: string, a: string, b: string) -> string {
 }
 
 // Pair arithmetic (add sub and orr eor), the same shape on register pairs.
-fn ev_arith_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mop: string, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_arith_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mop: string, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     lt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -1182,7 +1300,7 @@ fn ev_arith_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
 }
 
 // and / or. With a label id on the node the VR path short-circuits, without one it evaluates both.
-fn ev_logic(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_logic(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case length_bytes(n.value) > 0 of {
         false -> ev_arith_w(t, case n.name == "and" of { true -> "and"; false -> "orr" }, d, k, e, tf, hf, off);
@@ -1230,7 +1348,7 @@ fn fin_pi(mode: string, x: string, cond: string, a: string, v: int64) -> string 
     }
 }
 
-fn cmp_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, cond: string, mode: string, x: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn cmp_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, cond: string, mode: string, x: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     e: string <- cx.e;
     tf: string <- cx.tf;
     hf: string <- cx.hf;
@@ -1269,7 +1387,7 @@ fn cmp_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, name:
     }
 }
 
-fn cmp_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, cond: string, mode: string, x: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn cmp_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, cond: string, mode: string, x: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     e: string <- cx.e;
     tf: string <- cx.tf;
     hf: string <- cx.hf;
@@ -1312,7 +1430,7 @@ fn cmp_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name:
 
 // The operand class and signedness of a compare are its left operand's (the right one's when the
 // left is a constant), as the VR path's prim dispatch has them. bool and atom operands: eq / nq only.
-fn ev_cmp(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mode: string, x: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_cmp(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, mode: string, x: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     lt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -1331,7 +1449,7 @@ fn ev_cmp(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
 }
 
 // Code that jumps to fl_l when boolean node t is false, and falls through when it is true.
-fn ev_cond(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fl_l: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_cond(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fl_l: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case n.kind == 6 and is_cmp(n.name) of {
         true -> ev_cmp(t, "br", fl_l, k, e, tf, hf, off);
@@ -1351,15 +1469,18 @@ fn ev_cond(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
     }
 }
 
-fn ev_prim(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_prim(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case is_prim2(n.name) of {
         true -> ev_prim2(t, d, k, mk_cx(e, tf, hf, off));
-        false -> ev_prim1(t, d, k, e, tf, hf, off)
+        false -> case is_agg_prim(n.name) of {
+            true -> ev_agg(t, d, k, mk_cx(e, tf, hf, off));
+            false -> ev_prim1(t, d, k, e, tf, hf, off)
+        }
     }
 }
 
-fn ev_prim1(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_prim1(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     mop: string <- arith_mop(n.name);
     case length_bytes(mop) > 0 of {
@@ -1391,7 +1512,7 @@ fn ev_prim1(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
 
 // --- case ------------------------------------------------------------------------------------
 
-fn jump_unless_tco(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, dn_l: string) -> string {
+fn jump_unless_tco(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, dn_l: string) -> string {
     case is_tco_call(body, k) of {
         true -> "";
         false -> native_machine@nm_jump(dn_l)
@@ -1420,7 +1541,7 @@ fn case_is_bool_pair(t: { nodes: List[{ kind: int64, type_name: string, value: s
         and (b2.value == "wild" or (b2.value == "bool" and (b2.name == b1.name) == false))
 }
 
-fn ev_case(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_case(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     scrut: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     seq: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -1464,7 +1585,7 @@ fn ev_case(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
 // The branches in order: pattern check (to the next branch on a mismatch), binding, guard, body.
 // tf: temporaries for a body (the scrutinee is dead there); tfg: for a guard (it is still live).
 // After the last branch comes the no-clause abort, unless that branch always matches.
-fn ev_branches(seq: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, ts: string, st: string, d: string, dn_l: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, tfg: string, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_branches(seq: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, ts: string, st: string, d: string, dn_l: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, tfg: string, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     e: string <- cx.e;
     tf: string <- cx.tf;
     hf: string <- cx.hf;
@@ -1539,7 +1660,7 @@ fn last_complex(t: { nodes: List[{ kind: int64, type_name: string, value: string
 
 // Computed arguments, in order, each in the result pair with every temporary free. All but the last
 // are parked in frame slots (a later argument may call); the last stays in the result pair.
-fn stage_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, lastc: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn stage_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, lastc: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     e: string <- cx.e;
     hf: string <- cx.hf;
     off: int64 <- cx.off;
@@ -1566,7 +1687,7 @@ fn stage_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
 
 // Every argument but the last computed one into its place: constants and variables directly, parked
 // values from their slots (the same offsets stage_args gave them).
-fn place_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, lastc: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn place_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, lastc: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     e: string <- cx.e;
     hf: string <- cx.hf;
     off: int64 <- cx.off;
@@ -1590,7 +1711,7 @@ fn place_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
     }
 }
 
-fn ev_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, tf: string, hf: string, off: int64) -> string {
+fn ev_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case is_tco_call(t, k) of {
         true -> ev_tco(t, k, e, hf, off);
@@ -1600,7 +1721,7 @@ fn ev_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
             false -> nfail("print value")
         };
         false -> {
-            rc: string <- cls_scalar(n.type_name);
+            rc: string <- cls_res(n.type_name);
             args: string <- call_args(t);
             na: int64 <- count_items(args, ",");
             bound: boolean <- length_bytes(kv_last(e, bare_name(n.name))) > 0;
@@ -1615,10 +1736,15 @@ fn ev_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                     };
                     placed: string <- place_args(t, args, 0, na, lastc, k, mk_cx(e, "", hf, off));
                     sym: string <- module_linkage@asm_linkage_symbol_for_call(concat("X0|_lm=", k.md), n.name);
-                    call_code: string <- case k.dyn == "1" of {
-                        // the VR path drops the frame's dynamic part before a call the target lists (fx.dr)
-                        true -> native_machine@nm_call_user_dyn(sym, tco_listed(k.dr, t.root));
-                        false -> native_machine@nm_call_user(sym)
+                    call_code: string <- case is_agg_type(n.type_name) of {
+                        // a record or tuple result: the callee's frame is adopted or the result evacuated
+                        // by the site's macro (post_macro; the target's emitter_core defines it)
+                        true -> native_machine@nm_call_user_agg(sym, tco_listed(k.dr, t.root), post_macro(t.root));
+                        false -> case k.dyn == "1" of {
+                            // the VR path drops the frame's dynamic part before a call the target lists (fx.dr)
+                            true -> native_machine@nm_call_user_dyn(sym, tco_listed(k.dr, t.root));
+                            false -> native_machine@nm_call_user(sym)
+                        }
                     };
                     concat(concat(staged, concat(from_ret, placed)), concat(call_code, mov_regs(d, ret_d(rc))))
                 }
@@ -1663,14 +1789,14 @@ fn later_refs(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
     }
 }
 
-fn any_arg_calls(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }) -> boolean {
+fn any_arg_calls(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> boolean {
     case i >= n of {
         true -> false;
         false -> has_call(arg_term(t, args, i), k) or any_arg_calls(t, args, i + 1, n, k)
     }
 }
 
-fn tco_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, anycall: boolean, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn tco_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64, anycall: boolean, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     e: string <- cx.e;
     tf: string <- cx.tf;
     hf: string <- cx.hf;
@@ -1710,12 +1836,20 @@ fn tco_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
     }
 }
 
-fn ev_tco(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, e: string, hf: string, off: int64) -> string {
+fn ev_tco(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, hf: string, off: int64) -> string {
     args: string <- call_args(t);
     na: int64 <- count_items(args, ",");
     case na == count_items(k.pn, "|") of {
         false -> nfail("tail call arity");
-        true -> concat(tco_args(t, args, 0, na, any_arg_calls(t, args, 0, na, k), k, mk_cx(e, native_machine@nm_temps(), hf, off)), native_machine@nm_jump(k.lp))
+        true -> {
+            // a loop over frame-free scalars drops the iteration's dynamic part; one whose parameters can
+            // carry pointers keeps it (emitter_core tco_restart_stub)
+            reset: string <- case k.dyn == "1" and k.tff == "1" of {
+                true -> native_machine@nm_dyn_reset();
+                false -> ""
+            };
+            concat(tco_args(t, args, 0, na, any_arg_calls(t, args, 0, na, k), k, mk_cx(e, native_machine@nm_temps(), hf, off)), concat(reset, native_machine@nm_jump(k.lp)))
+        }
     }
 }
 
@@ -1786,15 +1920,18 @@ fn param_moves(ph: string, i: int64) -> string {
 // then emits the function through the VR path; fallback_note turns the answer into the reason). `tco`: the self tail calls that become jumps (",i,j," node indices, "" for
 // none); `atoms`: "|lexeme=index" for every atom the body names; `fns`: the names of the module's
 // functions, each between newlines. These five arrive as one record (at most 8 parameters, E1070).
-fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string, return_type: string, fx: { md: string, uid: string, tco: string, atoms: string, fns: string, strs: string, ok: string, dr: string }) -> string {
+fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string, return_type: string, fx: { md: string, uid: string, tco: string, atoms: string, fns: string, strs: string, ok: string, dr: string, shp: string, dag: string, tff: string }) -> string {
     md: string <- fx.md;
     uid: string <- fx.uid;
     tco: string <- fx.tco;
     atoms: string <- fx.atoms;
     fns: string <- fx.fns;
-    allocates: boolean <- nodes_have_prim(body.nodes, "alloc_buf");
-    // a frame that allocates keeps its dynamic part, which a loop restart would have to settle
-    alloc_ok: boolean <- allocates == false or length_bytes(tco) == 0;
+    has_buf: boolean <- nodes_have_prim(body.nodes, "alloc_buf");
+    // a frame whose dynamic part is used (a frame buffer, a literal built there, the adopted or
+    // evacuated result of a call) records the pre-call SP at every call
+    allocates: boolean <- has_buf or nodes_need_dyn(body.nodes, fx.dag == "1");
+    // a frame buffer is kept for the function's life, which a loop restart would have to settle
+    alloc_ok: boolean <- has_buf == false or length_bytes(tco) == 0;
     case alloc_ok and sig_ok(param_names, param_types, return_type) and body_ok(body, fns) of {
         false -> case alloc_ok and sig_ok(param_names, param_types, return_type) of {
             false -> "!signature or frame allocation";
@@ -1804,17 +1941,32 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
             np: int64 <- count_items(param_names, "|");
             cf_flags: string <- call_flags(body.nodes, tco);
             is_leaf: boolean <- flag_at(cf_flags, body.root) == false;
-            ph: string <- param_homes(param_types, 0, np, is_leaf, native_machine@nm_homes(), 0);
+            // the slot area: the frame regions of the record and tuple literals (rg_walk), the saved
+            // result buffer of a function that returns one, the parameter slots, then the walk's own
+            rg: string <- case fx.dag == "1" of {
+                true -> "|#=0";
+                false -> rg_walk(body, 0, "|#=0")
+            };
+            aggb: int64 <- rg_next(rg);
+            ret_agg: boolean <- is_agg_type(return_type);
+            off0: int64 <- case ret_agg of { true -> aggb + 4; false -> aggb };
+            ph: string <- param_homes(param_types, 0, np, is_leaf, native_machine@nm_homes(), off0);
             hf: string <- homes_free(ph, 0, np, native_machine@nm_homes());
-            off: int64 <- homes_slot_bytes(ph, 0, np);
+            off: int64 <- off0 + homes_slot_bytes(ph, 0, np);
             lp: string <- concat(".Ltco_", uid);
-            k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string } <- { md: md, tco: tco, lp: lp, atoms: atoms, uid: uid, cf: cf_flags, pn: param_names, ph: ph, strs: fx.strs, ok: fx.ok, dyn: case allocates of { true -> "1"; false -> "0" }, bb: bounds_label(uid), dr: fx.dr };
-            rc: string <- cls_scalar(return_type);
+            k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string } <- { md: md, tco: tco, lp: lp, atoms: atoms, uid: uid, cf: cf_flags, pn: param_names, ph: ph, strs: fx.strs, ok: fx.ok, dyn: case allocates of { true -> "1"; false -> "0" }, bb: bounds_label(uid), dr: fx.dr, dag: fx.dag, rg: rg, shp: fx.shp, tff: fx.tff };
+            rc: string <- cls_res(return_type);
             rd: string <- ret_d(rc);
             loop_head: string <- case length_bytes(tco) > 0 of { true -> native_machine@nm_label(lp); false -> "" };
             code: string <- ev(body, rd, k, params_env(param_names, ph, 0, np), without(native_machine@nm_temps(), rd), hf, off);
             ret_fix: string <- case rc == "W" of { true -> native_machine@nm_ret_w(); false -> "" };
-            text: string <- concat(concat(native_machine@nm_note("native"), concat(param_moves(ph, np - 1), concat(ns_mark(off), loop_head))), concat(code, ret_fix));
+            // a record or tuple result: the caller's buffer (X8) is parked at entry and filled at the end
+            x8_save: string <- case ret_agg of { true -> native_machine@nm_x8_save(aggb); false -> "" };
+            sret_copy: string <- case ret_agg of {
+                true -> native_machine@nm_sret_copy(aggb, prims_tuple@sret_aggregate_copy_bytes(return_type) / 8);
+                false -> ""
+            };
+            text: string <- concat(concat(native_machine@nm_note("native"), concat(x8_save, concat(param_moves(ph, np - 1), concat(ns_mark(off), loop_head)))), concat(code, concat(sret_copy, ret_fix)));
             case contains(text, "NATIVE_FAIL") of {
                 true -> concat("!", text);
                 false -> text
@@ -1859,7 +2011,7 @@ fn is_prim2(name: string) -> boolean {
         or is_bulk_prim(name) or name == "fresh_lifetime" or name == "alloc_region" or name == "alloc_buf"
 }
 
-fn ev_prim2(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_prim2(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case is_shift_prim(n.name) of {
         true -> ev_shift(t, d, k, cx);
@@ -1886,7 +2038,7 @@ fn ev_prim2(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
 }
 
 // A node that leaves no value (is_void_node). cx.tf: every temporary that is free.
-fn ev_void(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_void(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case n.kind == 4 of {
         true -> ev_print(t, k, cx);
@@ -1938,7 +2090,7 @@ fn mod_pos(v: int64, m: int64) -> int64 {
     }
 }
 
-fn ev_shift(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_shift(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     lt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -1990,7 +2142,7 @@ fn ev_shift(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
     }
 }
 
-fn ev_unary(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_unary(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     c: string <- cls_scalar(n.type_name);
     code: string <- ev(term_sir_helpers@sir_term_at(t, n.inner), d, k, cx.e, cx.tf, cx.hf, cx.off);
@@ -2023,7 +2175,7 @@ fn widen_pair(from_t: string, lo: string, hi: string) -> string {
     })
 }
 
-fn ev_convert(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_convert(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     ac: string <- cls_scalar(vtype(a));
@@ -2051,7 +2203,7 @@ fn ev_convert(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
 // The operands go where a user call's arguments go (X0, X1: stage_args / place_args), the entry is
 // called, and the answer is the pair X0. The walker treats every register as lost (prim_is_call).
 
-fn ev_byte_at(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_byte_at(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     args: string <- concat(itos(n.inner), concat(",", concat(itos(n.right_expr), ",")));
     sc: string <- cls(vtype(term_sir_helpers@sir_term_at(t, n.inner)));
@@ -2072,7 +2224,7 @@ fn ev_byte_at(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
 }
 
 // write(the bytes of string constant `idx`): nothing for an empty one.
-fn str_write(k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, idx: int64) -> string {
+fn str_write(k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, idx: int64) -> string {
     ent: string <- str_entry(k, idx);
     nb: int64 <- string_parse@string_to_int64(rest_items(ent, ":"));
     case length_bytes(ent) == 0 of {
@@ -2085,7 +2237,7 @@ fn str_write(k: { md: string, tco: string, lp: string, atoms: string, uid: strin
     }
 }
 
-fn print_string_code(a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn print_string_code(a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     case term_sir_helpers@sir_term_root_node(a).kind == 0 of {
         true -> str_write(k, a.root);
         false -> concat(concat(ev(a, arg_d(0, "W"), k, cx.e, without(native_machine@nm_temps(), arg_d(0, "W")), cx.hf, cx.off), native_machine@nm_arg_put(0, "W")), native_machine@nm_call_rt("silica_rt_print_string"))
@@ -2094,7 +2246,7 @@ fn print_string_code(a: { nodes: List[{ kind: int64, type_name: string, value: s
 
 // print_string / println / print_<integer type> (terms/print_*_inline): the value in X0, extended
 // to 64 bits by the built-in's type, and the runtime entry. No value is left.
-fn ev_print(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_print(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     pt: string <- print_int_type(n.name);
@@ -2209,7 +2361,7 @@ fn win_count(bt: { nodes: List[{ kind: int64, type_name: string, value: string, 
 }
 
 // The check of a constant index / offset c for `width` elements or bytes; rb = the window's address.
-fn chk_const(rb: string, count: int64, c: int64, width: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }) -> string {
+fn chk_const(rb: string, count: int64, c: int64, width: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> string {
     case c < 0 or c > 134217728 of {
         true -> native_machine@nm_jump(k.bb);
         false -> case count >= 0 of {
@@ -2239,7 +2391,7 @@ fn idx_reg(it: { nodes: List[{ kind: int64, type_name: string, value: string, na
 }
 
 // The code that puts the index there ("" for a register home).
-fn idx_code(it: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, ri: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn idx_code(it: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, ri: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     ic: string <- cls_scalar(vtype(it));
     case length_bytes(regvar(it, cx.e, ic)) > 0 of {
         true -> "";
@@ -2263,7 +2415,7 @@ fn idx_len_reg(it: { nodes: List[{ kind: int64, type_name: string, value: string
 
 // The same for an index / offset in registers ri ("r" or "lo:hi").
 // `s0`: the register that takes the length word (idx_len_reg).
-fn chk_reg(rb: string, count: int64, ri: string, width: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, s0: string) -> string {
+fn chk_reg(rb: string, count: int64, ri: string, width: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, s0: string) -> string {
     hi: string <- case d_cls(ri) == "P" of {
         true -> native_machine@nm_cmpi_br("NE", d_hi(ri), 0, k.bb);
         false -> ""
@@ -2337,7 +2489,7 @@ fn acc_type_ok(name: string, wt: string) -> boolean {
 }
 
 // buf_load / read_buf / read_buf_le16 ... read_buf_be64 (window, index or byte offset) into d.
-fn ev_load(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_load(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     bt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     it: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -2384,7 +2536,7 @@ fn ev_load(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
 // window must then be names or constants, so nothing is held over the call); the check comes after
 // every operand, as on the VR path. A value that is a name or a constant is read into the scratch
 // pair after the check (the check's own scratch is free again by then).
-fn ev_store(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_store(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     bt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     tm: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.right_expr));
@@ -2464,7 +2616,7 @@ fn ev_store(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
 
 // view_make(parent, offset): the address of the window's first element after the check that the
 // window (the literal N of the node's view type) lies inside the parent.
-fn ev_view_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_view_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     bt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     it: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -2506,7 +2658,7 @@ fn ev_view_make(t: { nodes: List[{ kind: int64, type_name: string, value: string
 
 // buf_length_check(buffer, length) (specification section 4.4.4): the buffer, after its element
 // count has been compared with `length`; a difference is the bounds failure.
-fn ev_length_check(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_length_check(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     bt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     it: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -2555,7 +2707,7 @@ fn ev_length_check(t: { nodes: List[{ kind: int64, type_name: string, value: str
 // xor_buf / copy_buf (destination, source): the VR path's loop (native_machine nm_buf_move), which
 // wants the two addresses in the registers of the second and third argument. Both operands are
 // names here, both buffers or both views of one literal length.
-fn ev_bulk(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+fn ev_bulk(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     dt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     st: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
@@ -2575,7 +2727,7 @@ fn ev_bulk(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
 // alloc_buf(region, literal count) in a normal space: a frame allocation (the region is a lifetime
 // witness and is not read). Layout as terms/prims/prims_memory emit_alloc_buf: the 8-byte count,
 // then the elements, zeroed; the request is the bytes rounded up to 8 and then to 16.
-fn ev_alloc_buf(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string }) -> string {
+fn ev_alloc_buf(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     cn: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.right_expr));
     s0: string <- native_machine@nm_s0();
@@ -2674,4 +2826,229 @@ fn fallback_note(name: string, answer: string, body: { nodes: List[{ kind: int64
         }
     };
     native_machine@nm_note(concat("native fallback ", concat(name, concat(": ", why))))
+}
+
+// =============================================================================================
+// Slice 3: records and tuples
+// =============================================================================================
+//
+// Where a literal is built (emitter_core `_dynagg`; terms/term_emit_kind_compound_part1):
+//   - in a function whose result is a record or tuple, and in a self-tail-call loop whose
+//     parameters can carry pointers (k.dag): in a block of the frame's dynamic part, whose address
+//     the walk keeps in a frame slot while the operands are computed. The caller adopts or
+//     evacuates that part, and a loop keeps it across the jump;
+//   - in any other function: in a frame region of its own, in the slot area. A region is never
+//     reused within an activation (its address may have been handed to a callee, whose result may
+//     name it), so the regions are given out by SIR node, once, by rg_walk; they lie under every
+//     other slot.
+// A stored element is one 8-byte word: both words of a pair; the low word alone of a narrow integer
+// (the VR path's 4-byte store; the high word is never read); the word and a zero high word for a
+// boolean, an atom and a pointer.
+
+// The site macro of the call at node idx (nm_call_user_agg).
+fn post_macro(idx: int64) -> string {
+    concat("NPOST", itos(idx))
+}
+
+// A node that makes the frame's dynamic part used: a call whose result is a record or tuple, and
+// with `dag` a record or tuple literal.
+fn nodes_need_dyn(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], dag: boolean) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            here: boolean <- ((h.kind == 4 or h.kind == 5) and is_agg_type(h.type_name)) or (dag and h.kind == 6 and (h.name == "tuple_make" or h.name == "record_make"));
+            case here of {
+                true -> true;
+                false -> nodes_need_dyn(nodes.tail, dag)
+            }
+        }
+    }
+}
+
+// The bytes of a literal: a tuple's elements rounded up to a pair (prims_tuple flat_alloc_size), a
+// record's shape word and fields rounded up to 16.
+fn make_bytes(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.name == "tuple_make" of {
+        true -> prims_tuple@flat_alloc_size(prims_tuple@count_type_elements(n.type_name));
+        false -> (8 + 8 * prims_record@count_record_fields(n.type_name) + 15) / 16 * 16
+    }
+}
+
+fn rg_next(acc: string) -> int64 {
+    string_parse@string_to_int64(kv_last(acc, "#"))
+}
+
+// The frame regions: "|<node>=<slot offset>" for the first node of every record and tuple literal
+// below t, then "|#=<bytes so far>". `cp` is how t was reached (term_reg_spill agg_chain_link): 0
+// not through a literal's chain, -1 as the next link of a record literal, k >= 1 as the next link of
+// a tuple literal with k elements left from t on; a link takes no region (its literal's first node
+// has it). The (index, value) pair of a buffer store is a tuple_make node that is not a value.
+fn rg_walk(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, cp: int64, acc: string) -> string {
+    case t.root < 0 of {
+        true -> acc;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+            is_rec: boolean <- n.kind == 6 and n.name == "record_make";
+            is_tup: boolean <- n.kind == 6 and n.name == "tuple_make";
+            is_link: boolean <- (is_rec and cp < 0) or (is_tup and cp >= 2);
+            case n.kind == 6 and is_store_prim(n.name) of {
+                true -> {
+                    pair: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
+                    pn: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(pair);
+                    rg_walk(term_sir_helpers@sir_term_at(pair, pn.right_expr), 0, rg_walk(term_sir_helpers@sir_term_at(pair, pn.inner), 0, rg_walk(term_sir_helpers@sir_term_at(t, n.inner), 0, acc)))
+                };
+                false -> {
+                    base: int64 <- rg_next(acc);
+                    acc1: string <- case (is_rec or is_tup) and is_link == false of {
+                        true -> concat(acc, concat("|", concat(itos(t.root), concat("=", concat(itos(base), concat("|#=", itos(base + make_bytes(t))))))));
+                        false -> acc
+                    };
+                    rcp: int64 <- case is_rec of {
+                        true -> 0 - 1;
+                        false -> case is_tup of {
+                            true -> case cp >= 2 of {
+                                true -> cp - 1;
+                                false -> prims_tuple@count_type_elements(n.type_name) - 1
+                            };
+                            false -> 0
+                        }
+                    };
+                    rg_walk(term_sir_helpers@sir_term_at(t, n.right_expr), rcp, rg_walk(term_sir_helpers@sir_term_at(t, n.inner), 0, acc1))
+                }
+            }
+        }
+    }
+}
+
+fn ev_agg(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.name == "tuple_proj" or n.name == "record_proj" of {
+        true -> ev_proj(t, d, k, cx);
+        false -> ev_make(t, d, k, cx)
+    }
+}
+
+// tuple_proj / record_proj: the element's word (a narrow integer's low word, as the VR path's W
+// load) or pair, read through the record's or tuple's address.
+fn ev_proj(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+    at: string <- vtype(a);
+    boff: int64 <- case n.name == "tuple_proj" of {
+        true -> string_parse@string_to_int64(term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.right_expr)).value) * 8;
+        false -> prims_record@offset_bytes_before_field(at, n.value)
+    };
+    c: string <- cls(n.type_name);
+    case length_bytes(c) == 0 or (c == d_cls(d)) == false or boff < 0 or is_agg_type(at) == false of {
+        true -> nfail("projection shape");
+        false -> {
+            rb0: string <- regvar(a, cx.e, "W");
+            rb: string <- case length_bytes(rb0) > 0 of { true -> rb0; false -> d_lo(d) };
+            bcode: string <- case length_bytes(rb0) > 0 of { true -> ""; false -> ev(a, rb, k, cx.e, cx.tf, cx.hf, cx.off) };
+            concat(bcode, mem_const(false, case c == "P" of { true -> ""; false -> "w" }, d, rb, boff))
+        }
+    }
+}
+
+// The temporaries free for an operand computed before destination d is written: d's own and tf.
+fn all_tf(d: string, tf: string) -> string {
+    concat(d_lo(d), concat(",", case d_cls(d) == "P" of { true -> concat(d_hi(d), concat(",", tf)); false -> tf }))
+}
+
+// The value in registers x, of type et, into the 8-byte word at byte `fo` of the literal: a frame
+// region at slot offset `base`, or with k.dag the block whose address is in the slot at `base`.
+fn put_elem(x: string, et: string, fo: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, base: int64) -> string {
+    s0: string <- native_machine@nm_s0();
+    s1: string <- native_machine@nm_s1();
+    low_only: boolean <- d_cls(x) == "W" and is_int_type(et);
+    case k.dag == "1" of {
+        true -> concat(native_machine@nm_load(s0, base), case d_cls(x) == "P" of {
+            true -> native_machine@nm_mem2i(true, d_lo(x), d_hi(x), s0, fo);
+            false -> case low_only of {
+                true -> native_machine@nm_memi(true, "w", x, s0, fo);
+                false -> concat(native_machine@nm_memi(true, "w", x, s0, fo), concat(native_machine@nm_movi(s1, 0), native_machine@nm_memi(true, "w", s1, s0, fo + 4)))
+            }
+        });
+        false -> case d_cls(x) == "P" of {
+            true -> concat(native_machine@nm_store(d_lo(x), base + fo), native_machine@nm_store(d_hi(x), base + fo + 4));
+            false -> case low_only of {
+                true -> native_machine@nm_store(x, base + fo);
+                false -> concat(native_machine@nm_store(x, base + fo), concat(native_machine@nm_movi(s1, 0), native_machine@nm_store(s1, base + fo + 4)))
+            }
+        }
+    }
+}
+
+// One operand of class c and type et: computed into the first free temporaries, then stored.
+fn make_elem(a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, c: string, et: string, fo: int64, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }, base: int64) -> string {
+    atf: string <- all_tf(d, cx.tf);
+    x: string <- take_reg(atf, c);
+    case length_bytes(c) == 0 or length_bytes(x) == 0 or fo < 0 of {
+        true -> nfail("literal operand");
+        false -> concat(ev(a, x, k, cx.e, without(atf, x), cx.hf, cx.off), put_elem(x, et, fo, k, base))
+    }
+}
+
+// The elements of a tuple literal from link t on: element i of cnt.
+fn tuple_stores(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, i: int64, cnt: int64, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }, base: int64) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case i >= cnt - 1 of {
+        true -> make_elem(t, cls(vtype(t)), vtype(t), i * 8, d, k, cx, base);
+        false -> {
+            a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+            case n.kind == 6 and n.name == "tuple_make" of {
+                false -> nfail("tuple literal");
+                true -> concat(make_elem(a, cls(vtype(a)), vtype(a), i * 8, d, k, cx, base), tuple_stores(term_sir_helpers@sir_term_at(t, n.right_expr), i + 1, cnt, d, k, cx, base))
+            }
+        }
+    }
+}
+
+// The fields of a record literal of type R from link t on; the class and width are the field's.
+fn record_stores(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, R: string, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }, base: int64) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.kind == 6 and n.name == "record_make" of {
+        false -> nfail("record literal");
+        true -> {
+            fty: string <- prims_record@find_field_type_in_record(R, n.value);
+            one: string <- make_elem(term_sir_helpers@sir_term_at(t, n.inner), cls(fty), fty, prims_record@offset_bytes_before_field(R, n.value), d, k, cx, base);
+            case n.right_expr < 0 of {
+                true -> one;
+                false -> concat(one, record_stores(term_sir_helpers@sir_term_at(t, n.right_expr), R, d, k, cx, base))
+            }
+        }
+    }
+}
+
+// tuple_make / record_make: the literal's address in d.
+fn ev_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    is_dyn: boolean <- k.dag == "1";
+    rg_slot: string <- kv_last(k.rg, itos(t.root));
+    base: int64 <- case is_dyn of { true -> cx.off; false -> string_parse@string_to_int64(rg_slot) };
+    off2: int64 <- case is_dyn of { true -> cx.off + 4; false -> cx.off };
+    cx2: { e: string, tf: string, hf: string, off: int64 } <- mk_cx(cx.e, cx.tf, cx.hf, off2);
+    shape: string <- kv_last(k.shp, itos(t.root));
+    is_rec: boolean <- n.name == "record_make";
+    case (d_cls(d) == "W") == false or is_agg_type(n.type_name) == false or (is_dyn == false and length_bytes(rg_slot) == 0) or (is_rec and length_bytes(shape) == 0) of {
+        true -> nfail("literal shape");
+        false -> {
+            head: string <- case is_dyn of {
+                true -> concat(native_machine@nm_dyn_alloc(d, make_bytes(t)), concat(native_machine@nm_store(d, base), ns_mark(off2)));
+                false -> ""
+            };
+            stores: string <- case is_rec of {
+                // the shape word (record_shape: the record type's build-wide number), then the fields
+                true -> concat(concat(native_machine@nm_movi(d, string_parse@string_to_int64(shape)), put_elem(d, "atom", 0, k, base)), record_stores(t, n.type_name, d, k, cx2, base));
+                false -> tuple_stores(t, 0, prims_tuple@count_type_elements(n.type_name), d, k, cx2, base)
+            };
+            tail: string <- case is_dyn of {
+                true -> native_machine@nm_load(d, base);
+                false -> native_machine@nm_slot_addr(d, base)
+            };
+            concat(head, concat(stores, tail))
+        }
+    }
 }

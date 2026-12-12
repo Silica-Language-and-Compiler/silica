@@ -75,6 +75,8 @@ use arm_isa;
 use arm_mem;
 use arm_frame;
 use native_emitter;
+use call;
+use record_shape;
 
 export emit_module/1;
 export unsupported_prim_reason/1;
@@ -2911,6 +2913,54 @@ fn native_str_map(nodes: List[{ kind: int64, type_name: string, value: string, n
     }
 }
 
+// "|<node index>=<shape number>" for every record_make node of a body: the build-wide number of its
+// record type (atoms/record_shape; the atom table holds one for every record_make node), which a
+// record literal stores in its first word. A node whose type has no number gets no entry, and the
+// native emitter then leaves the function to the VR path.
+fn native_shape_map(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_shape_map(nodes.tail, idx - 1, table);
+            case h.kind == 6 and h.name == "record_make" of {
+                false -> others;
+                true -> {
+                    shape: int64 <- atom_table@atom_lexeme_to_index(table, record_shape@record_shape_lexeme(h.type_name));
+                    case shape < 0 of {
+                        true -> others;
+                        false -> concat(others, concat("|", concat(atom_table@int64_to_decimal_string(idx), concat("=", atom_table@int64_to_decimal_string(shape)))))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The site macros of a native function's calls whose result is a record or tuple (native_machine
+// nm_call_user_agg names NPOST<node index> after the call): each holds what the VR path emits there
+// (terms/call.silica call_post_sp_asm: the callee's frame adopted, or the result evacuated through
+// its type descriptor, which is emitted with it). `defs` true: the definitions, which go ahead of
+// the function; false: the `.purgem` lines after it, so the next function can use the names again.
+// Only the sites the emitted text names are answered.
+fn native_post_macros(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, text: string, outer: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, defs: boolean) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_post_macros(nodes.tail, idx - 1, body, text, outer, table, defs);
+            name: string <- concat("NPOST", atom_table@int64_to_decimal_string(idx));
+            case (h.kind == 4 or h.kind == 5) and contains(text, concat(concat("    ", name), "\n")) of {
+                false -> others;
+                true -> case defs of {
+                    true -> concat(others, concat(concat(".macro ", concat(name, "\n")), concat(call@call_post_sp_asm(sir_term_at(body, idx), outer, table), ".endm\n")));
+                    false -> concat(others, concat(".purgem ", concat(name, "\n")))
+                }
+            }
+        }
+    }
+}
+
 // The whole text of a natively emitted function, or "" when it is not in the subset. The frame is the
 // VR path's: [sp, #0 .. SFP) slots, the frame record at SFP, the saved lr under SFRAME; the slot
 // bytes come back from the emitted text (native_emitter@frame_slots).
@@ -2927,7 +2977,13 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
                 true -> tco_tail_self_calls(fn_val.body, fn_val.name);
                 false -> ""
             };
-            fx: { md: string, uid: string, tco: string, atoms: string, fns: string, strs: string, ok: string, dr: string } <- { md: ctx.module_name, uid: entry_label, tco: tco_nodes, atoms: native_atom_map(fn_val.body.nodes, ctx.table), fns: native_fn_names(all_functions), strs: native_str_map(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, ctx.string_literal_table), ok: atom_table@int64_to_decimal_string(atom_table@ok_atom_index(ctx.table)), dr: dr_call_nodes(fn_val.body) };
+            // Where the literals of the body are built, as the VR path decides it (`_dynagg` in
+            // emit_sir_function_vr): in the frame's dynamic part when the result is a node or when a
+            // self-tail-call loop's parameters can carry pointers.
+            params_frame_free: boolean <- tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0);
+            result_node: boolean <- length_bytes(fn_val.return_type) > 0 and term_message_copy@ev_type_has_node_root(fn_val.return_type);
+            dyn_makes: boolean <- result_node or (length_bytes(tco_nodes) > 0 and params_frame_free == false);
+            fx: { md: string, uid: string, tco: string, atoms: string, fns: string, strs: string, ok: string, dr: string, shp: string, dag: string, tff: string } <- { md: ctx.module_name, uid: entry_label, tco: tco_nodes, atoms: native_atom_map(fn_val.body.nodes, ctx.table), fns: native_fn_names(all_functions), strs: native_str_map(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, ctx.string_literal_table), ok: atom_table@int64_to_decimal_string(atom_table@ok_atom_index(ctx.table)), dr: dr_call_nodes(fn_val.body), shp: native_shape_map(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, ctx.table), dag: case dyn_makes of { true -> "1"; false -> "0" }, tff: case params_frame_free of { true -> "1"; false -> "0" } };
             text: string <- native_emitter@emit_fn(fn_val.body, fn_val.param_names, fn_val.param_types, fn_val.return_type, fx);
             // an answer that starts with "!" is a refusal with its reason: handed on as it is
             case length_bytes(text) == 0 or substring(text, 0, 1) == "!" of {
@@ -2951,7 +3007,15 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
                     };
                     // after the epilogue: the function's out-of-line bounds failure, when a check uses it
                     fn_text: string <- concat(concat(prologue, concat("\n", registry_init)), concat(concat(text, "\n"), concat(epilogue, native_emitter@fn_tail(text, entry_label))));
-                    concat(concat(eff_comment, "\n"), concat(space_refusal, concat(head, concat(fn_text, fname_record))))
+                    // the site macros of the calls whose result is a record or tuple (native_post_macros)
+                    rp_nodes: string <- sir_return_position@rp_call_nodes(fn_val.body, fn_val.name);
+                    post_outer: string <- concat(concat(concat("X0|_lm=", ctx.module_name), term_message_copy@md_fn_label_marker(entry_label)), case length_bytes(rp_nodes) > 0 of {
+                        true -> concat("|_rpn=", rp_nodes);
+                        false -> ""
+                    });
+                    post_defs: string <- native_post_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, post_outer, ctx.table, true);
+                    post_purges: string <- native_post_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, post_outer, ctx.table, false);
+                    concat(concat(eff_comment, "\n"), concat(space_refusal, concat(post_defs, concat(head, concat(fn_text, concat(fname_record, post_purges))))))
                 }
             }
         }
