@@ -226,7 +226,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for device prims on a target without devices and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
-| E2313, E2314, E2323 to E2326 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
+| E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
 | E2318 | Comparison of regions, references, buffers | §12.2.4 |
 | E2321, W2300, E4037, E4039 | State release proof | §15.1.1.2 |
 | E2401 to E2418, W2401 | Wire transport, carriers, links; E2003 and E2005 for the transport built-ins | §16.4.1 to §16.4.11, §22.19 |
@@ -3559,6 +3559,8 @@ Buffer types represent contiguous arrays: `buf(L, Space, T, N)`. `N` may be eith
 buf(L1, normal, int, 1024)            // buffer of 1024 ints
 buf(L1, normal, int64, capacity)      // buffer sized by runtime int64 value `capacity`
 ```
+
+A literal length is a claim the compiler either decides at compile time or sees checked at the binding: an allocation whose count is a literal is compared with the literal at compile time, and an allocation whose count is known only at run time must be made with `alloc_buf_checked`, which compares the count with the literal once before it allocates (§12.3.3).
 
 Region-backed collections grow functionally: allocate a fresh region and larger `buf`, copy the live elements, and return a record containing the new region handle, capacity, and buffer. Code that needs a runtime size after effectful buffer operations should bind the size to a local value before the operations and use that saved value in the returned record.
 
@@ -7552,11 +7554,13 @@ A window of a buffer is read and written with the `*_view` forms of these operat
 
 **Errors.** `read_buf` and `write_buf` take `(buffer, index)` and `(buffer, index, value)`: another argument count is **E2005**, a value or result of the wrong element type is **E2003**, and an argument that is not a `buf(R, Space, T, N)` is **E2010**.
 
+The allocation builtins `alloc_buf(r, n)` and `alloc_buf_checked(r, n)` take a region and a count. The region-less forms `alloc_buf(n)` and `alloc_buf_checked(n)` make a bare buffer and are allowed only where a foreign function takes the buffer (E2323, §22.3.8). `alloc_buf_checked` is defined in §12.3.3.
+
 #### 12.3.3 Bounds Checking
 Buffer access is bounds-checked. The compiler emits bounds checks before every `buf_load` and `buf_store`:
 
 - **MTE (Memory Tagging Extensions)**: When MTE hardware is available (see §21.3), the implementation may use hardware-assisted bounds checking.
-- **Software fallback**: When MTE is not available, the compiler emits a comparison and conditional branch before each load/store: compare index against buffer size N (from `buf(L, Space, T, N)`). **Out-of-bounds outcome (Lee, 2026-10-23):** inside an actor an out-of-bounds index, an invalid buffer size (`alloc_buf` with a negative count or an overflowing byte size) and a list-index failure terminate the actor with `failure_reason` `(:explicit, :buf_bounds)`, `(:explicit, :buf_invalid)` and `(:explicit, :list_index)`; the supervisor handles the exit as for any other failure (§15.4.11), and the access is never performed. Only in `main`, which is not an actor, do they remain a runtime abort (status 71, §15.4.6). A literal `alloc_buf` count that differs from the literal N of its `buf` type is the compile-time error E2313, and a literal index outside 0..N-1 for a literal N is E2314; the run-time check stays for every index.
+- **Software fallback**: When MTE is not available, the compiler emits a comparison and conditional branch before each load/store: compare index against buffer size N (from `buf(L, Space, T, N)`). **Out-of-bounds outcome (Lee, 2026-10-23):** inside an actor an out-of-bounds index, an invalid buffer size (`alloc_buf` with a negative count or an overflowing byte size) and a list-index failure terminate the actor with `failure_reason` `(:explicit, :buf_bounds)`, `(:explicit, :buf_invalid)` and `(:explicit, :list_index)`; the supervisor handles the exit as for any other failure (§15.4.11), and the access is never performed. Only in `main`, which is not an actor, do they remain a runtime abort (status 71, §15.4.6). A literal `alloc_buf` count that differs from the literal N of its `buf` type is the compile-time error E2313, and a literal index outside 0..N-1 for a literal N is E2314; the run-time check stays for every index. The count of an allocation bound to a literal-length type has its own rule, below.
 
 ```
 buf: buf(L1, normal, int, 10) <- alloc_buf(r, 10)  // buffer of size 10
@@ -7564,6 +7568,24 @@ dynamic: buf(L1, normal, int64, capacity) <- alloc_buf(r, capacity)
 x: int <- read_buf(buf, 5)           // ✓ valid index
 y: int <- read_buf(buf, 15)          // ✗ E2314 (literal index outside 0..9); with a run-time index, the actor ends with (:explicit, :buf_bounds)
 ```
+
+**What a literal length proves.** A buffer type `buf(L, Space, T, N)` with a literal `N` says the buffer has `N` elements. Where the buffer is allocated, the compiler holds the count to that claim:
+
+- A literal count equal to `N` is accepted and nothing is checked.
+- A literal count that differs from `N` is E2313 (`buffer length mismatch: alloc_buf allocates 32 elements for a buffer of length 64`), reported at the count. `alloc_buf_checked` is reported under its own name.
+- A count that is not a literal (a name, an expression or a call) is E2327 with `alloc_buf` and with `alloc_buf_retained`: `buffer length not checked: alloc_buf is given a count that is not a literal for a buffer of length 64; use alloc_buf_checked, or write the count's name as the length in the buffer type`. For `alloc_buf_retained` the message ends `alloc_buf_retained has no checked form; write the count's name as the length in the buffer type`. It is reported at the count.
+
+`alloc_buf_checked(r, n)` allocates like `alloc_buf(r, n)` (and `alloc_buf_checked(n)` like `alloc_buf(n)`, a bare buffer under the E2323 rule of §22.3.8) and has the same effect `mem(Space)`. Bound to `buf(L, Space, T, N)` with a literal `N` and a count that is not a literal, it compares `n` with `N` once, **before** it allocates. A count that differs allocates nothing and clears nothing, so a huge count ends in this failure and not in an allocation failure. The failure is the one of an out-of-bounds index: inside an actor the actor ends with `(:explicit, :buf_bounds)` (failure report `reason_tag` 4) and in `main` the process aborts with status 71 (`[silica] abort: buffer index out of bounds`). When the count equals `N` the buffer is made and the buffer then has exactly `N` elements.
+
+```
+c: buf(L1, normal, uint8, 64) <- alloc_buf_checked(r, n)    // one check n == 64 before allocating
+d: buf(L1, normal, uint8, 64) <- alloc_buf_checked(r, 64)   // equal literals: plain alloc_buf, no check
+e: buf(L1, normal, uint8, 64) <- alloc_buf(r, n)            // ✗ E2327: use alloc_buf_checked
+f: buf(L1, normal, uint8, n)  <- alloc_buf_checked(r, n)    // ✗ E2328: nothing to check; use alloc_buf
+g: buf(L1, normal, uint8, 64) <- alloc_buf_checked(r, 32)   // ✗ E2313
+```
+
+`alloc_buf_checked` bound to a type whose length is a name is **E2328** (`buffer length check without a literal length: alloc_buf_checked is bound to a buffer whose length is n, so there is nothing to check; use alloc_buf`), reported at the count. `alloc_buf_checked` with a negative literal count is E2313; a negative literal count of `alloc_buf` and `alloc_buf_retained` is unchanged and ends as an invalid buffer size at run time (`(:explicit, :buf_invalid)`). All of these cite this section.
 
 A length mismatch between two buffers (or views) that a built-in needs equal, when both lengths are literals, is **E2313** (§22.3.5, §22.3.7, §22.3.8). A call that passes a buffer for a parameter whose length is a named `int64` parameter holds the argument given for that name equal to the buffer's length: two differing literals, or a length argument that is neither a literal nor a name, are **E2313** at compile time, and any other difference is found by one check at the call and ends the actor with `(:explicit, :buf_bounds)` like an out-of-bounds index (abort 71 in `main`) (§4.4.4). A literal offset, index or count outside a buffer is **E2314** (§22.3.3, §22.3.6, §22.3.8); the run-time form ends the actor as above.
 
@@ -15512,6 +15534,8 @@ read_buf(buffer, index) -> T proc[mem(space)]
 write_buf(buffer, index, value) -> atom proc[mem(space)]
 buffer_length(buffer) -> int
 buffer_capacity(buffer) -> int
+alloc_buf_checked(region, n) -> buffer proc[mem(space)]
+alloc_buf_checked(n) -> buffer proc[mem(space)]     // bare buffer for a foreign function; E2323 as for alloc_buf(n)
 random_bytes(region, buffer, n) -> atom proc[mem(space), entropy]
 zeroize(region, buffer) -> atom proc[mem(space)]
 con_time_buf_eq(region, buffer_a, buffer_b) -> uint64 proc[mem(space)]
@@ -15742,7 +15766,7 @@ An index outside the view's `N` elements, even when the buffer has an element th
 - **E2003.** A view name where a type that is not a view is expected: the value given to `write_buf`, `write_ref`, `alloc_ref` or `prepend`, or a tail expression or case-arm value of a function that does not return a view. A view given as a field value in a record literal is E2324, reported at the literal, as for any literal that holds a view. The message is `type mismatch: <name> is a buf_view and <expected type> is expected here; a view is not a buffer and cannot be stored inside another value (a record, a tuple, a list, a sum, a ref or a buffer element): it may only be bound to a name of its own or be passed whole to a named function that takes a buf_view`, and it cites this section.
 - **E2003 (lifetime).** A view travels with the region it was made in. A view of lifetime `L1` where lifetime `L2` is expected is E2003 and cites this section: `type mismatch: v is a view of lifetime L1, but parameter 1 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass v together with that region`. Outside a call argument the text is `type mismatch: v is a view of lifetime L1, but lifetime L2 is expected here; ...`. Pass the view together with the region it was made in (§10.3.1).
 - **E2325.** A view or a value that holds one is an argument to an actor built-in (`cast`, `call`, `send`, `spawn`, `spawn_*`, `move`): a view cannot be sent in a message, be a spawn's initial state or cross to another actor. Send the buffer's contents or send the buffer with its region (§12.1.6).
-- **E2323.** The signature of a function has `buf_view(L, ...)` but no `region(L, S)` parameter. Add the region to the same signature as a parameter `r: region(L, S)`.
+- **E2323.** The signature of a function has `buf_view(L, ...)` but no `region(L, S)` parameter. Add the region to the same signature as a parameter `r: region(L, S)`. A bare buffer made with `alloc_buf(n)` or `alloc_buf_checked(n)` that is not passed to a foreign function is E2323 as well.
 - **E2318.** Two views are compared with `==` or another comparison operator: `comparison operator == is not defined on ...: region, ref, ref?, buf, buf_view and device_window values have no equality or ordering` (§12.2.4).
 - **E2100.** A nested `sequence` block produces a view. A view cannot leave the sequence that made it (§12.1.4).
 - **E1072.** A function literal captures a name that is a view. A literal captures only names bound to integer literals (§3.3.6).
@@ -16822,6 +16846,7 @@ Data touched inside a `sequence proc[external_danger]` block is tainted: the for
 A foreign function that keeps a pointer to a Silica buffer past the call needs a buffer that does not move. The buffer is made with `alloc_buf_retained`, and the actor that owns it is pinned: its state area is never compacted or moved.
 
 - **E2300.** A buffer lives in a frame, but a foreign function retains its parameter past the call. Allocate it with `alloc_buf_retained`.
+- **E2327.** `alloc_buf_retained(n)` is bound to a literal-length buffer type and `n` is not a literal. `alloc_buf_retained` has no checked form (there is no `alloc_buf_checked` for a retained buffer): write the count's name as the length in the buffer type (§4.4.4, §12.3.3).
 - **E4036.** A behavior allocates a buffer a foreign function keeps, and its `spawn_dangerous` does not write `state_policy(:keep_state_area)`.
 - **E4038.** The initial state given to `spawn_dangerous` holds a buffer. The child creates its own buffers inside its own dangerous sequence.
 - **E4037** and **E4039**: the state release proof a pinned behavior needs (§15.1.1.2).

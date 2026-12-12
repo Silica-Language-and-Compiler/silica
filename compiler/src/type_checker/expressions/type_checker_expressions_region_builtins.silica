@@ -705,7 +705,7 @@ fn check_region_builtin_call(expr: { nodes: List[{ kind: int64, value: string, n
                             }
                         }
                     };
-                    false -> case type_checker_expressions_helpers@expr_name(expr) == "alloc_buf" or type_checker_expressions_helpers@expr_name(expr) == "alloc_buf_retained" of {
+                    false -> case type_checker_expressions_helpers@expr_name(expr) == "alloc_buf" or type_checker_expressions_helpers@expr_name(expr) == "alloc_buf_checked" or type_checker_expressions_helpers@expr_name(expr) == "alloc_buf_retained" of {
                         true -> {
                             region_type: string <- type_checker_memory_regions@buf_type_to_region_type(type_checker_expressions_helpers@expect_surf(context, expected_type));
                             case length_bytes(region_type) == 0 of {
@@ -728,7 +728,7 @@ fn check_region_builtin_call(expr: { nodes: List[{ kind: int64, value: string, n
                         (r, _) <- check_surface(type_checker_expressions_helpers@call_second_arg_expr(expr), "int64", context, world);
                         case r.is_ok of {
                             false -> r;
-                            true -> check_alloc_buf_literal_size(type_checker_expressions_helpers@call_second_arg_expr(expr), type_checker_expressions_helpers@expect_surf(context, expected_type))
+                            true -> check_alloc_buf_literal_size(type_checker_expressions_helpers@expr_name(expr), type_checker_expressions_helpers@call_second_arg_expr(expr), type_checker_expressions_helpers@expect_surf(context, expected_type))
                         }
                     }}
                                     }
@@ -895,17 +895,73 @@ fn int_literal_value(expr: { nodes: List[{ kind: int64, value: string, name: str
 fn check_alloc_buf_sized(call_name: string, size_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, buf_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     case call_name == "alloc_buf_retained" and type_checker_memory_regions@extract_element_type_from_buf(buf_type) != "uint8" of {
         true -> type_checker_core@type_check_err("E2010", type_checker_expressions_helpers@expr_loc(size_expr), concat("alloc_buf_retained result must be buf(L, Space, uint8, N), got ", buf_type), "sect4.4.4");
-        false -> check_alloc_buf_literal_size(size_expr, buf_type)
+        false -> check_alloc_buf_literal_size(call_name, size_expr, buf_type)
     }
 }
 
-// E2313: alloc_buf(r, k) bound to buf(R, Space, T, N) with literal k and N, k != N.
-fn check_alloc_buf_literal_size(size_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, buf_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+// The count of an allocation against the length in the buffer type it is bound to (specification
+// §12.3.3). call_name is alloc_buf, alloc_buf_checked or alloc_buf_retained; k is the count when it
+// is an integer literal, N the type's length when that is a literal.
+//   literal k, literal N   decided here: equal is accepted with no run-time check, different is
+//                          E2313, for every one of the three built-ins.
+//   run-time k, literal N  alloc_buf and alloc_buf_retained are E2327: the literal N would be an
+//                          unproven claim. alloc_buf_checked is accepted; it compares k with N once,
+//                          before it allocates (the SIR prim buf_count_check).
+//   negative literal k     alloc_buf_negative_literal_count: accepted as before for alloc_buf and
+//                          alloc_buf_retained, E2313 for alloc_buf_checked.
+//   named length           alloc_buf and alloc_buf_retained are accepted as before: the type's
+//                          length is the count, nothing is claimed. alloc_buf_checked is E2328:
+//                          there is nothing to compare, and a check is written only where one runs.
+fn check_alloc_buf_literal_size(call_name: string, size_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, buf_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     k: int64 <- int_literal_value(size_expr);
     n: int64 <- buf_literal_length(buf_type);
-    case k >= 0 and n >= 0 and k != n of {
-        true -> type_checker_core@type_check_err("E2313", type_checker_expressions_helpers@expr_loc(size_expr), concat(concat(concat(concat("buffer length mismatch: alloc_buf allocates ", type_checker_expressions_helpers@expr_value(size_expr)), " elements but the buffer type "), buf_type), concat(" has length ", type_checker_memory_regions@extract_length_from_buf(buf_type))), "sect12.3.3");
+    case n >= 0 of {
+        true -> case k >= 0 of {
+            true -> case k != n of {
+                true -> type_checker_core@type_check_err("E2313", type_checker_expressions_helpers@expr_loc(size_expr), concat(concat(concat(concat(concat(concat("buffer length mismatch: ", alloc_buf_message_name(call_name)), " allocates "), type_checker_expressions_helpers@expr_value(size_expr)), " elements but the buffer type "), buf_type), concat(" has length ", type_checker_memory_regions@extract_length_from_buf(buf_type))), "sect12.3.3");
+                false -> type_checker_core@type_check_ok()
+            };
+            false -> case is_negative_int_literal(size_expr) of {
+                true -> alloc_buf_negative_literal_count(call_name, size_expr, buf_type);
+                false -> case call_name == "alloc_buf_checked" of {
+                true -> type_checker_core@type_check_ok();
+                false -> type_checker_core@type_check_err("E2327", type_checker_expressions_helpers@expr_loc(size_expr), concat(concat(concat(concat(concat(concat("buffer length not checked: ", call_name), " is given a count known only at run time but the buffer type "), buf_type), " has the literal length "), type_checker_memory_regions@extract_length_from_buf(buf_type)), alloc_buf_unchecked_advice(call_name)), "sect12.3.3")
+                }
+            }
+        };
+        false -> case call_name == "alloc_buf_checked" of {
+            true -> type_checker_core@type_check_err("E2328", type_checker_expressions_helpers@expr_loc(size_expr), concat(concat(concat(concat("buffer length check without a literal length: alloc_buf_checked compares its count with a literal length, but the buffer type ", buf_type), " has the length "), type_checker_memory_regions@extract_length_from_buf(buf_type)), ", which is a name: there is nothing to check; use alloc_buf"), "sect12.3.3");
+            false -> type_checker_core@type_check_ok()
+        }
+    }
+}
+
+// A negative literal count against a literal length. It is a literal, not a run-time count, so it is
+// not E2327. alloc_buf and alloc_buf_retained accept it as they always have: no buffer is ever made
+// (the allocation ends the actor at run time, an invalid size, §12.3.3), so the literal length claims
+// nothing. alloc_buf_checked compares two literals that differ: E2313.
+fn alloc_buf_negative_literal_count(call_name: string, size_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, buf_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case call_name == "alloc_buf_checked" of {
+        true -> type_checker_core@type_check_err("E2313", type_checker_expressions_helpers@expr_loc(size_expr), concat(concat(concat(concat(concat(concat("buffer length mismatch: ", call_name), " allocates "), type_checker_expressions_helpers@expr_value(size_expr)), " elements but the buffer type "), buf_type), concat(" has length ", type_checker_memory_regions@extract_length_from_buf(buf_type))), "sect12.3.3");
         false -> type_checker_core@type_check_ok()
+    }
+}
+
+// The name an E2313 message gives the allocation. alloc_buf_retained has always been reported as
+// alloc_buf here; alloc_buf_checked is reported under its own name.
+fn alloc_buf_message_name(call_name: string) -> string {
+    case call_name == "alloc_buf_checked" of {
+        true -> call_name;
+        false -> "alloc_buf"
+    }
+}
+
+// What an E2327 message tells the programmer to write instead. alloc_buf has the checked form;
+// alloc_buf_retained has none, so its buffer type names the count.
+fn alloc_buf_unchecked_advice(call_name: string) -> string {
+    case call_name == "alloc_buf_retained" of {
+        true -> "; alloc_buf_retained has no checked form: write the count's name as the length in the buffer type";
+        false -> "; use alloc_buf_checked, which compares the count with the literal length once at run time, or write the count's name as the length in the buffer type"
     }
 }
 
