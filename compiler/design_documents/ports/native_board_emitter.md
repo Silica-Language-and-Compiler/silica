@@ -221,12 +221,14 @@ Estimates: the machine layer 1.5K lines; the full term set 10 to 14K lines. Thes
 
 Per slice:
 
-1. **STM32 suites in QEMU.** The Nucleo trials (`TRIAL_TARGET`, STM32 QEMU pool) run with the native path on, and every golden output (`.scout`) must match. Trials are compared on output, not on assembly: the native emitter changes every `.ascomp` of a native function, which are refreshed under the usual golden rule once the `.sout` matches. Both paths mix in the same image, so suites must pass with the fallback list at its current size and with each slice's functions forced to the VR path (a switch) to isolate defects.
+1. **STM32 suites on the physical Nucleo.** The Nucleo trials run on the physical board (`TRIAL_TARGET=STM32-L476RG_raw`, `BOARD_PORT` set, `SILICA_BOARD_EMULATOR` unset), never in QEMU, with the native path on, and every golden output (`.scout`) must match. Trials are compared on output, not on assembly: the native emitter changes every `.ascomp` of a native function, which are refreshed under the usual golden rule once the `.sout` matches. Both paths mix in the same image, so suites must pass with the fallback list at its current size and with each slice's functions forced to the VR path (a switch) to isolate defects.
 2. **A new trial per construct** that the slice adds, each in its own directory if it is a compile-defect trial (a rejected unit aborts a suite's batch). Where a gap has no covering trial, one is written before the code.
 3. **Size against the baseline yardstick.** `item20/measure.sh` is run on the fixed samples (tag16, bulk_keccak_style_absorb, view_read_write, byte_order_read_values, train_int16_recur_0004) and compared with the table in section 1. Each slice reports the per-function change and the fallback count.
 4. **Hosted trials** are unaffected (different emitters), but a slice that changes shared code (the colouring, the index range helper) runs the hosted suites too.
-5. **PQC modules.** At the end of slice 2, and again after each later slice, the modules in PQC's `kem_actor_kat` and `session_actor_kat` images are built and their known-answer tests run in QEMU. The measure is the link map size, against 970,507 bytes (`kem_actor_kat`) and 1,250,849 bytes (`session_actor_kat`).
-6. **Boards.** Hardware-only suites run on the Nucleo, one run at a time, announced first.
+5. **PQC modules.** At the end of slice 2, and again after each later slice, the modules in PQC's `kem_actor_kat` and `session_actor_kat` images are built and their known-answer tests run on the physical Nucleo. The measure is the link map size, against 970,507 bytes (`kem_actor_kat`) and 1,250,849 bytes (`session_actor_kat`).
+6. **One run at a time.** All board runs are on the physical boards, one run at a time, announced first.
+
+**Merge gate.** Before a PR to main, the full STM32 trial set passes on the physical Nucleo against every non-assembly golden (`.scout`, `.golden_fail`, `.golden_warn` and the like). `.sams` and `.ascomp` comparisons are exempt. Per-slice runs cover the affected suites; the full run is at the end.
 
 Expected results (estimates, not measurements): 15 to 25% of today's bytes for scalar and buffer code (the `steps` example is 12 instructions for 144; `fill_tag16` about 150 to 250 B for 1.5 KB), less gain where a function is mostly runtime calls. For PQC's session image (1,170 KB of extension and runtime today) about 250 to 350 KB.
 
