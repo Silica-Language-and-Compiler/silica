@@ -695,7 +695,10 @@ $(head -5 "$mirror/.rt.log")"
     local st
     if command -v caffeinate > /dev/null 2>&1; then
         caffeinate -i "$make" --no-print-directory -C "$mirror" integrate TRIAL_TARGET="$target"
-    elif command -v systemd-inhibit > /dev/null 2>&1; then
+    # systemd-inhibit can exist and still be refused (a CI runner: "Failed to inhibit: Access denied"),
+    # which would end the run before any trial; use it only when a probe inhibit succeeds.
+    elif command -v systemd-inhibit > /dev/null 2>&1 \
+            && systemd-inhibit --what=idle:sleep --why="silica trials probe" true > /dev/null 2>&1; then
         systemd-inhibit --what=idle:sleep --why="silica trials" "$make" --no-print-directory -C "$mirror" integrate TRIAL_TARGET="$target"
     else
         "$make" --no-print-directory -C "$mirror" integrate TRIAL_TARGET="$target"

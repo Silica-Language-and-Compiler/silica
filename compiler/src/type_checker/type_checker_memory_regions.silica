@@ -30,6 +30,11 @@ export ref_type_to_region_type/1;
 export extract_element_type_from_ref/1;
 export extract_element_type_from_buf/1;
 export extract_length_from_buf/1;
+export is_nonnegative_integer_literal/1;
+export buf_named_length/1;
+export buf_type_with_length/2;
+export buf_length_params_entry/2;
+export buf_length_param_position/4;
 export buf_type_to_region_type/1;
 export atomic_ref_type_to_region_type/1;
 export extract_element_type_from_atomic_ref/1;
@@ -64,6 +69,7 @@ export lifetime_unify/4;
 export lifetime_result_only_names/2;
 export lifetime_subst_apply/2;
 export lifetime_mismatch_parts/2;
+export lifetime_carriers_agree/2;
 export lifetime_mismatch_message/5;
 export lifetime_mismatch_section/2;
 export view_mismatch_message/2;
@@ -528,6 +534,155 @@ fn extract_length_from_buf(buf_type: string) -> string {
             trim_type(list_string_nth(params, 3))
         };
         false -> ""
+    }
+}
+
+// ---- a buffer parameter whose length is a name (specification §4.4.4) ------------------------------
+//
+// A parameter `msg: buf(L, Space, T, msg_n)` whose length msg_n is an int64 parameter of the same
+// function takes a buffer of any length: the call gives the length in the argument for msg_n, and
+// that argument is held equal to the length of the buffer given for msg (at compile time when both
+// are literals, else once at run time, where the call is made). The functions below are the text
+// side of that rule, shared by the type checker and the SIR generator.
+
+// The length of a buffer type when it is a name: "msg_n" for buf(L, Space, T, msg_n); "" for a literal
+// length and for every other type.
+fn buf_named_length(t: string) -> string {
+    case bl_starts_with_buf(t, 0) of {
+        false -> "";
+        true -> {
+            n: string <- extract_length_from_buf(t);
+            case length_bytes(n) > 0 and is_nonnegative_integer_literal(n) == false of {
+                true -> n;
+                false -> ""
+            }
+        }
+    }
+}
+
+// True when the first characters of t after any spaces are `buf(`.
+fn bl_starts_with_buf(t: string, i: int64) -> boolean {
+    case i + 4 > length_bytes(t) of {
+        true -> false;
+        false -> case substring(t, i, i + 1) == " " of {
+            true -> bl_starts_with_buf(t, i + 1);
+            false -> substring(t, i, i + 4) == "buf("
+        }
+    }
+}
+
+// The buffer type t with its length replaced by m: buf(L, Space, T, msg_n) and 1568 give
+// buf(L, Space, T, 1568). The length is the text after the last comma (a length holds none).
+fn buf_type_with_length(t: string, m: string) -> string {
+    c: int64 <- bl_last_comma(t, length_bytes(t) - 1);
+    case c < 0 of {
+        true -> t;
+        false -> concat(concat(substring(t, 0, c + 1), m), ")")
+    }
+}
+
+fn bl_last_comma(s: string, i: int64) -> int64 {
+    case i < 0 of {
+        true -> 0 - 1;
+        false -> case substring(s, i, i + 1) == "," of {
+            true -> i;
+            false -> bl_last_comma(s, i - 1)
+        }
+    }
+}
+
+// The entry of one function in the buffer length parameter table (type_checker_core@
+// buf_length_params_symbol): `|key/arity:name,name,...;`, the parameter names in order, or "" when no
+// parameter of the function is a buffer whose length is the name of one of its int64 parameters.
+// `key` is the name a call uses, `f` or `module@f`. `params` is in parser order, the last parameter
+// first. A function has at most 8 parameters.
+fn buf_length_params_entry(key: string, params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> string {
+    n: int64 <- bl_params_count(params);
+    case n >= 2 and n <= 8 and bl_params_have_named_length(params, params) of {
+        false -> "";
+        true -> concat(concat(concat(concat("|", key), "/"), substring("012345678", n, n + 1)), concat(concat(":", bl_param_names(params)), ";"))
+    }
+}
+
+fn bl_params_count(params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> int64 {
+    case params.is_nil of {
+        true -> 0;
+        false -> 1 + bl_params_count(params.tail)
+    }
+}
+
+fn bl_params_have_named_length(ps: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], all: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> boolean {
+    case ps.is_nil of {
+        true -> false;
+        false -> {
+            n: string <- buf_named_length(ps.head.type_name);
+            case length_bytes(n) > 0 and bl_param_is_int64(all, n) of {
+                true -> true;
+                false -> bl_params_have_named_length(ps.tail, all)
+            }
+        }
+    }
+}
+
+fn bl_param_is_int64(ps: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], name: string) -> boolean {
+    case ps.is_nil of {
+        true -> false;
+        false -> case ps.head.name == name of {
+            true -> trim_type(ps.head.type_name) == "int64";
+            false -> bl_param_is_int64(ps.tail, name)
+        }
+    }
+}
+
+fn bl_param_names(params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> string {
+    case params.is_nil of {
+        true -> "";
+        false -> case params.tail.is_nil of {
+            true -> params.head.name;
+            false -> concat(concat(bl_param_names(params.tail), ","), params.head.name)
+        }
+    }
+}
+
+// The position, from 0, of the parameter named len_name of the function a call names (`f` or
+// `module@f`) with `arity` arguments, read from the buffer length parameter table; -1 when the table
+// has no entry for the call, when it has two (two functions of one name and arity: which one is
+// called is not decided here), or when the function has no parameter of that name.
+fn buf_length_param_position(table: string, call_name: string, arity: int64, len_name: string) -> int64 {
+    case length_bytes(table) == 0 or arity < 2 or arity > 8 of {
+        true -> 0 - 1;
+        false -> {
+            key: string <- concat(concat(concat(concat("|", call_name), "/"), substring("012345678", arity, arity + 1)), ":");
+            at: int64 <- lt_index_of(table, key, 0);
+            case at < 0 of {
+                true -> 0 - 1;
+                false -> case lt_index_of(table, key, at + 1) >= 0 of {
+                    true -> 0 - 1;
+                    false -> bl_name_position(table, at + length_bytes(key), len_name, 0)
+                }
+            }
+        }
+    }
+}
+
+fn bl_name_position(table: string, i: int64, name: string, pos: int64) -> int64 {
+    e: int64 <- bl_name_end(table, i);
+    case substring(table, i, e) == name of {
+        true -> pos;
+        false -> case e >= length_bytes(table) or substring(table, e, e + 1) == ";" of {
+            true -> 0 - 1;
+            false -> bl_name_position(table, e + 1, name, pos + 1)
+        }
+    }
+}
+
+fn bl_name_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == "," or substring(s, i, i + 1) == ";" of {
+            true -> i;
+            false -> bl_name_end(s, i + 1)
+        }
     }
 }
 
@@ -1192,6 +1347,23 @@ fn lt_mismatch_stripped(a: string, b: string) -> (boolean, string, string, strin
             case (la == lb) == false and substring(a, ea, length_bytes(a)) == substring(b, eb, length_bytes(b)) of {
                 true -> (true, pa, la, lb);
                 false -> (false, "", "", "")
+            }
+        }
+    }
+}
+
+// True when `actual` and `formal` are each a buffer, view, reference or region type of the same kind
+// (a `ref` meets a `ref?`), whatever their lifetimes and other parameters. A qualified call uses it
+// to leave such an argument to the call's argument check, which substitutes the lifetimes first
+// (type_checker_expressions_user_call_resolve_infer@resolve_site_bucket_type_for_param).
+fn lifetime_carriers_agree(actual: string, formal: string) -> boolean {
+    case lifetime_text_has_carrier(actual) and lifetime_text_has_carrier(formal) of {
+        false -> false;
+        true -> {
+            pa: string <- lt_carrier_at(lt_strip(actual), 0);
+            case length_bytes(pa) == 0 of {
+                true -> false;
+                false -> lt_carriers_compatible(pa, lt_carrier_at(lt_strip(formal), 0))
             }
         }
     }
