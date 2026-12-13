@@ -2111,6 +2111,170 @@ fn tco_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
     }
 }
 
+// --- loop homes: flat record and tuple parameters of a self tail call ------------------------
+//
+// A loop whose parameters can carry pointers keeps its dynamic part across the jump and builds its
+// literals there, so every iteration's nodes stay until the function returns: a loop that rebuilds a
+// tuple parameter each iteration grew the auxiliary stack by one tuple a turn and ran out of memory
+// (native_emitter_aggregates_addition/tail_loop_tuple_param). When the result is a scalar and every
+// parameter is a scalar or a FLAT record or tuple (every field a scalar word), nothing but those
+// parameter nodes can outlive an iteration and each has a known size. Such a function has a loop
+// home for each of them in its slot area; a self tail call copies each argument's node into its
+// home and points the parameter at the home (lh_code). No parameter then names a frame region or
+// the dynamic part, so the literals are built in frame regions (dag off) and the dynamic part is
+// dropped at the jump like a loop over scalars (tff on). This is the hosted emitters' parameter
+// home (apple_silicon_mac emitter_core tco_home_bytes). With two or more homed parameters the nodes
+// go through a staging area first: an argument may be another parameter's home (two parameters
+// exchanged). The keys ride in the parameter-home string (k.ph): "|h<i>=<slot offset>" and
+// "|b<i>=<bytes>" for homed parameter i, "|hh=<first home's offset>", "|hb=<bytes of all homes>",
+// and "|hs=1" when the staging area (the same bytes, right after the homes) is used.
+
+fn lh_no_nesting(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> true;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == ")" or c == "{" or c == "}" or c == "[" or c == "]" or c == "|" of {
+                true -> false;
+                false -> lh_no_nesting(s, i + 1)
+            }
+        }
+    }
+}
+
+// Every item of `l` ("a,b," elements, or "name:type," fields) is a scalar type.
+fn lh_segs_scalar(l: string, is_rec: boolean) -> boolean {
+    case length_bytes(l) == 0 of {
+        true -> true;
+        false -> {
+            seg: string <- first_item(l, ",");
+            ty: string <- case is_rec of {
+                true -> substring(seg, find_ch(seg, ":", 0) + 1, length_bytes(seg));
+                false -> seg
+            };
+            length_bytes(cls_scalar(ty)) > 0 and lh_segs_scalar(rest_items(l, ","), is_rec)
+        }
+    }
+}
+
+// A record or tuple this emitter holds whose every field is a scalar word.
+fn is_flat_agg(t: string) -> boolean {
+    s: string <- nsp(t);
+    n: int64 <- length_bytes(s);
+    case is_agg_type(t) and n > 2 of {
+        false -> false;
+        true -> {
+            inner: string <- substring(s, 1, n - 1);
+            lh_no_nesting(inner, 0) and lh_segs_scalar(concat(inner, ","), substring(s, 0, 1) == "{")
+        }
+    }
+}
+
+// The home bytes of a parameter of type t: 0 for a scalar, the node's bytes for a flat record or
+// tuple, -1 for anything else.
+fn lh_param_bytes(t: string) -> int64 {
+    case length_bytes(cls_scalar(t)) > 0 of {
+        true -> 0;
+        false -> case is_flat_agg(t) of {
+            false -> 0 - 1;
+            true -> {
+                b: int64 <- prims_tuple@sret_aggregate_copy_bytes(t);
+                case b > 0 and b % 8 == 0 of {
+                    true -> b;
+                    false -> 0 - 1
+                }
+            }
+        }
+    }
+}
+
+// The home bytes of all parameters; -1 when one of them is neither a scalar nor a flat aggregate.
+fn lh_bytes(ptl: string, n: int64) -> int64 {
+    case n <= 0 of {
+        true -> 0;
+        false -> {
+            b: int64 <- lh_param_bytes(first_item(ptl, "\n"));
+            rest: int64 <- lh_bytes(rest_items(ptl, "\n"), n - 1);
+            case b < 0 or rest < 0 of {
+                true -> 0 - 1;
+                false -> b + rest
+            }
+        }
+    }
+}
+
+fn lh_count(ptl: string, n: int64) -> int64 {
+    case n <= 0 of {
+        true -> 0;
+        false -> {
+            rest: int64 <- lh_count(rest_items(ptl, "\n"), n - 1);
+            case lh_param_bytes(first_item(ptl, "\n")) > 0 of {
+                true -> rest + 1;
+                false -> rest
+            }
+        }
+    }
+}
+
+fn lh_keys(ptl: string, i: int64, n: int64, off: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            b: int64 <- lh_param_bytes(first_item(ptl, "\n"));
+            case b > 0 of {
+                false -> lh_keys(rest_items(ptl, "\n"), i + 1, n, off);
+                true -> concat(concat(concat("|h", itos(i)), concat("=", itos(off))), concat(concat(concat("|b", itos(i)), concat("=", itos(b))), lh_keys(rest_items(ptl, "\n"), i + 1, n, off + b)))
+            }
+        }
+    }
+}
+
+// Phase 1 for parameter i on: the node its home names is copied to its loop home (`shift` 0) or to
+// its place in the staging area (`shift` = the bytes of all homes). Phase 3: the home is pointed at
+// the loop home. Every temporary is free (the arguments have been written).
+fn lh_walk(ph: string, i: int64, n: int64, phase: int64, shift: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            ho: string <- kv_last(ph, concat("h", itos(i)));
+            case length_bytes(ho) == 0 of {
+                true -> lh_walk(ph, i + 1, n, phase, shift);
+                false -> {
+                    h: string <- kv_last(ph, itos(i));
+                    t0: string <- first_item(native_machine@nm_temps(), ",");
+                    t1: string <- first_item(rest_items(native_machine@nm_temps(), ","), ",");
+                    p: string <- case is_slot(h) of { true -> t0; false -> h };
+                    off: int64 <- string_parse@string_to_int64(ho);
+                    nb: int64 <- string_parse@string_to_int64(kv_last(ph, concat("b", itos(i))));
+                    one: string <- case phase == 1 of {
+                        true -> concat(case is_slot(h) of { true -> load_home(h, p); false -> "" }, native_machine@nm_copy_to_slots(p, t1, off + shift, nb));
+                        false -> concat(native_machine@nm_slot_addr(p, off), case is_slot(h) of { true -> store_home(h, p); false -> "" })
+                    };
+                    concat(one, lh_walk(ph, i + 1, n, phase, shift))
+                }
+            }
+        }
+    }
+}
+
+// At a self tail call of a function with loop homes, after the arguments have been written.
+fn lh_code(ph: string, n: int64) -> string {
+    hb: string <- kv_last(ph, "hb");
+    case length_bytes(hb) == 0 of {
+        true -> "";
+        false -> {
+            total: int64 <- string_parse@string_to_int64(hb);
+            base: int64 <- string_parse@string_to_int64(kv_last(ph, "hh"));
+            t0: string <- first_item(native_machine@nm_temps(), ",");
+            t1: string <- first_item(rest_items(native_machine@nm_temps(), ","), ",");
+            case kv_last(ph, "hs") == "1" of {
+                false -> concat(lh_walk(ph, 0, n, 1, 0), lh_walk(ph, 0, n, 3, 0));
+                true -> concat(lh_walk(ph, 0, n, 1, total), concat(concat(native_machine@nm_slot_addr(t0, base + total), native_machine@nm_copy_to_slots(t0, t1, base, total)), lh_walk(ph, 0, n, 3, 0)))
+            }
+        }
+    }
+}
+
 fn ev_tco(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string }, e: string, hf: string, off: int64) -> string {
     args: string <- call_args(t);
     na: int64 <- count_items(args, ",");
@@ -2123,7 +2287,8 @@ fn ev_tco(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
                 true -> native_machine@nm_dyn_reset();
                 false -> ""
             };
-            concat(tco_args(t, args, 0, na, any_arg_calls(t, args, 0, na, k), k, mk_cx(e, native_machine@nm_temps(), hf, off)), concat(reset, native_machine@nm_jump(k.lp)))
+            // loop homes: the argument nodes go home before the dynamic part they may lie in is dropped
+            concat(tco_args(t, args, 0, na, any_arg_calls(t, args, 0, na, k), k, mk_cx(e, native_machine@nm_temps(), hf, off)), concat(lh_code(k.ph, na), concat(reset, native_machine@nm_jump(k.lp))))
         }
     }
 }
@@ -2212,8 +2377,21 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
     // param_types at every "|" and so can miss it; a loop with such a parameter keeps its dynamic part
     // and builds its literals there, as a loop with a record or tuple parameter does.
     sum_p: boolean <- sig and any_sum_param(ptl, np);
-    dag_s: string <- case fx.dag == "1" or (sum_p and length_bytes(tco) > 0) of { true -> "1"; false -> "0" };
-    tff_s: string <- case sum_p of { true -> "0"; false -> fx.tff };
+    // Loop homes (lh_code): a loop with a scalar result whose parameters are scalars and at least one
+    // flat record or tuple builds its literals in frame regions and drops its dynamic part at the jump.
+    lh_total: int64 <- case sig and length_bytes(tco) > 0 and length_bytes(cls_scalar(return_type)) > 0 of {
+        true -> lh_bytes(ptl, np);
+        false -> 0 - 1
+    };
+    homed: boolean <- lh_total > 0 and lh_total <= 256;
+    dag_s: string <- case homed of {
+        true -> "0";
+        false -> case fx.dag == "1" or (sum_p and length_bytes(tco) > 0) of { true -> "1"; false -> "0" }
+    };
+    tff_s: string <- case homed of {
+        true -> "1";
+        false -> case sum_p of { true -> "0"; false -> fx.tff }
+    };
     // a frame whose dynamic part is used (a frame buffer, a literal built there, the adopted or
     // evacuated result of a call) records the pre-call SP at every call
     allocates: boolean <- has_buf or nodes_need_dyn(body.nodes, dag_s == "1");
@@ -2234,9 +2412,20 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
             aggb: int64 <- rg_next(rg);
             ret_agg: boolean <- is_agg_type(return_type);
             off0: int64 <- case ret_agg of { true -> aggb + 4; false -> aggb };
-            ph: string <- param_homes(ptl, 0, np, is_leaf, native_machine@nm_homes(), off0);
-            hf: string <- homes_free(ph, 0, np, native_machine@nm_homes());
-            off: int64 <- off0 + homes_slot_bytes(ph, 0, np);
+            ph0: string <- param_homes(ptl, 0, np, is_leaf, native_machine@nm_homes(), off0);
+            hf: string <- homes_free(ph0, 0, np, native_machine@nm_homes());
+            off_p: int64 <- off0 + homes_slot_bytes(ph0, 0, np);
+            // the loop homes, and their staging area when two or more parameters have one
+            lh_staged: boolean <- homed and lh_count(ptl, np) > 1;
+            ph: string <- case homed of {
+                false -> ph0;
+                true -> concat(ph0, concat(lh_keys(ptl, 0, np, off_p), concat(concat("|hh=", itos(off_p)), concat(concat("|hb=", itos(lh_total)), case lh_staged of { true -> "|hs=1"; false -> "" }))))
+            };
+            lh_stage_bytes: int64 <- case lh_staged of { true -> lh_total; false -> 0 };
+            off: int64 <- case homed of {
+                false -> off_p;
+                true -> off_p + lh_total + lh_stage_bytes
+            };
             lp: string <- concat(".Ltco_", uid);
             k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string } <- { md: md, tco: tco, lp: lp, atoms: atoms, uid: uid, cf: cf_flags, pn: param_names, ph: ph, strs: fx.strs, ok: fx.ok, dyn: case allocates of { true -> "1"; false -> "0" }, bb: bounds_label(uid), dr: fx.dr, dag: dag_s, rg: rg, shp: fx.shp, tff: tff_s };
             rc: string <- cls_res(return_type);
