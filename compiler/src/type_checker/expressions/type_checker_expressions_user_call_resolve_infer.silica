@@ -24,7 +24,9 @@ use type_checker_tuple_decompose_helpers;
 use type_checker_collections;
 use type_checker_traits;
 use type_checker_memory_regions;
+use type_checker_expressions_user_call_helpers;
 use type_checker_expressions_user_call_resolve_fit;
+use type_checker_expressions_user_call_resolve_match;
 
 export infer_trait_site_call_args_walk/7;
 export trait_arg_walk_state/3;
@@ -56,6 +58,45 @@ fn numeric_formal_surface(formal: string) -> boolean {
         "float32" -> true;
         "float64" -> true;
         _: string -> false
+    }
+}
+
+// An operator, parenthesized, case or if expression (kinds 3, 2, 13, 19) whose inferred type is a
+// numeric type or none. infer_expr_type runs without the formal, so that type is a guess: a numeric
+// literal in the expression has its default type (`1.5 * 2.5` is float32, `(3)` is int64,
+// `255 band a` is uint64) and an operator whose operand types then differ has none (`x * 10.0`
+// with x: float64, `n + 1` with n: int32).
+fn compound_numeric_guess(arg_kind: int64, inferred: string) -> boolean {
+    case arg_kind == 2 or arg_kind == 3 or arg_kind == 13 or arg_kind == 19 of {
+        true -> length_bytes(inferred) == 0 or numeric_formal_surface(inferred);
+        false -> false
+    }
+}
+
+// True when the callee module declares one function of the call's name and argument count. With
+// several (the implementations of a trait operation) the one called was selected by the first
+// argument's inferred type (find_qualified_call_resolved_declaration), as its link name is
+// (qualified_call_mangler), so that type must stand.
+fn callee_has_one_signature(call_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, callee_decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> boolean {
+    type_checker_expressions_user_call_resolve_match@count_tag0_candidates(callee_decls, type_checker_core@user_call_base_function_name(type_checker_expressions_helpers@expr_name(call_expr)), type_checker_expressions_user_call_helpers@count_call_args_user_call(call_expr)) <= 1
+}
+
+// The type the walk gives an argument. A compound argument with a numeric guess takes a numeric
+// formal's type, as a bare literal does: `helper@twice(x * 10.0)` against `(x: float64)`.
+// check_user_call_args_recursive then checks the argument against that formal as it does for a
+// same-module call (E2003 type mismatch, E2001, E2011). Until 2026-12-12 such an argument was E2005
+// "cannot infer concrete type for qualified call argument" when the guess was empty and E2003
+// "argument type float32 does not match parameter type float64" when it was a literal's default.
+fn site_arg_surface(arg: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, inferred: string, formal_decl: string, st: { collection_ctx: string, record_ctx: string, param_index: int64 }, call_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, callee_mod: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }) -> string {
+    case compound_numeric_guess(type_checker_expressions_helpers@expr_kind(arg), inferred) of {
+        false -> inferred;
+        true -> {
+            formal: string <- type_checker_traits@trim_type_text(type_checker_collections@resolve_trait_formal_with_contexts(formal_decl, st.collection_ctx, st.record_ctx, st.param_index));
+            case numeric_formal_surface(formal) and callee_has_one_signature(call_expr, callee_mod.declarations) of {
+                true -> formal;
+                false -> inferred
+            }
+        }
     }
 }
 
@@ -109,7 +150,7 @@ fn infer_trait_site_call_args_walk(expr: { nodes: List[{ kind: int64, value: str
         false -> case params_lr.is_nil of {
             true -> (type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(call_expr), concat(type_checker_expressions_helpers@expr_name(call_expr), " argument count mismatch"), "sect10.3.4"), parser_ast@nil_list_param());
             false -> {
-                inferred: string <- type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_inner(expr), context);
+                inferred: string <- site_arg_surface(type_checker_expressions_helpers@expr_child_inner(expr), type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_inner(expr), context), params_lr.head.type_name, st, call_expr, callee_mod);
                 case length_bytes(inferred) == 0 of {
                     true -> (type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(type_checker_expressions_helpers@expr_child_inner(expr)), "cannot infer concrete type for qualified call argument (needed to resolve trait-parameter body)", "sect10.3.4"), parser_ast@nil_list_param());
                     false -> {
@@ -175,7 +216,7 @@ fn infer_one_flat_second_arg(second_e: { nodes: List[{ kind: int64, value: strin
         false -> case params_tail.tail.is_nil of {
             false -> (type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(call_expr), concat(type_checker_expressions_helpers@expr_name(call_expr), " argument count mismatch"), "sect10.3.4"), parser_ast@nil_list_param());
             true -> {
-                inf2: string <- type_checker_tuple_decompose_helpers@infer_expr_type(second_e, context);
+                inf2: string <- site_arg_surface(second_e, type_checker_tuple_decompose_helpers@infer_expr_type(second_e, context), params_tail.head.type_name, st, call_expr, callee_mod);
                 case length_bytes(inf2) == 0 of {
                     true -> (type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(second_e), "cannot infer concrete type for qualified call argument (needed to resolve trait-parameter body)", "sect10.3.4"), parser_ast@nil_list_param());
                     false -> {
