@@ -747,7 +747,24 @@ fn sir_infer_expr_type(context: { env: List[{ name: string, type_name: string, d
             op: string <- type_checker_expressions_helpers@expr_value(expr);
             case sir_is_cmp_op(op) of {
                 true -> "boolean";
-                false -> sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr))
+                // The left operand's type, except when that is only the float32 default of unsuffixed
+                // literals and the right operand has a float width of its own: `0.0 - y` with
+                // y: float64 is float64, as the type checker has it. Read as float32, the argument of
+                // a call with two or more arguments was lowered as float32 over the float64 `y`
+                // (expected_or_inferred_call_arg_type keeps a non-literal argument's inferred type).
+                false -> {
+                    lt: string <- sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr));
+                    case sir_is_floatish_type(lt) and sir_float_width_is_literal_default(context, type_checker_expressions_helpers@expr_child_inner(expr)) of {
+                        true -> {
+                            rt: string <- sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_right(expr));
+                            case sir_is_floatish_type(rt) of {
+                                true -> rt;
+                                false -> lt
+                            }
+                        };
+                        false -> lt
+                    }
+                }
             }
         };
         4 -> sir_infer_call_return(context, expr);
@@ -867,6 +884,26 @@ fn sir_negate_type_if_call(expr: { nodes: List[{ kind: int64, value: string, nam
     }
 }
 
+// True when `expr` has no float width of its own: an unsuffixed float literal (it infers the float32
+// default), arithmetic over such operands (`0.0 - 0.5`), the same in parentheses, or an operand this
+// inference has no type for (a built-in call). The width of such an expression comes from what it
+// stands beside or is passed to, never from its float32 default.
+fn sir_float_width_is_literal_default(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    k: int64 <- type_checker_expressions_helpers@expr_kind(expr);
+    case k of {
+        0 -> sir_is_floatish_type(type_checker_tuple_decompose_helpers@infer_literal_type(type_checker_expressions_helpers@expr_value(expr)));
+        2 -> case sir_register_marker_value_type(type_checker_expressions_helpers@expr_value(expr)) == "" of {
+            true -> sir_float_width_is_literal_default(context, type_checker_expressions_helpers@expr_child_inner(expr));
+            false -> false
+        };
+        3 -> case sir_is_arith_op(type_checker_expressions_helpers@expr_value(expr)) of {
+            true -> sir_float_width_is_literal_default(context, type_checker_expressions_helpers@expr_child_inner(expr)) and sir_float_width_is_literal_default(context, type_checker_expressions_helpers@expr_child_right(expr));
+            false -> false
+        };
+        _: int64 -> length_bytes(sir_infer_expr_type(context, expr)) == 0
+    }
+}
+
 fn sir_infer_binop_left_preferred(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }) -> string {
     case type_checker_expressions_helpers@expr_kind(expr) == 3 of {
         true -> {
@@ -886,7 +923,8 @@ fn sir_infer_binop_left_preferred(expr: { nodes: List[{ kind: int64, value: stri
             case sir_is_arith_op(op) or sir_is_cmp_op(op) of {
                 // An unsuffixed float literal infers float32; beside a float binding of another width
                 // (`0.0 < v` with v: float64) the binding's width wins, as the type checker accepts it.
-                true -> case sir_is_floatish_type(lt) and sir_is_floatish_type(rt) and lt != rt and type_checker_expressions_helpers@expr_kind(left_e) == 0 and type_checker_expressions_helpers@expr_kind(right_e) != 0 of {
+                // Arithmetic over unsuffixed literals alone (`0.0 - 0.25 < v`) is such a left operand too.
+                true -> case sir_is_floatish_type(lt) and sir_is_floatish_type(rt) and lt != rt and sir_float_width_is_literal_default(context, left_e) and type_checker_expressions_helpers@expr_kind(right_e) != 0 of {
                     true -> rt;
                     false -> case sir_is_floatish_type(lt) of {
                     true -> lt;
@@ -1212,7 +1250,11 @@ fn expected_or_inferred_call_arg_type(context: { env: List[{ name: string, type_
     // against `{ x: float64 }` must build a float64 field, not the float32 default.
     // The formal must also have the literal's field count (the type checker matched the two).
     record_literal_takes_formal: boolean <- type_checker_expressions_helpers@expr_kind(expr) == 21 and formal_is_all_scalar_record_type(formal_type) and (length_bytes(inferred) == 0 or type_checker_record_types@count_record_fields(formal_type) == type_checker_record_types@count_record_fields(inferred));
-    case literal_takes_formal or tuple_literal_takes_formal or record_literal_takes_formal of {
+    // Arithmetic whose float width is only the literal default takes a float formal as the literal
+    // itself does: `two(y, 0.0 - 0.5)` and `two(y, 0.0 - float32_to_float64(x))` against float64 formals
+    // inferred float32, so the caller computed in S registers and passed S1 where the callee read D1.
+    literal_arith_takes_formal: boolean <- type_checker_expressions_helpers@expr_kind(expr) == 3 and sir_is_arith_op(type_checker_expressions_helpers@expr_value(expr)) and (formal_type == "float64" or formal_type == "float32" or formal_type == "float16") and sir_is_floatish_type(inferred) and sir_float_width_is_literal_default(context, expr);
+    case literal_takes_formal or literal_arith_takes_formal or tuple_literal_takes_formal or record_literal_takes_formal of {
         true -> formal_type;
         false -> case length_bytes(inferred) > 0 of {
             true -> inferred;
