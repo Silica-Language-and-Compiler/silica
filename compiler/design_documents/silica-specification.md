@@ -4496,6 +4496,7 @@ Measured on the Mac host with operands that each print a line (trials `native_em
 - **The operation is the whole body of a function** (`fn f(p, q) -> int64 { a(p) + b(q) }`): the RIGHT operand runs first (`b`, then `a`). Measured for `+`, `/`, `<`, `==` on int64, `concat` and `==` on string, and for `+` with a case whose arm is a block as the right operand.
 - **The operation follows a named binding in the function body** (`k: int64 <- p; a(k) + b(q)`): the LEFT operand runs first. Measured for the same six operations.
 - **The operation is the body of a typed case arm** (`n: int64 -> a(n) + b(q)`): the LEFT operand runs first. Measured for the same six operations.
+- **The value of a discarded binding** (`_: int64 <- a(p) + b(q)` in a sequence block): the RIGHT operand runs first. Measured for `+`, `/`, `<`, `==` on int64, `concat` and `==` on string.
 - **Inside the sequence block of `main`**: `concat(a(), b())` as an argument of `println` runs the RIGHT operand first; `na() + nb()` and `na() - nb()` as arguments of `print_int64`, and `a() == b()` on strings as a case scrutinee, run the LEFT operand first. The order differs between the built-in and the operators in the same block.
 - **Arguments of a call to a user function** are separate from operator operands and are always evaluated from left to right (`sub(a(p), b(q))` runs `a`, then `b`), as for an `inline_fn` (§3.4.1.2).
 
@@ -4506,7 +4507,7 @@ fn f(p: int64, q: int64) -> int64 { a(p) + b(q) }                  // prints b, 
 fn g(p: int64, q: int64) -> int64 { k: int64 <- p; a(k) + b(q) }   // prints a, then b
 ```
 
-Other positions (the value of a discarded `_: T <- ...` binding, int32 operands, a case as the left or right operand of a function-body operation) have not been measured and nothing is stated for them.
+Other positions (int32 operands, a case as the left or right operand of a function-body operation) have not been measured and nothing is stated for them.
 
 ## 8. Type System
 
