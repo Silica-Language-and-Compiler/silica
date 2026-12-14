@@ -3012,6 +3012,35 @@ fn native_post_macros(nodes: List[{ kind: int64, type_name: string, value: strin
     }
 }
 
+// The site macros of a native function's actor primitives (native_emitter ev_island names
+// NISL<node index> once the operands are in X9 / X10 / X11): each holds the VR path's own sequence
+// for that node (terms/prims/prims_actors, with dest X0), the message copy and its descriptor, the
+// runtime entry and the result mapping included. `defs` true: the definitions, ahead of the
+// function; false: the `.purgem` lines after it. Only the sites the emitted text names are answered.
+fn native_island_macros(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, text: string, outer: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, defs: boolean) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_island_macros(nodes.tail, idx - 1, body, text, outer, table, defs);
+            name: string <- concat("NISL", atom_table@int64_to_decimal_string(idx));
+            case h.kind == 6 and contains(text, concat(concat("    ", name), "\n")) of {
+                false -> others;
+                true -> case defs of {
+                    true -> {
+                        op: string <- case prims_actors@actor_prim_is_nullary(h.name) of {
+                            true -> prims_actors@emit_prim_op(sir_term_at(body, idx), "X0");
+                            false -> prims_actors@emit_prim_op_with_atoms(sir_term_at(body, idx), "X0", table, outer)
+                        };
+                        concat(others, concat(concat(".macro ", concat(name, "\n")), concat(op, "\n.endm\n")))
+                    };
+                    false -> concat(others, concat(".purgem ", concat(name, "\n")))
+                }
+            }
+        }
+    }
+}
+
 // The whole text of a natively emitted function, or "" when it is not in the subset. The frame is the
 // VR path's: [sp, #0 .. SFP) slots, the frame record at SFP, the saved lr under SFRAME; the slot
 // bytes come back from the emitted text (native_emitter@frame_slots).
@@ -3020,7 +3049,12 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
     // main is native too (slice 2) unless its body is one whole-body call, which the VR path gives its
     // own entry sequence (recursion_support@main_kind5_body_uses_non_tail_call).
     main_refused: boolean <- is_program_main and sir_term_root_node(fn_val.body).kind == 5;
-    case main_refused or native_emitter@sig_ok(fn_val.param_names, fn_val.param_types, fn_val.return_type) == false of {
+    // slice 4: a function of the behaviour shape ((:reply, R, S) / (:no_reply, S)) gets the VR path's
+    // convention word and epilogue boundary work around the native body; one whose body is a single
+    // call hands its own incoming buffer on (`_x2root`) and is left to the VR path.
+    is_beh: boolean <- behavior_return_uses_actor_sret_tuple(fn_val.return_type);
+    beh_refused: boolean <- is_beh and sir_term_root_node(fn_val.body).kind == 5;
+    case main_refused or beh_refused or native_emitter@sig_ok(fn_val.param_names, fn_val.param_types, fn_val.return_type) == false of {
         true -> "";
         false -> {
             entry_label: string <- module_linkage@asm_symbol_for_definition(ctx.module_name, fn_val.name);
@@ -3040,9 +3074,6 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
             case length_bytes(text) == 0 or substring(text, 0, 1) == "!" of {
                 true -> text;
                 false -> {
-                    sfp: int64 <- xt_align16(native_emitter@frame_slots(text));
-                    sframe: int64 <- xt_align16(sfp + arm_frame@frame_record_bytes() + 16);
-                    head: string <- concat(concat(".set SFRAME, ", concat(atom_table@int64_to_decimal_string(sframe), "\n")), concat(".set SFP, ", concat(atom_table@int64_to_decimal_string(sfp), "\n")));
                     eff_comment: string <- emitter_effects@fn_effect_annotation(fn_val.effects);
                     prologue: string <- control@function_prologue_with_effects(entry_label, fn_val.effects);
                     epilogue: string <- case frame_clears_on_return(fn_val) of {
@@ -3057,7 +3088,18 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
                         false -> ""
                     };
                     // after the epilogue: the function's out-of-line bounds failure, when a check uses it
-                    fn_text: string <- concat(concat(prologue, concat("\n", registry_init)), concat(concat(text, "\n"), concat(epilogue, native_emitter@fn_tail(text, entry_label))));
+                    // a behaviour-shaped function: the convention word ahead of the entry and the epilogue's
+                    // boundary work on the result tuple in X0, both as emit_sir_function_vr has them
+                    state_release_proven: boolean <- is_beh and length_bytes(sir_state_release@behaviour_release_reason(fn_val)) == 0;
+                    conv_head: string <- case is_beh of {
+                        true -> behaviour_convention_head(entry_label, fn_val.return_type, state_release_proven);
+                        false -> ""
+                    };
+                    behaviour_move: string <- case is_beh of {
+                        true -> prims_actors@behaviour_result_move_asm(term_message_copy@md_resolve_type(fn_val.return_type, ctx.trait_layouts), entry_label, state_release_proven, ctx.table);
+                        false -> ""
+                    };
+                    fn_text: string <- concat(concat(conv_head, concat(prologue, concat("\n", registry_init))), concat(concat(text, "\n"), concat(behaviour_move, concat(epilogue, native_emitter@fn_tail(text, entry_label)))));
                     // the site macros of the calls whose result is a record or tuple (native_post_macros)
                     rp_nodes: string <- sir_return_position@rp_call_nodes(fn_val.body, fn_val.name);
                     post_outer: string <- concat(concat(concat("X0|_lm=", ctx.module_name), term_message_copy@md_fn_label_marker(entry_label)), case length_bytes(rp_nodes) > 0 of {
@@ -3066,7 +3108,32 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
                     });
                     post_defs: string <- native_post_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, post_outer, ctx.table, true);
                     post_purges: string <- native_post_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, post_outer, ctx.table, false);
-                    concat(concat(eff_comment, "\n"), concat(space_refusal, concat(post_defs, concat(head, concat(fn_text, concat(fname_record, post_purges))))))
+                    // the site macros of the actor primitives (native_island_macros): the function's markers
+                    // as the VR path gives them to prims_actors (module, label, copy and trait markers)
+                    isl_outer: string <- concat(concat("X0|_lm=", ctx.module_name), concat(concat(term_message_copy@md_fn_label_marker(entry_label), term_message_copy@fn_copy_markers(fn_val)), term_message_copy@md_fn_trait_marker(ctx.trait_layouts, fn_val)));
+                    isl_defs: string <- native_island_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, ctx.table, true);
+                    isl_purges: string <- native_island_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, ctx.table, false);
+                    // The frame. The walker's slots are [0, slots); the homes of the virtual registers the
+                    // VR sequences of this function name (the site macros, the behaviour epilogue) follow,
+                    // 8 bytes each, as xt_frame_header lays them out for a VR function; then the frame record.
+                    vr_text: string <- concat(isl_defs, concat(post_defs, behaviour_move));
+                    vr_base: int64 <- (native_emitter@frame_slots(text) + 7) / 8 * 8;
+                    bx: int64 <- xt_bytes_x(vr_text, 10);
+                    bd: int64 <- xt_bytes_d(vr_text, 8);
+                    uses_lc: boolean <- contains(vr_text, "SVR_LC");
+                    lc: int64 <- case uses_lc of { true -> 32; false -> 0 };
+                    sfp: int64 <- xt_align16(vr_base + bx + bd + lc);
+                    sframe: int64 <- xt_align16(sfp + arm_frame@frame_record_bytes() + 16);
+                    lc_set: string <- case uses_lc of {
+                        true -> concat(".set SVR_LC, ", concat(atom_table@int64_to_decimal_string(vr_base + bx + bd), "\n"));
+                        false -> ""
+                    };
+                    head: string <- concat(concat(concat(".set SFRAME, ", concat(atom_table@int64_to_decimal_string(sframe), "\n")), concat(".set SFP, ", concat(atom_table@int64_to_decimal_string(sfp), "\n"))), concat(concat(xt_sets_x(vr_text, 10, vr_base), xt_sets_d(vr_text, 8, vr_base + bx)), lc_set));
+                    // a VR sequence that names one of the VR path's [X29, #-N] slots has no such slot here
+                    case contains(vr_text, "SFP-") of {
+                        true -> "!a VR sequence of this function uses a frame slot";
+                        false -> concat(concat(eff_comment, "\n"), concat(space_refusal, concat(post_defs, concat(isl_defs, concat(head, concat(fn_text, concat(fname_record, concat(post_purges, isl_purges))))))))
+                    }
                 }
             }
         }

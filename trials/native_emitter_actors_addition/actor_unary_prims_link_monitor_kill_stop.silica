@@ -1,0 +1,102 @@
+// The actor primitives with one operand or none, run from inside an actor: self, link, unlink,
+// monitor, demonitor, kill_abnormal of a reference and of a registered name, and stop_self.
+// The boss (a cast-only actor) prints each result; self() == self() is true. Main spawns the quitter and two victims (a
+// victim killed by its parent would send that parent an exit notice and wake it again, so main, which is
+// not an actor, is their parent); the boss links and unlinks the first, monitors and demonitors it, kills it by reference, kills the second
+// by the name it was registered under, and last casts a quitter that stops itself with :normal.
+// The three ends (two kills, one stop) are three failure reports; the reporter counts them and,
+// at the third, prints a line and ends the program. Everything the boss prints comes before the
+// quitter is cast, so no report can overtake a line.
+// Each result is printed with one println (concat of label and text), so a note cannot land inside a line.
+// Expected: the lines below, exit status 0.
+
+fn text(r: atom) -> string {
+    case r of {
+        :ok -> ":ok";
+        _: atom -> ":other"
+    }
+}
+
+fn show(label: string, r: atom) -> atom {
+    sequence proc[device_io]
+        println(concat(label, text(r)))
+    produces
+        pure r
+    end
+}
+
+fn victim(msg: int64, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state + msg)
+}
+
+fn quitter(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        println("quitter stopping");
+        _: atom <- stop_self(:normal)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn boss(msg: int64, state: { q: actor_ref, v: actor_ref }) -> (:no_reply, { q: actor_ref, v: actor_ref }) {
+    sequence proc[concurrency, device_io]
+        me: actor_ref <- self();
+        println(case me == self() of { true -> "self is self: true"; false -> "self is self: false" });
+        l: atom <- link(state.v);
+        _: atom <- show("link: ", l);
+        u: atom <- unlink(state.v);
+        _: atom <- show("unlink: ", u);
+        m: monitor_ref <- monitor(state.v);
+        d: atom <- demonitor(m);
+        _: atom <- show("demonitor: ", d);
+        k1: atom <- kill_abnormal(state.v);
+        _: atom <- show("kill by reference: ", k1);
+        k2: atom <- kill_abnormal(:victim_two);
+        _: atom <- show("kill by name: ", k2);
+        _: boolean <- cast(state.q, 0 impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn counting_reporter(report: string, state: int64) -> (:no_reply, int64) {
+    left: int64 <- state - 1;
+    case left == 0 of {
+        true -> {
+            sequence proc[concurrency, device_io]
+                println("all reports in");
+                _: boolean <- cast_exit(0)
+            produces
+                pure (:no_reply, left)
+            end
+        };
+        false -> (:no_reply, left)
+    }
+}
+
+fn start_counting_reporter(expected: int64) -> actor_ref {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(expected, counting_reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure reporter_ref
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: actor_ref <- start_counting_reporter(3);
+        q: actor_ref <- spawn(0, quitter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        v1: actor_ref <- spawn(0, victim, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: actor_ref <- spawn_registered(0, victim, :victim_two, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        b: actor_ref <- spawn({ q: q, v: v1 }, boss, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(b, 0 impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
