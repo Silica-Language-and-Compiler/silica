@@ -26,10 +26,11 @@ Run: `make -C native_emitter_actors_addition integrate`, or `make integrate TRIA
 - `main_wait_for_exit_and_cast_exit` ends with exit status 7 (its last golden line).
 - `compile_defects_tuple_equality_rejected_addition` (own directory) holds the compile errors for `==` on tuples and records.
 
-## Open language question: `==` on sums
+## `==` on sums: identity (decided)
 
-`==` and `!=` on tuples and records are type errors (E2003). On a sum value, `==` compares the one word the value is held in:
-for an atom variant that is the atom, for a tuple variant it is the pointer. So two separately built `(:some, 4)` values compare
-`!=`, and a value compares `==` to itself. Whether a sum should compare by contents is not decided (Lee has not ruled).
-`sum_equality_atom_and_self` therefore tests only a sum against an atom and a value against itself, whose results do not depend
-on the answer.
+`==` and `!=` on tuples and records are type errors (E2003). On a sum value they compare identity, the one word the value is
+held in (Lee, 2026-12-14; specification section 7.4, "Equality on sum values"). For an atom variant that word is the atom, so
+`:none == :none` is true. For a variant with fields it is a reference to the payload, so a value is `==` to itself and two
+separately built `(:some, 4)` values are `!=`. Contents are never compared; to compare them, match with `case` on the variant
+and compare the fields. `sum_equality_atom_and_self` tests a sum against an atom and a value against itself;
+`sum_equality_identity` pins the whole rule, including the separately built pair and the case-based content comparison.

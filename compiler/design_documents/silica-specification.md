@@ -4446,6 +4446,19 @@ u >= v      // greater than or equal
 
 The six comparison operators are also defined on the actor reference types (`actor_ref`, `dangerous_actor_ref`, `device_actor_ref`, `supervisor_ref`). They compare actor identities as the pair (position, child number) (§15.1.4). Both operands must have the same reference type; mixing reference types is an error (`E2003`). The built-in functions `actor_ref_equal` and `actor_ref_not_equal` (§22.4) are equivalent to `==` and `!=`.
 
+**Equality on sum values.** `==` and `!=` on a value of a sum type compare identity, not contents. A sum value is held in one word. For an atom variant the word is the atom, so `:none == :none` is true and a comparison against an atom literal behaves as written. For a variant with fields (a tagged tuple such as `(:some, 4)` or a record variant) the word is a reference to the payload, so `==` is true only when both sides are the same value: the same binding, or a value derived by passing that same reference. Two separately built `(:some, 4)` values are not `==` (`!=` is true). Contents are never compared. A value copied into another actor by a message or a reply is a copy (§15.9), so the copy is not `==` to the original. To compare contents, match with `case` on the variant and compare the fields. `==` and `!=` on a tuple or a record are rejected at compile time as E2003 (§10.3.1). Trial `native_emitter_actors_addition/sum_equality_identity`.
+
+```
+fn same(a: :none | (:some, int64), b: :none | (:some, int64)) -> boolean {
+    a == b                       // identity
+}
+x: :none | (:some, int64) <- (:some, 4);
+same(x, x)                       // true
+same((:some, 4), (:some, 4))     // false: two separately built values
+same(:none, :none)               // true
+// contents: case a of { (:some, p: int64) -> case b of { (:some, q: int64) -> p == q; :none -> false }; :none -> false }
+```
+
 The comparison built-ins take two operands of one type; a wrong operand count is **E2005** and a result position of another type is E2003.
 
 ### 7.5 Logical Expressions
