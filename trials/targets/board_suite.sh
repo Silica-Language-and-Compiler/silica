@@ -350,8 +350,16 @@ while IFS= read -r f; do
     programs+=("$stem")
     ln -s "$src/$f" "src/$f"
     staged=$((staged + 1))
-done < <(cd "$src" && find . -type f -name '*.silica' -not -path './.*' | sed 's|^\./||' | LC_ALL=C sort)
-# -type f, as the host Makefiles' `find "$PWD" -type f -name '*.silica'`: a suite's lib/ may hold
+done < <(cd "$src" && {
+        find . -type f -name '*.silica' -not -path './.*'
+        # Symlinked units the suite's Makefile names as a relative path of its own (`echo lib/wbt_map.silica`,
+        # compile_defects_trait_typed_record_call_x8_addition): the host's silica.config lists them by that
+        # path, so the board stages them too. Paths that start with . or / (the stdlib named by path, see
+        # below) are not matched, so those are never staged twice.
+        grep -oE 'echo +"?[A-Za-z0-9_][A-Za-z0-9_./-]*\.silica' Makefile 2>/dev/null | sed 's/^echo *"*//' | LC_ALL=C sort -u |
+            while IFS= read -r _l; do [ -L "$_l" ] && printf './%s\n' "$_l"; done
+    } | sed 's|^\./||' | LC_ALL=C sort -u)
+# Regular files by find, as the host Makefiles' `find "$PWD" -type f -name '*.silica'`: a suite's lib/ may hold
 # symlinks to the stdlib modules its Makefile also names by path (compile_defects_priority_queue_
 # supervisor_addition). Staging those too compiled every such module twice, and the two objects
 # defined every function of the module again (ld: multiple definition of `brodal_okasaki_...`).

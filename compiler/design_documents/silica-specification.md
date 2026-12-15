@@ -3170,7 +3170,7 @@ The parser stops at the first syntax error and reports one code. Each subsection
 
 #### 3.10.3 Unused Variables
 
-- **E1055.** A name bound with `name: Type <- expr;` must be used later in its scope: read in an expression, passed to a function, returned, or put in a value the scope produces. A binding whose value is wanted only for its effect binds to `_` (`_: int8 <- println("x");`). The check is made after the whole function is parsed; the error names the first binding that is never read.
+- **E1055.** A name bound with `name: Type <- expr;` must be used later in its scope: read in an expression, passed to a function, returned, or put in a value the scope produces. A binding whose value is wanted only for its effect binds to `_` (`_: atom <- println("x");`). A typed discard `_: T <- e` checks `e` against `T` exactly as `name: T <- e` would, so `_: int32 <- x64 + y64` with `int64` operands is rejected with E2003 as the named binding is; `_: unit <- e` accepts a value of any type. The check is made after the whole function is parsed; the error names the first binding that is never read.
 
 #### 3.10.4 Incomplete List Types
 

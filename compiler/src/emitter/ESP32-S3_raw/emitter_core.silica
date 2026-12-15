@@ -680,13 +680,78 @@ fn param_reg_for_index(param_types: string, idx: int64, param_type: string) -> s
     param_reg_for_aapcs_slots(gs, fs, param_type)
 }
 
+// param_types joins the parameter types with a bare "|", and a sum type spells its own bars " | "
+// (`:none | (:level, float64)`), at the top of a parameter's type or inside a record or tuple type.
+// This split the list at every "|", so each type after a sum-typed parameter was read one or more
+// places early: in `mk(t: :none | (:level, float64), n: float64)` parameter 1 was ` (:level, float64)`,
+// not float64, so the callee read `n` from X1 while every caller passed it in D0
+// (trials/nested_patterns_in_record_fields_addition/float_element_in_nested_record_field).
+// The list is split at parameter boundaries only (param_types_boundary). A parameter whose own type
+// is a sum is still answered by its first alternative, as it always was (`:none ` for the type
+// above): every caller of this function classifies a sum-typed parameter from that text, and that
+// classification is not changed here. A record or tuple type that holds a sum is answered whole.
 fn param_type_at_index(param_types: string, idx: int64) -> string {
-    pipe: int64 <- find_pipe_in_param_names(param_types, 0);
-    case pipe < 0 of {
-        true -> param_types;
-        false -> case idx of {
-            0 -> substring(param_types, 0, pipe);
-            _: int64 -> param_type_at_index(substring(param_types, pipe + 1, length_bytes(param_types)), idx - 1)
+    e: int64 <- param_types_boundary(param_types, 0, 0);
+    case idx <= 0 or e >= length_bytes(param_types) of {
+        true -> param_type_first_alternative(substring(param_types, 0, e));
+        false -> param_type_at_index(substring(param_types, e + 1, length_bytes(param_types)), idx - 1)
+    }
+}
+
+// A sum bar: a "|" written with a space on each side.
+fn param_types_sum_bar(s: string, i: int64) -> boolean {
+    case i < 1 or i + 1 >= length_bytes(s) of {
+        true -> false;
+        false -> substring(s, i - 1, i) == " " and substring(s, i + 1, i + 2) == " "
+    }
+}
+
+// The next parameter boundary at or after i: a "|" outside every (), {} and [] that is not a sum bar;
+// the length of s when there is none.
+fn param_types_boundary(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> length_bytes(s);
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> param_types_boundary(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> param_types_boundary(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 and param_types_sum_bar(s, i) == false of {
+                        true -> i;
+                        false -> param_types_boundary(s, i + 1, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One parameter's type up to its first sum bar outside every (), {} and []; the whole type when it
+// has none.
+fn param_type_first_alternative(t: string) -> string {
+    b: int64 <- param_type_top_bar(t, 0, 0);
+    case b < 0 of {
+        true -> t;
+        false -> substring(t, 0, b)
+    }
+}
+
+fn param_type_top_bar(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> param_type_top_bar(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> param_type_top_bar(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 of {
+                        true -> i;
+                        false -> param_type_top_bar(s, i + 1, depth)
+                    }
+                }
+            }
         }
     }
 }
@@ -1902,12 +1967,66 @@ fn dr_value_frame_free(term: { nodes: List[{ kind: int64, type_name: string, val
 // A parameter that can hold a pointer may name a node this frame allocated or adopted in an earlier
 // iteration, so such a loop keeps its dynamic part across the jump (SP back to the floor: only the
 // transient pushes go); a loop over scalars drops it with the slabs.
+// param_types joins the parameter types with a bare "|", and a sum type spells its own bars " | "
+// (parser_tuples extract_atom_option_tail_from_slots), so param_type_at_index, which splits at every "|",
+// hands `acc: :none | (:some, int64)` over as `:none ` and ` (:some, int64)`: the loop was judged by
+// `:none` alone and dropped the dynamic part `acc` points into
+// (trials/tail_loop_sum_param_addition). The list is split here at parameter boundaries only
+// (tco_param_boundary), and a list that does not split into one type a parameter (a sum spelled
+// without spaces) keeps the dynamic part.
 fn tco_params_frame_free(param_types: string, n: int64, i: int64) -> boolean {
     case i >= n of {
         true -> true;
-        false -> case reg_conventions@is_frame_free_scalar_type(param_type_at_index(param_types, i)) of {
-            false -> false;
-            true -> tco_params_frame_free(param_types, n, i + 1)
+        false -> tco_param_pieces(param_types, 0) == n and tco_param_pieces_frame_free(param_types, 0)
+    }
+}
+
+// A sum bar: a "|" written with a space on each side.
+fn tco_sum_bar(s: string, i: int64) -> boolean {
+    case i < 1 or i + 1 >= length_bytes(s) of {
+        true -> false;
+        false -> substring(s, i - 1, i) == " " and substring(s, i + 1, i + 2) == " "
+    }
+}
+
+// The next parameter boundary at or after i: a "|" outside every (), {} and [] that is not a sum bar;
+// the length of s when there is none.
+fn tco_param_boundary(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> length_bytes(s);
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> tco_param_boundary(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> tco_param_boundary(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 and tco_sum_bar(s, i) == false of {
+                        true -> i;
+                        false -> tco_param_boundary(s, i + 1, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// How many parameter types s holds from i on.
+fn tco_param_pieces(s: string, i: int64) -> int64 {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case e >= length_bytes(s) of {
+        true -> 1;
+        false -> 1 + tco_param_pieces(s, e + 1)
+    }
+}
+
+// Every parameter type of s from i on is frame-free.
+fn tco_param_pieces_frame_free(s: string, i: int64) -> boolean {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case reg_conventions@is_frame_free_scalar_type(substring(s, i, e)) of {
+        false -> false;
+        true -> case e >= length_bytes(s) of {
+            true -> true;
+            false -> tco_param_pieces_frame_free(s, e + 1)
         }
     }
 }
@@ -1948,19 +2067,22 @@ fn lr_types_described(types: string, i: int64) -> boolean {
     }
 }
 
-// VR path. The parameter types are split at every "|" (param_type_at_index), which a sum type breaks:
-// such a loop keeps the old behaviour.
-fn lr_count_pipes(s: string, i: int64) -> int64 {
-    case i >= length_bytes(s) of {
-        true -> 0;
-        false -> case substring(s, i, i + 1) == "|" of {
-            true -> 1 + lr_count_pipes(s, i + 1);
-            false -> lr_count_pipes(s, i + 1)
-        }
+// VR path. A sum-typed parameter (`nd: :empty | (:node, int64, int64)`) is described by its whole type:
+// param_type_at_index answers a sum by its first alternative (`:empty `), which is what the register
+// classification reads, but the descriptor of the parameter tuple must follow the tuple, string, record
+// or list variant too. A loop with a sum parameter was refused the reclaim outright (the list was
+// required to hold one "|" a parameter boundary), so it kept everything every turn allocated and ran
+// out of main's auxiliary chunk (trials/tail_loop_sum_param_addition, 500 and 1,000 turns).
+// One parameter's whole type: the list is cut at parameter boundaries only (param_types_boundary).
+fn lr_param_type_whole(param_types: string, idx: int64) -> string {
+    e: int64 <- param_types_boundary(param_types, 0, 0);
+    case idx <= 0 or e >= length_bytes(param_types) of {
+        true -> substring(param_types, 0, e);
+        false -> lr_param_type_whole(substring(param_types, e + 1, length_bytes(param_types)), idx - 1)
     }
 }
 
-// The general-register parameters: their types, each followed by a newline ...
+// The general-register parameters: their whole types, each followed by a newline ...
 fn lr_vr_types(param_types: string, idx: int64, n: int64) -> string {
     case idx >= n of {
         true -> "";
@@ -1968,7 +2090,7 @@ fn lr_vr_types(param_types: string, idx: int64, n: int64) -> string {
             ptype: string <- param_type_at_index(param_types, idx);
             case param_consumes_fp_only(ptype) of {
                 true -> lr_vr_types(param_types, idx + 1, n);
-                false -> concat(ptype, concat("\n", lr_vr_types(param_types, idx + 1, n)))
+                false -> concat(lr_param_type_whole(param_types, idx), concat("\n", lr_vr_types(param_types, idx + 1, n)))
             }
         }
     }
@@ -1988,11 +2110,12 @@ fn lr_vr_regs(param_types: string, idx: int64, n: int64) -> string {
     }
 }
 
-// Whether a VR-path TCO loop reclaims: it keeps its dynamic part, its parameter list splits cleanly and
-// every general-register parameter's type is described.
+// Whether a VR-path TCO loop reclaims: it keeps its dynamic part, its parameter list holds exactly one
+// type a parameter (tco_param_pieces; a sum spelled without spaces over-splits and keeps the old
+// behaviour) and every general-register parameter's type is described.
 fn lr_vr_reclaims(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, tco_on: boolean) -> boolean {
     n: int64 <- fs_count_params(fn_val.param_names);
-    case tco_on and n > 0 and lr_count_pipes(fn_val.param_types, 0) + 1 == n and tco_params_frame_free(fn_val.param_types, n, 0) == false of {
+    case tco_on and n > 0 and tco_param_pieces(fn_val.param_types, 0) == n and tco_params_frame_free(fn_val.param_types, n, 0) == false of {
         false -> false;
         true -> lr_types_described(lr_vr_types(fn_val.param_types, 0, n), 0)
     }

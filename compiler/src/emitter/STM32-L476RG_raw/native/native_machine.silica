@@ -132,6 +132,12 @@ export nm_loop_put/3;
 export nm_loop_call/0;
 export nm_loop_get/3;
 export nm_loop_close/0;
+export nm_fconst/3;
+export nm_farg_put/2;
+export nm_farg_from_ret/2;
+export nm_fparam_fetch/2;
+export nm_fret_put/1;
+export nm_fret_get/2;
 
 // --- register file ---------------------------------------------------------------------------
 
@@ -960,3 +966,57 @@ fn nm_loop_close() -> string {
     arm_frame@sp_to_floor_asm()
 }
 
+// --- floats (slice 5c) -----------------------------------------------------------------------
+//
+// A float is its bits in core registers: a float32 one word, a float64 a pair (low word first), as
+// a float VR's home holds them (shared/arm_float). At the call boundary the VR path passes float
+// argument j in D<j> / S<j> and a float result in D0 / S0, and those VRs live in the register block
+// ([r9, #48 + 8 * j]; shared/arm_vr global_off), so passing one is a store to the block and
+// receiving one a load from it. `c`: "P" for a float64 (the VR D<j>, both words), "W" for a
+// float32 (the VR S<j>: its low word; the high word of the home is not written, as arm_vr vr_put
+// leaves it for an S destination).
+
+fn fvr(j: int64, c: string) -> string {
+    concat(case c == "P" of { true -> "D"; false -> "S" }, arm_vr@xt_itos(j))
+}
+
+// lo (and hi, "" for a float32) = the constant at `label` of the module's float literal pool
+// (L_f64_<n>: 8 bytes, L_f32_<n>: 4 bytes). The address goes through r10.
+fn nm_fconst(lo: string, hi: string, label: string) -> string {
+    addr: string <- arm_vr@movsym("r10", arm_isa@xt_sym(label));
+    case length_bytes(hi) == 0 of {
+        true -> concat(addr, ins("ldr", a2(lo, "[r10]")));
+        false -> concat(addr, concat(ins("ldr", a2(lo, "[r10]")), ins("ldr", a2(hi, "[r10, #4]"))))
+    }
+}
+
+// Float argument j is in the scratch pair (nm_s0, nm_s1): to its register.
+fn nm_farg_put(j: int64, c: string) -> string {
+    arm_vr@vr_put(fvr(j, c), "r12", "r8")
+}
+
+// Float argument j is in the result pair: to its register.
+fn nm_farg_from_ret(j: int64, c: string) -> string {
+    arm_vr@vr_put(fvr(j, c), "r0", "r1")
+}
+
+// Float parameter j at function entry: after this it is in the scratch pair.
+fn nm_fparam_fetch(j: int64, c: string) -> string {
+    case c == "P" of {
+        true -> concat(tp_word("ldr", "r12", 48 + j * 8), tp_word("ldr", "r8", 52 + j * 8));
+        false -> tp_word("ldr", "r12", 48 + j * 8)
+    }
+}
+
+// The function's float result, in the result pair, to D0 / S0.
+fn nm_fret_put(c: string) -> string {
+    arm_vr@vr_put(fvr(0, c), "r0", "r1")
+}
+
+// lo (and hi, "" for a float32) = the float result of the call just made (D0 / S0).
+fn nm_fret_get(lo: string, hi: string) -> string {
+    case length_bytes(hi) == 0 of {
+        true -> tp_word("ldr", lo, 48);
+        false -> concat(tp_word("ldr", lo, 48), tp_word("ldr", hi, 52))
+    }
+}

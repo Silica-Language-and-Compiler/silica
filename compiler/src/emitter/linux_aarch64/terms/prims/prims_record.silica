@@ -755,8 +755,35 @@ fn record_field_segment_name_sub(seg: string) -> (string, string) {
 // term_case_patterns@emit_record_field_subpat, so emitter_core@case_bind_slots reserves this many.
 // It walks the pattern with the steps emit_record_case_rem uses. A field with a literal sub-pattern
 // is counted too: it takes no slot, and the count may only err towards more slots.
+// A tuple sub-pattern (`{ tag: (:found, v: int64) }`, spec §3.6.2) parks each of its named elements
+// in a slot (term_case_patterns@emit_record_field_subpat hands them to the tuple matcher). It is
+// counted by its commas plus one: every element at every depth is separated from the next by a comma,
+// so that is never fewer than the names it binds. (prims_tuple, which counts a tuple pattern's names
+// exactly, uses this module and cannot be used from it.)
 fn record_pattern_bind_count(raw: string) -> int64 {
     record_pattern_bind_count_from(record_case_inner_body(raw))
+}
+
+fn record_pattern_tuple_sub_slots(sub: string, i: int64, in_string: boolean, acc: int64) -> int64 {
+    case i >= length_bytes(sub) of {
+        true -> acc;
+        false -> {
+            ch: string <- substring(sub, i, i + 1);
+            case in_string of {
+                true -> case ch == "\\" of {
+                    true -> record_pattern_tuple_sub_slots(sub, i + 2, true, acc);
+                    false -> record_pattern_tuple_sub_slots(sub, i + 1, ch != "\"", acc)
+                };
+                false -> case ch == "\"" of {
+                    true -> record_pattern_tuple_sub_slots(sub, i + 1, true, acc);
+                    false -> case ch == "," of {
+                        true -> record_pattern_tuple_sub_slots(sub, i + 1, false, acc + 1);
+                        false -> record_pattern_tuple_sub_slots(sub, i + 1, false, acc)
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn record_pattern_bind_count_from(rem: string) -> int64 {
@@ -770,7 +797,10 @@ fn record_pattern_bind_count_from(rem: string) -> int64 {
                 true -> 0;
                 false -> case record_type_starts(sub) and record_type_braces_balanced(sub) of {
                     true -> record_pattern_bind_count(sub);
-                    false -> 1
+                    false -> case length_bytes(sub) > 0 and substring(sub, 0, 1) == "(" of {
+                        true -> record_pattern_tuple_sub_slots(sub, 0, false, 1);
+                        false -> 1
+                    }
                 }
             };
             here + record_pattern_bind_count_from(rest)

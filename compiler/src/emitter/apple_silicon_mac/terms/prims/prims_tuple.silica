@@ -52,6 +52,7 @@ export tuple_pattern_strip_spaces/3;
 export tuple_pattern_next_comma/4;
 export tuple_pattern_elem_binds_name/1;
 export tuple_pattern_float_literals/3;
+export record_pattern_float_literals/3;
 export tuple_pattern_is_number/1;
 
 
@@ -491,8 +492,10 @@ fn tuple_pattern_float_literals_from(inner: string, tup_t: string, idx: int64, w
             el: string <- substring(inner, 0, c);
             rest: string <- case c < length_bytes(inner) of { true -> substring(inner, c + 1, length_bytes(inner)); false -> "" };
             et: string <- strip_ty(tuple_type_nth_element(tup_t, idx));
-            here: string <- case length_bytes(el) > 0 and substring(el, 0, 1) == "(" of {
-                true -> tuple_pattern_float_literals(el, et, want64);
+            // A tuple or record sub-pattern is walked with the element's type; for a sum-typed element,
+            // with each variant of the sub-pattern's form.
+            here: string <- case length_bytes(el) > 0 and (substring(el, 0, 1) == "(" or substring(el, 0, 1) == "{") of {
+                true -> pattern_float_literals_variants(el, et, want64);
                 false -> {
                     wanted: boolean <- case want64 of {
                         true -> reg_conventions@is_float64_type(et);
@@ -508,6 +511,95 @@ fn tuple_pattern_float_literals_from(inner: string, tup_t: string, idx: int64, w
                 true -> tuple_pattern_float_literals_from(rest, tup_t, idx + 1, want64);
                 false -> ""
             })
+        }
+    }
+}
+
+// "|lit|lit|" for a record case pattern, as tuple_pattern_float_literals gives for a tuple pattern:
+// the numeric literals whose field is float64 (want64) or float32 / float16 (not want64), tuple and
+// record sub-patterns included at any depth (spec §3.6.2: a record field pattern is any pattern).
+// term_case_patterns@emit_record_field_subpat loads them from the float literal pools.
+fn record_pattern_float_literals(raw: string, rec_t: string, want64: boolean) -> string {
+    record_pattern_float_literals_from(prims_record@record_case_inner_body(raw), rec_t, want64)
+}
+
+fn record_pattern_float_literals_from(rem: string, rec_t: string, want64: boolean) -> string {
+    rin: string <- prims_record@strip_spaces_rt(rem);
+    case length_bytes(rin) == 0 of {
+        true -> "";
+        false -> {
+            (seg: string, rest: string) <- prims_record@record_case_field_step(rin);
+            (fname: string, sub: string) <- prims_record@record_field_segment_name_sub(seg);
+            fty: string <- case length_bytes(fname) == 0 of {
+                true -> "";
+                false -> prims_record@strip_spaces_rt(prims_record@find_field_type_in_record(rec_t, fname))
+            };
+            here: string <- case length_bytes(fty) == 0 of {
+                true -> "";
+                false -> pattern_float_literals_at(sub, fty, want64)
+            };
+            concat(here, record_pattern_float_literals_from(rest, rec_t, want64))
+        }
+    }
+}
+
+// One sub-pattern (spaces stripped) against the type it is matched with.
+fn pattern_float_literals_at(sub: string, t: string, want64: boolean) -> string {
+    c0: string <- case length_bytes(sub) > 0 of { true -> substring(sub, 0, 1); false -> "" };
+    case c0 == "(" or c0 == "{" of {
+        true -> pattern_float_literals_variants(sub, t, want64);
+        false -> {
+            wanted: boolean <- case want64 of {
+                true -> reg_conventions@is_float64_type(t);
+                false -> reg_conventions@is_float32_type(t) or reg_conventions@is_float16_type(t)
+            };
+            case wanted and tuple_pattern_is_number(sub) of {
+                true -> concat("|", concat(sub, "|"));
+                false -> ""
+            }
+        }
+    }
+}
+
+// A tuple or record sub-pattern against a type that may be a sum (`:none | (:level, float64)`): the
+// literals found through every variant of the sub-pattern's form. A plain tuple or record type is
+// its own single variant. Listing a literal for a variant the pattern does not match only adds a
+// pool entry.
+fn pattern_float_literals_variants(sub: string, rest: string, want64: boolean) -> string {
+    bar: int64 <- pattern_sum_bar(rest, 0, 0);
+    head_raw: string <- case bar < 0 of { true -> rest; false -> substring(rest, 0, bar) };
+    head: string <- strip_ty(head_raw);
+    h0: string <- case length_bytes(head) > 0 of { true -> substring(head, 0, 1); false -> "" };
+    s0: string <- case length_bytes(sub) > 0 of { true -> substring(sub, 0, 1); false -> "" };
+    here: string <- case s0 == "(" and h0 == "(" of {
+        true -> tuple_pattern_float_literals(sub, head, want64);
+        false -> case s0 == "{" and h0 == "{" of {
+            true -> record_pattern_float_literals(sub, head, want64);
+            false -> ""
+        }
+    };
+    case bar < 0 of {
+        true -> here;
+        false -> concat(here, pattern_float_literals_variants(sub, substring(rest, bar + 1, length_bytes(rest)), want64))
+    }
+}
+
+// Index of the first `|` outside ( ), { } and [ ] at or after i, -1 when there is none.
+fn pattern_sum_bar(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> {
+            ch: string <- substring(s, i, i + 1);
+            case ch == "(" or ch == "{" or ch == "[" of {
+                true -> pattern_sum_bar(s, i + 1, depth + 1);
+                false -> case ch == ")" or ch == "}" or ch == "]" of {
+                    true -> pattern_sum_bar(s, i + 1, depth - 1);
+                    false -> case ch == "|" and depth == 0 of {
+                        true -> i;
+                        false -> pattern_sum_bar(s, i + 1, depth)
+                    }
+                }
+            }
         }
     }
 }

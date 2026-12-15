@@ -19,7 +19,8 @@
 // design_documents/ports/native_board_emitter.md section 3.12).
 //
 // The native emitter (emitter_shared/native_emitter.silica) handles a subset of SIR itself. An
-// operation outside that subset (a string or list primitive, a float operation, a 64-bit division, a
+// operation outside that subset (a string or list primitive, a float operation (slice 5c: the walker
+// holds float32 and float64 values as their bits and every operation on them is an island), a 64-bit division, a
 // built-in such as println_stderr or print_atom) is a contract with the runtime that the VR path
 // already implements. It is not written a second time: the operation's own instruction sequence is
 // the VR path's text, placed in the native function as an assembler macro NISL<node index>, and only
@@ -100,6 +101,17 @@ fn park_child(term: { nodes: List[{ kind: int64, type_name: string, value: strin
     }
 }
 
+// The register an operation of type tn is asked for in: D0 for a float64, S0 for a float32, else X0.
+fn float_dest(tn: string) -> string {
+    case tn == "float64" of {
+        true -> "D0";
+        false -> case tn == "float32" of {
+            true -> "S0";
+            false -> "X0"
+        }
+    }
+}
+
 // The VR path's text for the operation at the root of `term`, its operands through one of the stubs.
 // The result is asked for in X0 (the pair r0:r1), as a function body's is. `bname`: the name of the
 // binding whose body the operation stands in, as the VR path carries it (bound.bound_name: "" at the
@@ -109,15 +121,24 @@ fn park_child(term: { nodes: List[{ kind: int64, type_name: string, value: strin
 fn emit_root(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer: string, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, probing: boolean, bname: string) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term);
     b: { bound_name: string, bound_reg: string, outer_reg: string, debug: boolean } <- { bound_name: bname, bound_reg: case length_bytes(bname) == 0 of { true -> ""; false -> "X19" }, outer_reg: outer, debug: false };
-    case n.kind == 6 of {
+    // slice 5c: an operation of a float type is asked for in D0 / S0, the register the VR path asks
+    // a float-typed function body for (a float primitive takes its precision from the destination's
+    // class, shared/arm_float xt_fop), and its bits are then copied to X0, where the walker reads
+    // every island's result (a float32's low word with the high word zero)
+    dst: string <- float_dest(n.type_name);
+    text: string <- case n.kind == 6 of {
         true -> case probing of {
-            true -> term_emit_kind_compound@emit_kind_compound(term, "X0", b, pools.table, pools, probe_child);
-            false -> term_emit_kind_compound@emit_kind_compound(term, "X0", b, pools.table, pools, park_child)
+            true -> term_emit_kind_compound@emit_kind_compound(term, dst, b, pools.table, pools, probe_child);
+            false -> term_emit_kind_compound@emit_kind_compound(term, dst, b, pools.table, pools, park_child)
         };
         false -> case probing of {
-            true -> term_emit_kind_prim@emit_kind_prim(term, "X0", pools, b, probe_child);
-            false -> term_emit_kind_prim@emit_kind_prim(term, "X0", pools, b, park_child)
+            true -> term_emit_kind_prim@emit_kind_prim(term, dst, pools, b, probe_child);
+            false -> term_emit_kind_prim@emit_kind_prim(term, dst, pools, b, park_child)
         }
+    };
+    case dst == "X0" of {
+        true -> text;
+        false -> concat(text, concat("\n", arm_isa@xt_mov("X0", dst)))
     }
 }
 

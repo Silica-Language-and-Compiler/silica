@@ -747,7 +747,9 @@ fn sir_infer_expr_type(context: { env: List[{ name: string, type_name: string, d
             op: string <- type_checker_expressions_helpers@expr_value(expr);
             case sir_is_cmp_op(op) of {
                 true -> "boolean";
-                false -> sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr))
+                // The left operand's type, unless the two operands are floats of different widths: see
+                // sir_float_width_of_operands.
+                false -> sir_float_width_of_operands(sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr)), sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_right(expr)))
             }
         };
         4 -> sir_infer_call_return(context, expr);
@@ -855,6 +857,28 @@ fn sir_is_floatish_type(t: string) -> bool {
     t == "float16" or t == "float32" or t == "float64" or t == "float"
 }
 
+// The type of an operation whose operands infer as `lt` and `rt`: `lt`, unless both are floats of
+// different widths. The type checker has made the operands agree, so two widths can only mean that one
+// side is an unsuffixed float literal (or an operation on such literals), which infers as the float32
+// default: the other side's width is the operation's. Without this `0.5 + j` with j: float64 inferred
+// as float32 from its left operand; as a call argument (expected_or_inferred_call_arg_type passes the
+// inferred type down as the expected one) it lowered as a float32 add over the float64 binding, and
+// the emitters wrote `FMOV S2, D9`, which no assembler accepts
+// (trials/native_emitter_floats_addition/order_two_calls_f64, bind_lt and bind_eq).
+fn sir_float_width_of_operands(lt: string, rt: string) -> string {
+    case sir_is_sized_float_type(lt) and sir_is_sized_float_type(rt) and lt != rt of {
+        true -> case lt == "float32" of {
+            true -> rt;
+            false -> lt
+        };
+        false -> lt
+    }
+}
+
+fn sir_is_sized_float_type(t: string) -> bool {
+    t == "float16" or t == "float32" or t == "float64"
+}
+
 fn sir_is_narrow_int_type(t: string) -> bool {
     t == "int32" or t == "int16" or t == "int8" or t == "uint32" or t == "uint16" or t == "uint8"
 }
@@ -889,7 +913,8 @@ fn sir_infer_binop_left_preferred(expr: { nodes: List[{ kind: int64, value: stri
                 true -> case sir_is_floatish_type(lt) and sir_is_floatish_type(rt) and lt != rt and type_checker_expressions_helpers@expr_kind(left_e) == 0 and type_checker_expressions_helpers@expr_kind(right_e) != 0 of {
                     true -> rt;
                     false -> case sir_is_floatish_type(lt) of {
-                    true -> lt;
+                    // An operation on literals (`(0.5 + 1.0) < v`) yields to the other side's width too.
+                    true -> sir_float_width_of_operands(lt, rt);
                     false -> case sir_is_floatish_type(rt) of {
                         true -> rt;
                         false -> case length_bytes(lt) > 0 of {
@@ -1002,6 +1027,9 @@ fn sir_case_extend_record_fields(context: { env: List[{ name: string, type_name:
                                 false -> context
                             };
                             8 -> sir_case_extend_record_fields(context, type_checker_record_types@record_case_inner_body(spi.bind_type), type_checker_tuple_decompose_helpers@case_record_variant_for_pattern(spi.bind_type, fty));
+                            // A tuple sub-pattern in a record field binds its named elements with their declared
+                            // types (type checker: case_extend_record_fields_rem).
+                            9 -> sir_case_extend_context_for_pattern(context, fty, spi.bind_type);
                             _: int64 -> context
                         }
                     };
