@@ -123,6 +123,7 @@ export nm_dyn_reset/0;
 export nm_copy_to_slots/4;
 export nm_vr_put/2;
 export nm_vr_mov/2;
+export nm_vr_set/2;
 export nm_macro/1;
 export nm_fn_addr/2;
 export nm_loop_init/0;
@@ -502,13 +503,24 @@ fn nm_param_fetch(i: int64, c: string) -> string {
     }
 }
 
+// The call instruction of a user call. `sym` is the callee's symbol, or "*<off>" for a call through
+// a function value: the callee's address is the word at byte <off> of the frame's slot area (the low
+// word of the value's home), called as arm_isa xt_callr does (the Thumb bit forced on). r10 is free
+// here: the X8 and SP words before the call are written by then.
+fn call_ins(sym: string) -> string {
+    case length_bytes(sym) > 1 and substring(sym, 0, 1) == "*" of {
+        true -> concat(ins("XL32", a2("r10", substring(sym, 1, length_bytes(sym)))), concat(ins("orr", "r10, r10, #1"), ins("blx", "r10")));
+        false -> arm_isa@xt_call(sym)
+    }
+}
+
 // A user call whose result is a scalar: X8 = 0 (terms/call.silica sret_x8_setup), the call, and the
 // auxiliary SP back to this frame's entry SP (arm_frame postcall_sp_restore_asm with [SFP] for
 // [SFP+8]; arm_vr's restore check pops the callee's chunks). The result is in r0:r1.
 fn nm_call_user(sym: string) -> string {
     x8: string <- concat(ins("movw", "r10, #0"), concat(tp_word("str", "r10", 40), tp_word("str", "r10", 44)));
     restore: string <- concat(ins("XL32", "r11, SFP"), arm_vr@vr_put("SP", "r11", "r11"));
-    concat(x8, concat(arm_isa@xt_call(sym), restore))
+    concat(x8, concat(call_ins(sym), restore))
 }
 
 // A one-word result leaves with its high word zero.
@@ -796,7 +808,7 @@ fn nm_call_user_dyn(sym: string, release: boolean) -> string {
     };
     savep: string <- concat(tp_word("ldr", "r11", arm_vr@vr_vsp_off()), ins("XS32", "r11, SFP+8, r10"));
     restore: string <- concat(ins("XL32", "r11, SFP+8"), arm_vr@vr_put("SP", "r11", "r11"));
-    concat(concat(drop, concat(savep, x8)), concat(arm_isa@xt_call(sym), restore))
+    concat(concat(drop, concat(savep, x8)), concat(call_ins(sym), restore))
 }
 
 // d = the auxiliary stack pointer (the value of fresh_lifetime, terms/prims/prims_memory).
@@ -857,7 +869,7 @@ fn nm_call_user_agg(sym: string, release: boolean, post: string) -> string {
         false -> ""
     };
     savep: string <- concat(tp_word("ldr", "r11", arm_vr@vr_vsp_off()), ins("XS32", "r11, SFP+8, r10"));
-    concat(concat(drop, concat(savep, x8)), concat(arm_isa@xt_call(sym), ins(post, "")))
+    concat(concat(drop, concat(savep, x8)), concat(call_ins(sym), ins(post, "")))
 }
 
 // Before the jump of a self tail call whose parameters are all frame-free scalars: the iteration's
@@ -891,6 +903,12 @@ fn nm_vr_put(vr: string, c: string) -> string {
         true -> arm_vr@vr_put(vr, "r0", "r1");
         false -> concat(ins("movs", "r1, #0"), arm_vr@vr_put(vr, "r0", "r1"))
     }
+}
+
+// Virtual register vr = the one-word value in register lo, with a zero high word (slice 5b: the
+// address of a child spec record for its site macro). The second scratch register is used.
+fn nm_vr_set(vr: string, lo: string) -> string {
+    concat(ins("movw", "r8, #0"), arm_vr@vr_put(vr, lo, "r8"))
 }
 
 // Virtual register dst = virtual register src (both words).

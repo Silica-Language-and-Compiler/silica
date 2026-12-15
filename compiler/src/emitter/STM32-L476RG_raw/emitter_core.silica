@@ -76,6 +76,7 @@ use arm_mem;
 use arm_frame;
 use native_emitter;
 use native_islands;
+use term_child_spec;
 use call;
 use record_shape;
 
@@ -3166,6 +3167,30 @@ fn native_post_macros(nodes: List[{ kind: int64, type_name: string, value: strin
     }
 }
 
+// The site macros of a native function's child spec record literals (native_emitter ev_lit names
+// NCSP<node index> once the spelled fields are stored and the record's address is in X28): each holds
+// the VR path's own text for the record's two hidden words, the supervisor trampoline at 72 and the
+// initial state's descriptor at 80 with its rodata (terms/term_child_spec
+// emit_child_spec_hidden_words_at; X27 stands in for the VR path's X9, so only scratch registers are
+// written). `defs` true: the definitions, ahead of the function; false: the `.purgem` lines after it.
+fn native_csp_macros(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, text: string, outer: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, defs: boolean) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_csp_macros(nodes.tail, idx - 1, body, text, outer, table, defs);
+            name: string <- concat("NCSP", atom_table@int64_to_decimal_string(idx));
+            case h.kind == 6 and h.name == "record_make" and contains(text, concat(concat("    ", name), "\n")) of {
+                false -> others;
+                true -> case defs of {
+                    true -> concat(others, concat(concat(".macro ", concat(name, "\n")), concat(term_child_spec@emit_child_spec_hidden_words_at(sir_term_at(body, idx), h.type_name, "X28", "X27", outer, table), "\n.endm\n")));
+                    false -> concat(others, concat(".purgem ", concat(name, "\n")))
+                }
+            }
+        }
+    }
+}
+
 // The site macros of a native function's actor primitives (native_emitter ev_island names
 // NISL<node index> once the operands are in X9 / X10 / X11): each holds the VR path's own sequence
 // for that node (terms/prims/prims_actors, with dest X0), the message copy and its descriptor, the
@@ -3299,10 +3324,13 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
                     isl_outer: string <- native_island_outer(fn_val, ctx);
                     isl_defs: string <- native_island_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, native_pools(ctx), true);
                     isl_purges: string <- native_island_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, native_pools(ctx), false);
+                    // the site macros of the child spec record literals (native_csp_macros), under the same markers
+                    csp_defs: string <- native_csp_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, ctx.table, true);
+                    csp_purges: string <- native_csp_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, ctx.table, false);
                     // The frame. The walker's slots are [0, slots); the homes of the virtual registers the
                     // VR sequences of this function name (the site macros, the behaviour epilogue) follow,
                     // 8 bytes each, as xt_frame_header lays them out for a VR function; then the frame record.
-                    vr_text: string <- concat(isl_defs, concat(post_defs, behaviour_move));
+                    vr_text: string <- concat(csp_defs, concat(isl_defs, concat(post_defs, behaviour_move)));
                     vr_base: int64 <- (native_emitter@frame_slots(text) + 7) / 8 * 8;
                     bx: int64 <- xt_bytes_x(vr_text, 10);
                     bd: int64 <- xt_bytes_d(vr_text, 8);
@@ -3318,7 +3346,7 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
                     // a VR sequence that names one of the VR path's [X29, #-N] slots has no such slot here
                     case contains(vr_text, "SFP-") of {
                         true -> "!a VR sequence of this function uses a frame slot";
-                        false -> concat(concat(eff_comment, "\n"), concat(space_refusal, concat(post_defs, concat(isl_defs, concat(head, concat(fn_text, concat(fname_record, concat(post_purges, isl_purges))))))))
+                        false -> concat(concat(eff_comment, "\n"), concat(space_refusal, concat(post_defs, concat(isl_defs, concat(csp_defs, concat(head, concat(fn_text, concat(fname_record, concat(post_purges, concat(isl_purges, csp_purges))))))))))
                     }
                 }
             }
@@ -3339,7 +3367,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
     case length_bytes(native_text) > 0 and (substring(native_text, 0, 1) == "!") == false of {
         true -> native_text;
         false -> case native_report_fallbacks() and length_bytes(native_text) > 0 of {
-            true -> concat(native_emitter@fallback_note(fn_val.name, native_text, fn_val.body, concat(native_fn_names(all_functions), native_island_map(fn_val, ctx))), emit_sir_function_vr(fn_val, all_functions, ctx));
+            true -> concat(native_emitter@fallback_note(fn_val.name, native_text, fn_val.body, concat(native_fn_names(all_functions), concat(native_emitter@fnv_names(fn_val.body, fn_val.param_names, fn_val.param_types), native_island_map(fn_val, ctx)))), emit_sir_function_vr(fn_val, all_functions, ctx));
             false -> emit_sir_function_vr(fn_val, all_functions, ctx)
         }
     }

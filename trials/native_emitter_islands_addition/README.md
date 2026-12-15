@@ -49,3 +49,8 @@ Run: `make -C native_emitter_islands_addition integrate`, or `make integrate TRI
   on the Mac host, in silica-specification.md section 7.8 (Order of Evaluation of Operands). Contexts not yet measured are marked there.
 - `int64_divide_by_zero_main` and the string `<` ordering (byte-wise lexicographic) rest on runtime behaviour that the
   specification does not spell out for the hosted targets; see the comments in the two trials.
+
+## Slice 5b additions
+
+19. `case_on_<predicate>_<kind>` with predicate `contains`, `starts_with`, `ends_with` and kind `bool`, `string`, `int`: a `case <predicate>(word, "ica") of { true -> ..; false -> .. }` whose arms are a boolean, a string or an int64, in three positions (whole function body, under a binding, inside a behaviour's reply tuple).
+20. `const_2_pow_62`: the 19-digit constant 4611686018427387904 returned, printed, compared and used in arithmetic.
