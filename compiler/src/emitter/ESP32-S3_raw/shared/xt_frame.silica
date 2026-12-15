@@ -71,6 +71,8 @@ export floor_to_vr_asm/1;
 export vr_to_floor_asm/1;
 export dyn_release_asm/0;
 export frame_clear_asm/0;
+export loop_limit_init_asm/0;
+export loop_reclaim_vr_asm/3;
 
 fn ins(op: string, args: string) -> string {
     xt_vr@xt_ins(op, args)
@@ -205,3 +207,68 @@ fn floor_to_vr_asm(dest: string) -> string {
 fn vr_to_floor_asm(src: string) -> string {
     concat(xt_vr@vr_lo_load(src, "a8"), concat(xt_vr@tp_load("a9"), ins("s32i", concat(xt_vr@vr_lo_reg(src, "a8"), concat(", a9, ", floor_off_s())))))
 }
+
+// ---- the reclaim of a self-tail-call loop (board/runtime/rt_frame.S silica_rt_loop_reclaim) ----------
+//
+// A loop whose parameters can hold pointers keeps its dynamic part across the jump. When every such
+// parameter's type is one the descriptors follow (emitter_core lr_vr_reclaims), the self tail call hands
+// the next turn's parameters to the runtime in a ROOT BLOCK on the auxiliary stack; the runtime evacuates
+// them against the loop floor once the loop's dynamic part has passed its limit, and the rest of the
+// dynamic part is dropped. The block: [0] the loop floor p (X18), [4] the address of the limit word (the
+// frame record's fourth word, [X29, #12]), [8] the root-word descriptor `<label>_0`, then from +16 one
+// 8-byte word a parameter. a2 holds the block's address up to the call, and the tuple's address (the
+// runtime's answer, VRG_ARG) after it; a3, a8, a9 are scratch (the CALL8 leaves a8 and a9 clobbered).
+
+// At loop entry (once, before the loop head): the limit word starts at 0.
+fn loop_limit_init_asm() -> string {
+    concat(ins("movi", "a8, 0"), ins("XS32", "a8, SFP+12, a9"))
+}
+
+fn loop_comma(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == "," of {
+            true -> i;
+            false -> loop_comma(s, i + 1)
+        }
+    }
+}
+
+fn loop_vr_stores(regs: string, i: int64, j: int64) -> string {
+    case i >= length_bytes(regs) of {
+        true -> "";
+        false -> {
+            e: int64 <- loop_comma(regs, i);
+            v: string <- substring(regs, i, e);
+            lo: string <- concat(xt_vr@vr_lo_load(v, "a9"), ins("s32i", concat(xt_vr@vr_lo_reg(v, "a9"), concat(", a2, ", xt_vr@xt_itos(16 + j * 8)))));
+            hi: string <- concat(xt_vr@vr_hi_load(v, "a9"), ins("s32i", concat(xt_vr@vr_hi_reg(v, "a9"), concat(", a2, ", xt_vr@xt_itos(20 + j * 8)))));
+            concat(concat(lo, hi), loop_vr_stores(regs, e + 1, j + 1))
+        }
+    }
+}
+
+fn loop_vr_loads(regs: string, i: int64, j: int64) -> string {
+    case i >= length_bytes(regs) of {
+        true -> "";
+        false -> {
+            e: int64 <- loop_comma(regs, i);
+            v: string <- substring(regs, i, e);
+            ld: string <- concat(ins("l32i", concat("a8, a2, ", xt_vr@xt_itos(j * 8))), ins("l32i", concat("a9, a2, ", xt_vr@xt_itos(j * 8 + 4))));
+            concat(concat(ld, xt_vr@vr_put(v, "a8", "a9")), loop_vr_loads(regs, e + 1, j + 1))
+        }
+    }
+}
+
+// The whole sequence, in the restart stub after SP is back at the floor: `regs` = the X registers of
+// the general-register parameters, each followed by a comma ("X0,X1,"), `nwords` of them, in the order
+// of the descriptor's entries. SP goes back to the floor at the end: that pops the block when nothing
+// was reclaimed and is a no-op otherwise.
+fn loop_reclaim_vr_asm(label: string, regs: string, nwords: int64) -> string {
+    push: string <- concat(xt_vr@vsp_adjust(0 - (16 + nwords * 8 + 15) / 16 * 16), ins("mov", "a2, a9"));
+    p: string <- concat(xt_vr@vr_lo_load("X18", "a9"), ins("s32i", concat(xt_vr@vr_lo_reg("X18", "a9"), ", a2, 0")));
+    lim: string <- concat(ins("XADDR", "a9, SFP+12"), ins("s32i", "a9, a2, 4"));
+    desc: string <- concat(ins("movi", concat("a9, ", concat(label, "_0"))), ins("s32i", "a9, a2, 8"));
+    call: string <- concat(ins("call8", "silica_rt_loop_reclaim"), concat(xt_vr@tp_load("a8"), ins("l32i", concat("a2, a8, ", arg_off_s()))));
+    concat(concat(concat(push, p), concat(lim, desc)), concat(loop_vr_stores(regs, 0, 0), concat(call, concat(loop_vr_loads(regs, 0, 0), sp_to_floor_asm()))))
+}
+

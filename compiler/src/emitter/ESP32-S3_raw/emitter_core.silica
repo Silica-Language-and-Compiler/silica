@@ -1674,11 +1674,17 @@ fn fpb_count_from(s: string, i: int64, n: int64, pat: string, m: int64, acc: int
 // branches to the body. Kind 5 (a whole-body tail call) keeps its own path.
 // Same design as emitter/apple_silicon_mac (which restores SP from X29 and the prologue size).
 // See trials/recursive_function_addition/tail_recursion_runs_in_constant_stack.
+// A function whose result is a record or tuple loops too (it used to be left out, as on the hosted
+// targets, so `spin(r, k) -> { ... }` took a frame per turn and 200 turns overran main's auxiliary
+// chunk: trials/tail_loop_string_param_reclaim_addition). Nothing of the result convention is per
+// turn: the caller's result buffer (X8) is saved in a frame slot by the prologue, ahead of the loop
+// head, and only the turn that returns reaches the epilogue's copy; its result is built in the
+// dynamic part (`_dynagg`), which the caller adopts or evacuates as after any call. A function of
+// the behaviour shape stays out (use_actor_reply_sret_buffer).
 fn tco_eligible(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     fs_is_program_main_name(fn_val.name) == false
         and sir_term_root_node(fn_val.body).kind != 5
         and use_actor_reply_sret_buffer(fn_val) == false
-        and reg_conventions@is_aggregate_struct_or_tuple_return_type(fn_val.return_type) == false
         and tco_body_allocates_region(fn_val.body) == false
         and fs_count_params(fn_val.param_names) <= 8
 }
@@ -1906,14 +1912,109 @@ fn tco_params_frame_free(param_types: string, n: int64, i: int64) -> boolean {
     }
 }
 
+// --- the reclaim of a self-tail-call loop (strings, lists and other described parameters) -----------
+//
+// A loop that keeps its dynamic part (above) kept everything every turn allocated until the function
+// returned: spin(concat(substring(s, ..), substring(s, ..)), k - 1) made three strings a turn and 20 turns
+// filled the Nucleo's 2 KiB main auxiliary chunk (trials/tail_loop_string_param_reclaim_addition). When every
+// parameter that can hold a pointer has a type the descriptors follow (term_message_copy
+// ev_loop_type_described), the self tail call hands the next turn's parameters to the runtime
+// (xt_frame loop_reclaim_*, rt_frame.S silica_rt_loop_reclaim): once the loop's dynamic part has passed
+// its limit they are evacuated to the loop floor and the rest of the dynamic part is dropped. The
+// descriptor of the parameter tuple is `L_lr_<entry label>` (term_message_copy ev_loop_descriptor_rodata).
+
+fn lr_desc_label(entry_label: string) -> string {
+    concat("L_lr_", entry_label)
+}
+
+fn lr_line_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == "\n" of {
+            true -> i;
+            false -> lr_line_end(s, i + 1)
+        }
+    }
+}
+
+// Every type of `types` (each followed by a newline) is one the descriptors follow.
+fn lr_types_described(types: string, i: int64) -> boolean {
+    case i >= length_bytes(types) of {
+        true -> true;
+        false -> {
+            e: int64 <- lr_line_end(types, i);
+            term_message_copy@ev_loop_type_described(substring(types, i, e)) and lr_types_described(types, e + 1)
+        }
+    }
+}
+
+// VR path. The parameter types are split at every "|" (param_type_at_index), which a sum type breaks:
+// such a loop keeps the old behaviour.
+fn lr_count_pipes(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0;
+        false -> case substring(s, i, i + 1) == "|" of {
+            true -> 1 + lr_count_pipes(s, i + 1);
+            false -> lr_count_pipes(s, i + 1)
+        }
+    }
+}
+
+// The general-register parameters: their types, each followed by a newline ...
+fn lr_vr_types(param_types: string, idx: int64, n: int64) -> string {
+    case idx >= n of {
+        true -> "";
+        false -> {
+            ptype: string <- param_type_at_index(param_types, idx);
+            case param_consumes_fp_only(ptype) of {
+                true -> lr_vr_types(param_types, idx + 1, n);
+                false -> concat(ptype, concat("\n", lr_vr_types(param_types, idx + 1, n)))
+            }
+        }
+    }
+}
+
+// ... and the X registers their arguments arrive in, each followed by a comma.
+fn lr_vr_regs(param_types: string, idx: int64, n: int64) -> string {
+    case idx >= n of {
+        true -> "";
+        false -> {
+            ptype: string <- param_type_at_index(param_types, idx);
+            case param_consumes_fp_only(ptype) of {
+                true -> lr_vr_regs(param_types, idx + 1, n);
+                false -> concat(fs_x_view_of_abi(param_reg_for_index(param_types, idx, ptype)), concat(",", lr_vr_regs(param_types, idx + 1, n)))
+            }
+        }
+    }
+}
+
+// Whether a VR-path TCO loop reclaims: it keeps its dynamic part, its parameter list splits cleanly and
+// every general-register parameter's type is described.
+fn lr_vr_reclaims(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, tco_on: boolean) -> boolean {
+    n: int64 <- fs_count_params(fn_val.param_names);
+    case tco_on and n > 0 and lr_count_pipes(fn_val.param_types, 0) + 1 == n and tco_params_frame_free(fn_val.param_types, n, 0) == false of {
+        false -> false;
+        true -> lr_types_described(lr_vr_types(fn_val.param_types, 0, n), 0)
+    }
+}
+
+fn lr_count_lines(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0;
+        false -> 1 + lr_count_lines(s, lr_line_end(s, i) + 1)
+    }
+}
+
 // X18 holds SP as the body was first entered (tco_body_label): the floor of the first iteration.
 // keep_dynamic: SP goes back to the floor (xt_frame sp_to_floor_asm) so the dynamic part survives;
 // otherwise SP and the floor both go back to the body's entry SP (floor_reset_asm): the iteration's
 // frame allocations go with its slabs.
-fn tco_restart_stub(entry_label: string, param_moves: string, keep_dynamic: boolean) -> string {
+// `reclaim`: the loop-reclaim sequence of a keeping loop whose parameters the descriptors follow
+// (lr_vr_reclaims), run once SP is back at the floor and before the parameter moves; "" for none.
+fn tco_restart_stub(entry_label: string, param_moves: string, keep_dynamic: boolean, reclaim: string) -> string {
     head: string <- concat(concat("L_tco_", entry_label), ":\n");
     reset: string <- case keep_dynamic of {
-        true -> xt_frame@sp_to_floor_asm();
+        true -> concat(xt_frame@sp_to_floor_asm(), reclaim);
         false -> concat(xt_isa@xt_mov("SP", "X18"), xt_frame@floor_reset_asm())
     };
     concat(concat(head, reset), concat(param_moves, xt_isa@xt_b(concat("L_tcob_", entry_label))))
@@ -3116,13 +3217,28 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
             };
             false -> term_emitter@term_to_asm_debug_with_outer(fn_val.body, dest_reg, { table: ctx.table, int64_table: ctx.int64_table, int32_table: ctx.int32_table, int16_table: ctx.int16_table, int8_table: ctx.int8_table, literal_table: ctx.literal_table, float64_literal_table: ctx.float64_literal_table, float32_literal_table: ctx.float32_literal_table, string_literal_table: ctx.string_literal_table }, body_outer_root, ctx.debug)
         };
+        // The loop reclaim (lr_vr_reclaims): the limit word starts at 0 ahead of the loop head, the stub
+        // runs the reclaim sequence, and the parameter tuple's descriptor follows the stub.
+        lr_on: boolean <- lr_vr_reclaims(fn_val, tco_on);
+        lr_types: string <- case lr_on of {
+            true -> lr_vr_types(fn_val.param_types, 0, fs_count_params(fn_val.param_names));
+            false -> ""
+        };
+        lr_asm: string <- case lr_on of {
+            true -> xt_frame@loop_reclaim_vr_asm(lr_desc_label(entry_label), lr_vr_regs(fn_val.param_types, 0, fs_count_params(fn_val.param_names)), lr_count_lines(lr_types, 0));
+            false -> ""
+        };
+        lr_rodata: string <- case lr_on of {
+            true -> term_message_copy@md_rodata_block(term_message_copy@ev_loop_descriptor_rodata(lr_types, lr_desc_label(entry_label), ctx.table));
+            false -> ""
+        };
         tco_body_label: string <- case tco_on of {
-            true -> concat(xt_isa@xt_mov("X18", "SP"), concat(concat("L_tcob_", entry_label), ":\n"));
+            true -> concat(xt_isa@xt_mov("X18", "SP"), concat(case lr_on of { true -> xt_frame@loop_limit_init_asm(); false -> "" }, concat(concat("L_tcob_", entry_label), ":\n")));
             false -> ""
         };
         // The prologue's parameter moves, in prologue order (its pushes are empty on this target).
         tco_stub: string <- case tco_on of {
-            true -> concat("\n", tco_restart_stub(entry_label, concat(shadow_prologue, concat(int64_abi_shadow_asm, concat(aggregate_x11_mov, actor_sret_mov))), tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0) == false));
+            true -> concat(concat("\n", tco_restart_stub(entry_label, concat(shadow_prologue, concat(int64_abi_shadow_asm, concat(aggregate_x11_mov, actor_sret_mov))), tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0) == false, lr_asm)), lr_rodata);
             false -> ""
         };
         float_to_exit: string <- case kind5_tail_returns_directly of {

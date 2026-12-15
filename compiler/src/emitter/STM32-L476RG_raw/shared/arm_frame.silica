@@ -69,6 +69,12 @@ export dyn_release_asm/0;
 export frame_clear_asm/0;
 export machine_frame_clear_asm/0;
 export machine_frame_clear_if_slots_asm/0;
+export loop_limit_init_asm/0;
+export loop_reclaim_open_asm/3;
+export loop_word_store_asm/3;
+export loop_word_load_asm/3;
+export loop_reclaim_call_asm/0;
+export loop_reclaim_vr_asm/3;
 
 fn ins(op: string, args: string) -> string {
     arm_vr@xt_ins(op, args)
@@ -228,4 +234,105 @@ fn floor_to_vr_asm(dest: string) -> string {
 // The floor = VR's low word (the Mac's `STR Xn, [X29, #16]`).
 fn vr_to_floor_asm(src: string) -> string {
     concat(arm_vr@vr_lo_load(src, "r10"), tp_st(arm_vr@vr_lo_reg(src, "r10"), floor_off_s()))
+}
+
+// ---- the reclaim of a self-tail-call loop (board/runtime/rt_frame.S silica_rt_loop_reclaim) ----------
+//
+// A loop whose parameters can hold pointers keeps its dynamic part across the jump. When every such
+// parameter's type is one the descriptors follow (emitter_core loop_reclaim_*), the self tail call hands
+// the next turn's parameters to the runtime in a ROOT BLOCK on the auxiliary stack; the runtime evacuates
+// them against the loop floor once the loop's dynamic part has passed its limit, and the rest of the
+// dynamic part is dropped. The block: [0] the loop floor p, [4] the address of the limit word (the frame
+// record's fourth word, [X29, #12]), [8] the root-word descriptor `<label>_0`, then from +16 one 8-byte
+// word a parameter. r8 holds the block's address between open and call, and the tuple's address (the
+// runtime's answer, VRG_ARG) after the call; r10, r11 are scratch.
+
+// At loop entry (once, before the loop head): the limit word starts at 0.
+fn loop_limit_init_asm() -> string {
+    concat(ins("movw", "r10, #0"), ins("XS32", "r10, SFP+12, r11"))
+}
+
+fn loop_block_bytes(nwords: int64) -> int64 {
+    (16 + nwords * 8 + 15) / 16 * 16
+}
+
+// The block is pushed and its header written. `p_vr`: the VR that holds the loop floor (the VR path's
+// X18), or "" for the frame's entry SP ([X29, #0]: a native frame, which has no pushes of its own).
+fn loop_reclaim_open_asm(nwords: int64, label: string, p_vr: string) -> string {
+    push: string <- concat(arm_vr@vsp_adjust(0 - loop_block_bytes(nwords)), ins("mov", "r8, r11"));
+    p: string <- case length_bytes(p_vr) == 0 of {
+        true -> concat(ins("XL32", "r10, SFP"), ins("str", "r10, [r8, #0]"));
+        false -> concat(arm_vr@vr_lo_load(p_vr, "r10"), ins("str", concat(arm_vr@vr_lo_reg(p_vr, "r10"), ", [r8, #0]")))
+    };
+    lim: string <- concat(ins("XADDR", "r10, SFP+12"), ins("str", "r10, [r8, #4]"));
+    desc: string <- concat(arm_vr@movsym("r10", concat(label, "_0")), ins("str", "r10, [r8, #8]"));
+    concat(concat(push, p), concat(lim, desc))
+}
+
+// Word j of the tuple = the registers lo / hi (hi "": a one-word value, its high word 0).
+fn loop_word_store_asm(j: int64, lo: string, hi: string) -> string {
+    o: int64 <- 16 + j * 8;
+    st_lo: string <- ins("str", concat(lo, concat(", [r8, #", concat(arm_vr@xt_itos(o), "]"))));
+    case length_bytes(hi) == 0 of {
+        true -> concat(st_lo, concat(ins("movw", "r10, #0"), ins("str", concat("r10, [r8, #", concat(arm_vr@xt_itos(o + 4), "]")))));
+        false -> concat(st_lo, ins("str", concat(hi, concat(", [r8, #", concat(arm_vr@xt_itos(o + 4), "]")))))
+    }
+}
+
+// The registers lo / hi = word j of the tuple the runtime answered (hi "": the low word only).
+fn loop_word_load_asm(j: int64, lo: string, hi: string) -> string {
+    o: int64 <- j * 8;
+    ld_lo: string <- ins("ldr", concat(lo, concat(", [r8, #", concat(arm_vr@xt_itos(o), "]"))));
+    case length_bytes(hi) == 0 of {
+        true -> ld_lo;
+        false -> concat(ld_lo, ins("ldr", concat(hi, concat(", [r8, #", concat(arm_vr@xt_itos(o + 4), "]")))))
+    }
+}
+
+// The runtime call; r8 = the tuple's address afterwards. After the reloads the site puts SP back to
+// the floor (sp_to_floor_asm): that pops the block when nothing was reclaimed and is a no-op otherwise.
+fn loop_reclaim_call_asm() -> string {
+    concat(ins("bl", "silica_rt_loop_reclaim"), tp_ld("r8", arg_off_s()))
+}
+
+fn loop_vr_stores(regs: string, i: int64, j: int64) -> string {
+    case i >= length_bytes(regs) of {
+        true -> "";
+        false -> {
+            e: int64 <- loop_comma(regs, i);
+            v: string <- substring(regs, i, e);
+            lo: string <- concat(arm_vr@vr_lo_load(v, "r10"), ins("str", concat(arm_vr@vr_lo_reg(v, "r10"), concat(", [r8, #", concat(arm_vr@xt_itos(16 + j * 8), "]")))));
+            hi: string <- concat(arm_vr@vr_hi_load(v, "r10"), ins("str", concat(arm_vr@vr_hi_reg(v, "r10"), concat(", [r8, #", concat(arm_vr@xt_itos(20 + j * 8), "]")))));
+            concat(concat(lo, hi), loop_vr_stores(regs, e + 1, j + 1))
+        }
+    }
+}
+
+fn loop_vr_loads(regs: string, i: int64, j: int64) -> string {
+    case i >= length_bytes(regs) of {
+        true -> "";
+        false -> {
+            e: int64 <- loop_comma(regs, i);
+            v: string <- substring(regs, i, e);
+            concat(concat(loop_word_load_asm(j, "r10", "r11"), arm_vr@vr_put(v, "r10", "r11")), loop_vr_loads(regs, e + 1, j + 1))
+        }
+    }
+}
+
+fn loop_comma(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == "," of {
+            true -> i;
+            false -> loop_comma(s, i + 1)
+        }
+    }
+}
+
+// The VR path's whole sequence, in the restart stub after SP is back at the floor: `regs` = the X
+// registers of the general-register parameters, each followed by a comma ("X0,X1,"), `nwords` of them,
+// in the order of the descriptor's entries.
+fn loop_reclaim_vr_asm(label: string, regs: string, nwords: int64) -> string {
+    concat(concat(loop_reclaim_open_asm(nwords, label, "X18"), loop_vr_stores(regs, 0, 0)),
+        concat(loop_reclaim_call_asm(), concat(loop_vr_loads(regs, 0, 0), sp_to_floor_asm())))
 }

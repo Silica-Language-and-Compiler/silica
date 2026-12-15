@@ -16,7 +16,7 @@
 -}
 
 // The native emitter: SIR to machine code for 32-bit targets, written once for every ISA.
-// PQC item 20 stage (d), slices 1 to 4 (design: design_documents/ports/native_board_emitter.md).
+// PQC item 20 stage (d), slices 1 to 5 (design: design_documents/ports/native_board_emitter.md).
 //
 // What it is. The board emitters translate AArch64-shaped virtual-register code (every value a 64-bit
 // (lo, hi) pair, most of them in 8-byte frame slots, operands parked on the auxiliary stack). This
@@ -59,6 +59,12 @@
 // calls while the scrutinee is in a temporary is refused; register homes are only given to bindings
 // with no returning call in scope).
 //
+// Slice 5 (the last section of this file): an operation this walker does not write itself (string
+// and list primitives, 64-bit division, the built-ins beyond the prints of slice 2) is an island of
+// VR code: its operands are computed here, parked in virtual registers, and the VR path's own text
+// for the one operation follows as a site macro (emitter/<TARGET>/native/native_islands.silica).
+// string and List[..] values are W pointers.
+//
 // Frame size: each slot allocation leaves a note `NS<bytes>;` in the text and frame_slots reads the
 // largest back, so the size cannot drift from the allocation (as emitter_core's xt_frame_header reads
 // its VR homes back from the text).
@@ -76,10 +82,13 @@ use record_shape;
 use prims_actors;
 
 export sig_ok/3;
+export param_type_list/3;
 export emit_fn/5;
 export frame_slots/1;
 export fn_tail/2;
 export fallback_note/4;
+export island_node/1;
+export order_node/1;
 
 // --- small helpers ---------------------------------------------------------------------------
 
@@ -366,7 +375,19 @@ fn is_region_type(t: string) -> boolean {
 }
 
 fn is_ptr_type(t: string) -> boolean {
-    t == "string" or t == "lifetime" or win_ok(t) or is_region_type(t)
+    t == "string" or t == "lifetime" or win_ok(t) or is_region_type(t) or is_list_type(t)
+}
+
+// Slice 5: a list is one word, the address of its first cell or 0 for the empty list (the VR path's
+// X register; terms/term_reg_spill type_name_is_list_like).
+fn is_list_type(t: string) -> boolean {
+    starts_with_s(t, "List[") or starts_with_s(t, "List [")
+}
+
+// A result the callee may have built in its own frame and that is not a record, tuple or sum: the
+// caller's site macro adopts or evacuates it by its type, as for those (post_macro).
+fn is_ptr_res(t: string) -> boolean {
+    t == "string" or is_list_type(t)
 }
 
 // The class of any value this emitter holds: a scalar's, or W for a pointer; "" otherwise.
@@ -418,7 +439,8 @@ fn cls_res(t: string) -> string {
     c: string <- cls_scalar(t);
     case length_bytes(c) > 0 of {
         true -> c;
-        false -> case is_node_res(t) of {
+        false -> case is_node_res(t) or is_ptr_res(t) or t == "unit" of {
+            // slice 5: a string, a list; a unit result is a word nobody reads
             true -> "W";
             false -> case is_handle_type(t) of {
                 true -> "P";
@@ -945,7 +967,8 @@ fn prim_is_call(name: string) -> boolean {
 fn is_void_node(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case n.kind == 6 of {
-        true -> is_store_prim(n.name) or is_bulk_prim(n.name) or (prims_actors@is_actor_prim(n.name) and n.type_name == "unit");
+        // slice 5: any primitive of type unit (an island's result nobody reads)
+        true -> is_store_prim(n.name) or is_bulk_prim(n.name) or (n.type_name == "unit" and (n.name == "tuple_make") == false);
         false -> n.kind == 4 and is_print(n.name)
     }
 }
@@ -1019,36 +1042,49 @@ fn is_print(name: string) -> boolean {
     name == "main.print_string" or name == "main.println" or name == "main.print_boolean" or length_bytes(print_int_type(name)) > 0
 }
 
-fn print_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> boolean {
+// The print built-in at t is one this walker writes itself: no effect barrier around it and an
+// operand of the built-in's own type (ev_print). Any other `main.` built-in is an island (island_node).
+fn print_shape(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     quiet: boolean <- length_bytes(emitter_effects@barrier_before_call(n.value)) == 0 and length_bytes(emitter_effects@barrier_after_call(n.value)) == 0;
-    case n.inner < 0 of {
-        true -> quiet and n.name == "main.println";
-        false -> {
-            a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
-            want: string <- print_int_type(n.name);
-            at: string <- vtype(a);
-            case length_bytes(want) > 0 of {
-                true -> quiet and at == want and body_ok(a, fns);
-                false -> case n.name == "main.print_boolean" of {
-                    true -> quiet and is_bool_type(at) and body_ok(a, fns);
-                    false -> quiet and at == "string" and body_ok(a, fns)
+    case is_print(n.name) of {
+        false -> false;
+        true -> case n.inner < 0 of {
+            true -> quiet and n.name == "main.println";
+            false -> {
+                at: string <- vtype(term_sir_helpers@sir_term_at(t, n.inner));
+                want: string <- print_int_type(n.name);
+                case length_bytes(want) > 0 of {
+                    true -> quiet and at == want;
+                    false -> case n.name == "main.print_boolean" of {
+                        true -> quiet and is_bool_type(at);
+                        false -> quiet and at == "string"
+                    }
                 }
             }
         }
     }
 }
 
+fn print_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    print_shape(t) and (n.inner < 0 or body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns))
+}
+
 fn call_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> boolean {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     args: string <- call_args(t);
     na: int64 <- count_items(args, ",");
-    case is_print(n.name) of {
+    case isl_has(fns, t.root) of {
+    // slice 5: a built-in this walker does not write itself (visl_ok)
+    true -> visl_ok(t, fns);
+    false -> case is_print(n.name) of {
         true -> print_ok(t, fns);
         false -> length_bytes(cls_res(n.type_name)) > 0 and callee_known(n.name, fns) and na <= 8
             and length_bytes(emitter_effects@barrier_before_call(n.value)) == 0
             and length_bytes(emitter_effects@barrier_after_call(n.value)) == 0
             and args_ok(t, args, 0, na, fns)
+    }
     }
 }
 
@@ -1163,14 +1199,18 @@ fn body_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                 3 -> length_bytes(case_cls(n.value)) > 0 and n.right_expr >= 0 and body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and branches_ok(term_sir_helpers@sir_term_at(t, n.right_expr), n.value, fns);
                 4 -> call_ok(t, fns);
                 5 -> call_ok(t, fns);
-                6 -> case prim_ok(n.name) of {
-                    true -> body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and body_ok(term_sir_helpers@sir_term_at(t, n.right_expr), fns);
-                    false -> case is_agg_prim(n.name) of {
-                        true -> agg_prim_ok(t, fns);
-                        // slice 4: an actor primitive (its sequence is the VR path's, ev_island)
-                        false -> case prims_actors@is_actor_prim(n.name) of {
-                            true -> island_ok(t, fns);
-                            false -> prim2_ok(t, fns)
+                6 -> case isl_has(fns, t.root) of {
+                    // slice 5: a primitive this walker does not write itself (visl_ok)
+                    true -> visl_ok(t, fns);
+                    false -> case prim_ok(n.name) of {
+                        true -> body_ok(term_sir_helpers@sir_term_at(t, n.inner), fns) and body_ok(term_sir_helpers@sir_term_at(t, n.right_expr), fns);
+                        false -> case is_agg_prim(n.name) of {
+                            true -> agg_prim_ok(t, fns);
+                            // slice 4: an actor primitive (its sequence is the VR path's, ev_island)
+                            false -> case prims_actors@is_actor_prim(n.name) of {
+                                true -> island_ok(t, fns);
+                                false -> prim2_ok(t, fns)
+                            }
                         }
                     }
                 };
@@ -1224,13 +1264,14 @@ fn flag_at(flags: string, i: int64) -> boolean {
 // returns (any user call but a self tail call that becomes a jump). The node list holds the newest
 // node first and a node's children always have smaller indices, so one pass from the oldest node up
 // has every child's flag when it reaches the parent.
-fn call_flags(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], tco: string) -> string {
+fn call_flags(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], tco: string, isl: string) -> string {
     case nodes.is_nil of {
         true -> "";
         false -> {
-            prev: string <- call_flags(nodes.tail, tco);
+            prev: string <- call_flags(nodes.tail, tco, isl);
             h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
-            is_own: boolean <- ((h.kind == 4 or h.kind == 5) and tco_listed(tco, length_bytes(prev)) == false) or (h.kind == 6 and prim_is_call(h.name));
+            // slice 5: an island (`isl`, the function's island map) loses every register, as a call does
+            is_own: boolean <- ((h.kind == 4 or h.kind == 5) and tco_listed(tco, length_bytes(prev)) == false) or (h.kind == 6 and (prim_is_call(h.name) or isl_has(isl, length_bytes(prev))));
             f: boolean <- is_own or flag_at(prev, h.inner) or flag_at(prev, h.right_expr);
             concat(prev, case f of { true -> "1"; false -> "0" })
         }
@@ -1450,7 +1491,10 @@ fn ev(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: st
         1 -> ev_var(n, d, e);
         2 -> ev_let(t, d, k, e, tf, hf, off);
         3 -> ev_case(t, d, k, e, tf, hf, off);
-        4 -> ev_call(t, d, k, e, tf, hf, off);
+        4 -> case isl_has(k.x, t.root) of {
+            true -> ev_visl(t, d, k, mk_cx(e, tf, hf, off));
+            false -> ev_call(t, d, k, e, tf, hf, off)
+        };
         5 -> ev_call(t, d, k, e, tf, hf, off);
         6 -> ev_prim(t, d, k, e, tf, hf, off);
         _: int64 -> nfail("node kind")
@@ -1473,27 +1517,33 @@ fn ev_let0(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
     discard: boolean <- name == "_" or length_bytes(name) == 0;
     // a let node carries the type of its BINDING (a literal on the right may be typed int64 whatever
     // it is bound as); a discarded value has only its own type
-    rc: string <- case discard of { true -> cls(vtype(rhs)); false -> cls(n.type_name) };
+    // (slice 5: a discarded unit value, a call's or a case's, is a word nobody reads)
+    rc: string <- case discard of {
+        true -> case vtype(rhs) == "unit" of { true -> "W"; false -> cls(vtype(rhs)) };
+        false -> cls(n.type_name)
+    };
     // the value is computed in d when the classes agree (d is not written before the body runs)
     td: string <- case rc == d_cls(d) of { true -> d; false -> take_reg(tf, rc) };
     // every temporary is free for a right side that leaves no value: d is written only by the body
     tfv: string <- concat(d_lo(d), concat(",", case d_cls(d) == "P" of { true -> concat(d_hi(d), concat(",", tf)); false -> tf }));
+    // the body stands in this binding's context (ctx_env: the VR path's operand order depends on it)
+    eb: string <- ctx_env(e, length_bytes(n.name) > 0);
     case discard and is_void_node(rhs) of {
-        true -> concat(ev_void(rhs, k, mk_cx(e, tfv, hf, off)), ev(body, d, k, e, tf, hf, off));
+        true -> concat(ev_void(rhs, k, mk_cx(e, tfv, hf, off)), ev(body, d, k, eb, tf, hf, off));
         false -> case length_bytes(rc) == 0 of {
         true -> nfail("let type");
         false -> case discard of {
             // a value nobody reads is computed where it costs least: d's registers are free too
-            true -> concat(evx(rhs, take_reg(tfv, rc), k, e, without(tfv, take_reg(tfv, rc)), hf, off), ev(body, d, k, e, tf, hf, off));
+            true -> concat(evx(rhs, take_reg(tfv, rc), k, e, without(tfv, take_reg(tfv, rc)), hf, off), ev(body, d, k, eb, tf, hf, off));
             false -> {
                 hreg: string <- case has_call(body, k) of { true -> ""; false -> take_reg(hf, rc) };
                 count: string <- alloc_count(rhs);
                 case length_bytes(hreg) > 0 of {
-                    true -> concat(ev(rhs, hreg, k, e, tf, without(hf, hreg), off), ev(body, d, k, env_bind_len(e, name, hreg, count), tf, without(hf, hreg), off));
+                    true -> concat(ev(rhs, hreg, k, e, tf, without(hf, hreg), off), ev(body, d, k, ctx_env(env_bind_len(e, name, hreg, count), length_bytes(n.name) > 0), tf, without(hf, hreg), off));
                     false -> {
                         h: string <- slot_home(rc, off);
                         top: int64 <- off + cls_bytes(rc);
-                        concat(concat(evx(rhs, td, k, e, without(tf, td), hf, off), concat(store_home(h, td), ns_mark(top))), ev(body, d, k, env_bind_len(e, name, h, count), tf, hf, top))
+                        concat(concat(evx(rhs, td, k, e, without(tf, td), hf, off), concat(store_home(h, td), ns_mark(top))), ev(body, d, k, ctx_env(env_bind_len(e, name, h, count), length_bytes(n.name) > 0), tf, hf, top))
                     }
                 }
             }
@@ -1521,7 +1571,11 @@ fn ev_arith_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
         false -> mop
     };
     s0: string <- native_machine@nm_s0();
-    case has_call(rt, k) of {
+    case right_first(t, k, e) of {
+    // both operands call and the VR path computes the right one first here: the same order
+    true -> concat(concat(ev(rt, d, k, e, tf, hf, off), concat(native_machine@nm_store(d, off), ns_mark(off + 4))),
+        concat(ev(lt, d, k, e, tf, hf, off + 4), concat(native_machine@nm_load(s0, off), w_op(dop, isdiv, d, d, s0))));
+    false -> case has_call(rt, k) of {
         true -> case is_simple(lt) of {
             true -> concat(ev(rt, d, k, e, tf, hf, off), concat(ev(lt, s0, k, e, "", hf, off), w_op(dop, isdiv, d, s0, d)));
             false -> concat(concat(ev(lt, d, k, e, tf, hf, off), concat(native_machine@nm_store(d, off), ns_mark(off + 4))),
@@ -1548,6 +1602,7 @@ fn ev_arith_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
             }
         }
     }
+    }
 }
 
 fn p_op(mop: string, d: string, a: string, b: string) -> string {
@@ -1563,7 +1618,10 @@ fn ev_arith_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
     lt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
     rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
     sx: string <- scratch_d("P");
-    case has_call(rt, k) of {
+    case right_first(t, k, e) of {
+    true -> concat(concat(ev(rt, d, k, e, tf, hf, off), concat(store_home(slot_home("P", off), d), ns_mark(off + 8))),
+        concat(ev(lt, d, k, e, tf, hf, off + 8), concat(load_home(slot_home("P", off), sx), p_op(mop, d, d, sx))));
+    false -> case has_call(rt, k) of {
         true -> case is_simple(lt) of {
             true -> concat(ev(rt, d, k, e, tf, hf, off), concat(ev(lt, sx, k, e, "", hf, off), p_op(mop, d, sx, d)));
             false -> concat(concat(ev(lt, d, k, e, tf, hf, off), concat(store_home(slot_home("P", off), d), ns_mark(off + 8))),
@@ -1593,6 +1651,7 @@ fn ev_arith_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
                 }
             }
         }
+    }
     }
 }
 
@@ -1656,7 +1715,10 @@ fn cmp_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, name:
     ta: string <- case mode == "set" of { true -> x; false -> take_reg(tf, "W") };
     tf1: string <- without(tf, ta);
     s0: string <- native_machine@nm_s0();
-    case has_call(rt, k) of {
+    case right_first(t, k, e) of {
+    true -> concat(concat(evx(rt, ta, k, e, tf1, hf, off), concat(native_machine@nm_store(ta, off), ns_mark(off + 4))),
+        concat(evx(lt, ta, k, e, tf1, hf, off + 4), concat(native_machine@nm_load(s0, off), fin_w(mode, x, cond, ta, s0))));
+    false -> case has_call(rt, k) of {
         true -> case is_simple(lt) of {
             true -> concat(evx(rt, ta, k, e, tf1, hf, off), concat(ev(lt, s0, k, e, "", hf, off), fin_w(mode, x, cond, s0, ta)));
             false -> concat(concat(evx(lt, ta, k, e, tf1, hf, off), concat(native_machine@nm_store(ta, off), ns_mark(off + 4))),
@@ -1682,6 +1744,7 @@ fn cmp_w(t: { nodes: List[{ kind: int64, type_name: string, value: string, name:
             }
         }
     }
+    }
 }
 
 fn cmp_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, cond: string, mode: string, x: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
@@ -1695,7 +1758,10 @@ fn cmp_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name:
     ta: string <- take_reg(tf, "P");
     tf1: string <- without(tf, ta);
     sx: string <- scratch_d("P");
-    case has_call(rt, k) of {
+    case right_first(t, k, e) of {
+    true -> concat(concat(evx(rt, ta, k, e, tf1, hf, off), concat(case length_bytes(ta) == 0 of { true -> ""; false -> store_home(slot_home("P", off), ta) }, ns_mark(off + 8))),
+        concat(evx(lt, ta, k, e, tf1, hf, off + 8), concat(load_home(slot_home("P", off), sx), fin_p(mode, x, cond, ta, sx))));
+    false -> case has_call(rt, k) of {
         true -> case is_simple(lt) of {
             true -> concat(evx(rt, ta, k, e, tf1, hf, off), concat(ev(lt, sx, k, e, "", hf, off), fin_p(mode, x, cond, sx, ta)));
             false -> concat(concat(evx(lt, ta, k, e, tf1, hf, off), concat(case length_bytes(ta) == 0 of { true -> ""; false -> store_home(slot_home("P", off), ta) }, ns_mark(off + 8))),
@@ -1726,6 +1792,7 @@ fn cmp_p(t: { nodes: List[{ kind: int64, type_name: string, value: string, name:
                 }
             }
         }
+    }
     }
 }
 
@@ -1764,7 +1831,8 @@ fn ev_cmp(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
 // Code that jumps to fl_l when boolean node t is false, and falls through when it is true.
 fn ev_cond(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fl_l: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, e: string, tf: string, hf: string, off: int64) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
-    case n.kind == 6 and is_cmp(n.name) of {
+    // a compare that is an island (strings, floats) leaves a 0 / 1 value like any other boolean
+    case n.kind == 6 and is_cmp(n.name) and isl_has(k.x, t.root) == false of {
         true -> ev_cmp(t, "br", fl_l, k, e, tf, hf, off);
         false -> case n.kind == 6 and n.name == "and" and length_bytes(n.value) > 0 of {
             true -> concat(ev_cond(term_sir_helpers@sir_term_at(t, n.inner), fl_l, k, e, tf, hf, off), ev_cond(term_sir_helpers@sir_term_at(t, n.right_expr), fl_l, k, e, tf, hf, off));
@@ -1959,10 +2027,12 @@ fn ev_branches(seq: { nodes: List[{ kind: int64, type_name: string, value: strin
                     true -> concat(store_home(bh, ts), case in_slot of { true -> ns_mark(off1); false -> "" })
                 }
             };
-            e2: string <- case is_pat of {
+            e1: string <- case is_pat of {
                 true -> px.e;
                 false -> case is_bind of { true -> env_bind_len(e, bname, bh, ""); false -> e }
             };
+            // a `name: T` arm is a binding context of its own, named by the arm (terms/term_emit_kind_case br_bn)
+            e2: string <- case b.value == "bind" of { true -> ctx_env(e1, length_bytes(b.name) > 1); false -> e1 };
             hf2: string <- case is_pat of { true -> px.hf; false -> without(hf, breg) };
             off2: int64 <- case is_pat of { true -> px.off; false -> off1 };
             gcode: string <- case has_guard of {
@@ -2340,6 +2410,64 @@ fn lh_code(ph: string, n: int64) -> string {
     }
 }
 
+// --- the reclaim of a self-tail-call loop: strings, lists and other described parameters -------
+//
+// A loop whose parameters can hold pointers keeps its dynamic part across the jump, and loop homes
+// only take flat records and tuples (a known size). For any other loop whose pointer parameters are
+// all of types the descriptors follow, the target's emitter_core adds "|rcl=<descriptor label>" and
+// "|rcm=<the indices of those parameters, each followed by a comma>" to the island map string
+// (fx.isl), and the function gets ONE reclaim block ahead of its loop head, which every self tail
+// call jumps to once its arguments are in the parameter homes: the pointer parameters go into a
+// root block, the runtime evacuates them to the loop floor when the loop's dynamic part has passed
+// its limit (native_machine nm_loop_*; the rest of the dynamic part is dropped), the homes are
+// reloaded, and the block falls into the loop head. Every temporary is free there.
+
+fn lr_label(uid: string) -> string {
+    concat(".Lrcl_", uid)
+}
+
+// The registers a slot home's value passes through: the first temporary, or the first two.
+fn lr_through(h: string) -> string {
+    t0: string <- first_item(native_machine@nm_temps(), ",");
+    case h_cls(h) == "P" of {
+        true -> concat(t0, concat(":", first_item(rest_items(native_machine@nm_temps(), ","), ",")));
+        false -> t0
+    }
+}
+
+fn lr_puts(ph: string, rcm: string, j: int64) -> string {
+    case length_bytes(rcm) == 0 of {
+        true -> "";
+        false -> {
+            h: string <- kv_last(ph, first_item(rcm, ","));
+            one: string <- case is_slot(h) of {
+                true -> concat(load_home(h, lr_through(h)), native_machine@nm_loop_put(j, d_lo(lr_through(h)), d_hi(lr_through(h))));
+                false -> native_machine@nm_loop_put(j, d_lo(h), d_hi(h))
+            };
+            concat(one, lr_puts(ph, rest_items(rcm, ","), j + 1))
+        }
+    }
+}
+
+fn lr_gets(ph: string, rcm: string, j: int64) -> string {
+    case length_bytes(rcm) == 0 of {
+        true -> "";
+        false -> {
+            h: string <- kv_last(ph, first_item(rcm, ","));
+            one: string <- case is_slot(h) of {
+                true -> concat(native_machine@nm_loop_get(j, d_lo(lr_through(h)), d_hi(lr_through(h))), store_home(h, lr_through(h)));
+                false -> native_machine@nm_loop_get(j, d_lo(h), d_hi(h))
+            };
+            concat(one, lr_gets(ph, rest_items(rcm, ","), j + 1))
+        }
+    }
+}
+
+fn lr_block(ph: string, rcm: string, label: string) -> string {
+    concat(concat(native_machine@nm_loop_open(count_items(rcm, ","), label), lr_puts(ph, rcm, 0)),
+        concat(native_machine@nm_loop_call(), concat(lr_gets(ph, rcm, 0), native_machine@nm_loop_close())))
+}
+
 fn ev_tco(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, e: string, hf: string, off: int64) -> string {
     args: string <- call_args(t);
     na: int64 <- count_items(args, ",");
@@ -2348,12 +2476,16 @@ fn ev_tco(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
         true -> {
             // a loop over frame-free scalars drops the iteration's dynamic part; one whose parameters can
             // carry pointers keeps it (emitter_core tco_restart_stub)
-            reset: string <- case k.dyn == "1" and k.tff == "1" of {
+            // a loop that reclaims (lr_block, at the loop head) goes through its reclaim block, which
+            // settles the dynamic part itself
+            reclaims: boolean <- kv_last(k.x, "rcu") == "1";
+            reset: string <- case k.dyn == "1" and k.tff == "1" and reclaims == false of {
                 true -> native_machine@nm_dyn_reset();
                 false -> ""
             };
+            target: string <- case reclaims of { true -> lr_label(k.uid); false -> k.lp };
             // loop homes: the argument nodes go home before the dynamic part they may lie in is dropped
-            concat(tco_args(t, args, 0, na, any_arg_calls(t, args, 0, na, k), k, mk_cx(e, native_machine@nm_temps(), hf, off)), concat(lh_code(k.ph, na), concat(reset, native_machine@nm_jump(k.lp))))
+            concat(tco_args(t, args, 0, na, any_arg_calls(t, args, 0, na, k), k, mk_cx(e, native_machine@nm_temps(), hf, off)), concat(lh_code(k.ph, na), concat(reset, native_machine@nm_jump(target))))
         }
     }
 }
@@ -2425,12 +2557,13 @@ fn param_moves(ph: string, i: int64) -> string {
 // then emits the function through the VR path; fallback_note turns the answer into the reason). `tco`: the self tail calls that become jumps (",i,j," node indices, "" for
 // none); `atoms`: "|lexeme=index" for every atom the body names; `fns`: the names of the module's
 // functions, each between newlines. These five arrive as one record (at most 8 parameters, E1070).
-fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string, return_type: string, fx: { md: string, uid: string, tco: string, atoms: string, fns: string, strs: string, ok: string, dr: string, shp: string, dag: string, tff: string }) -> string {
+fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string, return_type: string, fx: { md: string, uid: string, tco: string, atoms: string, fns: string, strs: string, ok: string, dr: string, shp: string, dag: string, tff: string, isl: string }) -> string {
     md: string <- fx.md;
     uid: string <- fx.uid;
     tco: string <- fx.tco;
     atoms: string <- fx.atoms;
-    fns: string <- fx.fns;
+    // slice 5: the island map rides behind the function names for the subset check (isl_has)
+    fns: string <- concat(fx.fns, fx.isl);
     has_buf: boolean <- nodes_have_prim(body.nodes, "alloc_buf");
     // a frame buffer is kept for the function's life, which a loop restart would have to settle
     alloc_ok: boolean <- has_buf == false or length_bytes(tco) == 0;
@@ -2459,7 +2592,8 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
     };
     // a frame whose dynamic part is used (a frame buffer, a literal built there, the adopted or
     // evacuated result of a call) records the pre-call SP at every call
-    allocates: boolean <- has_buf or nodes_need_dyn(body.nodes, dag_s == "1");
+    // (slice 5: an island may leave a frame allocation or an adopted result there too)
+    allocates: boolean <- has_buf or nodes_need_dyn(body.nodes, dag_s == "1") or contains(fx.isl, "=+");
     // slice 4: a function of the behaviour shape returns through the reply buffer (beh_tail_ok)
     beh: boolean <- is_beh_type(return_type);
     subset: boolean <- case beh of {
@@ -2472,7 +2606,7 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
             true -> "!subset"
         };
         true -> {
-            cf_flags: string <- call_flags(body.nodes, tco);
+            cf_flags: string <- call_flags(body.nodes, tco, fx.isl);
             is_leaf: boolean <- flag_at(cf_flags, body.root) == false;
             // the slot area: the frame regions of the record and tuple literals (rg_walk), the saved
             // result buffer of a function that returns one, the parameter slots, then the walk's own
@@ -2498,10 +2632,21 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
                 true -> off_p + lh_total + lh_stage_bytes
             };
             lp: string <- concat(".Ltco_", uid);
-            k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string } <- { md: md, tco: tco, lp: lp, atoms: atoms, uid: uid, cf: cf_flags, pn: param_names, ph: ph, strs: fx.strs, ok: fx.ok, dyn: case allocates of { true -> "1"; false -> "0" }, bb: bounds_label(uid), dr: fx.dr, dag: dag_s, rg: rg, shp: fx.shp, tff: tff_s, x: case beh of { true -> concat(concat("|rb=", itos(aggb)), concat("|ts=,", beh_tails(body))); false -> "" } };
+            // the reclaim of a loop with string, list or other described pointer parameters (lr_block):
+            // not for a loop with loop homes, and only when the frame's dynamic part is used at all
+            rcl: string <- kv_last(fx.isl, "rcl");
+            rcm: string <- kv_last(fx.isl, "rcm");
+            reclaims: boolean <- length_bytes(tco) > 0 and homed == false and allocates and length_bytes(rcl) > 0 and length_bytes(rcm) > 0;
+            k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string } <- { md: md, tco: tco, lp: lp, atoms: atoms, uid: uid, cf: cf_flags, pn: param_names, ph: ph, strs: fx.strs, ok: fx.ok, dyn: case allocates of { true -> "1"; false -> "0" }, bb: bounds_label(uid), dr: fx.dr, dag: dag_s, rg: rg, shp: fx.shp, tff: tff_s, x: concat(fx.isl, concat(case reclaims of { true -> "|rcu=1"; false -> "" }, case beh of { true -> concat(concat("|rb=", itos(aggb)), concat("|ts=,", beh_tails(body))); false -> "" })) };
             rc: string <- case beh of { true -> "W"; false -> cls_res(return_type) };
             rd: string <- ret_d(rc);
-            loop_head: string <- case length_bytes(tco) > 0 of { true -> native_machine@nm_label(lp); false -> "" };
+            loop_head: string <- case length_bytes(tco) > 0 of {
+                false -> "";
+                true -> case reclaims of {
+                    false -> native_machine@nm_label(lp);
+                    true -> concat(concat(native_machine@nm_loop_init(), native_machine@nm_jump(lp)), concat(native_machine@nm_label(lr_label(uid)), concat(lr_block(ph, rcm, rcl), native_machine@nm_label(lp))))
+                }
+            };
             code: string <- ev(body, rd, k, params_env(param_names, ph, 0, np), without(native_machine@nm_temps(), rd), hf, off);
             ret_fix: string <- case rc == "W" of { true -> native_machine@nm_ret_w(); false -> "" };
             // a record or tuple result: the caller's buffer (X8) is parked at entry and filled at the end
@@ -2577,8 +2722,12 @@ fn ev_prim2(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
                         "fresh_lifetime" -> case d_cls(d) == "W" of { true -> native_machine@nm_aux_sp(d); false -> nfail("lifetime class") };
                         "alloc_region" -> case d_cls(d) == "W" of { true -> native_machine@nm_frame_addr(d); false -> nfail("region class") };
                         "alloc_buf" -> ev_alloc_buf(t, d, k);
-                        // a store or a bulk prim leaves no value: only a discarded binding may hold one
-                        _: string -> nfail(concat("value of ", n.name))
+                        // a store or a bulk prim leaves no value; asked for one (the arm of a case of type
+                        // unit, a unit function's result) it answers 0, a word nobody reads (slice 5)
+                        _: string -> case is_store_prim(n.name) or is_bulk_prim(n.name) of {
+                            true -> concat(ev_void0(t, k, cx), movi_d(d, 0));
+                            false -> nfail(concat("value of ", n.name))
+                        }
                     }
                 }
             }
@@ -4101,7 +4250,7 @@ fn is_handle_type(t: string) -> boolean {
 
 // A call result the site's NPOST macro settles (adopt, evacuate, or restore by its type).
 fn needs_post(t: string) -> boolean {
-    is_node_res(t) or is_handle_type(t)
+    is_node_res(t) or is_handle_type(t) or is_ptr_res(t)
 }
 
 // A function's address (SIR kind 0, type fn_ptr, value = the callee as a call names it).
@@ -4131,7 +4280,10 @@ fn ev_prim(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case prims_actors@is_actor_prim(n.name) of {
         true -> ev_island(t, d, k, mk_cx(e, tf, hf, off));
-        false -> ev_prim0(t, d, k, e, tf, hf, off)
+        false -> case isl_has(k.x, t.root) of {
+            true -> ev_visl(t, d, k, mk_cx(e, tf, hf, off));
+            false -> ev_prim0(t, d, k, e, tf, hf, off)
+        }
     }
 }
 
@@ -4139,7 +4291,10 @@ fn ev_void(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case n.kind == 6 and prims_actors@is_actor_prim(n.name) of {
         true -> ev_island(t, "", k, cx);
-        false -> ev_void0(t, k, cx)
+        false -> case isl_has(k.x, t.root) of {
+            true -> ev_visl(t, "", k, cx);
+            false -> ev_void0(t, k, cx)
+        }
     }
 }
 
@@ -4300,9 +4455,13 @@ fn ev_island(t: { nodes: List[{ kind: int64, type_name: string, value: string, n
     };
     res: string <- case length_bytes(d) == 0 of {
         true -> "";
-        false -> case length_bytes(rc) == 0 or (rc == d_cls(d)) == false of {
-            true -> nfail("actor primitive result");
-            false -> mov_regs(d, ret_d(rc))
+        // a unit primitive asked for a value answers 0, a word nobody reads (slice 5)
+        false -> case n.type_name == "unit" of {
+            true -> movi_d(d, 0);
+            false -> case length_bytes(rc) == 0 or (rc == d_cls(d)) == false of {
+                true -> nfail("actor primitive result");
+                false -> mov_regs(d, ret_d(rc))
+            }
         }
     };
     concat(concat(staged, concat(first, placed)), concat(hold, concat(native_machine@nm_macro(isl_macro(t.root)), res)))
@@ -4471,5 +4630,244 @@ fn beh_tail_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string,
                 _: int64 -> false
             }
         }
+    }
+}
+
+// =============================================================================================
+// Slice 5: islands for the operations this walker does not write itself
+// =============================================================================================
+//
+// What the walker writes itself is listed by island_node's negation: the prims of slices 1 to 3 on
+// the types it holds, the actor primitives (slice 4, islands of their own kind), the prints of slice
+// 2 and user calls. Any other primitive (SIR kind 6: string_* and list_* prims, float operations,
+// a 64-bit division or remainder, a 64-bit shift by a run-time amount, alloc_buf with a run-time
+// count, a compare of strings) and the other in-line built-ins (SIR kind 4, isl_builtin: println_stderr,
+// print_string_stderr, print_atom, print_char, actor_ref_bits, the file built-ins) is an island: the
+// VR path's own text for that one operation, as the site macro NISL<node> (the name the actor
+// islands use), with its operands computed here.
+//
+// The target decides which island nodes it can emit and which nodes each one takes as operands
+// (emitter/<TARGET>/native/native_islands.silica: the operation's kind emitter run with a stub child
+// emitter) and hands the answer over as the island map, fx.isl: "|i<node>=+a,b," for an island with
+// operand nodes a and b in the VR path's order, "|i<node>=!" for one it refuses. The map rides behind the
+// function names for the subset check and in k.x for the walk. An operand is any node the walker
+// computes (a flat block included, as for the actor primitives); it is written to its park VR (X28
+// for the first operand, X27 for the second, ...; at most eight), where the macro's text reads it.
+// The result is the pair X0, or nothing for an operation of type unit.
+// Every register is lost over an island (call_flags), and a frame with one records the pre-call SP
+// at every call (emit_fn `allocates`).
+
+// The island map has an entry for node idx (`s`: the function names with the map behind them, or
+// k.x). The key cannot occur in a function name.
+fn isl_has(s: string, idx: int64) -> boolean {
+    length_bytes(s) > 0 and contains(s, concat("|i", concat(itos(idx), "=")))
+}
+
+// The entry of node idx: "+a,b," (its operands), "!" (refused), "" (none).
+fn isl_entry(s: string, idx: int64) -> string {
+    case isl_has(s, idx) of {
+        false -> "";
+        true -> kv_last(s, concat("i", itos(idx)))
+    }
+}
+
+// The operand class of a compare the walker writes itself ("" for one it does not): ev_cmp's rule.
+fn cmp_native(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    lt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+    rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.right_expr);
+    ot: string <- case term_sir_helpers@sir_term_root_node(lt).kind == 0 of { true -> vtype(rt); false -> vtype(lt) };
+    eqne: boolean <- n.name == "eq" or n.name == "nq";
+    held: boolean <- length_bytes(cls_scalar(ot)) > 0 or (eqne and (is_agg_type(ot) or is_sum_type(ot) or is_handle_type(ot)));
+    both_const: boolean <- term_sir_helpers@sir_term_root_node(lt).kind == 0 and term_sir_helpers@sir_term_root_node(rt).kind == 0;
+    held and both_const == false and (is_int_type(ot) or eqne)
+}
+
+// The built-ins the VR path emits in line, each asking for its operands through the child emitter
+// (terms/term_emit_kind_prim). Any other `main.` name goes through the VR path's user-call code,
+// which reads its arguments' bindings itself: not an island.
+fn isl_builtin(name: string) -> boolean {
+    is_print(name) or name == "main.println_stderr" or name == "main.print_string_stderr" or name == "main.print_atom" or name == "main.print_char"
+        or name == "main.print_float64" or name == "main.print_float32" or name == "main.print_float16"
+        or name == "main.atom_bits" or name == "main.actor_ref_bits" or name == "main.actor_ref_of_word"
+        or name == "main.read_lines" or name == "main.file_exists" or name == "main.delete_file" or name == "main.append_file"
+}
+
+// A node the walker does not write itself and the target may emit as an island (see above). The
+// record and tuple prims, the argument chain and the logical prims are never islands.
+fn island_node(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case t.root < 0 of {
+        true -> false;
+        false -> case n.kind of {
+            4 -> isl_builtin(n.name) and print_shape(t) == false;
+            6 -> case prims_actors@is_actor_prim(n.name) or is_agg_prim(n.name) or n.name == "user_call_rest" or n.name == "and" or n.name == "or" of {
+                true -> false;
+                false -> case length_bytes(arith_mop(n.name)) > 0 of {
+                    true -> length_bytes(cls_scalar(n.type_name)) == 0 or (cls_scalar(n.type_name) == "P" and (n.name == "div" or n.name == "rem"));
+                    false -> case is_cmp(n.name) of {
+                        true -> cmp_native(t) == false;
+                        false -> case is_prim2(n.name) of {
+                            false -> true;
+                            true -> {
+                                rn: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.right_expr));
+                                // a 64-bit shift or rotate by a run-time amount; alloc_buf with a run-time count
+                                // a negation or complement of a type that is not an integer (a float)
+                                (is_shift_prim(n.name) and cls_scalar(n.type_name) == "P" and (rn.kind == 0) == false) or (n.name == "alloc_buf" and (rn.kind == 0) == false)
+                                    or ((n.name == "neg" or n.name == "bnot") and length_bytes(cls_scalar(n.type_name)) == 0)
+                            }
+                        }
+                    }
+                }
+            };
+            _: int64 -> false
+        }
+    }
+}
+
+fn visl_ops_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, ops: string, fns: string) -> boolean {
+    case length_bytes(ops) == 0 of {
+        true -> true;
+        false -> isl_operand_ok(term_sir_helpers@sir_term_at(t, string_parse@string_to_int64(first_item(ops, ","))), fns) and visl_ops_ok(t, rest_items(ops, ","), fns)
+    }
+}
+
+// An island the target emits, whose operands this walker computes and whose result it holds (a value
+// of a class it has, or none: unit).
+fn visl_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    ent: string <- isl_entry(fns, t.root);
+    starts_with_s(ent, "+") and (n.type_name == "unit" or length_bytes(cls(n.type_name)) > 0) and visl_ops_ok(t, substring(ent, 1, length_bytes(ent)), fns)
+}
+
+// The park VR of operand i (native_islands park_vr).
+fn visl_vr(i: int64) -> string {
+    concat("X", itos(28 - i))
+}
+
+// --- operand order -----------------------------------------------------------------------------
+//
+// The order in which two operands are computed shows when both have effects (each a call that
+// prints). Lee's ruling (2026-12-14): this target computes them in the order the other compilers do,
+// which is the VR path's (the same term emitters as the ESP32-S3's and the Mac's). That order is not
+// one rule: terms/term_emit_kind_compound_compare picks by the operands' kinds and by whether the
+// operation stands at the top of a function body or in the body of a binding (bound.bound_name: the
+// innermost `name <- ..` whose body holds it, or a `name: T` case arm; "" at the top and under a
+// binding without a name). At the top `a(p) + b(q)` computes b first; inside a binding's body, a first.
+// So the order is not written again here. The target asks the VR path's own emitter, per operation
+// and for both contexts (native_islands first_side / probe_order), and hands the answers over in the
+// island map: "|o<node>=XY" for a binary operation of the walker (X at the top, Y in a binding's
+// body, each "L" or "R"), and "|j<node>=+.." for an island whose operands come in another order in a
+// binding's body. The walker carries the context in its bindings string as "|#b=1" / "|#b=0".
+// User-call arguments are computed left to right (stage_args), in every context.
+
+// The bindings with the context of a binding's body: `named` when the binding has a name.
+fn ctx_env(e: string, named: boolean) -> string {
+    concat(e, case named of { true -> "|#b=1"; false -> "|#b=0" })
+}
+
+fn in_bound(e: string) -> boolean {
+    kv_last(e, "#b") == "1"
+}
+
+// A binary operation the walker writes itself whose two operands are both computed (not a name, not
+// a constant): the target records which one the VR path computes first.
+fn order_node(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case t.root < 0 or (n.kind == 6) == false or n.inner < 0 or n.right_expr < 0 of {
+        true -> false;
+        false -> (length_bytes(arith_mop(n.name)) > 0 or is_cmp(n.name) or ((n.name == "and" or n.name == "or") and length_bytes(n.value) == 0))
+            and term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.inner)).kind >= 2
+            and term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.right_expr)).kind >= 2
+    }
+}
+
+// Binary operation t computes its right operand first: both operands hold a returning call (else the
+// order cannot be seen and the cheaper shape is kept) and the VR path does so in this context.
+fn right_first(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, e: string) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    key: string <- concat("|o", concat(itos(t.root), "="));
+    case length_bytes(k.x) > 0 and contains(k.x, key) and flag_at(k.cf, n.inner) and flag_at(k.cf, n.right_expr) of {
+        false -> false;
+        true -> {
+            v: string <- kv_last(k.x, concat("o", itos(t.root)));
+            pos: int64 <- case in_bound(e) of { true -> 1; false -> 0 };
+            length_bytes(v) == 2 and substring(v, pos, pos + 1) == "R"
+        }
+    }
+}
+
+// The place of node `num` in the island's operand list (its park VR's number); -1 when absent.
+fn canon_pos(canon: string, num: string, i: int64) -> int64 {
+    case length_bytes(canon) == 0 of {
+        true -> 0 - 1;
+        false -> case first_item(canon, ",") == num of {
+            true -> i;
+            false -> canon_pos(rest_items(canon, ","), num, i + 1)
+        }
+    }
+}
+
+fn visl_vr_of(canon: string, ops: string, i: int64) -> string {
+    visl_vr(canon_pos(canon, item_at(ops, ",", i), 0))
+}
+
+// Every operand but the last computed one into its park VR, through the result pair (isl_place with
+// the park VRs). `ops`: the operands in the order they are computed; `canon`: in park-VR order.
+fn visl_place(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, ops: string, i: int64, n: int64, lastc: int64, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, cx: { e: string, tf: string, hf: string, off: int64 }, canon: string) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- arg_term(t, ops, i);
+            c: string <- isl_cls(a);
+            rd: string <- ret_d(c);
+            case length_bytes(c) == 0 of {
+                true -> nfail("operand type");
+                false -> case is_simple(a) of {
+                    true -> concat(concat(ev(a, rd, k, cx.e, "", cx.hf, cx.off), native_machine@nm_vr_put(visl_vr_of(canon, ops, i), c)), visl_place(t, ops, i + 1, n, lastc, k, cx, canon));
+                    false -> case i == lastc of {
+                        true -> visl_place(t, ops, i + 1, n, lastc, k, cx, canon);
+                        false -> concat(concat(load_home(slot_home(c, cx.off), rd), native_machine@nm_vr_put(visl_vr_of(canon, ops, i), c)), visl_place(t, ops, i + 1, n, lastc, k, mk_cx(cx.e, "", cx.hf, cx.off + cls_bytes(c)), canon))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// An island: operands to their park VRs, the site macro, the result from the pair X0. d: the
+// destination, "" when nobody reads the value (ev_void). The operands are computed in the VR path's
+// order for this context (the map's "j" entry inside a binding's body, when there is one).
+fn ev_visl(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    ent: string <- isl_entry(k.x, t.root);
+    canon: string <- case starts_with_s(ent, "+") of { true -> substring(ent, 1, length_bytes(ent)); false -> "" };
+    jkey: string <- concat("|j", concat(itos(t.root), "=+"));
+    jent: string <- case in_bound(cx.e) and contains(k.x, jkey) of { true -> kv_last(k.x, concat("j", itos(t.root))); false -> "" };
+    ops: string <- case starts_with_s(jent, "+") of { true -> substring(jent, 1, length_bytes(jent)); false -> canon };
+    cnt: int64 <- count_items(ops, ",");
+    lastc: int64 <- last_complex(t, ops, 0, cnt, 0 - 1);
+    scx: { e: string, tf: string, hf: string, off: int64 } <- mk_cx(cx.e, "", cx.hf, cx.off);
+    staged: string <- isl_stage(t, ops, 0, cnt, lastc, k, scx);
+    // the last computed operand is still in the result pair: it goes to its park VR first
+    first: string <- case lastc < 0 of {
+        true -> "";
+        false -> native_machine@nm_vr_put(visl_vr_of(canon, ops, lastc), isl_cls(arg_term(t, ops, lastc)))
+    };
+    placed: string <- visl_place(t, ops, 0, cnt, lastc, k, scx, canon);
+    rc: string <- cls(n.type_name);
+    res: string <- case length_bytes(d) == 0 of {
+        true -> "";
+        false -> case n.type_name == "unit" of {
+            true -> movi_d(d, 0);
+            false -> case length_bytes(rc) == 0 or (rc == d_cls(d)) == false of {
+                true -> nfail("island result");
+                false -> mov_regs(d, ret_d(rc))
+            }
+        }
+    };
+    case starts_with_s(ent, "+") == false or cnt > 8 of {
+        true -> nfail("island");
+        false -> concat(concat(staged, concat(first, placed)), concat(native_machine@nm_macro(isl_macro(t.root)), res))
     }
 }
