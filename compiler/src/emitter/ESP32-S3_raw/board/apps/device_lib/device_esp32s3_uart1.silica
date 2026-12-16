@@ -88,7 +88,7 @@ export uart1_carrier/2;
 export default_baud/0;
 export link_info/1;
 
-fn default_baud() -> int64 {
+fn default_baud() -> uint32 {
     115200
 }
 
@@ -122,51 +122,72 @@ fn at(s: string, i: int64) -> int64 {
     end
 }
 
-fn digits_from(s: string, i: int64, acc: int64) -> int64 {
+// The byte at index i, produced as a uint32 (a shipped device driver may use the typed byte_at).
+fn at32(s: string, i: int64) -> uint32 {
+    sequence proc[transport]
+        b: uint32 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn digits_from(s: string, i: int64, acc: uint32) -> uint32 {
     case i >= length_bytes(s) of {
         true -> acc;
         false -> {
-            d: int64 <- at(s, i) - 48;
-            case d < 0 or d > 9 of {
+            c: uint32 <- at32(s, i);
+            case c < 48 or c > 57 of {
                 true -> acc;
-                false -> digits_from(s, i + 1, acc * 10 + d)
+                false -> digits_from(s, i + 1, acc * 10 + (c - 48))
             }
         }
     }
 }
 
 // The baud of an :open address: "" is the default, otherwise its leading decimal digits (0 is the default too).
-fn baud_of(address: string) -> int64 {
-    b: int64 <- digits_from(address, 0, 0);
+fn baud_of(address: string) -> uint32 {
+    b: uint32 <- digits_from(address, 0, 0);
     case b == 0 of {
         true -> default_baud();
         false -> b
     }
 }
 
-fn int_text_from(n: int64, acc: string) -> string {
+// One decimal digit (0..9) as its one-character text.
+fn digit_text(d: uint32) -> string {
+    case d of {
+        0 -> "0";
+        1 -> "1";
+        2 -> "2";
+        3 -> "3";
+        4 -> "4";
+        5 -> "5";
+        6 -> "6";
+        7 -> "7";
+        8 -> "8";
+        x: uint32 -> "9"
+    }
+}
+
+fn int_text_from(n: uint32, acc: string) -> string {
     case n < 10 of {
-        true -> concat(substring("0123456789", n, n + 1), acc);
-        false -> int_text_from(n / 10, concat(substring("0123456789", n % 10, n % 10 + 1), acc))
+        true -> concat(digit_text(n), acc);
+        false -> int_text_from(n / 10, concat(digit_text(n % 10), acc))
     }
 }
 
 // The :link_up info text of design §6.3: "uart1@115200".
-fn link_info(baud: int64) -> string {
+fn link_info(baud: uint32) -> string {
     concat("uart1@", int_text_from(baud, ""))
-}
-
-fn to_u32(n: int64) -> uint32 {
-    to_uint32(n)
 }
 
 // CLKDIV register value for `baud` from the crystal: integer part in bits 11:0, fraction/16 in 23:20
 // (uart_ll_set_baudrate with sclk_div 1).
-fn clkdiv_value(baud: int64) -> uint32 {
-    sclk: int64 <- to_int64(board_pack@crystal_hz());
-    div16: int64 <- (sclk * 16) / baud;
-    frag: uint32 <- to_u32(div16 % 16);
-    whole: uint32 <- to_u32(div16 / 16);
+fn clkdiv_value(baud: uint32) -> uint32 {
+    sclk: uint32 <- board_pack@crystal_hz();
+    div16: uint32 <- (sclk * 16) / baud;
+    frag: uint32 <- div16 % 16;
+    whole: uint32 <- div16 / 16;
     (frag shl board_pack_uart0_values@uart0_clkdiv_frag_shift()) bor (whole band board_pack_uart0_values@uart0_clkdiv_mask())
 }
 
@@ -261,7 +282,7 @@ fn uart_line_8n1(u: device_window(L, (:esp32s3_uart1))) -> device_window(L, (:es
     end
 }
 
-fn uart_set_baud(u: device_window(L, (:esp32s3_uart1)), baud: int64) -> device_window(L, (:esp32s3_uart1)) {
+fn uart_set_baud(u: device_window(L, (:esp32s3_uart1)), baud: uint32) -> device_window(L, (:esp32s3_uart1)) {
     sequence proc[register_rwr]
         _: atom <- poke(u, :clkdiv, clkdiv_value(baud) impl Register32 {})
     produces
@@ -271,7 +292,7 @@ fn uart_set_baud(u: device_window(L, (:esp32s3_uart1)), baud: int64) -> device_w
 
 // True when CLKDIV reads back the value written for `baud`: the register took the write, so the
 // peripheral is clocked and the window is a UART.
-fn uart_clkdiv_ok(u: device_window(L, (:esp32s3_uart1)), baud: int64) -> boolean {
+fn uart_clkdiv_ok(u: device_window(L, (:esp32s3_uart1)), baud: uint32) -> boolean {
     sequence proc[register_rwr]
         v: uint32 <- peek(u, :clkdiv) impl Register32 {};
         want: uint32 <- clkdiv_value(baud);
@@ -349,7 +370,7 @@ fn put_bytes(u: device_window(L, (:esp32s3_uart1)), seg: string, i: int64) -> de
                 case cnt < 128 of {
                     false -> u1;
                     true -> {
-                        _: atom <- poke(u1, :fifo, to_u32(at(seg, i)) impl Register32 {});
+                        _: atom <- poke(u1, :fifo, at32(seg, i) impl Register32 {});
                         put_bytes(u1, seg, i + 1)
                     }
                 }
@@ -383,12 +404,14 @@ fn rx_faulted(u: device_window(L, (:esp32s3_uart1))) -> boolean {
 }
 
 // Pops one received byte (bits 7:0 of :fifo; a read pops it).
+// band takes unsigned operands only (spec 7.3.1), and the read is produced as an int64: a zero-extended
+// 32-bit word, so never negative. Its low byte is therefore the remainder by byte_mask + 1 (the mask is 0xFF).
 fn read_byte(u: device_window(L, (:esp32s3_uart1))) -> int64 {
     sequence proc[register_rwr]
-        word: uint32 <- peek(u, :fifo) impl Register32 {};
-        byte_mask: uint32 <- board_pack_uart0_values@uart0_rxfifo_rd_byte_mask()
+        word: int64 <- peek(u, :fifo) impl Register32 {};
+        byte_mask: int64 <- board_pack_uart0_values@uart0_rxfifo_rd_byte_mask()
     produces
-        pure to_int64(word band byte_mask)
+        pure word % (byte_mask + 1)
     end
 }
 
@@ -507,17 +530,17 @@ fn arm_poll(delay_ms: uint64) -> boolean {
 
 // The worker's state: :idle before :open; (:open, uart1, gpio, io_mux, system, owner, baud, rx credit,
 // fault) after it, where fault is :ok or the exit reason the dispatch ends with.
-fn fault_of(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom)) -> atom {
+fn fault_of(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom)) -> atom {
     case st of {
         :idle -> :ok;
-        (:open, _u: device_window(L, (:esp32s3_uart1)), _g: device_window(L, (:esp32s3_gpio)), _m: device_window(L, (:esp32s3_io_mux)), _s: device_window(L, (:esp32s3_system)), _o: actor_ref, _b: int64, _c: int64, fault: atom) -> fault
+        (:open, _u: device_window(L, (:esp32s3_uart1)), _g: device_window(L, (:esp32s3_gpio)), _m: device_window(L, (:esp32s3_io_mux)), _s: device_window(L, (:esp32s3_system)), _o: actor_ref, _b: uint32, _c: int64, fault: atom) -> fault
     }
 }
 
 // :open from :idle: map the four windows, bring the link up, check it, tell the owner.
-fn open_link(owner: actor_ref, address: string) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) {
+fn open_link(owner: actor_ref, address: string) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) {
     sequence proc[register_rwr]
-        baud: int64 <- baud_of(address);
+        baud: uint32 <- baud_of(address);
         s: device_window(L, (:esp32s3_system)) <- map_device((:esp32s3_system), 0x600C0000);   // board_pack window 8
         g: device_window(L, (:esp32s3_gpio)) <- map_device((:esp32s3_gpio), 0x60004000);       // window 1
         m: device_window(L, (:esp32s3_io_mux)) <- map_device((:esp32s3_io_mux), 0x60009000);   // window 3
@@ -570,14 +593,14 @@ fn tx_outcome(u: device_window(L, (:esp32s3_uart1)), owner: actor_ref) -> atom {
 }
 
 // :tx. Before :open the segment cannot go anywhere: (:tx_failed, :link_down) to the sender.
-fn serve_tx(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom), seg: string, from: actor_ref) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) {
+fn serve_tx(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom), seg: string, from: actor_ref) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) {
     sequence proc[register_rwr]
-        res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) <- case st of {
+        res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) <- case st of {
             :idle -> {
                 _: boolean <- tell(from, (:tx_failed, :link_down));
                 :idle
             };
-            (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: int64, credit: int64, _f: atom) -> {
+            (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: uint32, credit: int64, _f: atom) -> {
                 u1: device_window(L, (:esp32s3_uart1)) <- put_bytes(u, seg, 0);
                 fault: atom <- tx_outcome(u1, owner);
                 (:open, u1, g, m, s, owner, baud, credit, fault)
@@ -589,10 +612,10 @@ fn serve_tx(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_windo
 }
 
 // (:credit, n): the owner takes n more :rx messages; the first credit after none starts the poll.
-fn serve_credit(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom), n: int64) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) {
-    res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) <- case st of {
+fn serve_credit(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom), n: int64) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) {
+    res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) <- case st of {
         :idle -> :idle;
-        (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: int64, credit: int64, fault: atom) -> {
+        (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: uint32, credit: int64, fault: atom) -> {
             total: int64 <- credit + n;
             _: boolean <- case credit == 0 and total > 0 of {
                 true -> arm_poll(1);
@@ -625,11 +648,11 @@ fn receive(u: device_window(L, (:esp32s3_uart1)), owner: actor_ref, credit: int6
 }
 
 // :poll: an RX overflow or frame error since the last clear is a lost link; otherwise receive.
-fn serve_poll(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom)) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) {
+fn serve_poll(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom)) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) {
     sequence proc[register_rwr]
-        res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) <- case st of {
+        res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) <- case st of {
             :idle -> :idle;
-            (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: int64, credit: int64, _f: atom) -> case credit > 0 of {
+            (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: uint32, credit: int64, _f: atom) -> case credit > 0 of {
                 false -> (:open, u, g, m, s, owner, baud, credit, :ok);
                 true -> {
                     faulted: boolean <- rx_faulted(u);
@@ -652,10 +675,10 @@ fn serve_poll(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_win
 
 // :close: (:link_down, :closed) to the owner; the worker is :idle again (the windows are dropped and mapped
 // afresh by the next :open).
-fn serve_close(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom)) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) {
-    res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) <- case st of {
+fn serve_close(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom)) -> :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) {
+    res: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) <- case st of {
         :idle -> :idle;
-        (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: int64, credit: int64, _f: atom) -> {
+        (:open, u: device_window(L, (:esp32s3_uart1)), g: device_window(L, (:esp32s3_gpio)), m: device_window(L, (:esp32s3_io_mux)), s: device_window(L, (:esp32s3_system)), owner: actor_ref, baud: uint32, credit: int64, _f: atom) -> {
             _: boolean <- tell(owner, (:link_down, :closed));
             :idle
         }
@@ -663,13 +686,13 @@ fn serve_close(st: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_wi
     res
 }
 
-fn uart1_carrier(msg: (:open, actor_ref, string) | (:tx, string, actor_ref) | (:credit, int64) | :close | :poll, state: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom)) -> (:no_reply, :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom)) {
+fn uart1_carrier(msg: (:open, actor_ref, string) | (:tx, string, actor_ref) | (:credit, int64) | :close | :poll, state: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom)) -> (:no_reply, :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom)) {
     sequence proc[register_rwr, concurrency]
         kind: atom <- msg_kind(msg);
-        next: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) <- case kind of {
+        next: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) <- case kind of {
             :open -> case state of {
                 :idle -> open_link(msg_owner(msg, self()), msg_text(msg));
-                _: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, int64, int64, atom) -> state
+                _: :idle | (:open, device_window(L, (:esp32s3_uart1)), device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), actor_ref, uint32, int64, atom) -> state
             };
             :tx -> serve_tx(state, msg_text(msg), msg_owner(msg, self()));
             :credit -> serve_credit(state, msg_count(msg));

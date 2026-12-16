@@ -47,7 +47,6 @@ use term_sir_helpers;
 use reg_conventions;
 use x86_isa;
 use x86_mem;
-use x86_float;
 
 export is_transport_prim/1;
 export emit_transport_prim/5;
@@ -58,7 +57,6 @@ fn is_transport_prim(name: string) -> boolean {
     name == "tr_byte_at" or name == "tr_byte_slice" or name == "tr_bytes_of" or name == "tr_join_bytes"
         or name == "tr_atom_name" or name == "tr_atom_index" or name == "tr_atom_of_bits"
         or name == "tr_f64_bits" or name == "tr_f64_of_bits" or name == "tr_f32_bits" or name == "tr_f32_of_bits"
-        or name == "tr_f32_to_f64" or name == "tr_f64_to_f32" or name == "tr_f16_to_f32" or name == "tr_f32_to_f16"
         or name == "tr_char_code" or name == "tr_char_of_code"
         or name == "tr_to_int64" or name == "tr_to_uint64" or name == "tr_narrow" or name == "tr_type_marker"
 }
@@ -75,11 +73,7 @@ fn transport_arg_count(name: string) -> int64 {
 fn unary_operand_reg(name: string) -> string {
     case name of {
         "tr_f64_bits" -> "D0";
-        "tr_f64_to_f32" -> "D0";
         "tr_f32_bits" -> "S0";
-        "tr_f32_to_f64" -> "S0";
-        "tr_f32_to_f16" -> "S0";
-        "tr_f16_to_f32" -> "H0";
         _: string -> "X0"
     }
 }
@@ -144,11 +138,25 @@ fn narrow_lines(result_type: string) -> string {
     }
 }
 
+// The slot width of a bytes_of list's element (prims_list chunk_elem_slot_bytes): the SIR names the
+// element type in the tr_bytes_of node's value (transport_calls), "" meaning int64.
+fn bytes_of_slot_bytes(elem_t: string) -> string {
+    case elem_t of {
+        "int8" -> "1";
+        "uint8" -> "1";
+        "int16" -> "2";
+        "uint16" -> "2";
+        "int32" -> "4";
+        "uint32" -> "4";
+        _: string -> "8"
+    }
+}
+
 fn op_lines(name: string, value: string, result_type: string) -> string {
     case name of {
         "tr_byte_at" -> x86_isa@x86_call("L_tr_byte_at");
         "tr_byte_slice" -> x86_isa@x86_call("L_tr_byte_slice");
-        "tr_bytes_of" -> x86_isa@x86_call("L_tr_bytes_of");
+        "tr_bytes_of" -> concat(concat("    mov r8, ", bytes_of_slot_bytes(value)), concat("\n", x86_isa@x86_call("L_tr_bytes_of")));
         "tr_join_bytes" -> x86_isa@x86_call("L_tr_join_bytes");
         "tr_atom_name" -> x86_isa@x86_call("L_tr_atom_name");
         "tr_atom_index" -> x86_isa@x86_call("L_tr_atom_index");
@@ -157,10 +165,6 @@ fn op_lines(name: string, value: string, result_type: string) -> string {
         "tr_f64_of_bits" -> x86_isa@x86_mov("D0", "X0");
         "tr_f32_bits" -> x86_isa@x86_mov("W0", "S0");
         "tr_f32_of_bits" -> x86_isa@x86_mov("S0", "W0");
-        "tr_f32_to_f64" -> x86_float@x86_fcvt("D0", "S0");
-        "tr_f64_to_f32" -> x86_float@x86_fcvt("S0", "D0");
-        "tr_f16_to_f32" -> x86_float@x86_fcvt("S0", "H0");
-        "tr_f32_to_f16" -> x86_float@x86_fcvt("H0", "S0");
         "tr_char_code" -> x86_isa@x86_ext("UXTW", "X0", "W0");
         "tr_char_of_code" -> x86_isa@x86_ext("UXTW", "X0", "W0");
         "tr_to_int64" -> widen_lines(value);
@@ -250,12 +254,14 @@ fn helper_byte_slice() -> string {
     "L_tr_byte_slice:\n    test rdi, rdi\n    jz L_tr_bs_bad\n    mov r10, QWORD PTR [rdi + 16]\n    cmp rdx, r10\n    ja L_tr_bs_bad\n    cmp rsi, rdx\n    ja L_tr_bs_bad\n    sub rdx, rsi\n    jz L_tr_bs_empty\n    lea rax, [rdx + 40]\n    and rax, -16\n    call L_dyn_alloc\n    mov rcx, rax\n    mov r10, rcx\n    call L_str_forget\n    mov r10, -1\n    mov QWORD PTR [rcx], r10\n    lea r10, [rcx + 24]\n    mov QWORD PTR [rcx + 8], r10\n    mov QWORD PTR [rcx + 16], rdx\n    mov r11, QWORD PTR [rdi + 8]\n    add r11, rsi\nL_tr_bs_cp:\n    test rdx, rdx\n    jz L_tr_bs_done\n    movzx eax, BYTE PTR [r11]\n    mov BYTE PTR [r10], al\n    add r10, 1\n    add r11, 1\n    sub rdx, 1\n    jmp L_tr_bs_cp\nL_tr_bs_done:\n    mov BYTE PTR [r10], 0\n    mov rdi, rcx\n    ret\nL_tr_bs_empty:\n    lea rdi, [rip + L_tr_empty_str]\n    ret\nL_tr_bs_bad:\n    ud2\n"
 }
 
-// L_tr_bytes_of(rdi = List[int64] of byte values) -> rdi = a frame string of those bytes. The list
-// is walked as L_list_at_helper walks one: count at [list], chunk pointer at [list + 8], the byte
-// offset inside the chunk at [list + 16], two 8-byte elements per chunk and the next chunk at
-// [chunk + 16] (rsi = chunk, r11 = offset, rdx = elements left, rcx = the block, r10 = the cursor).
+// L_tr_bytes_of(rdi = a list of integers, r8 = its slot width: 1, 2, 4 or 8) -> rdi = a frame string
+// of the low byte of each element. The list is walked as L_list_at_helper walks one: count at [list],
+// chunk pointer at [list + 8], the byte offset inside the chunk at [list + 16], the slots packed in a
+// 16-byte data area and the next chunk at [chunk + 16] (rsi = chunk, r11 = offset, rdx = elements
+// left, rcx = the block, r10 = the cursor). A little-endian slot's first byte is the element's low
+// byte. L_dyn_alloc keeps X0-X8 and L_str_forget changes only rax, so r8 (X4) lasts the walk.
 fn helper_bytes_of() -> string {
-    "L_tr_bytes_of:\n    xor edx, edx\n    test rdi, rdi\n    jz L_tr_bo_alloc\n    mov rdx, QWORD PTR [rdi]\nL_tr_bo_alloc:\n    test rdx, rdx\n    jz L_tr_bo_empty\n    lea rax, [rdx + 40]\n    and rax, -16\n    call L_dyn_alloc\n    mov rcx, rax\n    mov r10, rcx\n    call L_str_forget\n    mov r10, -1\n    mov QWORD PTR [rcx], r10\n    lea r10, [rcx + 24]\n    mov QWORD PTR [rcx + 8], r10\n    mov QWORD PTR [rcx + 16], rdx\n    mov rsi, QWORD PTR [rdi + 8]\n    mov r11, QWORD PTR [rdi + 16]\nL_tr_bo_cp:\n    test rdx, rdx\n    jz L_tr_bo_done\n    mov rax, QWORD PTR [rsi + r11]\n    mov BYTE PTR [r10], al\n    add r10, 1\n    add r11, 8\n    cmp r11, 16\n    jl L_tr_bo_step\n    mov rsi, QWORD PTR [rsi + 16]\n    xor r11d, r11d\nL_tr_bo_step:\n    sub rdx, 1\n    jmp L_tr_bo_cp\nL_tr_bo_done:\n    mov BYTE PTR [r10], 0\n    mov rdi, rcx\n    ret\nL_tr_bo_empty:\n    lea rdi, [rip + L_tr_empty_str]\n    ret\n"
+    "L_tr_bytes_of:\n    xor edx, edx\n    test rdi, rdi\n    jz L_tr_bo_alloc\n    mov rdx, QWORD PTR [rdi]\nL_tr_bo_alloc:\n    test rdx, rdx\n    jz L_tr_bo_empty\n    lea rax, [rdx + 40]\n    and rax, -16\n    call L_dyn_alloc\n    mov rcx, rax\n    mov r10, rcx\n    call L_str_forget\n    mov r10, -1\n    mov QWORD PTR [rcx], r10\n    lea r10, [rcx + 24]\n    mov QWORD PTR [rcx + 8], r10\n    mov QWORD PTR [rcx + 16], rdx\n    mov rsi, QWORD PTR [rdi + 8]\n    mov r11, QWORD PTR [rdi + 16]\nL_tr_bo_cp:\n    test rdx, rdx\n    jz L_tr_bo_done\n    movzx eax, BYTE PTR [rsi + r11]\n    mov BYTE PTR [r10], al\n    add r10, 1\n    add r11, r8\n    cmp r11, 16\n    jl L_tr_bo_step\n    mov rsi, QWORD PTR [rsi + 16]\n    xor r11d, r11d\nL_tr_bo_step:\n    sub rdx, 1\n    jmp L_tr_bo_cp\nL_tr_bo_done:\n    mov BYTE PTR [r10], 0\n    mov rdi, rcx\n    ret\nL_tr_bo_empty:\n    lea rdi, [rip + L_tr_empty_str]\n    ret\n"
 }
 
 // L_tr_join_bytes(rdi = List[string]) -> rdi = one frame string of every part's bytes in order: one

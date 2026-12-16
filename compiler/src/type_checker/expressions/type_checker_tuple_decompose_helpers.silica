@@ -35,6 +35,8 @@ export infer_expr_type/2;
 export infer_literal_type/1;
 export float_literal_adapts/1;
 export float_operand_width/4;
+export types_differ_only_in_float_width/2;
+export decompose_rhs_type_for_literal/3;
 export infer_binop_left_preferred_operand_type/2;
 export infer_binop_operand_type_for_sir/3;
 export infer_struct_literal_type/2;
@@ -128,6 +130,11 @@ fn numeric_literal_contains_dot(value: string) -> boolean {
     numeric_literal_contains_dot_from(value, 0, length_bytes(value))
 }
 
+// The type of a literal that nothing in its context fixes. An integer literal is int64 and a float
+// literal is float64 (spec §7.3 and §10.1.2: a literal is unsized until context fixes it, by the type
+// its position expects or by the other operand of an arithmetic or comparison operator; where nothing
+// does, int64 and float64). The SIR generator types literals through this same function
+// (terms_helpers@sir_infer_expr_type), so the two cannot disagree on the default.
 fn infer_literal_type(value: string) -> string {
     case length_bytes(value) == 0 of {
         true -> "int64";
@@ -145,21 +152,14 @@ fn infer_non_unit_literal_type(value: string) -> string {
             true -> "string";
             false -> case substring(value, 0, 1) == "'" of {
                 true -> "char";
-                false -> case substring(value, 0, 1) == "." of {
+                // A numeric literal is a float exactly when it has a fraction point (lexer decimal_float
+                // and scientific_float); every other numeric literal is an integer, whatever its last
+                // character. There is no width suffix in the grammar (spec §2.2.3), and a hex literal
+                // may end in any hex digit: `0xff` and `0x1f` once inferred float32 here through an `f`
+                // suffix arm, and a literal ending in `h` float16.
+                false -> case numeric_literal_contains_dot(value) of {
                     true -> "float64";
-                    false -> case length_bytes(value) >= 1 of {
-                        true -> case substring(value, length_bytes(value) - 1, length_bytes(value)) == "f" of {
-                            true -> "float32";
-                            false -> case substring(value, length_bytes(value) - 1, length_bytes(value)) == "h" of {
-                                true -> "float16";
-                                false -> case numeric_literal_contains_dot(value) of {
-                                    true -> "float32";
-                                    false -> "int64"
-                                }
-                            }
-                        };
-                        false -> "int64"
-                    }
+                    false -> "int64"
                 }
             }
         }
@@ -365,12 +365,12 @@ fn infer_binop_left_preferred_operand_type(expr: { nodes: List[{ kind: int64, va
 
 // True when `expr` is a float literal written without a width, or arithmetic on such literals (in
 // parentheses or not): `1.5`, `3.0 - 3.0`. Such an expression has no width of its own. Inference gives
-// it the float32 default, and beside a float operand of another width it takes that operand's width
-// (float_operand_width), as an integer literal takes its integer operand's.
+// it the float64 default (infer_literal_type), and beside a float operand of another width it takes
+// that operand's width (float_operand_width), as an integer literal takes its integer operand's.
 fn float_literal_adapts(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
     node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(expr);
     case node.kind of {
-        0 -> infer_literal_type(node.value) == "float32" and substring(node.value, length_bytes(node.value) - 1, length_bytes(node.value)) != "f";
+        0 -> infer_literal_type(node.value) == "float64";
         2 -> case register_marker_value_type(node.value) == "" of {
             true -> float_literal_adapts(parser_ast@expr_at(expr, node.inner));
             false -> false
@@ -390,10 +390,8 @@ fn is_sized_float_surface(t: string) -> boolean {
 
 // The one type of two operands inferred as `lt` and `rt` (both known): `lt` when they are equal; when
 // they are floats of different widths and one operand is a width-less float literal expression
-// (float_literal_adapts), the other operand's type; "" otherwise. Before this `flip(1.5) + 1.5` with
-// flip returning float64 had no inferred type (float64 beside the literal's float32 default), so in
-// `flip(1.5) + 1.5 == 0.0` the comparison took its operand type from `0.0` alone, float32, and the
-// call was rejected: E2003 "flip returns float64, expected float32"
+// (float_literal_adapts), the other operand's type; "" otherwise. So `x32 + 1.5` is float32 and
+// `flip64(1.5) + 1.5` float64, while two bindings of different widths still have no common type
 // (trials/native_emitter_floats_addition/float_literal_beside_float64_call, neg_and_classify).
 // The SIR generator follows the same rule (terms_helpers@sir_float_width_of_operands).
 fn float_operand_width(lt: string, rt: string, left_adapts: boolean, right_adapts: boolean) -> string {
@@ -409,6 +407,69 @@ fn float_operand_width(lt: string, rt: string, left_adapts: boolean, right_adapt
                 }
             }
         }
+    }
+}
+
+// True when the type texts `a` and `b` are the same type but for the width of one or more float types
+// in them, spaces aside: `(atom,float64)` and `(atom, float32)`, `float64` and `float16`. False when
+// they are the same type, and when either is empty. Inference types a width-less float literal
+// float64 (infer_literal_type), so a tuple, record or list literal holding one infers with float64
+// where its position may expect another width; two types the type checker has matched that differ in
+// this way differ only by such a default, and the expected type is the value's type (spec §7.3).
+fn types_differ_only_in_float_width(a: string, b: string) -> boolean {
+    case length_bytes(a) == 0 or length_bytes(b) == 0 of {
+        true -> false;
+        false -> float_width_walk(a, 0, b, 0, false)
+    }
+}
+
+fn sized_float_surface_at(s: string, i: int64) -> boolean {
+    case i + 7 <= length_bytes(s) of {
+        true -> is_sized_float_surface(substring(s, i, i + 7));
+        false -> false
+    }
+}
+
+fn float_width_walk(a: string, i: int64, b: string, j: int64, differs: boolean) -> boolean {
+    case i < length_bytes(a) and substring(a, i, i + 1) == " " of {
+        true -> float_width_walk(a, i + 1, b, j, differs);
+        false -> case j < length_bytes(b) and substring(b, j, j + 1) == " " of {
+            true -> float_width_walk(a, i, b, j + 1, differs);
+            false -> case i >= length_bytes(a) or j >= length_bytes(b) of {
+                true -> differs and i >= length_bytes(a) and j >= length_bytes(b);
+                false -> case sized_float_surface_at(a, i) and sized_float_surface_at(b, j) of {
+                    true -> float_width_walk(a, i + 7, b, j + 7, differs or substring(a, i, i + 7) != substring(b, j, j + 7));
+                    false -> case substring(a, i, i + 1) == substring(b, j, j + 1) of {
+                        true -> float_width_walk(a, i + 1, b, j + 1, differs);
+                        false -> false
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn expr_is_tuple_literal(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(expr);
+    case node.kind of {
+        9 -> true;
+        12 -> expr_is_tuple_literal(parser_ast@expr_at(expr, node.inner));
+        _: int64 -> false
+    }
+}
+
+// The type the right-hand side of a tuple decomposition is checked and lowered with. `rhs_type` is
+// its inferred type and `filled` the pattern's bindings with their types filled in. A tuple literal
+// whose inferred type differs from the pattern's only in float widths takes the pattern's type:
+// `(a: float32, n: int64) <- (1.5, 2)` binds a float32, the literal's width being fixed by the binding
+// (spec §7.3), where the inferred `(float64,int64)` would not match the pattern. Any other right-hand
+// side keeps its inferred type. The type checker and the SIR generator both decide through this
+// function (check_tuple_decompose, terms_tuple_lowering@sir_tuple_decompose_rhs_type).
+fn decompose_rhs_type_for_literal(rhs: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, rhs_type: string, filled: List[{ name: string, path: string, type_str: string }, mem(normal)]) -> string {
+    pattern_type: string <- build_pattern_type_from_bindings(filled);
+    case expr_is_tuple_literal(rhs) and types_differ_only_in_float_width(rhs_type, pattern_type) of {
+        true -> pattern_type;
+        false -> rhs_type
     }
 }
 

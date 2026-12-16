@@ -11,5 +11,6 @@ if [ "$#" -ne 2 ]; then
 fi
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
-grep -v -x '\[silica\] root actor exited (no supervisor)' "$1" > "$tmp" || true
+# A note glued onto a stdout line (it is written to stderr, so it can land mid-line) is cut out with its newline, leaving the stdout part.
+perl -0pe 's/(?<=[^\n])\[silica\] root actor exited \(no supervisor\)\n//g' "$1" | grep -v -x '\[silica\] root actor exited (no supervisor)' > "$tmp" || true
 diff -Bw "$tmp" "$2"

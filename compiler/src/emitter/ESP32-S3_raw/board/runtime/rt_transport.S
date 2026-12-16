@@ -22,8 +22,9 @@
 // the emitter and have no routine here.
 //
 // Layouts are the emitter's: a string is the 24-byte header of rt_string.S (+8 data, +16 length), a
-// list the handle and data chunks of rt_list.S ([0] length, [8] first chunk, [16] cursor; 8-byte
-// slots, two per 16-byte chunk data area, the next chunk at [chunk + 16]). The atom tables are the
+// list the handle and data chunks of rt_list.S ([0] length, [8] first chunk, [16] cursor; slots of
+// the element's width, 8 bytes for an int64, packed in a 16-byte chunk data area, the next chunk
+// at [chunk + 16]). The atom tables are the
 // runtime unit's silica_rt_atom_name_count and silica_rt_atom_names (a word table of pointers to
 // NUL-terminated lexemes, one per atom index; weak zero defaults in rt_actors.S); a lexeme carries its
 // leading colon, the name on the wire has none, so both atom routines skip it.
@@ -31,7 +32,7 @@
 // Silica pair ABI (arguments in a2:a3, a4:a5, a6:a7; result a2:a3; a8-a15 temporaries):
 //   silica_rt_tr_byte_at(s, i)           -> int64   byte i of s; i outside [0, length) fails
 //   silica_rt_tr_byte_slice(s, b0, b1)   -> string  bytes [b0, b1) of s; b1 > length or b0 > b1 fails
-//   silica_rt_tr_bytes_of(xs)            -> string  the low byte of each int64 of xs
+//   silica_rt_tr_bytes_of(xs, w)         -> string  the low byte of each element of xs (slot width w)
 //   silica_rt_tr_join_bytes(parts)       -> string  the strings of parts, concatenated once
 //   silica_rt_tr_atom_name(a)            -> string  the name of atom a; an index past the table fails
 //   silica_rt_tr_atom_index(s)           -> int64   the atom whose name is s, or -1
@@ -92,12 +93,17 @@ silica_rt_tr_byte_slice:
     retw
     .size   silica_rt_tr_byte_slice, . - silica_rt_tr_byte_slice
 
-// Local: a2 = list handle (0 = nil), a4 = element count. Walks the chunks: a7 = chunk, a3 = cursor.
+// a2 = list handle (0 = nil), a4 = the slot width of its elements (1, 2, 4 or 8: a list packs its
+// elements at their own width, the emitter's chunk_elem_slot_bytes). The width moves to a3 (the
+// handle's unused high word) and the count takes a4; after the string is taken the handle is done
+// with, so a2 becomes the cursor. Walks the chunks: a7 = chunk, a2 = cursor. A slot's first byte is
+// the element's low byte (little-endian), whatever its width.
     .align  4
     .global silica_rt_tr_bytes_of
     .type   silica_rt_tr_bytes_of, @function
 silica_rt_tr_bytes_of:
     entry   a1, 32
+    mov     a3, a4                // slot width
     movi    a4, 0
     beqz    a2, 1f
     l32i    a4, a2, 0             // count
@@ -107,17 +113,17 @@ silica_rt_tr_bytes_of:
     mov     a5, a10               // result
     addi    a6, a10, 24           // dst
     l32i    a7, a2, 8             // chunk
-    l32i    a3, a2, 16            // cursor
+    l32i    a2, a2, 16            // cursor
 2:  beqz    a4, 3f
-    add     a8, a7, a3
-    l32i    a8, a8, 0             // the element's low word
+    add     a8, a7, a2
+    l8ui    a8, a8, 0             // the element's low byte
     s8i     a8, a6, 0
     addi    a6, a6, 1
-    addi    a3, a3, 8
+    add     a2, a2, a3
     movi    a8, 16
-    bltu    a3, a8, 4f
+    bltu    a2, a8, 4f
     l32i    a7, a7, 16            // next chunk
-    movi    a3, 0
+    movi    a2, 0
 4:  addi    a4, a4, -1
     j       2b
 3:  mov     a2, a5

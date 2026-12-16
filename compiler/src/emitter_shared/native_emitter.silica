@@ -33,8 +33,8 @@
 // Value classes, from the SIR type name of each value: W, one word in one register (int8-int32,
 // uint8-uint32, bool, atom, and since slice 2 the pointers string, lifetime, region, buf and
 // buf_view in the normal space), and P, a pair of words in two registers (int64, uint64). Since
-// slice 5c a float32 is a W and a float64 a P, held as their bits (is_float_type; float16 is not
-// held); every other pointer type is not handled: a function that touches one falls back. A pointer
+// slice 5c a float32 is a W and a float64 a P, held as their bits (is_float_type; since slice 5e a
+// float16 is a W too, its half bits zero-extended); every other pointer type is not handled: a function that touches one falls back. A pointer
 // is never a call's result or the function's own (a caller adopts or evacuates what such a result
 // names; that is slice 3).
 // Slice 2 (the section at the end of this file): buffer and view reads and writes with one-word
@@ -308,15 +308,30 @@ fn is_bool_type(t: string) -> boolean {
 // module's literal pools, fields of records and tuples, arguments, results); every operation on them
 // (arithmetic, compares, negation, the bit transports, the prints) is an island of VR code
 // (island_node: these types are not in cls_scalar, so no integer instruction is ever chosen for
-// them). float16 is not held: a function that touches one is left to the VR path.
+// them).
+// Slice 5e: a float16 is a W too: its half bits zero-extended in the word, as the VR path keeps an
+// H register in its home's low word (arm_vr vr_put of an H writes the word; every H value is the
+// zero-extended result of a 2-byte load or of silica_rt_f2h). It is counted with the floats at the call
+// boundary (term_user_call_abi: H<j> is the low word of D<j> in the register block, as S<j> is), read
+// from a record or tuple with a 2-byte load (prims_tuple ldr_prefix_for_type H), and a float16
+// CONSTANT is a runtime conversion (is_f16_const).
 fn is_float_type(t: string) -> boolean {
-    t == "float64" or t == "float32"
+    t == "float64" or t == "float32" or t == "float16"
+}
+
+// A float16 constant (terms/const/const_float16): the module's float32 pool word narrowed by
+// silica_rt_f2h at run time, as the VR path does it (the pool holds `.single <text>`, whose bits only
+// the assembler knows, so the half bits cannot be computed here). The narrowing is a call (r0-r3, r12
+// and lr are lost), so such a constant is not simple (is_simple: staged like a call) and counts as a
+// call for the register rules (call_flags).
+fn is_f16_const(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    n.kind == 0 and n.type_name == "float16"
 }
 
 fn cls_float(t: string) -> string {
     case t == "float64" of {
         true -> "P";
-        false -> case t == "float32" of {
+        false -> case t == "float32" or t == "float16" of {
             true -> "W";
             false -> ""
         }
@@ -407,7 +422,76 @@ fn is_region_type(t: string) -> boolean {
 }
 
 fn is_ptr_type(t: string) -> boolean {
-    t == "string" or t == "lifetime" or win_ok(t) or is_region_type(t) or is_list_type(t)
+    t == "string" or t == "lifetime" or win_ok(t) or is_region_type(t) or is_list_type(t) or is_ref_type(t) or t == "ref_none"
+}
+
+// Slice 5h: a reference into a region, `ref(L, normal, T)`, and an optional one, `ref?(L, normal, T)`,
+// in the memory space `normal` only (T may itself be parameterised, so type_seg cannot read the space:
+// the second argument at bracket depth zero is). A value of one is a W pointer, as the VR path keeps it
+// in an X register with its high word zero: the address alloc_rec answers, or 0 for `:none` (the
+// constant of type ref_none, const_val). read_ref and alloc_rec are islands (island_node).
+fn comma0(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "[" or c == "{" of {
+                true -> comma0(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "]" or c == "}" of {
+                    true -> comma0(s, i + 1, depth - 1);
+                    false -> case c == "," and depth == 0 of {
+                        true -> i;
+                        false -> comma0(s, i + 1, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_ref_type(t0: string) -> boolean {
+    case starts_with_s(t0, "ref") of {
+        false -> false;
+        true -> is_ref_type_text(nsp(t0))
+    }
+}
+
+fn is_ref_type_text(t: string) -> boolean {
+    p: int64 <- case starts_with_s(t, "ref(") of {
+        true -> 3;
+        false -> case starts_with_s(t, "ref?(") of {
+            true -> 4;
+            false -> 0 - 1
+        }
+    };
+    case p < 0 of {
+        true -> false;
+        false -> {
+            close_i: int64 <- paren_close(t, p + 1, 1);
+            case close_i == length_bytes(t) - 1 of {
+                false -> false;
+                true -> {
+                    inside: string <- substring(t, p + 1, close_i);
+                    c1: int64 <- comma0(inside, 0, 0);
+                    case c1 < 0 of {
+                        true -> false;
+                        false -> {
+                            rest: string <- substring(inside, c1 + 1, length_bytes(inside));
+                            c2: int64 <- comma0(rest, 0, 0);
+                            c2 > 0 and substring(rest, 0, c2) == "normal"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A case arm whose pattern type is `ref(..)` (a `c: ref(..)` or `_: ref(..)` arm): the VR path checks
+// the scrutinee is present (not 0) before it binds it (terms/term_case_patterns is_ref_inner_pattern_type,
+// emit_ref_optional_present_check).
+fn is_ref_inner_pat(pt: string) -> boolean {
+    starts_with_s(pt, "ref(")
 }
 
 // Slice 5: a list is one word, the address of its first cell or 0 for the empty list (the VR path's
@@ -485,6 +569,26 @@ fn rec_field_off(R: string, fname: string) -> int64 {
     }
 }
 
+// Slice 5d: the supervisor reply record, { tag, child, status, children, count, child_info, error }
+// (the value a call_supervisor is lowered to: the supervisor primitive, then this record built in the
+// caller, sir_generator/terms/terms_actor_lowering build_call_supervisor_reply). It keeps the legacy
+// inline layout (terms/prims/prims_record record_type_keeps_inline_layout): the shape word, one
+// 8-byte word per field at prims_record offset_bytes_before_field, and the child_info record spliced
+// in (its own shape word and its four fields, 40 bytes; 96 bytes in all). It is not one of the
+// records of is_agg_type (it is not returned through the caller's buffer). A value of it is a W
+// pointer that is built by a literal (sreply_stores), bound, read by record_proj (ev_proj), and
+// handed to a call, an actor primitive or an island. Not held: such a value as a parameter, as a
+// function's or a call's result, as a case scrutinee, as an element of another literal.
+// Slice 5h: held as a parameter (types_ok) and as a function's or a call's result (cls_res,
+// needs_post; a function returns one only when its literals are built in the dynamic part, emit_fn),
+// and child_info may be any value the VR path copies in (a variable, a call, a projection). Still not
+// held: a case on a reply (the VR path matches the spliced child_info by its own rules) and a reply as
+// an element of another literal.
+fn is_sreply_type(t: string) -> boolean {
+    starts_with_s(t, "{") and contains(t, "child_info") and sum_bar(t, 0, 0) < 0
+        and term_child_spec@is_supervisor_reply_record_type(t)
+}
+
 // The class of any value this emitter holds: a scalar's, or W for a pointer; "" otherwise.
 fn cls(t: string) -> string {
     c: string <- cls_word(t);
@@ -492,7 +596,7 @@ fn cls(t: string) -> string {
         true -> c;
         false -> case is_fn_type(t) of {
             true -> "P";
-            false -> case is_ptr_type(t) or is_agg_type(t) or is_sum_type(t) or is_cspec_type(t) of {
+            false -> case is_ptr_type(t) or is_agg_type(t) or is_sum_type(t) or is_cspec_type(t) or is_sreply_type(t) of {
                 true -> "W";
                 // slice 4: a handle (actor_ref, timer_ref, a policy word, a function's address) is a pair
                 false -> case is_handle_type(t) of {
@@ -537,7 +641,9 @@ fn cls_res(t: string) -> string {
     c: string <- cls_word(t);
     case length_bytes(c) > 0 of {
         true -> c;
-        false -> case is_fn_type(t) == false and (is_node_res(t) or is_ptr_res(t) or t == "unit") of {
+        // slice 5h: a region reference (adopted by the site's NPOST like a string) and a supervisor
+        // reply record (built in the frame's dynamic part, emit_fn) are W results too
+        false -> case is_fn_type(t) == false and (is_node_res(t) or is_ptr_res(t) or t == "unit" or is_ref_type(t) or is_sreply_type(t)) of {
             // slice 5: a string, a list; a unit result is a word nobody reads
             true -> "W";
             // slice 5b: a function value is a pair, like the handles
@@ -692,7 +798,8 @@ fn case_cls(st: string) -> string {
     c: string <- cls_scalar(st);
     case length_bytes(c) > 0 of {
         true -> c;
-        false -> case is_node_res(st) of {
+        // slice 5h: a region reference (its `:none` arm is the word 0, a `ref(..)` arm the present check)
+        false -> case is_node_res(st) or is_ref_type(st) of {
             true -> "W";
             false -> ""
         }
@@ -771,7 +878,8 @@ fn vtype(t: { nodes: List[{ kind: int64, type_name: string, value: string, name:
 
 fn is_simple(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
-    n.kind == 0 or n.kind == 1
+    // slice 5e: a float16 constant calls the runtime (is_f16_const)
+    (n.kind == 0 and is_f16_const(n) == false) or n.kind == 1
 }
 
 // A name or constant, or a field of one: computed with no temporary beyond its destination, so it
@@ -902,6 +1010,8 @@ fn hi_word(n: int64) -> int64 {
 fn types_ok(ptl: string, n: int64) -> boolean {
     case n <= 0 of {
         true -> true;
+        // slice 5h: a supervisor reply record parameter is its W pointer too (the VR entry only moves
+        // the word to its home; ev_proj reads it with the inline layout's offsets)
         false -> length_bytes(cls(first_item(ptl, "\n"))) > 0 and types_ok(rest_items(ptl, "\n"), n - 1)
     }
 }
@@ -1000,8 +1110,9 @@ fn sig_ok(param_names: string, param_types: string, return_type: string) -> bool
 
 fn const_ok(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
     // slice 5c: a float constant is read from the module's literal pool (ev_const0)
-    case is_float_type(n.type_name) or is_bool_type(n.type_name) of {
-        true -> is_float_type(n.type_name) or n.value == "true" or n.value == "false";
+    // slice 5h: `:none` of a region reference (type ref_none) is the word 0 (const_val)
+    case is_float_type(n.type_name) or is_bool_type(n.type_name) or n.type_name == "ref_none" of {
+        true -> is_float_type(n.type_name) or n.type_name == "ref_none" or n.value == "true" or n.value == "false";
         false -> case n.type_name == "atom" of {
             true -> true;
             false -> case n.type_name == "string" of {
@@ -1169,8 +1280,70 @@ fn fnv_let_names(nodes: List[{ kind: int64, type_name: string, value: string, na
             others: string <- fnv_let_names(nodes.tail);
             case h.kind == 2 and length_bytes(h.name) > 0 and is_fnv_type(h.type_name) of {
                 true -> concat(bare_name(h.name), concat("\n", others));
-                false -> others
+                // slice 5h: and the names a case arm's tuple or record pattern binds to a function value
+                false -> case h.kind == 8 and (h.value == "tuple" or h.value == "record") of {
+                    true -> concat(fnv_pat_names(h), others);
+                    false -> others
+                }
             }
+        }
+    }
+}
+
+// Slice 5h: "name\n" for every name a tuple or record pattern binds at its top level to an element or
+// field of a function type (the branch's type is the tuple or record the pattern matches; ev_pattern,
+// pat_bind). A name bound by a nested pattern is not listed: a call through it leaves the function to
+// the VR path (callee_known).
+fn fnv_pat_names(b: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> string {
+    bt: string <- nsp(b.type_name);
+    case b.value == "record" of {
+        true -> case is_record_agg(bt) of {
+            true -> fnv_rec_pat_names(prims_record@record_case_inner_body(b.name), bt);
+            false -> ""
+        };
+        false -> {
+            raw: string <- prims_tuple@tuple_pattern_strip_spaces(b.name, 0, "");
+            wrapped: boolean <- length_bytes(raw) > 2 and starts_with_s(raw, "(") and substring(raw, length_bytes(raw) - 1, length_bytes(raw)) == ")";
+            case wrapped and is_tuple_agg(bt) of {
+                true -> fnv_tup_pat_names(substring(raw, 1, length_bytes(raw) - 1), bt, 0);
+                false -> ""
+            }
+        }
+    }
+}
+
+fn fnv_tup_pat_names(inner: string, tup_t: string, idx: int64) -> string {
+    case idx >= tp_count(inner) of {
+        true -> "";
+        false -> {
+            el: string <- tp_elem_at(inner, idx);
+            et: string <- nsp(prims_tuple@tuple_type_nth_element(tup_t, idx));
+            here: string <- case prims_tuple@tuple_pattern_elem_binds_name(el) and is_fnv_type(et) and is_ident(tp_name_of(el)) of {
+                true -> concat(tp_name_of(el), "\n");
+                false -> ""
+            };
+            concat(here, fnv_tup_pat_names(inner, tup_t, idx + 1))
+        }
+    }
+}
+
+fn fnv_rec_pat_names(rem: string, rec_t: string) -> string {
+    rin: string <- nsp(rem);
+    case length_bytes(rin) == 0 of {
+        true -> "";
+        false -> {
+            (seg: string, rest: string) <- prims_record@record_case_field_step(rin);
+            (fname: string, sub: string) <- prims_record@record_field_segment_name_sub(seg);
+            fty: string <- case length_bytes(fname) == 0 of {
+                true -> "";
+                false -> nsp(prims_record@find_field_type_in_record(rec_t, fname))
+            };
+            s: string <- nsp(sub);
+            here: string <- case length_bytes(fty) > 0 and is_fnv_type(fty) and is_ident(s) and (s == "_") == false of {
+                true -> concat(s, "\n");
+                false -> ""
+            };
+            concat(here, fnv_rec_pat_names(rest, rec_t))
         }
     }
 }
@@ -1308,7 +1481,7 @@ fn elem_ok(a: { nodes: List[{ kind: int64, type_name: string, value: string, nam
 // An operand of a typed tuple or record literal: not a child spec record (slice 5b: such a value is
 // only bound and handed on, is_cspec_type).
 fn lit_elem_ok(a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> boolean {
-    elem_ok(a, fns) and is_cspec_type(vtype(a)) == false
+    elem_ok(a, fns) and is_cspec_type(vtype(a)) == false and is_sreply_type(vtype(a)) == false
 }
 
 fn tuple_elems_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, left: int64, fns: string) -> boolean {
@@ -1341,6 +1514,45 @@ fn record_fields_ok(t: { nodes: List[{ kind: int64, type_name: string, value: st
     }
 }
 
+// Slice 5d: the links of a supervisor reply literal of type R (is_sreply_type). A field of another
+// type is checked as any record's. The embedded child_info takes what the VR path's
+// emit_flat_record_stores places there without a call: a record literal, spliced in field by field
+// under the field's own type; the constant 0 the lowering fills in (one zero word); a variable that
+// holds a record, whose words are copied in. Anything else is left to the VR path.
+// The child_info values the VR path copies word for word into a reply literal (term_aggregate_helpers
+// record_field_inline_pointer_value): a variable, a call, a record projection.
+fn sreply_copied(an: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    an.kind == 1 or an.kind == 4 or an.kind == 5 or (an.kind == 6 and an.name == "record_proj")
+}
+
+fn sreply_fields_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, R: string, fns: string) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.kind == 6 and n.name == "record_make" and n.inner >= 0 of {
+        false -> false;
+        true -> {
+            a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+            an: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(a);
+            fty: string <- prims_record@find_field_type_in_record(R, n.value);
+            c: string <- cls(fty);
+            placed: boolean <- length_bytes(fty) > 0 and prims_record@offset_bytes_before_field(R, n.value) >= 8 and length_bytes(c) > 0;
+            float_fit: boolean <- (is_float_type(fty) or is_float_type(vtype(a))) == false or vtype(a) == fty;
+            here: boolean <- case is_record_agg(fty) of {
+                false -> placed and float_fit and lit_elem_ok(a, fns) and (cls(vtype(a)) == c or an.kind == 0);
+                true -> case an.kind == 6 and an.name == "record_make" of {
+                    true -> placed and record_chain_len(a) == prims_record@count_record_fields(fty) and record_fields_ok(a, fty, fns);
+                    false -> case an.kind == 0 of {
+                        true -> placed and is_int_type(an.type_name) and an.value == "0";
+                        // slice 5h: a variable, a call or a projection: the VR path copies the record's
+                        // words in (term_aggregate_helpers record_field_inline_pointer_value)
+                        false -> placed and sreply_copied(an) and is_record_agg(vtype(a)) and elem_ok(a, fns)
+                    }
+                }
+            };
+            here and (n.right_expr < 0 or sreply_fields_ok(term_sir_helpers@sir_term_at(t, n.right_expr), R, fns))
+        }
+    }
+}
+
 fn record_chain_len(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
     case t.root >= 0 and n.kind == 6 and n.name == "record_make" of {
@@ -1359,25 +1571,35 @@ fn agg_prim_ok(t: { nodes: List[{ kind: int64, type_name: string, value: string,
                 and string_parse@string_to_int64(ix.value) < prims_tuple@count_type_elements(vtype(a))
                 and length_bytes(cls(n.type_name)) > 0 and body_ok(a, fns)
         };
-        "record_proj" -> n.inner >= 0 and is_record_agg(vtype(a)) and prims_record@offset_bytes_before_field(vtype(a), n.value) >= 8
+        // slice 5d: a field of a supervisor reply record too (ev_proj)
+        "record_proj" -> n.inner >= 0 and (is_record_agg(vtype(a)) or is_sreply_type(vtype(a))) and prims_record@offset_bytes_before_field(vtype(a), n.value) >= 8
             and length_bytes(cls(n.type_name)) > 0 and body_ok(a, fns);
         "tuple_make" -> is_tuple_agg(n.type_name) and tuple_elems_ok(t, prims_tuple@count_type_elements(n.type_name), fns);
         // slice 5b: a child spec record too (is_cspec_type), every field at the runtime's offset
-        "record_make" -> (is_record_agg(n.type_name) or is_cspec_type(n.type_name)) and record_chain_len(t) == prims_record@count_record_fields(n.type_name) and record_fields_ok(t, n.type_name, fns);
+        // slice 5d: a supervisor reply record too (is_sreply_type, sreply_fields_ok)
+        "record_make" -> {
+            whole_chain: boolean <- record_chain_len(t) == prims_record@count_record_fields(n.type_name);
+            case is_sreply_type(n.type_name) of {
+                true -> whole_chain and sreply_fields_ok(t, n.type_name, fns);
+                false -> whole_chain and (is_record_agg(n.type_name) or is_cspec_type(n.type_name)) and record_fields_ok(t, n.type_name, fns)
+            }
+        };
         _: string -> false
     }
 }
 
 // The pattern of branch node b against a scrutinee of type st is one this emitter matches.
 fn branch_pat_ok(b: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, st: string) -> boolean {
-    // a `ref(..)`-typed arm is the VR path's present check of an optional reference: not held
-    plain: boolean <- starts_with_s(b.type_name, "ref") == false;
+    // a `ref(..)`-typed arm is the VR path's present check of an optional reference: held (slice 5h)
+    // only over a region reference of the space `normal` (is_ref_type; ev_branches writes the check)
+    plain: boolean <- starts_with_s(b.type_name, "ref") == false or is_ref_type(st);
     case b.value of {
         "wild" -> plain;
         "bind" -> plain;
         "bool" -> is_bool_type(st);
         "int" -> is_int_type(st) and dec_ok(b.name);
-        "atom" -> st == "atom" or is_atom_sum(st) or is_sum_type(st);
+        // slice 5h: the `:none` arm of an optional reference (ev_branches: the word 0)
+        "atom" -> st == "atom" or is_atom_sum(st) or is_sum_type(st) or (is_ref_type(st) and starts_with_s(st, "ref?("));
         // slice 3b: the pattern's own text is checked by the walk (ev_pattern)
         "tuple" -> is_tuple_agg(st) or is_sum_type(st);
         "record" -> is_record_agg(st) or is_sum_type(st);
@@ -1484,7 +1706,8 @@ fn call_flags(nodes: List[{ kind: int64, type_name: string, value: string, name:
             prev: string <- call_flags(nodes.tail, tco, isl);
             h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
             // slice 5: an island (`isl`, the function's island map) loses every register, as a call does
-            is_own: boolean <- ((h.kind == 4 or h.kind == 5) and tco_listed(tco, length_bytes(prev)) == false) or (h.kind == 6 and (prim_is_call(h.name) or isl_has(isl, length_bytes(prev))));
+            // slice 5e: a float16 constant calls silica_rt_f2h (is_f16_const)
+            is_own: boolean <- ((h.kind == 4 or h.kind == 5) and tco_listed(tco, length_bytes(prev)) == false) or (h.kind == 6 and (prim_is_call(h.name) or isl_has(isl, length_bytes(prev)))) or is_f16_const(h);
             f: boolean <- is_own or flag_at(prev, h.inner) or flag_at(prev, h.right_expr);
             concat(prev, case f of { true -> "1"; false -> "0" })
         }
@@ -1638,7 +1861,12 @@ fn const_val(n: { kind: int64, type_name: string, value: string, name: string, i
         true -> case n.value == "true" of { true -> 1; false -> 0 };
         false -> case n.type_name == "atom" of {
             true -> atom_index(k.atoms, n.value);
-            false -> int_lit_val(n.value)
+            // slice 5h: the VR path's ref_none constant is the number 0 (terms/term_case_patterns
+            // make_leaf_sir_const("ref_none", "0"))
+            false -> case n.type_name == "ref_none" of {
+                true -> 0;
+                false -> int_lit_val(n.value)
+            }
         }
     }
 }
@@ -1670,7 +1898,12 @@ fn ev_const0(t: { nodes: List[{ kind: int64, type_name: string, value: string, n
                 fent: string <- str_entry(k, t.root);
                 case length_bytes(fent) == 0 or (d_cls(d) == cls_float(n.type_name)) == false of {
                     true -> nfail("float constant");
-                    false -> native_machine@nm_fconst(d_lo(d), d_hi(d), first_item(fent, ":"))
+                    // slice 5e: a float16 constant is its float32 pool word narrowed at run time
+                    // (is_f16_const; the target gives the float32 label for it)
+                    false -> case n.type_name == "float16" of {
+                        true -> native_machine@nm_f16const(d_lo(d), first_item(fent, ":"));
+                        false -> native_machine@nm_fconst(d_lo(d), d_hi(d), first_item(fent, ":"))
+                    }
                 }
             }
         };
@@ -1736,9 +1969,30 @@ fn ev(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: st
 // ev into a register taken from a free list: none left means the function falls back.
 fn evx(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, e: string, tf: string, hf: string, off: int64) -> string {
     case length_bytes(d) == 0 of {
-        true -> nfail("out of temporaries");
+        // slice 5e: the reason names the node that found no register (report builds only)
+        true -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+            nfail(concat("out of temporaries (evx kind ", concat(itos(n.kind), concat(" ", concat(n.name, concat(" : ", concat(n.type_name, ")")))))))
+        };
         false -> ev(t, d, k, e, tf, hf, off)
     }
+}
+
+// Slice 5g: the temporaries free while a let's right side runs: tf, then the registers of the let's
+// destination d (written only by the let's body), less the scratch registers, which the walker's own
+// sequences use (nm_s0 / nm_s1: a destination is never one of them for a let today; the test keeps it so).
+fn spare_tf(tf: string, d: string) -> string {
+    s0: string <- native_machine@nm_s0();
+    s1: string <- native_machine@nm_s1();
+    lo: string <- d_lo(d);
+    hi: string <- d_hi(d);
+    lo_ok: boolean <- length_bytes(lo) > 0 and (lo == s0) == false and (lo == s1) == false;
+    hi_ok: boolean <- length_bytes(hi) > 0 and (hi == s0) == false and (hi == s1) == false;
+    tf_c: string <- case length_bytes(tf) == 0 or substring(tf, length_bytes(tf) - 1, length_bytes(tf)) == "," of {
+        true -> tf;
+        false -> concat(tf, ",")
+    };
+    concat(tf_c, concat(case lo_ok of { true -> concat(lo, ","); false -> "" }, case hi_ok of { true -> concat(hi, ","); false -> "" }))
 }
 
 fn ev_let0(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, e: string, tf: string, hf: string, off: int64) -> string {
@@ -1754,10 +2008,17 @@ fn ev_let0(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
         true -> case vtype(rhs) == "unit" of { true -> "W"; false -> cls(vtype(rhs)) };
         false -> cls(n.type_name)
     };
-    // the value is computed in d when the classes agree (d is not written before the body runs)
-    td: string <- case rc == d_cls(d) of { true -> d; false -> take_reg(tf, rc) };
     // every temporary is free for a right side that leaves no value: d is written only by the body
     tfv: string <- concat(d_lo(d), concat(",", case d_cls(d) == "P" of { true -> concat(d_hi(d), concat(",", tf)); false -> tf }));
+    // slice 5g: d is not written before the body runs, so its registers are free for a right side
+    // whose class differs from d's too (a pair bound inside a let whose value is a word, as the
+    // lowering of call_supervisor :get_child / :restart_child nests its actor_ref bindings inside the
+    // reply record's let, or a word bound in a function with a pair result). They come after tf, so a
+    // right side that found its registers in tf alone is emitted as before; the scratch registers
+    // are never among them (spare_tf).
+    tfd: string <- spare_tf(tf, d);
+    // the value is computed in d when the classes agree (d is not written before the body runs)
+    td: string <- case rc == d_cls(d) of { true -> d; false -> take_reg(tfd, rc) };
     // the body stands in this binding's context (ctx_env: the VR path's operand order depends on it)
     eb: string <- ctx_env(e, length_bytes(n.name) > 0);
     // slice 5c: a float binding takes a value of exactly its type and a float value such a binding
@@ -1778,7 +2039,7 @@ fn ev_let0(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                     false -> {
                         h: string <- slot_home(rc, off);
                         top: int64 <- off + cls_bytes(rc);
-                        concat(concat(evx(rhs, td, k, e, without(tf, td), hf, off), concat(store_home(h, td), ns_mark(top))), ev(body, d, k, ctx_env(env_fnv(env_bind_len(e, name, h, count), name, h, n.type_name), length_bytes(n.name) > 0), tf, hf, top))
+                        concat(concat(evx(rhs, td, k, e, without(tfd, td), hf, off), concat(store_home(h, td), ns_mark(top))), ev(body, d, k, ctx_env(env_fnv(env_bind_len(e, name, h, count), name, h, n.type_name), length_bytes(n.name) > 0), tf, hf, top))
                     }
                 }
             }
@@ -2191,7 +2452,7 @@ fn ev_case(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
                 tfg: string <- case length_bytes(sv) > 0 of { true -> tf; false -> without(tf, ts) };
                 scode: string <- case length_bytes(sv) > 0 of { true -> ""; false -> evx(scrut, ts, k, e, tfg, hf, off) };
                 case length_bytes(ts) == 0 of {
-                    true -> nfail("out of temporaries");
+                    true -> nfail(concat("out of temporaries (case scrutinee : ", concat(st, ")")));
                     false -> concat(scode, concat(ev_branches(seq, ts, st, d, dn_l, k, tfg, mk_cx(e, tf, hf, off)), native_machine@nm_label(dn_l)))
                 }
             }
@@ -2220,9 +2481,12 @@ fn ev_branches(seq: { nodes: List[{ kind: int64, type_name: string, value: strin
             grd: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(br, b.inner);
             body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(br, b.right_expr);
             has_guard: boolean <- b.inner >= 0;
+            // slice 5h: a `ref(..)`-typed wild or bind arm first checks the reference is present
+            // (terms/term_case_patterns emit_ref_optional_present_check: the word 0 goes to the next arm)
+            ref_chk: boolean <- (b.value == "wild" or b.value == "bind") and is_ref_inner_pat(b.type_name);
             chk: string <- case b.value of {
-                "wild" -> "";
-                "bind" -> "";
+                "wild" -> case ref_chk of { true -> native_machine@nm_cmpi_br("EQ", d_lo(ts), 0, nx_l); false -> "" };
+                "bind" -> case ref_chk of { true -> native_machine@nm_cmpi_br("EQ", d_lo(ts), 0, nx_l); false -> "" };
                 "bool" -> native_machine@nm_cmpi_br("NE", d_lo(ts), case b.name == "true" of { true -> 1; false -> 0 }, nx_l);
                 "int" -> case sc == "W" of {
                     true -> native_machine@nm_cmpi_br("NE", d_lo(ts), string_parse@string_to_int64(b.name), nx_l);
@@ -2280,7 +2544,7 @@ fn ev_branches(seq: { nodes: List[{ kind: int64, type_name: string, value: strin
                 }
             };
             bodycode: string <- ev(body, d, k, e2, tf, hf2, off2);
-            is_always: boolean <- (b.value == "wild" or b.value == "bind") and has_guard == false;
+            is_always: boolean <- (b.value == "wild" or b.value == "bind") and has_guard == false and ref_chk == false;
             tail_code: string <- case is_last of {
                 true -> case is_always of {
                     true -> "";
@@ -2329,16 +2593,25 @@ fn stage_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
     }
 }
 
+// Argument i of call t travels as a float (D<j> / S<j> / H<j>). Slice 5e: not in a call of the
+// behaviour shape, which takes argument i in X<i> whatever its type, a float as its bits (the VR
+// path's reply_word_moves, terms/term_emit_kind_call: the runtime dispatches a behaviour that way, and
+// emitter_core behaviour_entry_moves moves the words to their ABI homes at entry); there every
+// argument counts as a word, so its slot is its position.
+fn arg_is_f(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64) -> boolean {
+    is_float_type(vtype(arg_term(t, args, i))) and is_beh_type(term_sir_helpers@sir_term_root_node(t).type_name) == false
+}
+
 // Slice 5c: the register slot of argument i. The call boundary counts the float arguments and the
 // others separately (terms/term_user_call_abi user_call_arg_reg_for_type, by each argument's type):
 // float argument j goes to D<j> / S<j>, which live in the register block, and any other argument to
-// X<its place among the others>. `isf`: argument i is a float.
+// X<its place among the others>. `isf`: argument i is a float (arg_is_f).
 fn arg_slot(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, isf: boolean) -> int64 {
     case i <= 0 of {
         true -> 0;
         false -> {
             before: int64 <- arg_slot(t, args, i - 1, isf);
-            same: boolean <- is_float_type(vtype(arg_term(t, args, i - 1))) == isf;
+            same: boolean <- arg_is_f(t, args, i - 1) == isf;
             case same of {
                 true -> before + 1;
                 false -> before
@@ -2347,24 +2620,17 @@ fn arg_slot(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
     }
 }
 
-fn any_float_arg(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, n: int64) -> boolean {
-    case i >= n of {
-        true -> false;
-        false -> is_float_type(vtype(arg_term(t, args, i))) or any_float_arg(t, args, i + 1, n)
-    }
-}
-
 // The registers argument i is computed or loaded into before it is finished (arg_done): the
 // argument registers of its slot, or the scratch pair for a float (which then goes to the block).
 fn arg_regs(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, c: string) -> string {
-    case is_float_type(vtype(arg_term(t, args, i))) of {
+    case arg_is_f(t, args, i) of {
         true -> scratch_d(c);
         false -> arg_d(arg_slot(t, args, i, false), c)
     }
 }
 
 fn arg_done(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64, c: string) -> string {
-    case is_float_type(vtype(arg_term(t, args, i))) of {
+    case arg_is_f(t, args, i) of {
         true -> native_machine@nm_farg_put(arg_slot(t, args, i, true), c);
         false -> native_machine@nm_arg_put(arg_slot(t, args, i, false), c)
     }
@@ -2373,7 +2639,7 @@ fn arg_done(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
 // Argument i, the last computed one, is in the result pair: to its place.
 fn arg_from_ret(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, args: string, i: int64) -> string {
     c: string <- cls(vtype(arg_term(t, args, i)));
-    case is_float_type(vtype(arg_term(t, args, i))) of {
+    case arg_is_f(t, args, i) of {
         true -> native_machine@nm_farg_from_ret(arg_slot(t, args, i, true), c);
         false -> native_machine@nm_arg_from_ret(arg_slot(t, args, i, false), c)
     }
@@ -2433,13 +2699,16 @@ fn ev_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, nam
             bound: boolean <- length_bytes(kv_last(e, bare_name(n.name))) > 0;
             // slice 5b: a callee that is a binding is called through the function value in its home.
             // The home is a frame slot (this call returns, so no binding in scope has a register), and
-            // the address is read from it at the call itself, after every argument is in place. A call
-            // of the behaviour shape through a value is left to the VR path.
+            // the address is read from it at the call itself, after every argument is in place.
+            // Slice 5h: a call of the behaviour shape through a value too. The VR path treats the two
+            // alike (terms/term_emit_kind_call: the indirect callee and the reply buffer are independent
+            // steps): the arguments as words, the reply buffer in the register after them (beh_buf_arg),
+            // the call through the value's address, then the site's NPOST.
             fh: string <- case bound of { true -> fnv_home(e, bare_name(n.name)); false -> "" };
-            ind_ok: boolean <- bound == false or (is_slot(fh) and beh_call == false);
-            // slice 5c: a call of the behaviour shape with a float argument is left to the VR path (the
-            // reply buffer's register is counted after the arguments)
-            case length_bytes(rc) == 0 or (rc == d_cls(d)) == false or ind_ok == false or na > 8 or (beh_call and (na > 7 or is_tail_node(k, t.root) == false or any_float_arg(t, args, 0, na))) of {
+            ind_ok: boolean <- bound == false or is_slot(fh);
+            // slice 5e: a call of the behaviour shape passes a float argument as its word (arg_is_f),
+            // the reply buffer in the register after the arguments (beh_buf_arg)
+            case length_bytes(rc) == 0 or (rc == d_cls(d)) == false or ind_ok == false or na > 8 or (beh_call and (na > 7 or is_tail_node(k, t.root) == false)) of {
                 true -> nfail("call shape");
                 false -> {
                     lastc: int64 <- last_complex(t, args, 0, na, 0 - 1);
@@ -2539,7 +2808,7 @@ fn tco_args(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
                                 false -> concat(evx(a, td, k, e, without(tf, td), hf, off), case length_bytes(td) == 0 of { true -> ""; false -> store_home(h, td) })
                             }, tco_args(t, args, i + 1, n, anycall, k, cx));
                         true -> case length_bytes(td) == 0 of {
-                            true -> nfail("out of temporaries");
+                            true -> nfail(concat("out of temporaries (tail call argument ", concat(itos(i), ")")));
                             false -> case anycall of {
                                 true -> concat(concat(ev(a, td, k, e, without(tf, td), hf, off), concat(store_home(slot_home(c, off), td), ns_mark(off + cls_bytes(c)))),
                                     concat(tco_args(t, args, i + 1, n, anycall, k, mk_cx(e, tf, hf, off + cls_bytes(c))), concat(load_home(slot_home(c, off), scratch_d(c)), store_home(h, scratch_d(c)))));
@@ -2864,30 +3133,25 @@ fn param_slot(ptl: string, i: int64, isf: boolean) -> int64 {
     }
 }
 
-fn any_float_param(ptl: string, n: int64) -> boolean {
-    case n <= 0 of {
-        true -> false;
-        false -> is_float_type(first_item(ptl, "\n")) or any_float_param(rest_items(ptl, "\n"), n - 1)
-    }
-}
-
 // The entry moves, last parameter first: the register homes are handed out in parameter order from
 // registers at or above the third argument pair, so a home can only overlap the arrival registers
 // of a LATER parameter, which has been moved out by then. A float parameter arrives in the register
-// block and passes through the scratch pair.
-fn param_moves(ph: string, ptl: string, i: int64) -> string {
+// block and passes through the scratch pair. Slice 5e: in a function of the behaviour shape (`words`)
+// parameter i arrives in X<i> whatever its type, a float as its bits (the runtime's dispatch and every
+// caller pass it so: arg_is_f; the VR entry is emitter_core behaviour_entry_moves).
+fn param_moves(ph: string, ptl: string, i: int64, words: boolean) -> string {
     case i < 0 of {
         true -> "";
         false -> {
             h: string <- kv_last(ph, itos(i));
             c: string <- h_cls(h);
-            isf: boolean <- is_float_type(item_at(ptl, "\n", i));
-            slot: int64 <- param_slot(ptl, i, isf);
+            isf: boolean <- words == false and is_float_type(item_at(ptl, "\n", i));
+            slot: int64 <- case words of { true -> i; false -> param_slot(ptl, i, isf) };
             one: string <- case isf of {
                 true -> concat(native_machine@nm_fparam_fetch(slot, c), store_home(h, scratch_d(c)));
                 false -> concat(native_machine@nm_param_fetch(slot, c), store_home(h, arg_d(slot, c)))
             };
-            concat(one, param_moves(ph, ptl, i - 1))
+            concat(one, param_moves(ph, ptl, i - 1, words))
         }
     }
 }
@@ -2912,11 +3176,12 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
     // slice 5b: so do the names of the bindings that hold a function value (callee_known)
     fns: string <- concat(fx.fns, concat(fnv_names(body, param_names, param_types), fx.isl));
     // slice 5c: a float parameter is counted in its own register slots (param_slot, over the one-type-
-    // a-parameter list, so a sum-typed parameter before it counts as one). One shape stays on the VR
-    // path: a function of the behaviour shape (the runtime's dispatch passes words, and the reply
-    // buffer's register is counted after the parameters).
-    float_ok: boolean <- starts_with_s(ptl, "!") or any_float_param(ptl, np) == false or is_beh_type(return_type) == false;
-    sig: boolean <- alloc_ok and float_ok and sig_ok(param_names, param_types, return_type) and starts_with_s(ptl, "!") == false and types_ok(ptl, np);
+    // a-parameter list, so a sum-typed parameter before it counts as one). Slice 5e: in a function of
+    // the behaviour shape every parameter is a word at its position (param_moves `words`).
+    // slice 5h: a supervisor reply result names a literal of this frame, so its literals must be built
+    // in the dynamic part, which the caller adopts (fx.dag, the VR path's `_dynagg`)
+    sreply_ret_ok: boolean <- is_sreply_type(return_type) == false or fx.dag == "1";
+    sig: boolean <- alloc_ok and sreply_ret_ok and sig_ok(param_names, param_types, return_type) and starts_with_s(ptl, "!") == false and types_ok(ptl, np);
     // A sum-typed parameter can carry a pointer into this frame. The target's frame-free test splits
     // param_types at every "|" and so can miss it; a loop with such a parameter keeps its dynamic part
     // and builds its literals there, as a loop with a record or tuple parameter does.
@@ -3011,7 +3276,7 @@ fn emit_fn(body: { nodes: List[{ kind: int64, type_name: string, value: string, 
                 true -> concat(native_machine@nm_param_fetch(np, "W"), native_machine@nm_store(native_machine@nm_arg_lo(np), aggb));
                 false -> ""
             };
-            text: string <- concat(concat(native_machine@nm_note("native"), concat(x8_save, concat(rb_save, concat(param_moves(ph, ptl, np - 1), concat(ns_mark(off), loop_head))))), concat(code, concat(sret_copy, ret_fix)));
+            text: string <- concat(concat(native_machine@nm_note("native"), concat(x8_save, concat(rb_save, concat(param_moves(ph, ptl, np - 1, beh), concat(ns_mark(off), loop_head))))), concat(code, concat(sret_copy, ret_fix)));
             case contains(text, "NATIVE_FAIL") of {
                 true -> concat("!", text);
                 false -> text
@@ -3631,7 +3896,7 @@ fn ev_store(t: { nodes: List[{ kind: int64, type_name: string, value: string, na
             };
             rs: string <- case word_prim_be(n.name) of { true -> sx; false -> rv };
             case length_bytes(rv) == 0 or length_bytes(rb) == 0 of {
-                true -> nfail("out of temporaries");
+                true -> nfail("out of temporaries (store)");
                 false -> case inode.kind == 0 of {
                     true -> {
                         c: int64 <- const_val(inode, k);
@@ -3808,7 +4073,12 @@ fn ev_alloc_buf(t: { nodes: List[{ kind: int64, type_name: string, value: string
 // The innermost node the subset check refuses, as "kind name : type". t itself is refused.
 fn first_bad(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, fns: string) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
-    here: string <- concat("kind ", concat(itos(n.kind), concat(" ", concat(n.name, concat(" : ", n.type_name)))));
+    // a built-in (a print) is refused by its operand's type or by its island: both are named
+    detail: string <- case n.kind == 4 and n.inner >= 0 and starts_with_s(n.name, "main.") of {
+        true -> concat(" [operand ", concat(vtype(term_sir_helpers@sir_term_at(t, n.inner)), concat("; island ", concat(isl_entry(fns, t.root), "]"))));
+        false -> ""
+    };
+    here: string <- concat(concat("kind ", concat(itos(n.kind), concat(" ", concat(n.name, concat(" : ", n.type_name))))), detail);
     // an alloc_region's operand is a space name, never a value: the node itself is what is refused
     case (n.kind == 6 and n.name == "alloc_region") or n.kind < 0 of {
         true -> here;
@@ -3925,7 +4195,12 @@ fn make_bytes(t: { nodes: List[{ kind: int64, type_name: string, value: string, 
         // the two hidden words) rounded up (terms/term_record_layout record_make_stack_alloc_size)
         false -> case is_cspec_type(n.type_name) of {
             true -> 96;
-            false -> (8 + 8 * prims_record@count_record_fields(n.type_name) + 15) / 16 * 16
+            // slice 5d: a supervisor reply record is its inline layout's bytes (96: the shape word, five
+            // fields, the spliced child_info of 40 bytes, error; term_record_layout record_make_stack_alloc_size)
+            false -> case is_sreply_type(n.type_name) of {
+                true -> (prims_record@record_type_value_flat_byte_size(n.type_name) + 15) / 16 * 16;
+                false -> (8 + 8 * prims_record@count_record_fields(n.type_name) + 15) / 16 * 16
+            }
         }
     }
 }
@@ -3988,20 +4263,37 @@ fn ev_agg(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
 // load) or pair, read through the record's or tuple's address.
 fn ev_proj(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
-    a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+    a0: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+    an: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(a0);
+    // Slice 5d, the supervisor reply record (is_sreply_type), as the VR path reads it
+    // (terms/term_emit_kind_compound_part1, record_proj): `reply.child_info.child` is the reply's own
+    // top-level `child` word (supervisor_child_info_child_chain: the live reference is stored there),
+    // and `reply.child_info` by itself is the ADDRESS of the record spliced into the reply
+    // (use_add_for_embedded_substruct), which a further projection reads through like any record.
+    via_child: boolean <- n.name == "record_proj" and n.value == "child" and an.kind == 6 and an.name == "record_proj" and an.value == "child_info"
+        and an.inner >= 0 and is_sreply_type(vtype(term_sir_helpers@sir_term_at(a0, an.inner)));
+    a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- case via_child of {
+        true -> term_sir_helpers@sir_term_at(a0, an.inner);
+        false -> a0
+    };
     at: string <- vtype(a);
     boff: int64 <- case n.name == "tuple_proj" of {
         true -> string_parse@string_to_int64(term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, n.right_expr)).value) * 8;
         false -> prims_record@offset_bytes_before_field(at, n.value)
     };
+    is_embed: boolean <- via_child == false and n.name == "record_proj" and is_sreply_type(at) and is_record_agg(n.type_name);
     c: string <- cls(n.type_name);
-    case length_bytes(c) == 0 or (c == d_cls(d)) == false or boff < 0 or is_agg_type(at) == false of {
+    case length_bytes(c) == 0 or (c == d_cls(d)) == false or boff < 0 or (is_agg_type(at) or is_sreply_type(at)) == false of {
         true -> nfail("projection shape");
         false -> {
             rb0: string <- regvar(a, cx.e, "W");
             rb: string <- case length_bytes(rb0) > 0 of { true -> rb0; false -> d_lo(d) };
             bcode: string <- case length_bytes(rb0) > 0 of { true -> ""; false -> ev(a, rb, k, cx.e, cx.tf, cx.hf, cx.off) };
-            concat(bcode, mem_const(false, case c == "P" of { true -> ""; false -> "w" }, d, rb, boff))
+            case is_embed of {
+                true -> concat(bcode, native_machine@nm_bini("add", d_lo(d), rb, boff));
+                // slice 5e: a float16 field is read as its two bytes (prims_tuple ldr_prefix_for_type H)
+                false -> concat(bcode, mem_const(false, case c == "P" of { true -> ""; false -> case n.type_name == "float16" of { true -> "h"; false -> "w" } }, d, rb, boff))
+            }
         }
     }
 }
@@ -4018,7 +4310,8 @@ fn put_elem(x: string, et: string, fo: int64, k: { md: string, tco: string, lp: 
     s0: string <- native_machine@nm_s0();
     s1: string <- native_machine@nm_s1();
     // slice 5c: a float32 element is stored as its four bytes too (the VR path's S store)
-    low_only: boolean <- d_cls(x) == "W" and (is_int_type(et) or et == "float32");
+    // slice 5e: a float16 as its zero-extended word (four bytes; every reader takes two: pat_kind, ev_proj)
+    low_only: boolean <- d_cls(x) == "W" and (is_int_type(et) or et == "float32" or et == "float16");
     case base >= 1000000 of {
         true -> concat(native_machine@nm_load(s0, base - 1000000), case d_cls(x) == "P" of {
             true -> native_machine@nm_mem2i(true, d_lo(x), d_hi(x), s0, fo);
@@ -4078,6 +4371,90 @@ fn record_stores(t: { nodes: List[{ kind: int64, type_name: string, value: strin
     }
 }
 
+// Slice 5d: the fields of a record literal of type R from link t on, each at `pre` + its offset in
+// R: a record spliced into a supervisor reply (sreply_stores).
+fn nested_stores(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, R: string, pre: int64, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, cx: { e: string, tf: string, hf: string, off: int64 }, base: int64) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.kind == 6 and n.name == "record_make" of {
+        false -> nfail("record literal");
+        true -> {
+            fty: string <- prims_record@find_field_type_in_record(R, n.value);
+            fo: int64 <- prims_record@offset_bytes_before_field(R, n.value);
+            one: string <- make_elem(term_sir_helpers@sir_term_at(t, n.inner), cls(fty), fty, case fo < 0 of { true -> fo; false -> pre + fo }, d, k, cx, base);
+            case n.right_expr < 0 of {
+                true -> one;
+                false -> concat(one, nested_stores(term_sir_helpers@sir_term_at(t, n.right_expr), R, pre, d, k, cx, base))
+            }
+        }
+    }
+}
+
+// Words i .. n - 1 (4 bytes each) behind the pointer in x, to byte `fo` + 4 * i of the literal
+// (put_elem's `base`; for a block of the dynamic part the block's address is in nm_s0).
+fn sreply_copy_words(x: string, i: int64, n: int64, fo: int64, base: int64) -> string {
+    s1: string <- native_machine@nm_s1();
+    case i >= n of {
+        true -> "";
+        false -> concat(concat(native_machine@nm_memi(false, "w", s1, x, i * 4), case base >= 1000000 of {
+                true -> native_machine@nm_memi(true, "w", s1, native_machine@nm_s0(), fo + i * 4);
+                false -> native_machine@nm_store(s1, base + fo + i * 4)
+            }), sreply_copy_words(x, i + 1, n, fo, base))
+    }
+}
+
+// The fields of a supervisor reply literal of type R from link t on (is_sreply_type; the layout is
+// the VR path's, terms/term_emit_kind_compound_part1 emit_flat_record_stores with the inline rules).
+// A field that is not a record: its word at its offset, as in any record. child_info: a record
+// literal is spliced in (the shape word of the FIELD's type, then its fields at the field's offset
+// plus their own); the constant the lowering fills in is one zero word (the embedded shape word:
+// the VR path's X store); a variable's record is copied in word for word (the VR path's
+// emit_inline_record_field_copy_words: the embedded record's flat bytes).
+fn sreply_stores(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, R: string, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, cx: { e: string, tf: string, hf: string, off: int64 }, base: int64) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.kind == 6 and n.name == "record_make" of {
+        false -> nfail("record literal");
+        true -> {
+            a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(t, n.inner);
+            an: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(a);
+            fty: string <- prims_record@find_field_type_in_record(R, n.value);
+            fo: int64 <- prims_record@offset_bytes_before_field(R, n.value);
+            one: string <- case is_record_agg(fty) of {
+                false -> make_elem(a, cls(fty), fty, fo, d, k, cx, base);
+                true -> case an.kind == 6 and an.name == "record_make" of {
+                    true -> {
+                        // the embedded record's shape number rides with the literal's (the target's
+                        // shape map: "|<this link>c=<number>")
+                        cshape: string <- kv_last(k.shp, concat(itos(t.root), "c"));
+                        case length_bytes(cshape) == 0 or fo < 8 of {
+                            true -> nfail("reply child_info shape");
+                            false -> concat(concat(native_machine@nm_movi(d, string_parse@string_to_int64(cshape)), put_elem(d, "atom", fo, k, base)), nested_stores(a, fty, fo, d, k, cx, base))
+                        }
+                    };
+                    false -> case an.kind == 0 of {
+                        true -> make_elem(a, "W", fty, fo, d, k, cx, base);
+                        false -> {
+                            atf: string <- all_tf(d, cx.tf);
+                            x: string <- take_reg(atf, "W");
+                            // slice 5h: a call's or a projection's record too (sreply_copied)
+                            case sreply_copied(an) == false or length_bytes(x) == 0 or fo < 8 of {
+                                true -> nfail("reply child_info value");
+                                false -> concat(concat(ev(a, x, k, cx.e, without(atf, x), cx.hf, cx.off), case base >= 1000000 of {
+                                        true -> native_machine@nm_load(native_machine@nm_s0(), base - 1000000);
+                                        false -> ""
+                                    }), sreply_copy_words(x, 0, prims_record@record_type_value_flat_byte_size(fty) / 4, fo, base))
+                            }
+                        }
+                    }
+                }
+            };
+            case n.right_expr < 0 of {
+                true -> one;
+                false -> concat(one, sreply_stores(term_sir_helpers@sir_term_at(t, n.right_expr), R, d, k, cx, base))
+            }
+        }
+    }
+}
+
 // tuple_make / record_make: the literal's address in d.
 fn ev_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, d: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }, cx: { e: string, tf: string, hf: string, off: int64 }) -> string {
     ev_lit(t, d, k, cx, false)
@@ -4109,7 +4486,9 @@ fn ev_lit(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
     // written by the site macro NCSP<node> (the VR path's text, terms/term_child_spec; the target's
     // emitter_core defines it), which takes the record's address in the virtual register X28.
     is_csp: boolean <- is_rec and flat == false and is_cspec_type(n.type_name);
-    type_ok: boolean <- flat or in_rb or is_agg_type(n.type_name) or is_csp;
+    // slice 5d: a supervisor reply record (is_sreply_type): its fields by sreply_stores
+    is_srp: boolean <- is_rec and flat == false and is_sreply_type(n.type_name);
+    type_ok: boolean <- flat or in_rb or is_agg_type(n.type_name) or is_csp or is_srp;
     place_ok: boolean <- case in_rb of {
         true -> length_bytes(rb_slot) > 0;
         false -> is_dyn or length_bytes(rg_slot) > 0
@@ -4127,7 +4506,10 @@ fn ev_lit(t: { nodes: List[{ kind: int64, type_name: string, value: string, name
             };
             stores: string <- case is_rec of {
                 // the shape word (record_shape: the record type's build-wide number), then the fields
-                true -> concat(concat(native_machine@nm_movi(d, string_parse@string_to_int64(shape)), put_elem(d, "atom", 0, k, base)), record_stores(t, n.type_name, d, k, cx2, base));
+                true -> concat(concat(native_machine@nm_movi(d, string_parse@string_to_int64(shape)), put_elem(d, "atom", 0, k, base)), case is_srp of {
+                    true -> sreply_stores(t, n.type_name, d, k, cx2, base);
+                    false -> record_stores(t, n.type_name, d, k, cx2, base)
+                });
                 false -> tuple_stores(t, 0, cnt, d, k, cx2, base)
             };
             tail: string <- case in_rb of {
@@ -4379,6 +4761,8 @@ fn pat_kind(et: string) -> string {
         "uint8" -> "b";
         "int16" -> "sh";
         "uint16" -> "h";
+        // slice 5e: the VR path reads a float16 element as two bytes (H)
+        "float16" -> "h";
         _: string -> "w"
     }
 }
@@ -4406,6 +4790,36 @@ fn pat_int(lit: string, et: string, base: string, boff: int64, fl: string) -> st
 fn pat_bool(lit: string, base: string, boff: int64, fl: string) -> string {
     s0: string <- native_machine@nm_s0();
     concat(native_machine@nm_memi(false, "w", s0, base, boff), native_machine@nm_cmpi_br("NE", s0, case lit == "true" of { true -> 1; false -> 0 }, fl))
+}
+
+// Slice 5h: a float literal against a float64 or float32 element. The VR path compares the element with
+// the literal from the module's float literal pool (term_case_patterns tuple_pat_float_check: the pools
+// add pattern literals, prims_tuple tuple_pattern_float_literals / record_pattern_float_literals), a
+// float32 by VCMP, a float64 by __aeabi_dcmpeq. The target hands the pool label over with the string
+// labels (k.strs "|f8:<text>=L_f64_<n>" / "|f4:<text>=L_f32_<n>"); nm_fpat_ne compares as the VR path
+// does (see there). A float16 element (the VR path widens both sides by a runtime call) and a literal
+// without a label leave the function to the VR path.
+fn pat_float(lit: string, et: string, base: string, boff: int64, fl: string, k: { md: string, tco: string, lp: string, atoms: string, uid: string, cf: string, pn: string, ph: string, strs: string, ok: string, dyn: string, bb: string, dr: string, dag: string, rg: string, shp: string, tff: string, x: string }) -> string {
+    is64: boolean <- et == "float64";
+    lab: string <- kv_last(k.strs, concat(case is64 of { true -> "f8:"; false -> "f4:" }, lit));
+    case (et == "float64" or et == "float32") == false or length_bytes(lab) == 0 of {
+        true -> nfail("float pattern literal");
+        false -> native_machine@nm_fpat_ne(is64, zero_text(lit, 0), base, boff, lab, fl)
+    }
+}
+
+// The literal text is a zero (digits all 0, with a sign or a point): +0.0 and -0.0 compare equal.
+fn zero_text(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> true;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "0" or c == "." or c == "-" of {
+                true -> zero_text(s, i + 1);
+                false -> false
+            }
+        }
+    }
 }
 
 // Whether anything below t may mean `name`: a variable node, or any other node that spells it as its
@@ -4442,10 +4856,12 @@ fn pat_bind(name: string, et: string, base: string, boff: int64, pc: { fl: strin
     true -> ps;
     false -> case length_bytes(c) == 0 or is_ident(name) == false of {
         true -> px_add(ps, nfail("pattern binding"));
+        // slice 5h: a function value bound by the pattern is recorded like a `name: T <- ..` binding of
+        // one (env_fnv), so a call through it or a use of it by name reads its home
         false -> mk_px(concat(ps.code, concat(pat_load(et, x, base, boff), case in_slot of {
                 true -> concat(store_home(h, x), ns_mark(off2));
                 false -> ""
-            })), env_bind_len(ps.e, name, h, ""), without(ps.hf, hreg), off2)
+            })), env_fnv(env_bind_len(ps.e, name, h, ""), name, h, et), without(ps.hf, hreg), off2)
     }
     }
 }
@@ -4485,11 +4901,16 @@ fn pat_tuple_elem(el: string, tup_t: string, base: string, idx: int64, pc: { fl:
                     true -> px_add(ps, concat(native_machine@nm_memi(false, "w", s0, base, boff), lex_cmp("NE", s0, el, pc.fl, k)));
                     false -> case el == "true" or el == "false" of {
                         true -> px_add(ps, pat_bool(el, base, boff, pc.fl));
-                        false -> case string_parse@is_integer_literal_text(el) of {
-                            true -> px_add(ps, pat_int(el, et, base, boff, pc.fl));
-                            false -> case prims_tuple@tuple_pattern_elem_binds_name(el) of {
-                                true -> pat_bind(tp_name_of(el), et, base, boff, pc, ps);
-                                false -> px_add(ps, nfail("pattern element"))
+                        // slice 5h: a number against a float element is a float literal, before the
+                        // integer test, as in emit_tuple_pat_elem (pat_float)
+                        false -> case is_float_type(et) and prims_tuple@tuple_pattern_is_number(el) of {
+                            true -> px_add(ps, pat_float(el, et, base, boff, pc.fl, k));
+                            false -> case string_parse@is_integer_literal_text(el) of {
+                                true -> px_add(ps, pat_int(el, et, base, boff, pc.fl));
+                                false -> case prims_tuple@tuple_pattern_elem_binds_name(el) of {
+                                    true -> pat_bind(tp_name_of(el), et, base, boff, pc, ps);
+                                    false -> px_add(ps, nfail("pattern element"))
+                                }
                             }
                         }
                     }
@@ -4514,6 +4935,9 @@ fn pat_record_field(sub: string, fty: string, base: string, fo: int64, pc: { fl:
         // a tuple sub-pattern too (spec 3.6.2): pat_nested walks either form
         false -> case (prims_record@record_type_starts(sub) and prims_record@record_type_braces_balanced(sub)) or (starts_with_s(sub, "(") and length_bytes(sub) > 2) of {
             true -> pat_nested(sub, fty, base, fo, pc, k, ps);
+            // slice 5h: a float literal field (emit_record_field_subpat's float test, ahead of the rest)
+            false -> case is_float_type(fty) and prims_tuple@tuple_pattern_is_number(sub) of {
+            true -> px_add(ps, pat_float(sub, fty, base, fo, pc.fl, k));
             false -> case sub == "true" or sub == "false" of {
                 true -> case fty == "boolean" of {
                     true -> px_add(ps, pat_bool(sub, base, fo, pc.fl));
@@ -4527,6 +4951,7 @@ fn pat_record_field(sub: string, fty: string, base: string, fo: int64, pc: { fl:
                         false -> pat_bind(sub, fty, base, fo, pc, ps)
                     }
                 }
+            }
             }
         }
     }
@@ -4618,8 +5043,10 @@ fn is_handle_type(t: string) -> boolean {
 }
 
 // A call result the site's NPOST macro settles (adopt, evacuate, or restore by its type).
+// Slice 5h: a region reference (the VR path adopts after such a call: call_post_sp_asm) and a
+// supervisor reply record (built in the callee's dynamic part) too.
 fn needs_post(t: string) -> boolean {
-    is_node_res(t) or is_handle_type(t) or is_ptr_res(t) or is_fn_type(t)
+    is_node_res(t) or is_handle_type(t) or is_ptr_res(t) or is_fn_type(t) or is_ref_type(t) or is_sreply_type(t)
 }
 
 // A function's address (SIR kind 0, type fn_ptr, value = the callee as a call names it).
@@ -4757,6 +5184,20 @@ fn isl_stage(t: { nodes: List[{ kind: int64, type_name: string, value: string, n
     }
 }
 
+// Operand a of an actor primitive, in the result pair, into virtual register vr. An atom-typed
+// operand goes with its high word the sign of its low word (native_machine nm_vr_put_sx): the
+// binding that holds a supervisor operation's answer is typed atom and can hold a negative code
+// (sir_generator/terms/terms_actor_lowering: `%_supervisor_.. = supervisor_terminate_actor(..)`,
+// then supervisor_op_tag / supervisor_op_error on it, which test all 64 bits). The walker holds an
+// atom as its low word, which loses nothing: every such word is a sign-extended 32-bit value.
+fn isl_put(a: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, vr: string) -> string {
+    at: string <- vtype(a);
+    case is_flat_chain(a) == false and (at == "atom" or is_atom_sum(at)) of {
+        true -> native_machine@nm_vr_put_sx(vr);
+        false -> native_machine@nm_vr_put(vr, isl_cls(a))
+    }
+}
+
 // The virtual register of operand i: the left operand's X9, the right operand's X10.
 fn isl_vr(i: int64) -> string {
     case i == 0 of {
@@ -4777,10 +5218,10 @@ fn isl_place(t: { nodes: List[{ kind: int64, type_name: string, value: string, n
             case length_bytes(c) == 0 of {
                 true -> nfail("operand type");
                 false -> case is_simple(a) of {
-                    true -> concat(concat(ev(a, rd, k, cx.e, "", cx.hf, cx.off), native_machine@nm_vr_put(isl_vr(i), c)), isl_place(t, ops, i + 1, n, lastc, k, cx));
+                    true -> concat(concat(ev(a, rd, k, cx.e, "", cx.hf, cx.off), isl_put(a, isl_vr(i))), isl_place(t, ops, i + 1, n, lastc, k, cx));
                     false -> case i == lastc of {
                         true -> isl_place(t, ops, i + 1, n, lastc, k, cx);
-                        false -> concat(concat(load_home(slot_home(c, cx.off), rd), native_machine@nm_vr_put(isl_vr(i), c)), isl_place(t, ops, i + 1, n, lastc, k, mk_cx(cx.e, "", cx.hf, cx.off + cls_bytes(c))))
+                        false -> concat(concat(load_home(slot_home(c, cx.off), rd), isl_put(a, isl_vr(i))), isl_place(t, ops, i + 1, n, lastc, k, mk_cx(cx.e, "", cx.hf, cx.off + cls_bytes(c))))
                     }
                 }
             }
@@ -4811,7 +5252,7 @@ fn ev_island(t: { nodes: List[{ kind: int64, type_name: string, value: string, n
     // the last computed operand is still in the result pair: it goes to its register first
     first: string <- case lastc < 0 of {
         true -> "";
-        false -> native_machine@nm_vr_put(isl_vr(lastc), isl_cls(arg_term(t, ops, lastc)))
+        false -> isl_put(arg_term(t, ops, lastc), isl_vr(lastc))
     };
     placed: string <- isl_place(t, ops, 0, cnt, lastc, k, scx);
     hold: string <- case cnt == 2 and isl_holds(t) of {

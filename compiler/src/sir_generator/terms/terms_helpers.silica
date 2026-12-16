@@ -487,7 +487,14 @@ fn first_formal_param_type_from_scheme(func_type: string) -> string {
         true -> "";
         false -> case tuple_contains_comma(inner) of {
             true -> tuple_first_element_type(concat(concat("(", inner), ")"));
-            false -> inner
+            // A one-parameter function type keeps the spelling between its parentheses, spaces
+            // included (a function value's type is spelled `fn ( int64 ) -> int64`): trimmed like
+            // tuple_first_element_type trims the first of several. Untrimmed, a call through such a
+            // value lowered its argument against " int64 ", so a call argument carried that as its
+            // node type (the native emitter has no class for it: order_two_calls at_top,
+            // let_bound_call chained) and a literal argument did not take the formal's width
+            // (formal_is_scalar_numeric_type).
+            false -> tuple_trim_ws(inner)
         }
     }
 }
@@ -749,7 +756,10 @@ fn sir_infer_expr_type(context: { env: List[{ name: string, type_name: string, d
                 true -> "boolean";
                 // The left operand's type, unless the two operands are floats of different widths: see
                 // sir_float_width_of_operands.
-                false -> sir_float_width_of_operands(sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr)), sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_right(expr)))
+                // An operand that is a built-in float call has no entry in the function environment:
+                // its width comes from sir_float_call_type_or, so `float32_inf() + 1.0` is a float32
+                // operation here as it is in sir_infer_binop_left_preferred.
+                false -> sir_float_width_of_operands(sir_float_call_type_or(sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr)), type_checker_expressions_helpers@expr_child_inner(expr)), sir_float_call_type_or(sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_right(expr)), type_checker_expressions_helpers@expr_child_right(expr)))
             }
         };
         4 -> sir_infer_call_return(context, expr);
@@ -859,15 +869,17 @@ fn sir_is_floatish_type(t: string) -> bool {
 
 // The type of an operation whose operands infer as `lt` and `rt`: `lt`, unless both are floats of
 // different widths. The type checker has made the operands agree, so two widths can only mean that one
-// side is an unsuffixed float literal (or an operation on such literals), which infers as the float32
-// default: the other side's width is the operation's. Without this `0.5 + j` with j: float64 inferred
-// as float32 from its left operand; as a call argument (expected_or_inferred_call_arg_type passes the
-// inferred type down as the expected one) it lowered as a float32 add over the float64 binding, and
-// the emitters wrote `FMOV S2, D9`, which no assembler accepts
+// side is a width-less float literal (or an operation on such literals), which infers as the float64
+// default (type_checker_tuple_decompose_helpers@infer_literal_type): the other side's width is the
+// operation's, so `x32 + 1.5` is a float32 add and `1.5 + h16` a float16 one. This is the type
+// checker's rule (float_operand_width). An operation typed from its left operand alone, as a call
+// argument (expected_or_inferred_call_arg_type passes the inferred type down as the expected one),
+// lowers at the literal's width over a binding of another, and the emitters write `FMOV S2, D9`,
+// which no assembler accepts
 // (trials/native_emitter_floats_addition/order_two_calls_f64, bind_lt and bind_eq).
 fn sir_float_width_of_operands(lt: string, rt: string) -> string {
     case sir_is_sized_float_type(lt) and sir_is_sized_float_type(rt) and lt != rt of {
-        true -> case lt == "float32" of {
+        true -> case lt == "float64" of {
             true -> rt;
             false -> lt
         };
@@ -886,8 +898,56 @@ fn sir_is_narrow_int_type(t: string) -> bool {
 fn sir_negate_type_if_call(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> string {
     k: int64 <- type_checker_expressions_helpers@expr_kind(expr);
     case k == 1 or k == 4 of {
-        true -> negate_builtins@negate_arg_type(type_checker_expressions_helpers@expr_name(expr));
+        true -> {
+            neg_t: string <- negate_builtins@negate_arg_type(type_checker_expressions_helpers@expr_name(expr));
+            case length_bytes(neg_t) == 0 and k == 4 of {
+                true -> sir_float_builtin_call_type(expr);
+                false -> neg_t
+            }
+        };
         false -> ""
+    }
+}
+
+// The float type of a built-in call whose result sir_infer_expr_type does not know (it reads the
+// function environment, where a built-in has no entry): float64_to_float32(x), float32_of_bits(b),
+// float32_inf(), head(xs) on a List[float32, ...]. "" for any other call. An operation's width comes
+// from this operand when the other is a width-less float literal: without it `float32_inf() > 1.5`
+// would take the literal's float64 default and compare a float32 value as a float64, where the type
+// checker accepted the comparison as float32 (check_comparison_operands_inferred). Only a float result
+// is answered: the integer operations keep the typing they have.
+fn sir_float_builtin_call_type(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> string {
+    name: string <- type_checker_expressions_helpers@expr_name(expr);
+    table_t: string <- type_checker_builtin_signatures@builtin_return_type(name);
+    case sir_is_sized_float_type(table_t) of {
+        true -> table_t;
+        false -> case is_float_special_const_name(name) of {
+            true -> float_special_const_type(name);
+            false -> case type_checker_lists@is_list_primitive_name(name) of {
+                true -> {
+                    list_t: string <- type_checker_lists@infer_list_primitive_return(expr);
+                    case sir_is_sized_float_type(list_t) of {
+                        true -> list_t;
+                        false -> ""
+                    }
+                };
+                false -> ""
+            }
+        }
+    }
+}
+
+// `inferred` when sir_infer_expr_type answered a type for `expr`; otherwise the float result of a
+// built-in call (sir_float_builtin_call_type), "" for anything else. An arithmetic operation
+// nested in a comparison is typed by sir_infer_expr_type alone: without this
+// `float32_inf() + 1.0 == 16777216.0` had no type on its left side, the comparison took the
+// literal's float64, and the float32 sum was computed and compared as a float64, where the type
+// checker accepted the expression as float32
+// (trials/float_literal_default_addition/float_literal_beside_builtin_call).
+fn sir_float_call_type_or(inferred: string, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> string {
+    case length_bytes(inferred) == 0 and type_checker_expressions_helpers@expr_kind(expr) == 4 of {
+        true -> sir_float_builtin_call_type(expr);
+        false -> inferred
     }
 }
 
@@ -908,8 +968,8 @@ fn sir_infer_binop_left_preferred(expr: { nodes: List[{ kind: int64, value: stri
                 false -> sir_negate_type_if_call(right_e)
             };
             case sir_is_arith_op(op) or sir_is_cmp_op(op) of {
-                // An unsuffixed float literal infers float32; beside a float binding of another width
-                // (`0.0 < v` with v: float64) the binding's width wins, as the type checker accepts it.
+                // A width-less float literal infers float64; beside a float binding of another width
+                // (`0.0 < v` with v: float32) the binding's width wins, as the type checker accepts it.
                 true -> case sir_is_floatish_type(lt) and sir_is_floatish_type(rt) and lt != rt and type_checker_expressions_helpers@expr_kind(left_e) == 0 and type_checker_expressions_helpers@expr_kind(right_e) != 0 of {
                     true -> rt;
                     false -> case sir_is_floatish_type(lt) of {
@@ -1077,7 +1137,7 @@ fn user_call_first_arg_expected_type(context: { env: List[{ name: string, type_n
     case length_bytes(inferred) > 0 and type_checker_record_types@record_type_starts(inferred) of {
         // A record argument keeps its own type, except against an all-scalar record formal: there the
         // formal's field types win, so `whole({ x: 3.5, y: 3.25 })` against `{ x: float64, y: float64 }`
-        // builds float64 fields instead of the float32 the unsuffixed literals infer (the type checker
+        // takes the formal's field widths whatever the width-less literals infer (the type checker
         // has already matched the two record types).
         true -> {
             func_type_r: string <- lookup_function_type_for_call_sir(context.env, callee_name);
@@ -1085,7 +1145,9 @@ fn user_call_first_arg_expected_type(context: { env: List[{ name: string, type_n
                 true -> "";
                 false -> first_formal_param_type_from_scheme(func_type_r)
             };
-            case formal_is_all_scalar_record_type(first_ty_r) and type_checker_record_types@count_record_fields(first_ty_r) == type_checker_record_types@count_record_fields(inferred) of {
+            // Also against any record formal that differs from the inferred type only in float
+            // widths: a width-less literal field takes the formal field's width.
+            case (formal_is_all_scalar_record_type(first_ty_r) and type_checker_record_types@count_record_fields(first_ty_r) == type_checker_record_types@count_record_fields(inferred)) or type_checker_tuple_decompose_helpers@types_differ_only_in_float_width(inferred, first_ty_r) of {
                 true -> first_ty_r;
                 false -> inferred
             }
@@ -1239,13 +1301,15 @@ fn ptr_len_formals_walk(rest: string, formals: int64, pairs: int64, merged: stri
 fn expected_or_inferred_call_arg_type(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, formal_type: string) -> string {
     inferred: string <- sir_infer_expr_type(context, expr);
     // Numeric literal arguments take the callee's formal type: `addf(1.5, 2.25)` against
-    // `(x: float64, y: float64)` must lower as float64 constants, not the float32 that literal
-    // inference defaults to, or the caller loads S0/S1 while the callee reads D0/D1 (defect A1).
+    // `(x: float32, y: float32)` must lower as float32 constants, not the float64 that literal
+    // inference defaults to, or the caller loads D0/D1 while the callee reads S0/S1 (defect A1, found
+    // the other way round when the default was float32).
     literal_takes_formal: boolean <- type_checker_expressions_helpers@expr_kind(expr) == 0 and formal_is_scalar_numeric_type(formal_type);
     // A tuple literal argument (kind 9) takes the callee's formal tuple type when every element of
-    // that type is a scalar: its own inference gives an unsuffixed float element the float32 default,
-    // so `tagged_value((:ok, 2.5), 9.0)` against `(atom, float64)` built a boxed float32 slot the
-    // callee read as a float64 word (float64_addition/float_literal_in_tuple_argument). Placeholder
+    // that type is a scalar: its own inference gives a width-less float element the default width
+    // (float64; float32 when this was found), so `tagged_value((:ok, 2.5), 9.0)` against
+    // `(atom, float64)` built a boxed float32 slot the callee read as a float64 word
+    // (float64_addition/float_literal_in_tuple_argument). Placeholder
     // and nested formals keep the inferred type as before.
     // It also takes any concrete tuple formal whose arity the inference got wrong: a tuple literal is
     // the right-nested chain (a, (b, c)) of parser_ast, so `(:outer, (:pair, s))` -- a pair whose second
@@ -1255,10 +1319,16 @@ fn expected_or_inferred_call_arg_type(context: { env: List[{ name: string, type_
     // (trials/compile_defects_nested_call_in_tuple_arg_addition/call_nested_two_deep).
     tuple_literal_takes_formal: boolean <- type_checker_expressions_helpers@expr_kind(expr) == 9 and (formal_is_all_scalar_tuple_type(formal_type) or tuple_formal_fixes_arity(formal_type, inferred));
     // A record literal argument (kind 21) likewise takes an all-scalar record formal: `{ x: 3.5 }`
-    // against `{ x: float64 }` must build a float64 field, not the float32 default.
+    // against `{ x: float32 }` must build a float32 field, not the float64 default.
     // The formal must also have the literal's field count (the type checker matched the two).
     record_literal_takes_formal: boolean <- type_checker_expressions_helpers@expr_kind(expr) == 21 and formal_is_all_scalar_record_type(formal_type) and (length_bytes(inferred) == 0 or type_checker_record_types@count_record_fields(formal_type) == type_checker_record_types@count_record_fields(inferred));
-    case literal_takes_formal or tuple_literal_takes_formal or record_literal_takes_formal of {
+    // An argument whose inferred type differs from the formal's only in float widths takes the formal:
+    // the type checker has matched the two, so the difference is the float64 default of a width-less
+    // literal inside the argument (`f(k, 1.5 + 2.5)` against a float32 formal, `(:ok, 2.5, "s")` against
+    // `(atom, float32, string)`, a record or list literal with a float32 field or element), and the
+    // parameter fixes the literal's width (spec §7.3).
+    widths_take_formal: boolean <- type_checker_tuple_decompose_helpers@types_differ_only_in_float_width(inferred, formal_type);
+    case literal_takes_formal or tuple_literal_takes_formal or record_literal_takes_formal or widths_take_formal of {
         true -> formal_type;
         false -> case length_bytes(inferred) > 0 of {
             true -> inferred;
@@ -1567,6 +1637,14 @@ fn arg_expected_type(call_name: string, expected_type: string) -> string {
         "print_int8" -> "int8";
         "print_uint8" -> "uint8";
         "print_uint64" -> "uint64";
+        // The operand of every print built-in is lowered at the built-in's parameter type (the type
+        // checker's check_print_call / print_boolean / print_atom arms accept no other). Without these
+        // three the operand took the enclosing expectation: a bare `print_int64(chk());` statement in a
+        // sequence typed the call node `unit` (or `atom`, `int64` from a binding or main), and an
+        // emitter that reads a call's result by its node's type then read the wrong width.
+        "print_int64" -> "int64";
+        "print_boolean" -> "boolean";
+        "print_atom" -> "atom";
         "print_float64" -> "float64";
         "print_float16" -> "float16";
         "print_float32" -> "float32";

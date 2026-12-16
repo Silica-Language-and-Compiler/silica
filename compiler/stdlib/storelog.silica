@@ -126,33 +126,50 @@ fn u64be(n: int64) -> string {
 
 // CRC-32C (Castagnoli, reflected polynomial 0x82F63B78), bit by bit: crc32c("123456789") is 3808858755
 // (0xE3069283).
+//
+// The check is computed in int64 throughout (the language has no type conversions, and outside the
+// wire modules byte_at answers int64). Every value stays in 0 .. 2^32 - 1, so the bit operations are
+// written as int64 arithmetic: halving is the shift right, % 2 the low bit, xor_from the exclusive or.
 
-fn crc_bits(c: uint64, k: int64) -> uint64 {
-    one: uint64 <- 1;
-    poly: uint64 <- 2197175160;
+// a xor b for a, b >= 0, one bit at a time from the low bit; stops when both have no bits left.
+fn xor_from(a: int64, b: int64, place: int64, acc: int64) -> int64 {
+    case a == 0 and b == 0 of {
+        true -> acc;
+        false -> xor_from(a / 2, b / 2, place * 2, acc + ((a % 2 + b % 2) % 2) * place)
+    }
+}
+
+fn xor64(a: int64, b: int64) -> int64 {
+    xor_from(a, b, 1, 0)
+}
+
+fn crc_bits(c: int64, k: int64) -> int64 {
     case k == 0 of {
         true -> c;
-        false -> case (c band one) == one of {
-            true -> crc_bits((c shr 1) bxor poly, k - 1);
-            false -> crc_bits(c shr 1, k - 1)
+        false -> case c % 2 == 1 of {
+            true -> crc_bits(xor64(c / 2, 2197175160), k - 1);
+            false -> crc_bits(c / 2, k - 1)
         }
     }
 }
 
-fn crc_from(s: string, i: int64, n: int64, c: uint64) -> uint64 {
+// One byte into the check: the byte (0 .. 255) meets only the check's low eight bits.
+fn crc_byte(c: int64, b: int64) -> int64 {
+    low: int64 <- c % 256;
+    crc_bits(c - low + xor64(low, b), 8)
+}
+
+fn crc_from(s: string, i: int64, n: int64, c: int64) -> int64 {
     case i >= n of {
         true -> c;
-        false -> {
-            b: int64 <- at(s, i);
-            crc_from(s, i + 1, n, crc_bits(c bxor to_uint64(b), 8))
-        }
+        false -> crc_from(s, i + 1, n, crc_byte(c, at(s, i)))
     }
 }
 
+// The final xor with 0xFFFFFFFF: for c in 0 .. 2^32 - 1 that is 4294967295 - c.
 fn crc32c(s: string) -> int64 {
-    ones: uint64 <- 4294967295;
-    c: uint64 <- crc_from(s, 0, length_bytes(s), ones) bxor ones;
-    to_int64(c)
+    ones: int64 <- 4294967295;
+    ones - crc_from(s, 0, length_bytes(s), ones)
 }
 
 fn zeros16() -> string {

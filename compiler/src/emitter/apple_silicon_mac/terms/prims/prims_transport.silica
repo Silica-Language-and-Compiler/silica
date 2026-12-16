@@ -45,7 +45,6 @@ fn is_transport_prim(name: string) -> boolean {
     name == "tr_byte_at" or name == "tr_byte_slice" or name == "tr_bytes_of" or name == "tr_join_bytes"
         or name == "tr_atom_name" or name == "tr_atom_index" or name == "tr_atom_of_bits"
         or name == "tr_f64_bits" or name == "tr_f64_of_bits" or name == "tr_f32_bits" or name == "tr_f32_of_bits"
-        or name == "tr_f32_to_f64" or name == "tr_f64_to_f32" or name == "tr_f16_to_f32" or name == "tr_f32_to_f16"
         or name == "tr_char_code" or name == "tr_char_of_code"
         or name == "tr_to_int64" or name == "tr_to_uint64" or name == "tr_narrow" or name == "tr_type_marker"
 }
@@ -62,11 +61,7 @@ fn transport_arg_count(name: string) -> int64 {
 fn unary_operand_reg(name: string) -> string {
     case name of {
         "tr_f64_bits" -> "D0";
-        "tr_f64_to_f32" -> "D0";
         "tr_f32_bits" -> "S0";
-        "tr_f32_to_f64" -> "S0";
-        "tr_f32_to_f16" -> "S0";
-        "tr_f16_to_f32" -> "H0";
         _: string -> "X0"
     }
 }
@@ -129,11 +124,25 @@ fn narrow_lines(result_type: string) -> string {
     }
 }
 
+// The slot width of a bytes_of list's element (prims_list chunk_elem_slot_bytes): the SIR names the
+// element type in the tr_bytes_of node's value (transport_calls), "" meaning int64.
+fn bytes_of_slot_bytes(elem_t: string) -> string {
+    case elem_t of {
+        "int8" -> "1";
+        "uint8" -> "1";
+        "int16" -> "2";
+        "uint16" -> "2";
+        "int32" -> "4";
+        "uint32" -> "4";
+        _: string -> "8"
+    }
+}
+
 fn op_lines(name: string, value: string, result_type: string) -> string {
     case name of {
         "tr_byte_at" -> "    BL L_tr_byte_at\n";
         "tr_byte_slice" -> "    BL L_tr_byte_slice\n";
-        "tr_bytes_of" -> "    BL L_tr_bytes_of\n";
+        "tr_bytes_of" -> concat(concat("    MOV X1, #", bytes_of_slot_bytes(value)), "\n    BL L_tr_bytes_of\n");
         "tr_join_bytes" -> "    BL L_tr_join_bytes\n";
         "tr_atom_name" -> "    BL L_tr_atom_name\n";
         "tr_atom_index" -> "    BL L_tr_atom_index\n";
@@ -142,10 +151,6 @@ fn op_lines(name: string, value: string, result_type: string) -> string {
         "tr_f64_of_bits" -> "    FMOV D0, X0\n";
         "tr_f32_bits" -> "    FMOV W0, S0\n";
         "tr_f32_of_bits" -> "    FMOV S0, W0\n";
-        "tr_f32_to_f64" -> "    FCVT D0, S0\n";
-        "tr_f64_to_f32" -> "    FCVT S0, D0\n";
-        "tr_f16_to_f32" -> "    FCVT S0, H0\n";
-        "tr_f32_to_f16" -> "    FCVT H0, S0\n";
         "tr_char_code" -> "    MOV W0, W0\n";
         "tr_char_of_code" -> "    MOV W0, W0\n";
         "tr_to_int64" -> widen_lines(value);
@@ -230,8 +235,11 @@ fn helper_byte_slice() -> string {
     "L_tr_byte_slice:\n    STP X19, X20, [SP, #-48]!\n    STP X21, X22, [SP, #16]\n    STP X23, X30, [SP, #32]\n    MOV X19, X0\n    MOV X20, X1\n    MOV X21, X2\n    CBZ X19, L_tr_bs_bad\n    LDR X9, [X19, #16]\n    CMP X21, X9\n    B.HI L_tr_bs_bad\n    CMP X20, X21\n    B.HI L_tr_bs_bad\n    SUB X22, X21, X20\n    CBZ X22, L_tr_bs_empty\n    ADD X16, X22, #40\n    AND X16, X16, #0xfffffffffffffff0\n    BL L_dyn_alloc\n    MOV X23, X16\n    MOV X9, X23\n    BL L_str_forget\n    MOV X9, #-1\n    STR X9, [X23]\n    ADD X9, X23, #24\n    STR X9, [X23, #8]\n    STR X22, [X23, #16]\n    LDR X10, [X19, #8]\n    ADD X10, X10, X20\n    MOV X11, X22\nL_tr_bs_cp:\n    CBZ X11, L_tr_bs_done\n    LDRB W12, [X10], #1\n    STRB W12, [X9], #1\n    SUB X11, X11, #1\n    B L_tr_bs_cp\nL_tr_bs_done:\n    STRB WZR, [X9]\n    MOV X0, X23\n    B L_tr_bs_ret\nL_tr_bs_empty:\n    ADRP X0, L_tr_empty_str@PAGE\n    ADD X0, X0, L_tr_empty_str@PAGEOFF\nL_tr_bs_ret:\n    LDP X23, X30, [SP, #32]\n    LDP X21, X22, [SP, #16]\n    LDP X19, X20, [SP], #48\n    RET\nL_tr_bs_bad:\n    BRK #1\n"
 }
 
+// L_tr_bytes_of(X0 = a list of integers, X1 = its slot width: 1, 2, 4 or 8) -> X0 = a frame string
+// of the low byte of each element. The slots are packed in 16-byte chunk data areas (the next chunk
+// at [chunk + 16]); a little-endian slot's first byte is its element's low byte (X21 = the width).
 fn helper_bytes_of() -> string {
-    "L_tr_bytes_of:\n    STP X19, X20, [SP, #-48]!\n    STP X21, X22, [SP, #16]\n    STP X23, X30, [SP, #32]\n    MOV X19, X0\n    MOV X22, #0\n    CBZ X19, L_tr_bo_alloc\n    LDR X22, [X19]\nL_tr_bo_alloc:\n    CBZ X22, L_tr_bo_empty\n    ADD X16, X22, #40\n    AND X16, X16, #0xfffffffffffffff0\n    BL L_dyn_alloc\n    MOV X23, X16\n    MOV X9, X23\n    BL L_str_forget\n    MOV X9, #-1\n    STR X9, [X23]\n    ADD X9, X23, #24\n    STR X9, [X23, #8]\n    STR X22, [X23, #16]\n    LDR X10, [X19, #8]\n    LDR X11, [X19, #16]\n    MOV X20, X22\nL_tr_bo_cp:\n    CBZ X20, L_tr_bo_done\n    LDR X13, [X10, X11]\n    STRB W13, [X9], #1\n    ADD X11, X11, #8\n    CMP X11, #16\n    B.LT L_tr_bo_step\n    LDR X10, [X10, #16]\n    MOV X11, #0\nL_tr_bo_step:\n    SUB X20, X20, #1\n    B L_tr_bo_cp\nL_tr_bo_done:\n    STRB WZR, [X9]\n    MOV X0, X23\n    B L_tr_bo_ret\nL_tr_bo_empty:\n    ADRP X0, L_tr_empty_str@PAGE\n    ADD X0, X0, L_tr_empty_str@PAGEOFF\nL_tr_bo_ret:\n    LDP X23, X30, [SP, #32]\n    LDP X21, X22, [SP, #16]\n    LDP X19, X20, [SP], #48\n    RET\n"
+    "L_tr_bytes_of:\n    STP X19, X20, [SP, #-48]!\n    STP X21, X22, [SP, #16]\n    STP X23, X30, [SP, #32]\n    MOV X19, X0\n    MOV X21, X1\n    MOV X22, #0\n    CBZ X19, L_tr_bo_alloc\n    LDR X22, [X19]\nL_tr_bo_alloc:\n    CBZ X22, L_tr_bo_empty\n    ADD X16, X22, #40\n    AND X16, X16, #0xfffffffffffffff0\n    BL L_dyn_alloc\n    MOV X23, X16\n    MOV X9, X23\n    BL L_str_forget\n    MOV X9, #-1\n    STR X9, [X23]\n    ADD X9, X23, #24\n    STR X9, [X23, #8]\n    STR X22, [X23, #16]\n    LDR X10, [X19, #8]\n    LDR X11, [X19, #16]\n    MOV X20, X22\nL_tr_bo_cp:\n    CBZ X20, L_tr_bo_done\n    LDRB W13, [X10, X11]\n    STRB W13, [X9], #1\n    ADD X11, X11, X21\n    CMP X11, #16\n    B.LT L_tr_bo_step\n    LDR X10, [X10, #16]\n    MOV X11, #0\nL_tr_bo_step:\n    SUB X20, X20, #1\n    B L_tr_bo_cp\nL_tr_bo_done:\n    STRB WZR, [X9]\n    MOV X0, X23\n    B L_tr_bo_ret\nL_tr_bo_empty:\n    ADRP X0, L_tr_empty_str@PAGE\n    ADD X0, X0, L_tr_empty_str@PAGEOFF\nL_tr_bo_ret:\n    LDP X23, X30, [SP, #32]\n    LDP X21, X22, [SP, #16]\n    LDP X19, X20, [SP], #48\n    RET\n"
 }
 
 fn helper_join_bytes() -> string {

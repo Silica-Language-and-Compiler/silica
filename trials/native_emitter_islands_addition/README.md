@@ -54,3 +54,8 @@ Run: `make -C native_emitter_islands_addition integrate`, or `make integrate TRI
 
 19. `case_on_<predicate>_<kind>` with predicate `contains`, `starts_with`, `ends_with` and kind `bool`, `string`, `int`: a `case <predicate>(word, "ica") of { true -> ..; false -> .. }` whose arms are a boolean, a string or an int64, in three positions (whole function body, under a binding, inside a behaviour's reply tuple).
 20. `const_2_pow_62`: the 19-digit constant 4611686018427387904 returned, printed, compared and used in arithmetic.
+
+## Slice 5d additions
+
+21. `print_statement_call_wide`: bare `print_int64(big());` (4294967296 + 7) and `print_boolean(yes());` inside a `trial_support_atom@run` lambda.
+22. `print_statement_call_in_int_main`: the same two statements directly in `fn main() -> int64`.

@@ -38,6 +38,8 @@ export add_description_rows/2;
 export add_description_rows_from_world/2;
 export no_description_world/0;
 export marker_expected/2;
+export device_read_source_type/3;
+export widen_device_read/3;
 export marker_type/1;
 export register_row/3;
 export row_offset/1;
@@ -85,6 +87,53 @@ fn marker_expected(expr: { nodes: List[{ kind: int64, value: string, name: strin
     case m == "" of {
         true -> expected_type;
         false -> m
+    }
+}
+
+// Device reads in the type the binding asks for (Lee 2026-12-15, decision A; the type checker's rule is
+// type_checker_expressions_helpers@device_read_widens). Answers the hardware's type a read is made in
+// when the context asks for a strictly wider integer type that holds every value of it, "" otherwise:
+//   `x: int64 <- peek(w, :r) impl Register32 {}`  -> "uint32" (only a marked PEEK: a marker on any
+//                                                    other expression asserts its type, never widens)
+//   `x: int64 <- board_pack@crystal_hz()`          -> "uint32" (a call into board_pack / board_pack_*,
+//                                                    its declared result as the SIR infers it)
+// The caller lowers the read at that type and wraps it with widen_device_read.
+fn device_read_source_type(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_type: string) -> string {
+    case type_checker_expressions_helpers@is_integer_type_name(expected_type) of {
+        false -> "";
+        true -> case type_checker_expressions_helpers@expr_kind(expr) of {
+            2 -> {
+                m: string <- marker_type(type_checker_expressions_helpers@expr_value(expr));
+                inner: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- type_checker_expressions_helpers@expr_child_inner(expr);
+                case m != "" and type_checker_expressions_helpers@expr_kind(inner) == 4 and type_checker_expressions_helpers@expr_name(inner) == "peek" and is_device_prim_call(context, inner) and type_checker_expressions_helpers@device_read_widens(m, expected_type) of {
+                    true -> m;
+                    false -> ""
+                }
+            };
+            4 -> case type_checker_expressions_helpers@is_board_pack_call_name(type_checker_expressions_helpers@expr_name(expr)) of {
+                false -> "";
+                true -> {
+                    declared: string <- terms_helpers@sir_infer_expr_type(context, expr);
+                    case type_checker_expressions_helpers@device_read_widens(declared, expected_type) of {
+                        true -> declared;
+                        false -> ""
+                    }
+                }
+            };
+            _: int64 -> ""
+        }
+    }
+}
+
+// The read `raw`, made in `source` (uint8 / uint16 / uint32), produced in `wanted`: a zero extension in
+// the register. int64 / uint64 use the internal widening prims (value = the source type: UXTB / UXTH /
+// UXTW, the high word cleared on the 32-bit boards); a 16- or 32-bit `wanted` uses tr_narrow, which
+// keeps a value that already fits its width unchanged. No surface name reaches these prims.
+fn widen_device_read(source: string, wanted: string, raw: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    case wanted of {
+        "int64" -> sir_ast@make_sir_term(6, "int64", source, "tr_to_int64", raw, sir_ast@dummy_sir_term());
+        "uint64" -> sir_ast@make_sir_term(6, "uint64", source, "tr_to_uint64", raw, sir_ast@dummy_sir_term());
+        _: string -> sir_ast@make_sir_term(6, wanted, "", "tr_narrow", raw, sir_ast@dummy_sir_term())
     }
 }
 

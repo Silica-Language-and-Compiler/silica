@@ -23,6 +23,9 @@ def normalized_text(path):
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"(?m)^(\d+)(\[silica\])", r"\1\n\2", text)
     text = re.sub(r"(?m)^(done)(\[silica\])", r"\1\n\2", text)
+    # The runtime writes this note to stderr, so it can land inside a line the trial is printing
+    # ("other: " + note + "0"). Strip exactly that text and the newline that ends it, leaving the stdout part.
+    text = re.sub(r"(?<=[^\n])\[silica\] root actor exited \(no supervisor\)\n", "", text)
     # A process-fatal abort line (spec §15.4.5.5) keeps only its reason: the abort site's address
     # differs between builds and targets, as ../normalize_fatal_reports.awk folds it. The line can
     # follow program output that had no newline yet, so it is split onto a line of its own.

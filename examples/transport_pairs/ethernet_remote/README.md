@@ -200,10 +200,10 @@ remote toolchain (`copying silica-999958-linux-x86_64 to the remote toolchain`, 
 3. **The compiler defects found by `../usb_silica_pair`.**
    - A nested tagged tuple written inline in `encode` is encoded flattened, so each term is bound to an annotated
      name before `encode`.
-   - A `to_int64(...)` written as an argument can clobber an earlier argument, so its result is bound to a name
-     first.
+   - A conversion call written as an argument could clobber an earlier argument. The conversions no longer exist
+     (the decoded id is an `int64` at its source), so this workaround is gone.
 
-   Neither defect is fixed, so both workarounds are kept on both ends.
+   The first defect is not fixed, so its workaround is kept on both ends.
 
 4. **`silica_sockets.c` and strict C11 on glibc.** Under `-std=c11` alone, glibc hides `cfmakeraw`. Like the trials
    (`trials/ffi_addition/fixtures.mk`), `build_linux.sh` compiles the file with `-D_GNU_SOURCE`.

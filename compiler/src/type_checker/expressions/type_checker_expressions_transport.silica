@@ -17,27 +17,37 @@
 
 // Type checking of the transport builtins (transport_serialization_design.md §9.2): byte_at,
 // byte_slice, bytes_of, join_bytes, atom_name, atom_index_of_name, atom_of_bits, the float bit
-// casts and conversions, and the integer width conversions to_int64 / to_uint64 / to_int8 ...
-// to_uint32. The argument and result types are the one table the SIR lowering reads
-// (transport_calls), so the checker and the code generator cannot disagree about a builtin.
-// Every one is pure (effect []); encode / decode are checked in type_checker_expressions_wire.
+// casts and the char code pair. The argument and result types are the one table the SIR lowering
+// reads (transport_calls), so the checker and the code generator cannot disagree about a builtin.
+// encode / decode are checked in type_checker_expressions_wire.
+//
+// The language has no type conversions: to_int8 .. to_uint64 and the float width conversions are
+// not builtins (a call is the ordinary unknown function, E2007). byte_at answers the byte in the
+// integer type its context expects and bytes_of takes a list of any integer type, so a value goes
+// to and from bytes in its own type (transport_calls has the rule).
+//
+// Those typed forms belong to the wire protocols only (Lee 2026-12-15, decision B). Inside a built-in
+// wire module (compiler/stdlib/wire_<fmt>.silica for a wire format the language names,
+// transport_types@known_wire_format) and inside the encode / decode functions the compiler derives
+// for a unit (transport_pipeline lexes them as "<file> (derived)"), byte_at answers any integer type
+// and bytes_of takes a list of any integer type. Everywhere else byte_at answers int64 and bytes_of
+// takes List[int64, mem(normal)]: a typed use is E2003, so a program has no route from one integer
+// type to another through bytes.
 
 use type_checker_core;
 use type_checker_expressions_helpers;
 use type_checker_expressions_actors;
+use type_checker_expressions_device;
 use type_checker_tuple_decompose_helpers;
 use type_interner_core;
 use transport_calls;
+use transport_types;
 
 export is_transport_builtin_name/1;
 export check_transport_builtin/6;
 
 fn is_transport_builtin_name(n: string) -> boolean {
     transport_calls@is_transport_builtin(n)
-}
-
-fn is_integer_type_name(t: string) -> boolean {
-    t == "int64" or t == "int32" or t == "int16" or t == "int8" or t == "uint64" or t == "uint32" or t == "uint16" or t == "uint8" or t == "int"
 }
 
 fn arg_expr_at(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, i: int64) -> { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } {
@@ -67,7 +77,7 @@ fn check_transport_builtin(expr: { nodes: List[{ kind: int64, value: string, nam
     n: int64 <- transport_calls@transport_arg_count(name);
     ac: int64 <- type_checker_expressions_actors@count_chain_args(expr);
     // con_time_eq / con_time_lt / con_time_select are described in specification §7.3.2; the other
-    // transport built-ins (byte_at, byte_slice, bytes_of, join_bytes, the bit, atom and width conversions)
+    // transport built-ins (byte_at, byte_slice, bytes_of, join_bytes, the bit and atom built-ins)
     // in §22.19. Every error of a call cites the section of the built-in called.
     arity_sect: string <- case transport_calls@is_con_time_builtin(name) of { true -> "sect7.3.2"; false -> "sect22.19" };
     case ac == n of {
@@ -77,15 +87,31 @@ fn check_transport_builtin(expr: { nodes: List[{ kind: int64, value: string, nam
             // every operand and the result. T is the type the context expects when that is an unsigned
             // integer type, else the type inferred for the first operand.
             is_ct: boolean <- transport_calls@is_con_time_builtin(name);
-            operand_type: string <- case name == "to_int64" or name == "to_uint64" of {
+            // byte_at is typed by its context (the integer type expected, else int64) and bytes_of by
+            // its argument (a list of any integer type): transport_calls@con_time_operand_type.
+            // Outside a wire module or a shipped board driver (typed_bytes_allowed) they are read as if the context named no
+            // integer type and the argument were untyped: byte_at is int64, bytes_of takes List[int64].
+            is_byte_builtin: boolean <- name == "byte_at" or name == "bytes_of";
+            typed_ok: boolean <- is_byte_builtin and typed_bytes_allowed(type_checker_expressions_helpers@expr_loc(expr), context);
+            inferred_first: string <- case is_ct or is_byte_builtin of {
                 true -> type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_inner(expr), context);
-                false -> case is_ct of {
-                    true -> transport_calls@con_time_operand_type(name, type_checker_expressions_helpers@expect_surf(context, expected_type), type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_inner(expr), context));
+                false -> ""
+            };
+            operand_type: string <- case is_ct or typed_ok of {
+                true -> transport_calls@con_time_operand_type(name, type_checker_expressions_helpers@expect_surf(context, expected_type), inferred_first);
+                false -> case is_byte_builtin of {
+                    true -> transport_calls@con_time_operand_type(name, "", "");
                     false -> ""
                 }
             };
-            case (name == "to_int64" or name == "to_uint64") and is_integer_type_name(operand_type) == false of {
-                true -> type_checker_core@type_check_err("E2003", type_checker_expressions_helpers@expr_loc(expr), concat(concat(name, " expects an integer argument bound to a typed name; got "), case length_bytes(operand_type) == 0 of { true -> "an expression whose type is not inferred (bind it first)"; false -> operand_type }), "sect22.19");
+            // bytes_of over a list of a narrow or unsigned integer type outside a wire module.
+            untyped_list: string <- transport_calls@con_time_operand_type("bytes_of", "", "");
+            narrow_list: string <- case name == "bytes_of" and typed_ok == false of {
+                true -> transport_calls@con_time_operand_type("bytes_of", "", inferred_first);
+                false -> untyped_list
+            };
+            case narrow_list != untyped_list of {
+                true -> type_checker_core@type_check_err("E2003", type_checker_expressions_helpers@expr_loc(expr), concat(concat(concat(name, " takes "), untyped_list), concat(", got ", narrow_list)), arity_sect);
                 false -> case is_ct and transport_calls@is_con_time_operand_type(operand_type) == false of {
                 true -> type_checker_core@type_check_err("E2003", type_checker_expressions_helpers@expr_loc(expr), concat(concat(name, " works on uint8, uint16, uint32 or uint64 values, every operand and the result of one type; got "), case length_bytes(operand_type) == 0 of { true -> "an expression whose type is not inferred (bind the result to a typed name)"; false -> operand_type }), "sect7.3.2");
                 false -> {
@@ -102,8 +128,56 @@ fn check_transport_builtin(expr: { nodes: List[{ kind: int64, value: string, nam
                         }
                     }
                 }
-                }
+            }
             }
         }
     }
+}
+
+// May byte_at answer, and bytes_of take, an integer type other than int64 at `loc`? Only inside a
+// built-in wire module (wire_<fmt> for a format the language names), inside the encode / decode
+// functions the compiler derives for a unit, which are lexed as "<unit file> (derived)"
+// (transport_pipeline), or inside one of the board's shipped device_* driver modules (Lee
+// 2026-12-15, decision A). A program cannot name a file of the first two kinds: the wire modules
+// are the compiler's own stdlib units and the "(derived)" suffix is not a path a unit can have.
+// Module names are free, though (any program may write a device_* worker), and the drivers reach
+// the compiler as copies (run_app.sh copies extra_sources into its own src/), so neither the
+// device_ prefix nor the path can tell a shipped driver; the shipped drivers are named one by one.
+fn typed_bytes_allowed(loc: { file: string, line: int64, column: int64, offset: int64 }, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) -> boolean {
+    module_name: string <- type_checker_expressions_device@module_of_location(loc, context);
+    is_derived_file(loc.file) or is_wire_module_name(module_name) or is_shipped_device_driver(module_name)
+}
+
+// The device_* driver modules shipped in src/emitter/ESP32-S3_raw/board/apps/device_lib (the
+// STM32-L476RG_raw device_lib has none yet). A new shipped driver that needs the typed forms is
+// added here.
+fn is_shipped_device_driver(name: string) -> boolean {
+    case name of {
+        "device_buzzer" -> true;
+        "device_esp32s3_gpio" -> true;
+        "device_esp32s3_i2c0" -> true;
+        "device_esp32s3_ledc" -> true;
+        "device_esp32s3_rmt" -> true;
+        "device_esp32s3_spi2" -> true;
+        "device_esp32s3_uart" -> true;
+        "device_esp32s3_uart1" -> true;
+        "device_esp32s3_usb_serial_jtag" -> true;
+        "device_mma8452q" -> true;
+        "device_st7789" -> true;
+        "device_st7789_text" -> true;
+        "device_ws2813b" -> true;
+        _: string -> false
+    }
+}
+
+fn is_derived_file(f: string) -> boolean {
+    suffix: string <- " (derived)";
+    n: int64 <- length_bytes(f);
+    m: int64 <- length_bytes(suffix);
+    n > m and substring(f, n - m, n) == suffix
+}
+
+fn is_wire_module_name(name: string) -> boolean {
+    n: int64 <- length_bytes(name);
+    n > 5 and substring(name, 0, 5) == "wire_" and transport_types@known_wire_format(substring(name, 5, n))
 }

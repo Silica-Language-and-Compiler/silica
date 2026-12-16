@@ -1766,15 +1766,13 @@ fn tco_param_pieces_frame_free(s: string, i: int64) -> boolean {
     }
 }
 
-// Every "|" of s from i on: one fewer than the parameters when no type of the list spells a "|" itself,
-// which is when param_type_at_index answers one type a parameter.
-fn tco_count_bars(s: string, i: int64) -> int64 {
-    case i >= length_bytes(s) of {
-        true -> 0;
-        false -> case substring(s, i, i + 1) == "|" of {
-            true -> 1 + tco_count_bars(s, i + 1);
-            false -> tco_count_bars(s, i + 1)
-        }
+// Parameter idx's whole type: the list split at parameter boundaries only (tco_param_boundary), a
+// sum-typed parameter answered with every alternative, where param_type_at_index answers its first.
+fn tco_param_type_whole(s: string, i: int64, idx: int64) -> string {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case idx <= 0 or e >= length_bytes(s) of {
+        true -> substring(s, i, e);
+        false -> tco_param_type_whole(s, e + 1, idx - 1)
     }
 }
 
@@ -1798,16 +1796,20 @@ fn tco_count_bars(s: string, i: int64) -> int64 {
 
 // The home bytes of parameter i: 0 for a scalar word (both predicates: is_frame_free_scalar_type alone
 // also answers true for a sum such as `:none | string`), the node's bytes rounded to 16 for a flat record
-// or tuple that arrives as a pointer in an X register, -1 for anything else.
+// or tuple that arrives as a pointer in an X register, -1 for anything else. The type is judged whole
+// (tco_param_type_whole): a sum-typed parameter is a scalar word only when every alternative is an atom
+// or a scalar, so `:up | :down` has no home and `:none | string` stops the homes; judged by its first
+// alternative (param_type_at_index), `:none | string` would pass as the atom `:none`. The register is
+// still found from param_type_at_index's text, as every other caller of param_reg_for_index does.
 fn tco_home_param_bytes(param_types: string, i: int64) -> int64 {
-    t: string <- param_type_at_index(param_types, i);
+    t: string <- tco_param_type_whole(param_types, 0, i);
     case reg_conventions@is_frame_free_scalar_type(t) and term_message_copy@ev_type_scalar_word(t) of {
         true -> 0;
         false -> case term_message_copy@ev_type_flat_aggregate(t) and (reg_conventions@is_tuple_type(t) == false or reg_conventions@is_sret_tuple_type(t)) of {
             false -> 0 - 1;
             true -> {
                 b: int64 <- prims_tuple@sret_aggregate_copy_bytes(t);
-                r: string <- param_reg_for_index(param_types, i, t);
+                r: string <- param_reg_for_index(param_types, i, param_type_at_index(param_types, i));
                 case b > 0 and b % 8 == 0 and length_bytes(r) >= 2 and substring(r, 0, 1) == "X" of {
                     true -> (b + 15) / 16 * 16;
                     false -> 0 - 1
@@ -1834,9 +1836,12 @@ fn tco_home_sum(param_types: string, n: int64, i: int64, acc: int64) -> int64 {
 // result, at least one flat aggregate parameter and no other pointer-carrying one. `spill` is its slot
 // area without the homes; the home base must stay within one SUB immediate of X29.
 fn tco_home_bytes(return_type: string, param_types: string, nparams: int64, tco_on: boolean, spill: int64) -> int64 {
-    // The homes read each parameter's type and register through param_type_at_index: a list in which a
-    // type spells a "|" (a sum, or a record with a sum field) has none.
-    case tco_on and tco_count_bars(param_types, 0) + 1 == nparams and reg_conventions@is_frame_free_scalar_type(return_type) and term_message_copy@ev_type_scalar_word(return_type) of {
+    // The homes read each parameter's whole type (tco_param_type_whole), so a sum-typed parameter or a
+    // record with a sum field (`{ mode: :on | :off, n: int64 }`) is judged like any other; only a list
+    // that does not split into one type a parameter (tco_param_pieces) has none. The old test (no "|"
+    // in any type) left such a loop on its dynamic part, 32 bytes of stack a turn
+    // (trials/loop_homes_addition/atom_field_and_atom_sum_param_1m_turns faulted off main's 8 MB stack).
+    case tco_on and tco_param_pieces(param_types, 0) == nparams and reg_conventions@is_frame_free_scalar_type(return_type) and term_message_copy@ev_type_scalar_word(return_type) of {
         false -> 0;
         true -> {
             h: int64 <- tco_home_sum(param_types, nparams, 0, 0);

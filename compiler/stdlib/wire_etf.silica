@@ -28,11 +28,28 @@
 // 100 ATOM_EXT, 104 SMALL_TUPLE_EXT, 105 LARGE_TUPLE_EXT, 106 NIL_EXT, 107 STRING_EXT,
 // 108 LIST_EXT, 109 BINARY_EXT, 110 SMALL_BIG_EXT, 111 LARGE_BIG_EXT, 115 SMALL_ATOM_EXT,
 // 116 MAP_EXT, 118 ATOM_UTF8_EXT, 119 SMALL_ATOM_UTF8_EXT.
+//
+// No type conversions. The language has none, so every integer width has its own encoder and its
+// own decoder, and each works in the value's own type from first to last. The two byte builtins
+// are what makes that possible: `bytes_of` takes a list of any integer type and writes the low
+// byte of each element, and `byte_at` answers the byte in the integer type its binding names. An
+// encoder shifts the value in its own type (`shr` unsigned, `sar` signed) and hands the pieces to
+// `bytes_of`; a decoder checks the range on the frame's bytes (read as int64, the type of a
+// position and of a tag) and then builds the value from bytes read in the value's type. A value
+// that does not fit the decoder's type is `:out_of_range`; no value of a wider type is ever made.
+// ETF has one float form, NEW_FLOAT_EXT, a float64: float32 and float16 have no encoder here and a
+// type that holds one is rejected for `(:etf)` at compile time (E2419).
 
 export term_prefix/0;
 export enc_unit/0;
 export enc_boolean/1;
+export enc_int8/1;
+export enc_int16/1;
+export enc_int32/1;
 export enc_int64/1;
+export enc_uint8/1;
+export enc_uint16/1;
+export enc_uint32/1;
 export enc_uint64/1;
 export enc_float64/1;
 export enc_string/1;
@@ -45,7 +62,13 @@ export list_tail/1;
 export map_header/1;
 export enc_key/1;
 export dec_prefix/2;
+export dec_int8/2;
+export dec_int16/2;
+export dec_int32/2;
 export dec_int64/2;
+export dec_uint8/2;
+export dec_uint16/2;
+export dec_uint32/2;
 export dec_uint64/2;
 export dec_float64/2;
 export dec_boolean/2;
@@ -91,26 +114,20 @@ fn b3(a: int64, b: int64, c: int64) -> string {
     end
 }
 
-fn byte_of(u: uint64, shift: int64) -> int64 {
-    mask: uint64 <- 255;
-    m: uint64 <- (u shr shift) band mask;
-    to_int64(m)
-}
-
-// tag, then the low 32 bits of u, big-endian.
-fn be32(tag: int64, u: uint64) -> string {
+// tag, then the low 32 bits of v, big-endian (bytes_of writes the low byte of each element).
+fn be32(tag: int64, v: int64) -> string {
     sequence proc[mem(normal), transport]
-        xs: List[int64, mem(normal)] <- [tag, byte_of(u, 24), byte_of(u, 16), byte_of(u, 8), byte_of(u, 0)];
+        xs: List[int64, mem(normal)] <- [tag, (v sar 24), (v sar 16), (v sar 8), v];
         out: string <- bytes_of(xs)
     produces
         pure out
     end
 }
 
-// tag, then the 64 bits of u, big-endian.
-fn be64(tag: int64, u: uint64) -> string {
+// tag, then the 64 bits of v, big-endian.
+fn be64(tag: int64, v: int64) -> string {
     sequence proc[mem(normal), transport]
-        xs: List[int64, mem(normal)] <- [tag, byte_of(u, 56), byte_of(u, 48), byte_of(u, 40), byte_of(u, 32), byte_of(u, 24), byte_of(u, 16), byte_of(u, 8), byte_of(u, 0)];
+        xs: List[int64, mem(normal)] <- [tag, (v sar 56), (v sar 48), (v sar 40), (v sar 32), (v sar 24), (v sar 16), (v sar 8), v];
         out: string <- bytes_of(xs)
     produces
         pure out
@@ -158,24 +175,19 @@ fn node_name() -> string {
     "nonode@nohost"
 }
 
-fn enc_actor_ref(w: int64) -> string {
-    u: uint64 <- to_uint64(w);
-    mask: uint64 <- 4294967295;
-    id: uint64 <- u band mask;
-    serial: uint64 <- u shr 32;
-    zero: uint64 <- 0;
-    join2(join2(b1(88), enc_atom_name(node_name())), join2(join2(be32_raw(id), be32_raw(serial)), be32_raw(zero)))
-}
-
-fn be32_raw(u: uint64) -> string {
+// id, serial and creation: the low 32 bits of w, its high 32 bits and four zero bytes.
+fn actor_ref_words(w: int64) -> string {
     sequence proc[mem(normal), transport]
-        xs: List[int64, mem(normal)] <- [byte_of(u, 24), byte_of(u, 16), byte_of(u, 8), byte_of(u, 0)];
+        xs: List[int64, mem(normal)] <- [(w sar 24), (w sar 16), (w sar 8), w, (w sar 56), (w sar 48), (w sar 40), (w sar 32), 0, 0, 0, 0];
         out: string <- bytes_of(xs)
     produces
         pure out
     end
 }
 
+fn enc_actor_ref(w: int64) -> string {
+    join2(join2(b1(88), enc_atom_name(node_name())), actor_ref_words(w))
+}
 
 fn enc_boolean(v: boolean) -> string {
     case v of {
@@ -184,38 +196,221 @@ fn enc_boolean(v: boolean) -> string {
     }
 }
 
-// The number of bytes in the magnitude m (at least 1).
-fn digit_count(m: uint64, acc: int64) -> int64 {
-    zero: uint64 <- 0;
-    case m == zero of {
-        true -> case acc == 0 of { true -> 1; false -> acc };
-        false -> digit_count(m shr 8, acc + 1)
+// ---- integer encoders ------------------------------------------------------------------------------
+// Integers are written in the smallest ETF form that holds them (§4.3 of the design): 0 .. 255 as
+// SMALL_INTEGER_EXT, the rest of the signed 32-bit range as INTEGER_EXT, anything else as
+// SMALL_BIG_EXT (110, digit count, sign, the magnitude's bytes least significant first). Each width
+// has its fragment builders, a list of its own type handed to bytes_of.
+
+fn two_int8(a: int8, b: int8) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int8, mem(normal)] <- [a, b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn five_int8(a: int8, b: int8, c: int8, d: int8, e: int8) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int8, mem(normal)] <- [a, b, c, d, e];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn two_int16(a: int16, b: int16) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int16, mem(normal)] <- [a, b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn five_int16(a: int16, b: int16, c: int16, d: int16, e: int16) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int16, mem(normal)] <- [a, b, c, d, e];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn two_int32(a: int32, b: int32) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int32, mem(normal)] <- [a, b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn five_int32(a: int32, b: int32, c: int32, d: int32, e: int32) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int32, mem(normal)] <- [a, b, c, d, e];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn two_uint8(a: uint8, b: uint8) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint8, mem(normal)] <- [a, b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn two_uint16(a: uint16, b: uint16) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint16, mem(normal)] <- [a, b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn five_uint16(a: uint16, b: uint16, c: uint16, d: uint16, e: uint16) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint16, mem(normal)] <- [a, b, c, d, e];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn two_uint32(a: uint32, b: uint32) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint32, mem(normal)] <- [a, b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn four_uint32(a: uint32, b: uint32, c: uint32, d: uint32) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint32, mem(normal)] <- [a, b, c, d];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn five_uint32(a: uint32, b: uint32, c: uint32, d: uint32, e: uint32) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint32, mem(normal)] <- [a, b, c, d, e];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn two_uint64(a: uint64, b: uint64) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint64, mem(normal)] <- [a, b];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn five_uint64(a: uint64, b: uint64, c: uint64, d: uint64, e: uint64) -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[uint64, mem(normal)] <- [a, b, c, d, e];
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+fn enc_int8(v: int8) -> string {
+    zero: int8 <- 0;
+    small: int8 <- 97;
+    wide: int8 <- 98;
+    case v >= zero of {
+        true -> two_int8(small, v);
+        false -> {
+            ext: int8 <- v sar 7;
+            five_int8(wide, ext, ext, ext, v)
+        }
     }
 }
 
-// The little-endian digits d(i) .. d(0) of m prepended onto acc.
-fn digits_from(m: uint64, i: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
-    case i < 0 of {
+fn enc_int16(v: int16) -> string {
+    zero: int16 <- 0;
+    top: int16 <- 255;
+    small: int16 <- 97;
+    wide: int16 <- 98;
+    case v >= zero and v <= top of {
+        true -> two_int16(small, v);
+        false -> {
+            ext: int16 <- v sar 15;
+            hi: int16 <- v sar 8;
+            five_int16(wide, ext, ext, hi, v)
+        }
+    }
+}
+
+fn enc_int32(v: int32) -> string {
+    zero: int32 <- 0;
+    top: int32 <- 255;
+    small: int32 <- 97;
+    wide: int32 <- 98;
+    case v >= zero and v <= top of {
+        true -> two_int32(small, v);
+        false -> {
+            s24: int32 <- v sar 24;
+            s16: int32 <- v sar 16;
+            s8: int32 <- v sar 8;
+            five_int32(wide, s24, s16, s8, v)
+        }
+    }
+}
+
+// The number of bytes in the magnitude m (at least 1).
+fn digit_count(m: int64, acc: int64) -> int64 {
+    case m == 0 of {
+        true -> case acc == 0 of { true -> 1; false -> acc };
+        false -> digit_count(m / 256, acc + 1)
+    }
+}
+
+// The n digits of the magnitude m, least significant first, in front of acc.
+fn digits_from(m: int64, n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case n <= 0 of {
         true -> acc;
         false -> {
             sequence proc[mem(normal)]
-                acc2: List[int64, mem(normal)] <- prepend[int64, mem(normal)](byte_of(m, 8 * i), acc)
+                higher: List[int64, mem(normal)] <- digits_from(m / 256, n - 1, acc);
+                out: List[int64, mem(normal)] <- prepend[int64, mem(normal)](m, higher)
             produces
-                pure digits_from(m, i - 1, acc2)
+                pure out
             end
         }
     }
 }
 
-// SMALL_BIG_EXT of a magnitude and sign (0 positive, 1 negative): 110, n, sign, n digits.
-fn small_big(sign: int64, m: uint64) -> string {
+// SMALL_BIG_EXT of a magnitude (0 <= m) and sign (0 positive, 1 negative): 110, n, sign, n digits.
+fn small_big(sign: int64, m: int64) -> string {
     sequence proc[mem(normal), transport]
         n: int64 <- digit_count(m, 0);
         none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
-        digits: List[int64, mem(normal)] <- digits_from(m, n - 1, none);
-        with_sign: List[int64, mem(normal)] <- prepend[int64, mem(normal)](sign, digits);
-        with_n: List[int64, mem(normal)] <- prepend[int64, mem(normal)](n, with_sign);
-        xs: List[int64, mem(normal)] <- prepend[int64, mem(normal)](110, with_n);
+        digits: List[int64, mem(normal)] <- digits_from(m, n, none);
+        body: string <- bytes_of(digits)
+    produces
+        pure join2(b3(110, n, sign), body)
+    end
+}
+
+// The least int64, -2^63: its magnitude has no int64, so its eight digits are written out.
+fn least_int64_big() -> string {
+    sequence proc[mem(normal), transport]
+        xs: List[int64, mem(normal)] <- [110, 8, 1, 0, 0, 0, 0, 0, 0, 0, 128];
         out: string <- bytes_of(xs)
     produces
         pure out
@@ -226,52 +421,129 @@ fn enc_int64(v: int64) -> string {
     case v >= 0 and v <= 255 of {
         true -> b2(97, v);
         false -> case v >= -2147483648 and v <= 2147483647 of {
-            true -> be32(98, to_uint64(v));
+            true -> be32(98, v);
             false -> case v < 0 of {
-                true -> {
-                    neg: int64 <- 0 - v;
-                    small_big(1, to_uint64(neg))
-                };
-                false -> small_big(0, to_uint64(v))
+                false -> small_big(0, v);
+                // v + 2^63 - 1 is below zero for the least int64 alone.
+                true -> case v + 9223372036854775807 < 0 of {
+                    true -> least_int64_big();
+                    false -> small_big(1, 0 - v)
+                }
             }
         }
     }
 }
 
-// Integers are written in the smallest ETF form that holds them (§4.3 of the design).
-fn enc_uint64(v: uint64) -> string {
-    small_max: uint64 <- 255;
-    int_max: uint64 <- 2147483647;
-    case v <= small_max of {
-        true -> b2(97, to_int64(v));
+fn enc_uint8(v: uint8) -> string {
+    small: uint8 <- 97;
+    two_uint8(small, v)
+}
+
+fn enc_uint16(v: uint16) -> string {
+    zero: uint16 <- 0;
+    top: uint16 <- 255;
+    small: uint16 <- 97;
+    wide: uint16 <- 98;
+    case v <= top of {
+        true -> two_uint16(small, v);
+        false -> {
+            hi: uint16 <- v shr 8;
+            five_uint16(wide, zero, zero, hi, v)
+        }
+    }
+}
+
+fn enc_uint32(v: uint32) -> string {
+    top: uint32 <- 255;
+    int_max: uint32 <- 2147483647;
+    small: uint32 <- 97;
+    wide: uint32 <- 98;
+    s24: uint32 <- v shr 24;
+    s16: uint32 <- v shr 16;
+    s8: uint32 <- v shr 8;
+    case v <= top of {
+        true -> two_uint32(small, v);
         false -> case v <= int_max of {
-            true -> be32(98, v);
-            false -> small_big(0, v)
+            true -> five_uint32(wide, s24, s16, s8, v);
+            // 2^31 and above: SMALL_BIG_EXT with four digits, least significant first.
+            false -> join2(b3(110, 4, 0), four_uint32(v, s8, s16, s24))
+        }
+    }
+}
+
+fn digit_count_uint64(m: uint64, acc: int64) -> int64 {
+    zero: uint64 <- 0;
+    case m == zero of {
+        true -> case acc == 0 of { true -> 1; false -> acc };
+        false -> digit_count_uint64(m shr 8, acc + 1)
+    }
+}
+
+fn digits_from_uint64(m: uint64, n: int64, acc: List[uint64, mem(normal)]) -> List[uint64, mem(normal)] {
+    case n <= 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[mem(normal)]
+                higher: List[uint64, mem(normal)] <- digits_from_uint64(m shr 8, n - 1, acc);
+                out: List[uint64, mem(normal)] <- prepend[uint64, mem(normal)](m, higher)
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+fn small_big_uint64(m: uint64) -> string {
+    sequence proc[mem(normal), transport]
+        n: int64 <- digit_count_uint64(m, 0);
+        none: List[uint64, mem(normal)] <- empty[uint64, mem(normal)]();
+        digits: List[uint64, mem(normal)] <- digits_from_uint64(m, n, none);
+        body: string <- bytes_of(digits)
+    produces
+        pure join2(b3(110, n, 0), body)
+    end
+}
+
+fn enc_uint64(v: uint64) -> string {
+    top: uint64 <- 255;
+    int_max: uint64 <- 2147483647;
+    small: uint64 <- 97;
+    wide: uint64 <- 98;
+    case v <= top of {
+        true -> two_uint64(small, v);
+        false -> case v <= int_max of {
+            true -> {
+                s24: uint64 <- v shr 24;
+                s16: uint64 <- v shr 16;
+                s8: uint64 <- v shr 8;
+                five_uint64(wide, s24, s16, s8, v)
+            };
+            false -> small_big_uint64(v)
         }
     }
 }
 
 fn enc_float64(v: float64) -> string {
     bits: int64 <- float64_bits(v);
-    be64(70, to_uint64(bits))
+    be64(70, bits)
 }
 
 fn enc_string(v: string) -> string {
     n: int64 <- length_bytes(v);
-    join2(be32(109, to_uint64(n)), v)
+    join2(be32(109, n), v)
 }
 
 fn tuple_header(arity: int64) -> string {
     case arity <= 255 of {
         true -> b2(104, arity);
-        false -> be32(105, to_uint64(arity))
+        false -> be32(105, arity)
     }
 }
 
 fn list_header(n: int64) -> string {
     case n == 0 of {
         true -> b1(106);
-        false -> be32(108, to_uint64(n))
+        false -> be32(108, n)
     }
 }
 
@@ -283,7 +555,7 @@ fn list_tail(n: int64) -> string {
 }
 
 fn map_header(n: int64) -> string {
-    be32(116, to_uint64(n))
+    be32(116, n)
 }
 
 // ---- cursor decoders --------------------------------------------------------------------------------
@@ -299,6 +571,65 @@ fn tag_at(bs: string, pos: int64) -> int64 {
         pure b
     end
 }
+
+// The byte at pos in each of the other integer types: 0 .. 255, and for int8 the byte's two's
+// complement value (128 .. 255 are -128 .. -1).
+fn at_int8(bs: string, pos: int64) -> int8 {
+    sequence proc[transport]
+        b: int8 <- byte_at(bs, pos)
+    produces
+        pure b
+    end
+}
+
+fn at_int16(bs: string, pos: int64) -> int16 {
+    sequence proc[transport]
+        b: int16 <- byte_at(bs, pos)
+    produces
+        pure b
+    end
+}
+
+fn at_int32(bs: string, pos: int64) -> int32 {
+    sequence proc[transport]
+        b: int32 <- byte_at(bs, pos)
+    produces
+        pure b
+    end
+}
+
+fn at_uint8(bs: string, pos: int64) -> uint8 {
+    sequence proc[transport]
+        b: uint8 <- byte_at(bs, pos)
+    produces
+        pure b
+    end
+}
+
+fn at_uint16(bs: string, pos: int64) -> uint16 {
+    sequence proc[transport]
+        b: uint16 <- byte_at(bs, pos)
+    produces
+        pure b
+    end
+}
+
+fn at_uint32(bs: string, pos: int64) -> uint32 {
+    sequence proc[transport]
+        b: uint32 <- byte_at(bs, pos)
+    produces
+        pure b
+    end
+}
+
+fn at_uint64(bs: string, pos: int64) -> uint64 {
+    sequence proc[transport]
+        b: uint64 <- byte_at(bs, pos)
+    produces
+        pure b
+    end
+}
+
 // The bytes [start, stop) of bs as a new string: byte_slice allocates, so any mem(...) kind beside
 // transport.
 fn slice(bs: string, start: int64, stop: int64) -> string {
@@ -325,35 +656,10 @@ fn i32be(bs: string, pos: int64) -> int64 {
     }
 }
 
-fn u64be(bs: string, pos: int64, i: int64, acc: uint64) -> uint64 {
-    case i >= 8 of {
-        true -> acc;
-        false -> {
-            b: int64 <- tag_at(bs, pos + i);
-            u64be(bs, pos, i + 1, (acc shl 8) bor to_uint64(b))
-        }
-    }
-}
-
-// The little-endian magnitude of n digit bytes at pos.
-fn big_mag(bs: string, pos: int64, i: int64, n: int64, acc: uint64) -> uint64 {
-    case i >= n of {
-        true -> acc;
-        false -> {
-            b: int64 <- tag_at(bs, pos + i);
-            big_mag(bs, pos, i + 1, n, acc bor (to_uint64(b) shl (8 * i)))
-        }
-    }
-}
-
-fn fits_int64(m: uint64) -> boolean {
-    zero: uint64 <- 0;
-    (m shr 63) == zero
-}
-
-fn fits_negative_int64(m: uint64) -> boolean {
-    one: uint64 <- 1;
-    fits_int64(m) or m == (one shl 63)
+// The eight bytes at pos, big-endian, as the int64 with those bits: the high four signed, so the
+// sum never leaves the int64 range.
+fn i64be(bs: string, pos: int64) -> int64 {
+    i32be(bs, pos) * 4294967296 + u32be(bs, pos + 4)
 }
 
 fn dec_prefix(bs: string, pos: int64) -> (:ok, int64) | (:rejected, atom) {
@@ -366,28 +672,114 @@ fn dec_prefix(bs: string, pos: int64) -> (:ok, int64) | (:rejected, atom) {
     }
 }
 
-fn dec_small_big_int64(bs: string, pos: int64) -> (:ok, int64, int64) | (:rejected, atom) {
-    case have(bs, pos, 3) of {
+// ---- integer decoders ------------------------------------------------------------------------------
+// One decoder per width. int_shape reads the term's form and checks that its bytes are in the frame;
+// the decoder of a width then checks, on the bytes, that the number fits its type (`:out_of_range`
+// when it does not) and builds the value in that type.
+
+// The integer term at pos: (:ok, form, n). form 97: one byte at pos + 1, 0 .. 255. form 98: four
+// bytes at pos + 1, a big-endian two's complement number. form 110: n magnitude bytes at pos + 3,
+// least significant first, n at most 8, and the sign byte at pos + 2 (0 positive).
+fn int_shape(bs: string, pos: int64) -> (:ok, int64, int64) | (:rejected, atom) {
+    case have(bs, pos, 1) of {
         false -> (:rejected, :truncated);
-        true -> {
-            n: int64 <- tag_at(bs, pos + 1);
-            sign: int64 <- tag_at(bs, pos + 2);
-            case n > 8 of {
-                true -> (:rejected, :unsupported);
-                false -> case have(bs, pos, 3 + n) of {
-                    false -> (:rejected, :truncated);
-                    true -> {
-                        zero: uint64 <- 0;
-                        m: uint64 <- big_mag(bs, pos + 3, 0, n, zero);
-                        case sign == 0 of {
-                            true -> case fits_int64(m) of {
-                                true -> (:ok, to_int64(m), pos + 3 + n);
-                                false -> (:rejected, :out_of_range)
-                            };
-                            false -> case fits_negative_int64(m) of {
-                                true -> (:ok, 0 - to_int64(m), pos + 3 + n);
-                                false -> (:rejected, :out_of_range)
-                            }
+        true -> case tag_at(bs, pos) of {
+            97 -> case have(bs, pos, 2) of {
+                true -> (:ok, 97, 1);
+                false -> (:rejected, :truncated)
+            };
+            98 -> case have(bs, pos, 5) of {
+                true -> (:ok, 98, 4);
+                false -> (:rejected, :truncated)
+            };
+            110 -> case have(bs, pos, 3) of {
+                false -> (:rejected, :truncated);
+                true -> {
+                    n: int64 <- tag_at(bs, pos + 1);
+                    case n > 8 of {
+                        true -> (:rejected, :unsupported);
+                        false -> case have(bs, pos, 3 + n) of {
+                            true -> (:ok, 110, n);
+                            false -> (:rejected, :truncated)
+                        }
+                    }
+                }
+            };
+            111 -> (:rejected, :unsupported);
+            _: int64 -> (:rejected, :bad_tag)
+        }
+    }
+}
+
+// Is every byte of bs in [lo, hi) equal to x? True for an empty span.
+fn all_bytes(bs: string, lo: int64, hi: int64, x: int64) -> boolean {
+    case lo >= hi of {
+        true -> true;
+        false -> case tag_at(bs, lo) == x of {
+            true -> all_bytes(bs, lo + 1, hi, x);
+            false -> false
+        }
+    }
+}
+
+// The byte that sign-extends the two's complement number whose top byte is at pos.
+fn ext_byte(bs: string, pos: int64) -> int64 {
+    case tag_at(bs, pos) >= 128 of {
+        true -> 255;
+        false -> 0
+    }
+}
+
+// The smaller of n and width: how many magnitude bytes a type of that width can take.
+fn digits_kept(n: int64, width: int64) -> int64 {
+    case n < width of {
+        true -> n;
+        false -> width
+    }
+}
+
+// The top magnitude byte of a width-byte type (the byte at p + width - 1), 0 when the term has fewer.
+fn top_digit(bs: string, p: int64, n: int64, width: int64) -> int64 {
+    case n >= width of {
+        true -> tag_at(bs, p + width - 1);
+        false -> 0
+    }
+}
+
+// May a negative number have this magnitude in a signed type of width bytes? The top byte is below
+// 128, or it is 128 and every lower byte is zero (the type's least value).
+fn negative_fits(bs: string, p: int64, width: int64, top: int64) -> boolean {
+    case top < 128 of {
+        true -> true;
+        false -> case top == 128 of {
+            true -> all_bytes(bs, p, p + width - 1, 0);
+            false -> false
+        }
+    }
+}
+
+// int8 ---------------------------------------------------------------------------------------------
+
+fn big_int8(bs: string, pos: int64, n: int64) -> (:ok, int8, int64) | (:rejected, atom) {
+    zero: int8 <- 0;
+    case n == 0 of {
+        true -> (:ok, zero, pos + 3);
+        false -> case all_bytes(bs, pos + 4, pos + 3 + n, 0) of {
+            false -> (:rejected, :out_of_range);
+            true -> {
+                d: int64 <- tag_at(bs, pos + 3);
+                x: int8 <- at_int8(bs, pos + 3);
+                case tag_at(bs, pos + 2) == 0 of {
+                    true -> case d > 127 of {
+                        true -> (:rejected, :out_of_range);
+                        false -> (:ok, x, pos + 3 + n)
+                    };
+                    false -> case d > 128 of {
+                        true -> (:rejected, :out_of_range);
+                        // The byte 128 read as an int8 is already -128.
+                        false -> case d == 128 of {
+                            true -> (:ok, x, pos + 3 + n);
+                            false -> (:ok, zero - x, pos + 3 + n)
                         }
                     }
                 }
@@ -396,71 +788,377 @@ fn dec_small_big_int64(bs: string, pos: int64) -> (:ok, int64, int64) | (:reject
     }
 }
 
-fn dec_int64(bs: string, pos: int64) -> (:ok, int64, int64) | (:rejected, atom) {
-    case have(bs, pos, 1) of {
-        false -> (:rejected, :truncated);
-        true -> case tag_at(bs, pos) of {
-            97 -> case have(bs, pos, 2) of {
-                true -> (:ok, tag_at(bs, pos + 1), pos + 2);
-                false -> (:rejected, :truncated)
+fn dec_int8(bs: string, pos: int64) -> (:ok, int8, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> case tag_at(bs, pos + 1) > 127 of {
+                true -> (:rejected, :out_of_range);
+                false -> (:ok, at_int8(bs, pos + 1), pos + 2)
             };
-            98 -> case have(bs, pos, 5) of {
-                true -> (:ok, i32be(bs, pos + 1), pos + 5);
-                false -> (:rejected, :truncated)
+            98 -> case all_bytes(bs, pos + 1, pos + 4, ext_byte(bs, pos + 4)) of {
+                false -> (:rejected, :out_of_range);
+                true -> (:ok, at_int8(bs, pos + 4), pos + 5)
             };
-            110 -> dec_small_big_int64(bs, pos);
-            111 -> (:rejected, :unsupported);
-            _: int64 -> (:rejected, :bad_tag)
+            _: int64 -> big_int8(bs, pos, n)
         }
     }
 }
 
-fn dec_uint64(bs: string, pos: int64) -> (:ok, uint64, int64) | (:rejected, atom) {
-    case have(bs, pos, 1) of {
-        false -> (:rejected, :truncated);
-        true -> case tag_at(bs, pos) of {
-            97 -> case have(bs, pos, 2) of {
-                true -> {
-                    b: int64 <- tag_at(bs, pos + 1);
-                    (:ok, to_uint64(b), pos + 2)
-                };
-                false -> (:rejected, :truncated)
-            };
-            98 -> case have(bs, pos, 5) of {
-                false -> (:rejected, :truncated);
-                true -> {
-                    w: int64 <- i32be(bs, pos + 1);
-                    case w < 0 of {
-                        true -> (:rejected, :out_of_range);
-                        false -> (:ok, to_uint64(w), pos + 5)
-                    }
-                }
-            };
-            110 -> case have(bs, pos, 3) of {
-                false -> (:rejected, :truncated);
-                true -> {
-                    n: int64 <- tag_at(bs, pos + 1);
-                    sign: int64 <- tag_at(bs, pos + 2);
-                    case n > 8 of {
-                        true -> (:rejected, :unsupported);
-                        false -> case sign != 0 of {
-                            true -> (:rejected, :out_of_range);
-                            false -> case have(bs, pos, 3 + n) of {
-                                false -> (:rejected, :truncated);
-                                true -> {
-                                    zero: uint64 <- 0;
-                                    (:ok, big_mag(bs, pos + 3, 0, n, zero), pos + 3 + n)
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            111 -> (:rejected, :unsupported);
-            _: int64 -> (:rejected, :bad_tag)
+// int16 --------------------------------------------------------------------------------------------
+
+// The two bytes at p, big-endian two's complement.
+fn be2_int16(bs: string, p: int64) -> int16 {
+    half: int16 <- 128;
+    base: int16 <- 256;
+    hi: int16 <- at_int16(bs, p);
+    lo: int16 <- at_int16(bs, p + 1);
+    case hi >= half of {
+        true -> ((hi - base) * base) + lo;
+        false -> (hi * base) + lo
+    }
+}
+
+// The magnitude bytes p + i down to p, most significant first: acc * 256 + byte.
+fn up_int16(bs: string, p: int64, i: int64, acc: int16) -> int16 {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            base: int16 <- 256;
+            d: int16 <- at_int16(bs, p + i);
+            up_int16(bs, p, i - 1, (acc * base) + d)
         }
     }
 }
+
+// The same magnitude negated: acc * 256 - byte, which reaches the least value without passing it.
+fn down_int16(bs: string, p: int64, i: int64, acc: int16) -> int16 {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            base: int16 <- 256;
+            d: int16 <- at_int16(bs, p + i);
+            down_int16(bs, p, i - 1, (acc * base) - d)
+        }
+    }
+}
+
+fn big_int16(bs: string, pos: int64, n: int64) -> (:ok, int16, int64) | (:rejected, atom) {
+    p: int64 <- pos + 3;
+    zero: int16 <- 0;
+    case all_bytes(bs, p + 2, p + n, 0) of {
+        false -> (:rejected, :out_of_range);
+        true -> {
+            top: int64 <- top_digit(bs, p, n, 2);
+            last: int64 <- digits_kept(n, 2) - 1;
+            case tag_at(bs, pos + 2) == 0 of {
+                true -> case top > 127 of {
+                    true -> (:rejected, :out_of_range);
+                    false -> (:ok, up_int16(bs, p, last, zero), p + n)
+                };
+                false -> case negative_fits(bs, p, 2, top) of {
+                    false -> (:rejected, :out_of_range);
+                    true -> (:ok, down_int16(bs, p, last, zero), p + n)
+                }
+            }
+        }
+    }
+}
+
+fn dec_int16(bs: string, pos: int64) -> (:ok, int16, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> (:ok, at_int16(bs, pos + 1), pos + 2);
+            98 -> case all_bytes(bs, pos + 1, pos + 3, ext_byte(bs, pos + 3)) of {
+                false -> (:rejected, :out_of_range);
+                true -> (:ok, be2_int16(bs, pos + 3), pos + 5)
+            };
+            _: int64 -> big_int16(bs, pos, n)
+        }
+    }
+}
+
+// int32 --------------------------------------------------------------------------------------------
+
+// The four bytes at p, big-endian two's complement.
+fn be4_int32(bs: string, p: int64) -> int32 {
+    half: int32 <- 128;
+    base: int32 <- 256;
+    a: int32 <- at_int32(bs, p);
+    b: int32 <- at_int32(bs, p + 1);
+    c: int32 <- at_int32(bs, p + 2);
+    d: int32 <- at_int32(bs, p + 3);
+    top: int32 <- case a >= half of {
+        true -> a - base;
+        false -> a
+    };
+    ((((((top * base) + b) * base) + c) * base) + d)
+}
+
+fn up_int32(bs: string, p: int64, i: int64, acc: int32) -> int32 {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            base: int32 <- 256;
+            d: int32 <- at_int32(bs, p + i);
+            up_int32(bs, p, i - 1, (acc * base) + d)
+        }
+    }
+}
+
+fn down_int32(bs: string, p: int64, i: int64, acc: int32) -> int32 {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            base: int32 <- 256;
+            d: int32 <- at_int32(bs, p + i);
+            down_int32(bs, p, i - 1, (acc * base) - d)
+        }
+    }
+}
+
+fn big_int32(bs: string, pos: int64, n: int64) -> (:ok, int32, int64) | (:rejected, atom) {
+    p: int64 <- pos + 3;
+    zero: int32 <- 0;
+    case all_bytes(bs, p + 4, p + n, 0) of {
+        false -> (:rejected, :out_of_range);
+        true -> {
+            top: int64 <- top_digit(bs, p, n, 4);
+            last: int64 <- digits_kept(n, 4) - 1;
+            case tag_at(bs, pos + 2) == 0 of {
+                true -> case top > 127 of {
+                    true -> (:rejected, :out_of_range);
+                    false -> (:ok, up_int32(bs, p, last, zero), p + n)
+                };
+                false -> case negative_fits(bs, p, 4, top) of {
+                    false -> (:rejected, :out_of_range);
+                    true -> (:ok, down_int32(bs, p, last, zero), p + n)
+                }
+            }
+        }
+    }
+}
+
+fn dec_int32(bs: string, pos: int64) -> (:ok, int32, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> (:ok, at_int32(bs, pos + 1), pos + 2);
+            98 -> (:ok, be4_int32(bs, pos + 1), pos + 5);
+            _: int64 -> big_int32(bs, pos, n)
+        }
+    }
+}
+
+// int64 --------------------------------------------------------------------------------------------
+
+fn up_int64(bs: string, p: int64, i: int64, acc: int64) -> int64 {
+    case i < 0 of {
+        true -> acc;
+        false -> up_int64(bs, p, i - 1, (acc * 256) + tag_at(bs, p + i))
+    }
+}
+
+fn down_int64(bs: string, p: int64, i: int64, acc: int64) -> int64 {
+    case i < 0 of {
+        true -> acc;
+        false -> down_int64(bs, p, i - 1, (acc * 256) - tag_at(bs, p + i))
+    }
+}
+
+fn big_int64(bs: string, pos: int64, n: int64) -> (:ok, int64, int64) | (:rejected, atom) {
+    p: int64 <- pos + 3;
+    top: int64 <- top_digit(bs, p, n, 8);
+    case tag_at(bs, pos + 2) == 0 of {
+        true -> case top > 127 of {
+            true -> (:rejected, :out_of_range);
+            false -> (:ok, up_int64(bs, p, n - 1, 0), p + n)
+        };
+        false -> case negative_fits(bs, p, 8, top) of {
+            false -> (:rejected, :out_of_range);
+            true -> (:ok, down_int64(bs, p, n - 1, 0), p + n)
+        }
+    }
+}
+
+fn dec_int64(bs: string, pos: int64) -> (:ok, int64, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> (:ok, tag_at(bs, pos + 1), pos + 2);
+            98 -> (:ok, i32be(bs, pos + 1), pos + 5);
+            _: int64 -> big_int64(bs, pos, n)
+        }
+    }
+}
+
+// uint8 --------------------------------------------------------------------------------------------
+
+fn big_uint8(bs: string, pos: int64, n: int64) -> (:ok, uint8, int64) | (:rejected, atom) {
+    zero: uint8 <- 0;
+    case tag_at(bs, pos + 2) != 0 of {
+        true -> (:rejected, :out_of_range);
+        false -> case n == 0 of {
+            true -> (:ok, zero, pos + 3);
+            false -> case all_bytes(bs, pos + 4, pos + 3 + n, 0) of {
+                false -> (:rejected, :out_of_range);
+                true -> (:ok, at_uint8(bs, pos + 3), pos + 3 + n)
+            }
+        }
+    }
+}
+
+fn dec_uint8(bs: string, pos: int64) -> (:ok, uint8, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> (:ok, at_uint8(bs, pos + 1), pos + 2);
+            // A negative INTEGER_EXT has a top byte of 128 or more, so it fails the zero test too.
+            98 -> case all_bytes(bs, pos + 1, pos + 4, 0) of {
+                false -> (:rejected, :out_of_range);
+                true -> (:ok, at_uint8(bs, pos + 4), pos + 5)
+            };
+            _: int64 -> big_uint8(bs, pos, n)
+        }
+    }
+}
+
+// uint16 -------------------------------------------------------------------------------------------
+
+fn be2_uint16(bs: string, p: int64) -> uint16 {
+    hi: uint16 <- at_uint16(bs, p);
+    lo: uint16 <- at_uint16(bs, p + 1);
+    (hi shl 8) bor lo
+}
+
+// The magnitude bytes p + i down to p, most significant first: (acc shl 8) bor byte.
+fn up_uint16(bs: string, p: int64, i: int64, acc: uint16) -> uint16 {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            d: uint16 <- at_uint16(bs, p + i);
+            up_uint16(bs, p, i - 1, (acc shl 8) bor d)
+        }
+    }
+}
+
+fn big_uint16(bs: string, pos: int64, n: int64) -> (:ok, uint16, int64) | (:rejected, atom) {
+    p: int64 <- pos + 3;
+    zero: uint16 <- 0;
+    case tag_at(bs, pos + 2) != 0 of {
+        true -> (:rejected, :out_of_range);
+        false -> case all_bytes(bs, p + 2, p + n, 0) of {
+            false -> (:rejected, :out_of_range);
+            true -> (:ok, up_uint16(bs, p, digits_kept(n, 2) - 1, zero), p + n)
+        }
+    }
+}
+
+fn dec_uint16(bs: string, pos: int64) -> (:ok, uint16, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> (:ok, at_uint16(bs, pos + 1), pos + 2);
+            98 -> case all_bytes(bs, pos + 1, pos + 3, 0) of {
+                false -> (:rejected, :out_of_range);
+                true -> (:ok, be2_uint16(bs, pos + 3), pos + 5)
+            };
+            _: int64 -> big_uint16(bs, pos, n)
+        }
+    }
+}
+
+// uint32 -------------------------------------------------------------------------------------------
+
+fn up_uint32(bs: string, p: int64, i: int64, acc: uint32) -> uint32 {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            d: uint32 <- at_uint32(bs, p + i);
+            up_uint32(bs, p, i - 1, (acc shl 8) bor d)
+        }
+    }
+}
+
+fn be4_uint32(bs: string, p: int64) -> uint32 {
+    a: uint32 <- at_uint32(bs, p);
+    b: uint32 <- at_uint32(bs, p + 1);
+    c: uint32 <- at_uint32(bs, p + 2);
+    d: uint32 <- at_uint32(bs, p + 3);
+    ((a shl 24) bor (b shl 16)) bor ((c shl 8) bor d)
+}
+
+fn big_uint32(bs: string, pos: int64, n: int64) -> (:ok, uint32, int64) | (:rejected, atom) {
+    p: int64 <- pos + 3;
+    zero: uint32 <- 0;
+    case tag_at(bs, pos + 2) != 0 of {
+        true -> (:rejected, :out_of_range);
+        false -> case all_bytes(bs, p + 4, p + n, 0) of {
+            false -> (:rejected, :out_of_range);
+            true -> (:ok, up_uint32(bs, p, digits_kept(n, 4) - 1, zero), p + n)
+        }
+    }
+}
+
+fn dec_uint32(bs: string, pos: int64) -> (:ok, uint32, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> (:ok, at_uint32(bs, pos + 1), pos + 2);
+            98 -> case tag_at(bs, pos + 1) >= 128 of {
+                true -> (:rejected, :out_of_range);
+                false -> (:ok, be4_uint32(bs, pos + 1), pos + 5)
+            };
+            _: int64 -> big_uint32(bs, pos, n)
+        }
+    }
+}
+
+// uint64 -------------------------------------------------------------------------------------------
+
+fn up_uint64(bs: string, p: int64, i: int64, acc: uint64) -> uint64 {
+    case i < 0 of {
+        true -> acc;
+        false -> {
+            d: uint64 <- at_uint64(bs, p + i);
+            up_uint64(bs, p, i - 1, (acc shl 8) bor d)
+        }
+    }
+}
+
+fn be4_uint64(bs: string, p: int64) -> uint64 {
+    a: uint64 <- at_uint64(bs, p);
+    b: uint64 <- at_uint64(bs, p + 1);
+    c: uint64 <- at_uint64(bs, p + 2);
+    d: uint64 <- at_uint64(bs, p + 3);
+    ((a shl 24) bor (b shl 16)) bor ((c shl 8) bor d)
+}
+
+fn big_uint64(bs: string, pos: int64, n: int64) -> (:ok, uint64, int64) | (:rejected, atom) {
+    p: int64 <- pos + 3;
+    zero: uint64 <- 0;
+    case tag_at(bs, pos + 2) != 0 of {
+        true -> (:rejected, :out_of_range);
+        false -> (:ok, up_uint64(bs, p, n - 1, zero), p + n)
+    }
+}
+
+fn dec_uint64(bs: string, pos: int64) -> (:ok, uint64, int64) | (:rejected, atom) {
+    case int_shape(bs, pos) of {
+        (:rejected, r: atom) -> (:rejected, r);
+        (:ok, form: int64, n: int64) -> case form of {
+            97 -> (:ok, at_uint64(bs, pos + 1), pos + 2);
+            98 -> case tag_at(bs, pos + 1) >= 128 of {
+                true -> (:rejected, :out_of_range);
+                false -> (:ok, be4_uint64(bs, pos + 1), pos + 5)
+            };
+            _: int64 -> big_uint64(bs, pos, n)
+        }
+    }
+}
+
+// ---- the other scalar decoders ---------------------------------------------------------------------
 
 fn dec_float64(bs: string, pos: int64) -> (:ok, float64, int64) | (:rejected, atom) {
     case have(bs, pos, 1) of {
@@ -469,9 +1167,8 @@ fn dec_float64(bs: string, pos: int64) -> (:ok, float64, int64) | (:rejected, at
             70 -> case have(bs, pos, 9) of {
                 false -> (:rejected, :truncated);
                 true -> {
-                    zero: uint64 <- 0;
-                    u: uint64 <- u64be(bs, pos + 1, 0, zero);
-                    (:ok, float64_of_bits(to_int64(u)), pos + 9)
+                    bits: int64 <- i64be(bs, pos + 1);
+                    (:ok, float64_of_bits(bits), pos + 9)
                 }
             };
             99 -> (:rejected, :unsupported);
@@ -661,16 +1358,14 @@ fn dec_actor_ref(bs: string, pos: int64) -> (:ok, int64, int64) | (:rejected, at
                         case have(bs, p1, tail) of {
                             false -> (:rejected, :truncated);
                             true -> {
+                                // The identity word is serial in its high 32 bits and id in its low 32: the
+                                // serial's four bytes are read signed, so the sum stays inside the int64 range
+                                // and has exactly those bits.
                                 id: int64 <- u32be(bs, p1);
-                                serial: int64 <- u32be(bs, p1 + 4);
                                 creation: int64 <- case tag == 88 of { true -> u32be(bs, p1 + 8); false -> tag_at(bs, p1 + 8) };
                                 case node == node_name() and creation == 0 of {
                                     false -> (:rejected, :foreign_actor);
-                                    true -> {
-                                        hi: uint64 <- to_uint64(serial) shl 32;
-                                        w: uint64 <- hi bor to_uint64(id);
-                                        (:ok, to_int64(w), p1 + tail)
-                                    }
+                                    true -> (:ok, i32be(bs, p1 + 4) * 4294967296 + id, p1 + tail)
                                 }
                             }
                         }

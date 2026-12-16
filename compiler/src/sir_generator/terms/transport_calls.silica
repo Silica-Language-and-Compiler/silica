@@ -16,12 +16,32 @@
 -}
 
 // Transport builtins (transport_serialization_design.md §9.2) to SIR: the byte, list-join,
-// atom-name, float-bit and integer-width primitives the wire protocols are written with. Each
-// lowers to one prim (kind 6) named tr_<op>; a three-argument prim chains its second and third
-// arguments in a tr_rest node, as string_substring does. The integer widenings carry their
-// operand's type in `value` so the emitter knows which extension to perform; the narrowings carry
-// their width as the prim's result type. The terms.silica dispatch lowers the arguments with the
-// expected types transport_arg_type names and calls build_transport_prim.
+// atom-name and float-bit primitives the wire protocols are written with. Each lowers to one prim
+// (kind 6) named tr_<op>; a three-argument prim chains its second and third arguments in a tr_rest
+// node, as string_substring does. The terms.silica dispatch lowers the arguments with the expected
+// types transport_arg_type names and calls build_transport_prim.
+//
+// No type conversions (decided 2026-12-15). The language has no function from one data type to
+// another: to_int8 .. to_uint64 and the float width conversions are not builtins, and a call to one
+// of those names is an unknown function (E2007). What a wire protocol or a driver needs instead is
+// to move a value to and from BYTES in the value's own type, and the two byte builtins do that:
+//   byte_at(s, i)   answers the byte in the integer type the context expects (int64 when the
+//                   context names no integer type): 0 .. 255, and for int8 the byte's two's
+//                   complement value. Lowered to tr_byte_at, an int64, then cut to the expected
+//                   type by the internal prim tr_narrow (its result type names the width) or
+//                   retyped by tr_to_uint64; neither prim has a surface name.
+//   bytes_of(xs)    takes a List[T, mem(normal)] of any integer type T and writes the low byte of
+//                   each element. A list packs its elements at their own width (1, 2, 4 or 8 bytes
+//                   a slot), so the prim tr_bytes_of carries T in its value and each emitter hands
+//                   the helper that slot width; every target is little-endian, so the byte at the
+//                   start of a slot is the element's low byte whatever T is.
+// The typed forms are the wire protocols' own (Lee 2026-12-15, decision B): the type checker
+// (type_checker_expressions_transport@typed_bytes_allowed) accepts them only inside a built-in wire
+// module (stdlib wire_<fmt>), the derived encode / decode functions and (decision A) the board's
+// shipped device_* drivers (is_shipped_device_driver); elsewhere byte_at answers
+// int64 and bytes_of takes List[int64, mem(normal)], a typed use being E2003. So outside those units
+// the lowering below only ever sees int64 (or a discard) expected and a List[int64] argument, and
+// the tables answer exactly the untyped forms there.
 
 use sir_ast;
 use types;
@@ -49,27 +69,15 @@ fn is_transport_builtin(name: string) -> boolean {
         "float64_of_bits" -> true;
         "float32_bits" -> true;
         "float32_of_bits" -> true;
-        "float32_to_float64" -> true;
-        "float64_to_float32" -> true;
-        "float16_to_float32" -> true;
-        "float32_to_float16" -> true;
         "char_code" -> true;
         "char_of_code" -> true;
-        "to_int64" -> true;
-        "to_uint64" -> true;
-        "to_int8" -> true;
-        "to_int16" -> true;
-        "to_int32" -> true;
-        "to_uint8" -> true;
-        "to_uint16" -> true;
-        "to_uint32" -> true;
         _: string -> is_con_time_builtin(name)
     }
 }
 
 // The constant-time builtins (specification §7.3.2). They are checked and lowered with the transport
-// builtins' machinery (one table of argument and result types) and, like the integer conversions, are
-// pure. T is uint8, uint16, uint32 or uint64; every operand and the result have that one type:
+// builtins' machinery (one table of argument and result types) and are pure. T is uint8, uint16,
+// uint32 or uint64; every operand and the result have that one type:
 //   con_time_eq(a, b)         all ones when a == b, else 0          prim con_time_eq
 //   con_time_lt(a, b)         all ones when a < b (unsigned), else 0   prim con_time_lt
 //   con_time_select(m, a, b)  (a band m) bor (b band bnot m)        band / bor / bnot (build_con_time_select)
@@ -81,14 +89,73 @@ fn is_con_time_operand_type(t: string) -> boolean {
     t == "uint8" or t == "uint16" or t == "uint32" or t == "uint64"
 }
 
-// The one type T of a constant-time builtin call: the type the context expects when that is an
-// unsigned integer type, else the type inferred for the first operand ("" when neither is known).
+fn is_byte_type(t: string) -> boolean {
+    t == "int8" or t == "int16" or t == "int32" or t == "int64" or t == "uint8" or t == "uint16" or t == "uint32" or t == "uint64"
+}
+
+fn strip_spaces_from(s: string, i: int64, acc: string) -> string {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == " " of {
+                true -> strip_spaces_from(s, i + 1, acc);
+                false -> strip_spaces_from(s, i + 1, concat(acc, c))
+            }
+        }
+    }
+}
+
+// The list type bytes_of takes for an argument of the inferred type: that type when it is a
+// List[T, mem(normal)] of an integer type T, else the List[int64, mem(normal)] an untyped argument
+// (a list literal) is checked as.
+fn byte_list_type(inferred: string) -> string {
+    case strip_spaces_from(inferred, 0, "") of {
+        "List[int8,mem(normal)]" -> "List[int8, mem(normal)]";
+        "List[int16,mem(normal)]" -> "List[int16, mem(normal)]";
+        "List[int32,mem(normal)]" -> "List[int32, mem(normal)]";
+        "List[uint8,mem(normal)]" -> "List[uint8, mem(normal)]";
+        "List[uint16,mem(normal)]" -> "List[uint16, mem(normal)]";
+        "List[uint32,mem(normal)]" -> "List[uint32, mem(normal)]";
+        "List[uint64,mem(normal)]" -> "List[uint64, mem(normal)]";
+        _: string -> "List[int64, mem(normal)]"
+    }
+}
+
+// The element type of a list type byte_list_type answers: "int8" for "List[int8, mem(normal)]".
+fn bytes_of_element_type(list_t: string) -> string {
+    case list_t of {
+        "List[int8, mem(normal)]" -> "int8";
+        "List[int16, mem(normal)]" -> "int16";
+        "List[int32, mem(normal)]" -> "int32";
+        "List[uint8, mem(normal)]" -> "uint8";
+        "List[uint16, mem(normal)]" -> "uint16";
+        "List[uint32, mem(normal)]" -> "uint32";
+        "List[uint64, mem(normal)]" -> "uint64";
+        _: string -> "int64"
+    }
+}
+
+// The type a call's argument and result tables are read with (`operand_type` below), from the type
+// the context expects and the type inferred for the first argument:
+//   a constant-time builtin   the one type T of the call: the expected type when that is an
+//                             unsigned integer type, else the inferred type ("" when neither is known)
+//   byte_at                   the result type: the expected type when that is an integer type, else int64
+//   bytes_of                  the argument's list type (byte_list_type)
+//   any other builtin         the inferred type, which its tables do not read
 fn con_time_operand_type(name: string, expected_type: string, inferred_first: string) -> string {
-    case is_con_time_builtin(name) of {
-        false -> inferred_first;
-        true -> case is_con_time_operand_type(expected_type) of {
+    case name of {
+        "byte_at" -> case is_byte_type(expected_type) of {
             true -> expected_type;
-            false -> inferred_first
+            false -> "int64"
+        };
+        "bytes_of" -> byte_list_type(inferred_first);
+        _: string -> case is_con_time_builtin(name) of {
+            false -> inferred_first;
+            true -> case is_con_time_operand_type(expected_type) of {
+                true -> expected_type;
+                false -> inferred_first
+            }
         }
     }
 }
@@ -106,17 +173,11 @@ fn prim_name(name: string) -> string {
         "float64_of_bits" -> "tr_f64_of_bits";
         "float32_bits" -> "tr_f32_bits";
         "float32_of_bits" -> "tr_f32_of_bits";
-        "float32_to_float64" -> "tr_f32_to_f64";
-        "float64_to_float32" -> "tr_f64_to_f32";
-        "float16_to_float32" -> "tr_f16_to_f32";
-        "float32_to_float16" -> "tr_f32_to_f16";
         "char_code" -> "tr_char_code";
         "char_of_code" -> "tr_char_of_code";
-        "to_int64" -> "tr_to_int64";
-        "to_uint64" -> "tr_to_uint64";
         "con_time_eq" -> "con_time_eq";
         "con_time_lt" -> "con_time_lt";
-        _: string -> "tr_narrow"
+        _: string -> ""
     }
 }
 
@@ -131,13 +192,13 @@ fn transport_arg_count(name: string) -> int64 {
     }
 }
 
-// The surface type the i-th argument (1-based) is lowered with. `operand_type` is the inferred
-// type of the first argument, which to_int64 / to_uint64 take as it is.
+// The surface type the i-th argument (1-based) is lowered with. `operand_type` is the answer of
+// con_time_operand_type for the call.
 fn transport_arg_type(name: string, i: int64, operand_type: string) -> string {
     case name of {
         "byte_at" -> case i == 1 of { true -> "string"; false -> "int64" };
         "byte_slice" -> case i == 1 of { true -> "string"; false -> "int64" };
-        "bytes_of" -> "List[int64, mem(normal)]";
+        "bytes_of" -> byte_list_type(operand_type);
         "join_bytes" -> "List[string, mem(normal)]";
         "atom_name" -> "atom";
         "atom_index_of_name" -> "string";
@@ -146,14 +207,8 @@ fn transport_arg_type(name: string, i: int64, operand_type: string) -> string {
         "float64_of_bits" -> "int64";
         "float32_bits" -> "float32";
         "float32_of_bits" -> "int64";
-        "float32_to_float64" -> "float32";
-        "float64_to_float32" -> "float64";
-        "float16_to_float32" -> "float16";
-        "float32_to_float16" -> "float32";
         "char_code" -> "char";
         "char_of_code" -> "int64";
-        "to_int64" -> operand_type;
-        "to_uint64" -> operand_type;
         "con_time_eq" -> operand_type;
         "con_time_lt" -> operand_type;
         "con_time_select" -> operand_type;
@@ -163,7 +218,7 @@ fn transport_arg_type(name: string, i: int64, operand_type: string) -> string {
 
 fn transport_result_type(name: string, operand_type: string) -> string {
     case name of {
-        "byte_at" -> "int64";
+        "byte_at" -> case is_byte_type(operand_type) of { true -> operand_type; false -> "int64" };
         "byte_slice" -> "string";
         "bytes_of" -> "string";
         "join_bytes" -> "string";
@@ -174,20 +229,8 @@ fn transport_result_type(name: string, operand_type: string) -> string {
         "float64_of_bits" -> "float64";
         "float32_bits" -> "int64";
         "float32_of_bits" -> "float32";
-        "float32_to_float64" -> "float64";
-        "float64_to_float32" -> "float32";
-        "float16_to_float32" -> "float32";
-        "float32_to_float16" -> "float16";
         "char_code" -> "int64";
         "char_of_code" -> "char";
-        "to_int64" -> "int64";
-        "to_uint64" -> "uint64";
-        "to_int8" -> "int8";
-        "to_int16" -> "int16";
-        "to_int32" -> "int32";
-        "to_uint8" -> "uint8";
-        "to_uint16" -> "uint16";
-        "to_uint32" -> "uint32";
         "con_time_eq" -> operand_type;
         "con_time_lt" -> operand_type;
         "con_time_select" -> operand_type;
@@ -200,10 +243,15 @@ fn build_transport_prim(name: string, operand_type: string, a1: { nodes: List[{ 
     // call's own site id, this arm only keeps the table whole).
     case name == "con_time_select" of {
         true -> build_con_time_select(operand_type, "x", a1, a2, a3);
+        false -> case name == "byte_at" of {
+        true -> build_byte_at(operand_type, a1, a2);
         false -> {
             rt: string <- types@type_name_to_sir(transport_result_type(name, operand_type));
-            value: string <- case name == "to_int64" or name == "to_uint64" of {
-                true -> operand_type;
+            // tr_bytes_of carries its element type in the node's value: a list packs its elements
+            // at their own width (1, 2, 4 or 8 bytes a slot, prims_list chunk_elem_slot_bytes), so
+            // the emitters step the walk by that width (bytes_of_element_type).
+            value: string <- case name == "bytes_of" of {
+                true -> bytes_of_element_type(byte_list_type(operand_type));
                 false -> ""
             };
             pn: string <- prim_name(name);
@@ -216,6 +264,27 @@ fn build_transport_prim(name: string, operand_type: string, a1: { nodes: List[{ 
                 }
             }
         }
+        }
+    }
+}
+
+// byte_at(s, i) in the integer type `result_type`. The runtime helper answers the byte as an int64
+// (0 .. 255). An int64 result is that word; a uint64 result is the same word retyped (tr_to_uint64,
+// its operand type in `value`, as the emitters read it); a narrower result is the word cut to its
+// width (tr_narrow, the width its result type: sign-extended for int8, int16 and int32, so the byte
+// 128 .. 255 read as an int8 is -128 .. -1). tr_to_uint64 and tr_narrow are internal prims: no
+// surface builtin names them.
+fn build_byte_at(result_type: string, s: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, i: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    raw: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, types@type_name_to_sir("int64"), "", "tr_byte_at", s, i);
+    case result_type of {
+        "uint64" -> sir_ast@make_sir_term(6, types@type_name_to_sir("uint64"), "int64", "tr_to_uint64", raw, sir_ast@dummy_sir_term());
+        "int8" -> sir_ast@make_sir_term(6, types@type_name_to_sir("int8"), "", "tr_narrow", raw, sir_ast@dummy_sir_term());
+        "int16" -> sir_ast@make_sir_term(6, types@type_name_to_sir("int16"), "", "tr_narrow", raw, sir_ast@dummy_sir_term());
+        "int32" -> sir_ast@make_sir_term(6, types@type_name_to_sir("int32"), "", "tr_narrow", raw, sir_ast@dummy_sir_term());
+        "uint8" -> sir_ast@make_sir_term(6, types@type_name_to_sir("uint8"), "", "tr_narrow", raw, sir_ast@dummy_sir_term());
+        "uint16" -> sir_ast@make_sir_term(6, types@type_name_to_sir("uint16"), "", "tr_narrow", raw, sir_ast@dummy_sir_term());
+        "uint32" -> sir_ast@make_sir_term(6, types@type_name_to_sir("uint32"), "", "tr_narrow", raw, sir_ast@dummy_sir_term());
+        _: string -> raw
     }
 }
 

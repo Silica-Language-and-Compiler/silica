@@ -1,0 +1,102 @@
+// Construct: the three operations that can fail on the row of the caller itself (spec 15.4.8.3): a row child asks its own supervisor to
+// { op: :terminate_child } / { op: :restart_child } / { op: :remove_child } naming its own row. Each is refused with the error reply
+// (tag :error, error :language_error) and nothing is stopped. The runtime answers with a negative code (-2, a row child naming itself);
+// the native emitter must read it as an error (an atom-typed answer is a sign-extended word), not as the operation's success tag.
+// Each row child prints `case r.tag of { :error -> 1; _: atom -> 0 }` and `case r.error of { :language_error -> 1; _: atom -> 0 }`.
+// Expected output: 1 six times (tag and error of terminate_child, restart_child, remove_child, in that order), then exit status 0.
+
+use Supervisor;
+
+impl NegativeAnswerTagsSup for Supervisor;
+
+fn terminateer(msg: supervisor_ref, state: int64) -> (:reply, int64, int64) {
+    sequence proc[device_io]
+        r: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(msg, { op: :terminate_child, id: :nt_terminator } impl SupervisorMessage {});
+        _: atom <- print_int64(case r.tag of { :error -> 1; _: atom -> 0 });
+        _: atom <- println("");
+        _: atom <- print_int64(case r.error of { :language_error -> 1; _: atom -> 0 });
+        _: atom <- println("")
+    produces
+        pure (:reply, state + 1, state + 1)
+    end
+}
+
+fn restarter(msg: supervisor_ref, state: int64) -> (:reply, int64, int64) {
+    sequence proc[device_io]
+        r: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(msg, { op: :restart_child, id: :nt_restarter } impl SupervisorMessage {});
+        _: atom <- print_int64(case r.tag of { :error -> 1; _: atom -> 0 });
+        _: atom <- println("");
+        _: atom <- print_int64(case r.error of { :language_error -> 1; _: atom -> 0 });
+        _: atom <- println("")
+    produces
+        pure (:reply, state + 1, state + 1)
+    end
+}
+
+fn removeer(msg: supervisor_ref, state: int64) -> (:reply, int64, int64) {
+    sequence proc[device_io]
+        r: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(msg, { op: :remove_child, id: :nt_remover } impl SupervisorMessage {});
+        _: atom <- print_int64(case r.tag of { :error -> 1; _: atom -> 0 });
+        _: atom <- println("");
+        _: atom <- print_int64(case r.error of { :language_error -> 1; _: atom -> 0 });
+        _: atom <- println("")
+    produces
+        pure (:reply, state + 1, state + 1)
+    end
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: supervisor_ref, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 20, restarts_time_frame: 10 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: supervisor_ref, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [
+            { id: :nt_terminator, agent_type: :worker, initial_state: 0, behavior: terminateer, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :nt_restarter, agent_type: :worker, initial_state: 0, behavior: restarter, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :nt_remover, agent_type: :worker, initial_state: 0, behavior: removeer, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces pure (flags, children) end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(NegativeAnswerTagsSup, 0, :nt_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: int64 <- call_registered(:nt_terminator, sup impl ActorMessage {});
+        _: int64 <- call_registered(:nt_restarter, sup impl ActorMessage {});
+        _: int64 <- call_registered(:nt_remover, sup impl ActorMessage {});
+        _: boolean <- cast_exit(0);
+        code: int64 <- wait_for_exit()
+    produces pure code end
+}
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report (see supervisors_addition); only that report ends the program with status 70.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
