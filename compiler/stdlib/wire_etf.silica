@@ -19,9 +19,9 @@
 // §4.7): the `(:etf)` implementation of WireFormat, built in, called by the compiler-derived
 // encode / decode walk. Encoding is term_to_binary/1 as OTP 26 and later write it, no options
 // (the newest tag of every family, map keys in name order); decoding accepts what
-// binary_to_term/1 produces for the same values, older atom tags included. Integers wider than
-// 64 bits, compressed terms, atom cache references, bit binaries, funs, ports and references are
-// `:unsupported`. Every decoder reads at a cursor and never reads past the frame: a short frame is
+// binary_to_term/1 produces for the same values, older atom tags included. A SMALL_BIG_EXT whose
+// value is wider than 64 bits is `:out_of_range`; LARGE_BIG_EXT integers, compressed terms, atom
+// cache references, bit binaries, funs, ports and references are `:unsupported`. Every decoder reads at a cursor and never reads past the frame: a short frame is
 // `:truncated`.
 //
 // Tags (erl_ext_dist): 131 version, 70 NEW_FLOAT_EXT, 97 SMALL_INTEGER_EXT, 98 INTEGER_EXT,
@@ -679,7 +679,9 @@ fn dec_prefix(bs: string, pos: int64) -> (:ok, int64) | (:rejected, atom) {
 
 // The integer term at pos: (:ok, form, n). form 97: one byte at pos + 1, 0 .. 255. form 98: four
 // bytes at pos + 1, a big-endian two's complement number. form 110: n magnitude bytes at pos + 3,
-// least significant first, n at most 8, and the sign byte at pos + 2 (0 positive).
+// least significant first, and the sign byte at pos + 2 (0 positive). More than 8 digit bytes is
+// accepted only when every digit past the eighth is zero; otherwise the value is wider than 64 bits
+// and :out_of_range for every width. The big readers take at most 8 digits and step past all n.
 fn int_shape(bs: string, pos: int64) -> (:ok, int64, int64) | (:rejected, atom) {
     case have(bs, pos, 1) of {
         false -> (:rejected, :truncated);
@@ -696,11 +698,11 @@ fn int_shape(bs: string, pos: int64) -> (:ok, int64, int64) | (:rejected, atom) 
                 false -> (:rejected, :truncated);
                 true -> {
                     n: int64 <- tag_at(bs, pos + 1);
-                    case n > 8 of {
-                        true -> (:rejected, :unsupported);
-                        false -> case have(bs, pos, 3 + n) of {
+                    case have(bs, pos, 3 + n) of {
+                        false -> (:rejected, :truncated);
+                        true -> case all_bytes(bs, pos + 11, pos + 3 + n, 0) of {
                             true -> (:ok, 110, n);
-                            false -> (:rejected, :truncated)
+                            false -> (:rejected, :out_of_range)
                         }
                     }
                 }
@@ -973,11 +975,11 @@ fn big_int64(bs: string, pos: int64, n: int64) -> (:ok, int64, int64) | (:reject
     case tag_at(bs, pos + 2) == 0 of {
         true -> case top > 127 of {
             true -> (:rejected, :out_of_range);
-            false -> (:ok, up_int64(bs, p, n - 1, 0), p + n)
+            false -> (:ok, up_int64(bs, p, digits_kept(n, 8) - 1, 0), p + n)
         };
         false -> case negative_fits(bs, p, 8, top) of {
             false -> (:rejected, :out_of_range);
-            true -> (:ok, down_int64(bs, p, n - 1, 0), p + n)
+            true -> (:ok, down_int64(bs, p, digits_kept(n, 8) - 1, 0), p + n)
         }
     }
 }
@@ -1140,7 +1142,7 @@ fn big_uint64(bs: string, pos: int64, n: int64) -> (:ok, uint64, int64) | (:reje
     zero: uint64 <- 0;
     case tag_at(bs, pos + 2) != 0 of {
         true -> (:rejected, :out_of_range);
-        false -> (:ok, up_uint64(bs, p, n - 1, zero), p + n)
+        false -> (:ok, up_uint64(bs, p, digits_kept(n, 8) - 1, zero), p + n)
     }
 }
 

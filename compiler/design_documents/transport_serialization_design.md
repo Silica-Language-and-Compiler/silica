@@ -383,7 +383,7 @@ supported OTP release decodes.
 | term prefix | `131` | `131`; `131 80` (compressed) is `:unsupported`; a distribution header (`131 68/69/70`) is `:unsupported` here and handled by the distribution layer (§7) |
 | unit | `SMALL_TUPLE_EXT` (104) arity 0, Erlang `{}` | arity-0 tuple only |
 | boolean | `SMALL_ATOM_UTF8_EXT` (119) `true` / `false` | any atom tag spelling `true` or `false` |
-| integer | `SMALL_INTEGER_EXT` (97) for 0..255; `INTEGER_EXT` (98) for the signed 32-bit range; `SMALL_BIG_EXT` (110) with up to 8 digit bytes otherwise (needed for `uint64` above `int64` max and for `int64` below the 32-bit range) | 97, 98, 110 with n <= 8 and the value in the target's range; `LARGE_BIG_EXT` (111) and wider bigs are `:unsupported` |
+| integer | `SMALL_INTEGER_EXT` (97) for 0..255; `INTEGER_EXT` (98) for the signed 32-bit range; `SMALL_BIG_EXT` (110) with up to 8 digit bytes otherwise (needed for `uint64` above `int64` max and for `int64` below the 32-bit range) | 97, 98, 110 with the value in the target's range; a 110 wider than 8 digit bytes is decoded by value (high zero digits are accepted, a value outside the width is `:out_of_range`); `LARGE_BIG_EXT` (111) is `:unsupported` |
 | float | `NEW_FLOAT_EXT` (70), IEEE big-endian | 70; `FLOAT_EXT` (99, 31-byte text) `:unsupported` |
 | char | as integer | as integer, then the char range check |
 | byte string | `BINARY_EXT` (109) | 109; `STRING_EXT` (107, a byte list) and `NIL_EXT` (106, the empty list) also decode into a `string`, so an Erlang charlist arrives as bytes; `BIT_BINARY_EXT` (77) `:unsupported` |
