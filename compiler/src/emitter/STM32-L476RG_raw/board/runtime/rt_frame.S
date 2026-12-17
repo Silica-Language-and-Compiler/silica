@@ -48,6 +48,9 @@
 //                          under the copied nodes; SP and the floor settle under it. Nothing new: SP goes
 //                          back to p and the callee's chunks are released. The measure and the copy are
 //                          rt_state.S silica_rt_frame_measure / silica_rt_frame_copy (the copier).
+//   silica_rt_loop_reclaim the root block of a self-tail-call loop at SP -> VRG_ARG = the parameter
+//                          tuple, evacuated against the loop floor when the loop's dynamic part has
+//                          passed its limit (see the routine).
 //   silica_rt_frame_clear  VRG_ARG = e, the running frame's SP at entry ([X29, #0] of its record): every
 //                          byte of the auxiliary stack between SP and e is cleared, across chunks
 //                          (memory is cleared when it is released; see the routine).
@@ -360,9 +363,25 @@
 // the new floor), r7 = C0, r8 = the ACB. The value's new part is measured and copied by rt_state.S
 // (silica_rt_frame_measure / silica_rt_frame_copy, the recursive copier: about 80 bytes of machine
 // stack per descriptor level, at most 13 levels, inside the depth reserve every machine chunk keeps).
-    FUNC silica_rt_ev_frame
+// silica_rt_ev_frame_soft is the same routine for silica_rt_loop_reclaim (below): where the hard form
+// ends the actor or aborts for lack of room (no scratch room in main's one chunk, 62:; the heap has no
+// fresh chunk, 60:) it changes nothing and answers "not done": [TP + 0] = 0, X0 as it came. The mode
+// (1 soft, 0 hard) waits in local [8], which the hard path writes only once a destination chunk exists.
+// Both entries share one section, so the branch between them is resolved by the assembler.
+    FUNC silica_rt_ev_frame_soft
     ENTRY_SAVE
     sub     sp, #24
+    movw    r0, #1
+    b.w     0f
+    .size   silica_rt_ev_frame_soft, . - silica_rt_ev_frame_soft
+    .global silica_rt_ev_frame
+    .thumb_func
+    .type   silica_rt_ev_frame, %function
+silica_rt_ev_frame:
+    ENTRY_SAVE
+    sub     sp, #24
+    movw    r0, #0
+0:  str     r0, [sp, #8]                    // the mode
     ldr     r4, [r9, #0]                    // X3 = p, the pre-call SP
     ldr     r5, [r9, #VRG_VSP]              // s
     ldr     r6, [r9, #VRG_FLOOR]
@@ -445,7 +464,7 @@
     mov     r3, r4
     bl      silica_rt_aux_chunk_append
     cmp     r0, #0
-    beq.w   8f
+    beq.w   81f                             // the heap has no chunk: "not done" in the soft form
     adds    r1, r0, #1
     beq.w   8f
     str     r0, [sp, #8]                    // dest chunk
@@ -558,9 +577,133 @@
 62: ldrb    r0, [r8, #ACB_KIND]             // p's chunk has no room for the copy in place
     cmp     r0, #0
     beq.w   60b                             // an actor: the fresh chunk
+81: ldr     r0, [sp, #8]                    // the mode (no destination chunk was stored on this path)
+    cmp     r0, #1
+    bne.w   8f
+    movw    r0, #0                          // soft: nothing was changed; [TP + 0] = 0 says "not done"
+    str     r0, [r9, #0]
+    b.w     9b
 8:  bl      silica_rt_region_alloc_failed
     b.w     8b
     .size   silica_rt_ev_frame, . - silica_rt_ev_frame
+
+// ---- the reclaim of a self-tail-call loop (strings, lists and other described parameters) ------------
+// A loop whose parameters can hold pointers keeps its dynamic part across the jump, so everything a turn
+// allocates stayed until the function returned (trials/tail_loop_string_param_reclaim_addition: 100 turns
+// of three strings overflowed main's 2 KiB auxiliary chunk). At the self tail call the emitted code pushes
+// a ROOT BLOCK on the auxiliary stack (arm_frame loop_reclaim_open_asm) and calls silica_rt_loop_reclaim:
+//   [H + 0] p, the loop floor (SP as the loop body was first entered)
+//   [H + 4] the address of the loop's limit word (the frame record's fourth word, 0 at loop entry)
+//   [H + 8] the root-word descriptor of the parameter tuple (term_message_copy ev_loop_descriptor_rodata)
+//   [H + 16 ..] the tuple: one 8-byte word for each parameter in the block
+// H is SP; the block is the whole transient part. D, the bytes of the loop's dynamic part (rt_loop_used),
+// is compared with max(LOOP_RECLAIM_MIN, the limit word). Not above it: nothing is done. Above it: the
+// tuple is evacuated against p by silica_rt_ev_frame_soft, the loop in the role of the callee (floor = p,
+// X3 = p): the tuple and every node it reaches under p go directly under p, the rest of the dynamic part
+// is dropped and cleared, SP and the floor settle under the copies, and the limit becomes twice the bytes
+// kept. An evacuation that could not run leaves everything as it was and sets the limit to 2 * D, so the
+// next attempt comes when the dynamic part has doubled. The limit makes the copying at most twice the
+// bytes the loop allocated (a reclaim every turn would copy an accumulator's whole value every turn).
+// Answer: VRG_ARG = the tuple's address (H + 16 as pushed, or its copy); the emitted code reloads the
+// parameters from it and puts SP back to the floor. Every register but r10, r11, lr is kept, and so are
+// the register block's X3-X8 (X3 is saved around the evacuation, which takes p there).
+
+// rt_loop_used(r0 = floor, r1 = p) -> r0 = the bytes of the dynamic part between the floor and p: p - floor
+// when both lie in one chunk; otherwise the floor's chunk from the floor to its top plus every whole chunk
+// between it and p's chunk (what p's chunk still holds under p is not counted: at most that chunk). The
+// floor's chunk is the current one, or one below it when the root block's push continued in a chunk of
+// its own. Clobbers r2, r3, r12.
+    LFUNC rt_loop_used
+    ldr     r2, [r9, #VRG_ACHUNK]
+1:  ldr     r3, [r2, #CH_LIMIT]
+    ldr     r12, [r2, #CH_TOP]
+    cmp     r0, r3
+    blo.w   2f
+    cmp     r12, r0
+    bhs.w   3f
+2:  ldr     r2, [r2, #CH_PREV]
+    cmp     r2, #0
+    bne.w   1b
+    movw    r0, #0                          // the floor in no chunk: nothing to count
+    bx      lr
+3:  cmp     r1, r3
+    blo.w   4f
+    cmp     r12, r1
+    blo.w   4f
+    sub     r0, r1, r0                      // p in the floor's chunk
+    bx      lr
+4:  sub     r0, r12, r0
+5:  ldr     r2, [r2, #CH_PREV]
+    cmp     r2, #0
+    beq.w   9f
+    ldr     r3, [r2, #CH_LIMIT]
+    ldr     r12, [r2, #CH_TOP]
+    cmp     r1, r3
+    blo.w   6f
+    cmp     r12, r1
+    bhs.w   9f                              // p's chunk
+6:  ldr     r3, [r2, #CH_SIZE]
+    add     r0, r0, r3
+    b.w     5b
+9:  bx      lr
+    .size   rt_loop_used, . - rt_loop_used
+
+    FUNC silica_rt_loop_reclaim
+    ENTRY_SAVE
+    ldr     r4, [r9, #VRG_VSP]              // H
+    ldr     r5, [r4, #0]                    // p
+    ldr     r6, [r9, #VRG_FLOOR]            // F
+    ldr     r7, [r4, #4]                    // the limit word's address
+    mov     r0, r6
+    mov     r1, r5
+    bl      rt_loop_used
+    mov     r8, r0                          // D
+    ldr     r1, [r7]
+    cmp     r1, #LOOP_RECLAIM_MIN
+    it      lo
+    movlo   r1, #LOOP_RECLAIM_MIN
+    cmp     r0, r1
+    bhi.w   2f
+1:  ldr     r0, [r9, #VRG_VSP]              // nothing done: the tuple as it was pushed
+    add     r0, r0, #16
+    str     r0, [r9, #VRG_ARG]
+    ENTRY_RET
+2:  ldr     r0, [r9, #0]                    // X3 may hold a parameter: kept around the evacuation
+    ldr     r1, [r9, #4]
+    push    {r0, r1}
+    push    {r5}                            // p (r4:r5 carry AUX into the evacuation)
+    str     r5, [r9, #VRG_FLOOR]            // the loop as the callee: its floor is p, no transient part
+    str     r5, [r9, #0]                    // X3 = p
+    movw    r0, #0
+    str     r0, [r9, #4]
+    ldr     r12, [r4, #8]                   // the root-word descriptor
+    add     r0, r4, #16                     // X0 = the tuple
+    movw    r1, #0
+    ldr     r2, [r12, #16]                  // X1 = KIND
+    ldr     r3, [r12, #20]
+    ldr     r4, [r12, #24]                  // X2 = AUX
+    ldr     r5, [r12, #28]
+    bl      silica_rt_ev_frame_soft
+    mov     r4, r0                          // the tuple's copy
+    pop     {r5}                            // p
+    ldr     r3, [r9, #0]                    // 0: not done
+    pop     {r0, r1}
+    str     r0, [r9, #0]
+    str     r1, [r9, #4]
+    cmp     r3, #0
+    beq.w   3f
+    ldr     r0, [r9, #VRG_FLOOR]
+    mov     r1, r5
+    bl      rt_loop_used
+    lsl     r0, r0, #1
+    str     r0, [r7]                        // the limit: twice the bytes kept
+    str     r4, [r9, #VRG_ARG]
+    ENTRY_RET
+3:  str     r6, [r9, #VRG_FLOOR]            // not done: the floor as it was, and no attempt before
+    lsl     r0, r8, #1                      // the dynamic part has doubled
+    str     r0, [r7]
+    b.w     1b
+    .size   silica_rt_loop_reclaim, . - silica_rt_loop_reclaim
 
 // silica_rt_frame_alloc(r0 = bytes) -> r0 = a zeroed block in the dynamic part of the running frame
 // (the runtime's own allocations of a list, a string, a runtime-built record). Rounded to 16; through

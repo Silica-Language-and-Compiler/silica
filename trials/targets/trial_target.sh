@@ -617,6 +617,16 @@ $(head -5 "$mirror/.rt.log")"
             && [ -f "$trials_root/$s/INTEGRATE_PENDING" ]; then
             reason="INTEGRATE_PENDING (see $s/README.md)"
         fi
+        # TRIAL_TARGETS (the same file the host rule TRIAL_TARGETS_EXCLUDE in silica_compiler.mk and
+        # .github/scripts/trial_matrix.py read): whitespace-separated words, # comments; a suite whose file
+        # omits this board target stays out of a whole-tree run, and a run that names the suite runs it.
+        # `host` names only the three hosted targets, so it never matches a board. A target that shares another's
+        # goldens (TARGET_GOLDENS, ESP32-S3_idf) also matches that target's name.
+        if [ -z "$reason" ] && [ "$dir" = "$trials_root" ] && [ -z "${TRIAL_SUITES:-}" ] && [ "${POOL_EXPLICIT:-0}" != 1 ] \
+            && [ -f "$trials_root/$s/TRIAL_TARGETS" ] \
+            && ! grep -v '^[[:space:]]*#' "$trials_root/$s/TRIAL_TARGETS" | tr -s ' \t' '\n\n' | grep -qxE -- "$target${TARGET_GOLDENS:+|$TARGET_GOLDENS}"; then
+            reason="TRIAL_TARGETS"
+        fi
         if [ -n "$reason" ]; then
             skipped_suites+=("$s")
             printf '%s\t%s\n' "$s" "$reason" >> "$mirror/.skipped_suites"

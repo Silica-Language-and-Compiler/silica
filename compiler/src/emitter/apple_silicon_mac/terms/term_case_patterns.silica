@@ -85,7 +85,9 @@ fn emit_case_pattern_check(branch: { nodes: List[{ kind: int64, type_name: strin
     case ref_q_scrut and pk == "atom" of {
         true -> case term_sir_helpers@sir_term_root_node(branch).name == ":none" or term_sir_helpers@sir_term_root_node(branch).name == "none" of {
             true -> emit_ref_optional_none_atom_check(scrut_reg, lit_reg, fail_l, pools.table, pools.literal_table, pools.float64_literal_table, pools.float32_literal_table, outer_const);
-            false -> ""
+            // Any other atom arm is compared like every atom arm. It had no check at all, so it matched
+            // whatever the scrutinee held (trials/case_atom_sum_no_space_addition).
+            false -> emit_case_pattern_check_inner(branch, scrut_t, scrut_reg, lit_reg, fail_l, pools, outer_const)
         };
         false -> case pk == "wild" of {
             true -> case is_ref_inner_pattern_type(term_sir_helpers@sir_term_root_node(branch).type_name) of {
@@ -103,12 +105,36 @@ fn emit_case_pattern_check(branch: { nodes: List[{ kind: int64, type_name: strin
     }
 }
 
+// An optional reference: `ref?(L, S, T)`, or the sum of exactly `:none` and one `ref(L, S, T)` in either
+// spelling (`:none|ref(..)`, `:none | ref(..)`). The test was the text `:none|` alone, which the type
+// checker's printed atom sums start with as well (type_interner_print print_atom_union joins the
+// alternatives with a bare "|"): `:none|:other|:third` is a sum of atoms, not an optional reference.
 fn is_ref_optional_scrut_type(scrut_t: string) -> boolean {
     case length_bytes(scrut_t) >= 5 and substring(scrut_t, 0, 4) == "ref?" and substring(scrut_t, 4, 5) == "(" of {
         true -> true;
-        false -> case length_bytes(scrut_t) >= 6 and substring(scrut_t, 0, 6) == ":none|" of {
-            true -> true;
-            false -> false
+        false -> {
+            t: string <- prims_record@strip_spaces_rt(scrut_t);
+            length_bytes(t) > 10 and substring(t, 0, 10) == ":none|ref(" and ref_optional_close_paren(t, 10, 1) == length_bytes(t) - 1
+        }
+    }
+}
+
+// The index of the ")" that closes the "(" before i (depth: the parentheses open at i), -1 when there is none.
+fn ref_optional_close_paren(t: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(t) of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(t, i, i + 1);
+            case c == "(" of {
+                true -> ref_optional_close_paren(t, i + 1, depth + 1);
+                false -> case c == ")" of {
+                    false -> ref_optional_close_paren(t, i + 1, depth);
+                    true -> case depth <= 1 of {
+                        true -> i;
+                        false -> ref_optional_close_paren(t, i + 1, depth - 1)
+                    }
+                }
+            }
         }
     }
 }
@@ -697,7 +723,44 @@ fn emit_ldr_record_field(fty: string, dest_gpr: string, mem_ref: string) -> stri
     }
 }
 
+// A record field's sub-pattern is any pattern (spec §3.6.2). A tuple sub-pattern
+// (`{ tag: (:found, v: int64), n: m }`) is matched here. Boxed layout: the field holds the tuple
+// pointer, or for a sum-typed field an atom index or a pointer, so the sum's atom variants and its
+// other pointer variants are excluded first, as for a tuple arm. The elements are then matched and
+// bound by the tuple matcher from offset 0 of that pointer, with the record's base register, the
+// literal register and the float-pool pointer (X10) reserved. Those reservations end with the
+// sub-pattern: only the element bindings (frame slots, reserved through
+// prims_record@record_pattern_bind_count) are handed on to the later fields and the arm body.
+// A tuple sub-pattern used to reach the named-field case, which bound its whole text as one name:
+// no element was compared and none was bound. See trials/nested_patterns_in_record_fields_addition.
+// A float literal field is compared through the float literal pool, like a tuple's float element
+// (the pools add it: prims_tuple@record_pattern_float_literals).
 fn emit_record_field_subpat(sub_st: string, fty: string, scrut_reg: string, abs_off: int64, lit_reg: string, fail_l: string, outer_acc: string, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] } }) -> (string, string) {
+    fty_s: string <- prims_record@strip_spaces_rt(fty);
+    case tuple_pat_is_paren_wrapped(sub_st) and length_bytes(sub_st) > 2 of {
+        true -> {
+            mem_ref: string <- var@reg_offset_for_byte(scrut_reg, abs_off);
+            keep: string <- concat(outer_acc, concat(var@reg_binding("%__silica_rec_scrut", scrut_reg), concat(var@reg_binding("%__silica_tup_lit", lit_reg), var@reg_binding("%__silica_tup_fpool", "X10"))));
+            tr: string <- var@next_free_int_reg(keep);
+            ld_ptr: string <- emit_ldr_record_field("int64", tr, mem_ref);
+            held: string <- concat(keep, var@reg_binding("%__silica_rec_tup", tr));
+            variant_t: string <- sum_tuple_variant_for(sub_st, fty_s);
+            guard_t: string <- emit_sum_variant_guards(fty_s, variant_t, tr, lit_reg, fail_l, held, "", pools);
+            (asm_t: string, _: string, binds_t: string) <- emit_tuple_pat_elems(substring(sub_st, 1, length_bytes(sub_st) - 1), variant_t, tr, { lit_reg: lit_reg, fail_l: fail_l }, 0, { held: held, binds: "" }, pools);
+            (concat(ld_ptr, concat(guard_t, asm_t)), concat(outer_acc, binds_t))
+        };
+        false -> case (reg_conventions@is_float64_type(fty_s) or reg_conventions@is_float32_type(fty_s) or reg_conventions@is_float16_type(fty_s)) and prims_tuple@tuple_pattern_is_number(sub_st) of {
+            true -> {
+                mem_ref: string <- var@reg_offset_for_byte(scrut_reg, abs_off);
+                tr: string <- var@next_free_int_reg(concat(outer_acc, var@reg_binding("%__silica_tup_fpool", "X10")));
+                (tuple_pat_float_check(fty_s, sub_st, tr, mem_ref, fail_l, pools), outer_acc)
+            };
+            false -> emit_record_field_subpat_plain(sub_st, fty, scrut_reg, abs_off, lit_reg, fail_l, outer_acc, pools)
+        }
+    }
+}
+
+fn emit_record_field_subpat_plain(sub_st: string, fty: string, scrut_reg: string, abs_off: int64, lit_reg: string, fail_l: string, outer_acc: string, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] } }) -> (string, string) {
     case sub_st == "_" of {
         true -> ("", outer_acc);
         false -> case prims_record@record_type_starts(sub_st) and prims_record@record_type_braces_balanced(sub_st) of {

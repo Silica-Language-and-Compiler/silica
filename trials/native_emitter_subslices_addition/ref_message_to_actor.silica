@@ -1,0 +1,93 @@
+// Slice 5h, region references in a message (the shape of timers_addition/cancelled_timers_release_messages):
+// a behaviour whose message is a record { r: region, root: ref?(..) } reads msg.root (a record_proj of a
+// ref? field) and sums the chain behind it; the message is built by a helper that allocates the region,
+// builds the chain with alloc_rec (a tuple literal holding :none) and puts some_term's ref? result in the
+// record. main casts three messages from one sender (delivered in order); the last carries a chain that sums
+// to 0, on which the receiver prints "done" and ends the program. The region of each message is the
+// message's: the behaviour does nothing with it but read through root (the VR path's behaviour body does
+// no region work either; the release belongs to the epilogue and the runtime, which a native body keeps).
+// Expected output: 3, 33, done, then exit status 0.
+
+fn some_term(c: ref(L, normal, (atom, int64, ref?(L, normal, rec)))) -> ref?(L, normal, (atom, int64, ref?(L, normal, rec))) {
+    c
+}
+
+fn sum_chain(root: ref?(L, normal, (atom, int64, ref?(L, normal, rec)))) -> int64 {
+    sequence proc[mem(normal)]
+        total: int64 <- case root of {
+            :none -> 0;
+            c: ref(L, normal, (atom, int64, ref?(L, normal, rec))) -> {
+                node: (atom, int64, ref?(L, normal, rec)) <- read_ref(c);
+                (_: atom, v: int64, nxt: ref?(L, normal, (atom, int64, ref?(L, normal, rec)))) <- node;
+                v + sum_chain(nxt)
+            }
+        }
+    produces pure total end
+}
+
+fn beh(msg: { r: region(L, normal), root: ref?(L, normal, (atom, int64, ref?(L, normal, rec))) }, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        got: int64 <- sum_chain(msg.root);
+        new_total: int64 <- state + got;
+        _: atom <- case got == 0 of {
+            true -> { println("done"); :ok };
+            false -> { _: atom <- print_int64(new_total); println(""); :ok }
+        };
+        _: boolean <- case got == 0 of {
+            true -> cast_exit(0);
+            false -> true
+        }
+    produces pure (:no_reply, new_total) end
+}
+
+fn build_message(a: int64, b: int64) -> { r: region(L, normal), root: ref?(L, normal, (atom, int64, ref?(L, normal, rec))) } {
+    sequence proc[mem(normal)]
+        L: lifetime <- fresh_lifetime();
+        r: region(L, normal) <- alloc_region(normal);
+        n2: ref(L, normal, (atom, int64, ref?(L, normal, rec))) <- alloc_rec(r, (:ok, b, :none));
+        n1: ref(L, normal, (atom, int64, ref?(L, normal, rec))) <- alloc_rec(r, (:ok, a, n2))
+    produces pure { r: r, root: some_term(n1) } end
+}
+
+fn send_all(a: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        m1: { r: region(L, normal), root: ref?(L, normal, (atom, int64, ref?(L, normal, rec))) } <- build_message(1, 2);
+        _: boolean <- cast(a, m1 impl ActorMessage {});
+        m2: { r: region(L, normal), root: ref?(L, normal, (atom, int64, ref?(L, normal, rec))) } <- build_message(10, 20);
+        _: boolean <- cast(a, m2 impl ActorMessage {});
+        m3: { r: region(L, normal), root: ref?(L, normal, (atom, int64, ref?(L, normal, rec))) } <- build_message(0, 0);
+        sent: boolean <- cast(a, m3 impl ActorMessage {})
+    produces pure sent end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        a: actor_ref <- spawn(0, beh, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- send_all(a);
+        _: int64 <- wait_for_exit()
+    produces pure 0 end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces pure (:no_reply, state) end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}

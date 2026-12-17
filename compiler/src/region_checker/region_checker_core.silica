@@ -776,28 +776,42 @@ fn rc_tag_names(names: List[string, mem(normal)], suffix: string, acc: List[stri
 // --- case-arm pattern names -------------------------------------------------------------------
 
 // The names a case-arm pattern binds, from its source text: identifiers that are not `true`,
-// `false` or `_`, not atoms (a colon touches them), not record field names (inside braces, followed
-// by a colon) and not type names (after the colon of a typed binding outside braces). A quoted
-// string pattern is not recognised; its words would be reported as names (report mode only).
+// `false` or `_`, not atoms (a colon touches them), not record field names (directly inside braces,
+// followed by a colon) and not type names (after the colon of a typed binding outside braces). The
+// scan keeps the open braces and parentheses as a text stack, innermost last: a tuple sub-pattern
+// inside a record field (`{ tag: (:found, v: int64) }`, spec §3.6.2) is read as a tuple pattern, so
+// `v` is a name and `int64` is its type; a record inside that tuple is read as a record again. A
+// quoted string pattern is not recognised; its words would be reported as names (report mode only).
 fn rc_pattern_names(pat: string) -> List[string, mem(normal)] {
-    rc_pat_scan(pat, 0, 0, sir_ast@nil_sir_strings())
+    rc_pat_scan(pat, 0, "", sir_ast@nil_sir_strings())
 }
 
-fn rc_pat_scan(s: string, i: int64, depth: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+fn rc_pat_in_record(nest_s: string) -> boolean {
+    length_bytes(nest_s) > 0 and substring(nest_s, length_bytes(nest_s) - 1, length_bytes(nest_s)) == "{"
+}
+
+fn rc_pat_close(nest_s: string) -> string {
+    case length_bytes(nest_s) == 0 of {
+        true -> "";
+        false -> substring(nest_s, 0, length_bytes(nest_s) - 1)
+    }
+}
+
+fn rc_pat_scan(s: string, i: int64, nest_s: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
     case i >= length_bytes(s) of {
         true -> acc;
         false -> {
             c: string <- rc_char(s, i);
-            case c == "{" of {
-                true -> rc_pat_scan(s, i + 1, depth + 1, acc);
-                false -> case c == "}" of {
-                    true -> rc_pat_scan(s, i + 1, depth - 1, acc);
+            case c == "{" or c == "(" of {
+                true -> rc_pat_scan(s, i + 1, concat(nest_s, c), acc);
+                false -> case c == "}" or c == ")" of {
+                    true -> rc_pat_scan(s, i + 1, rc_pat_close(nest_s), acc);
                     false -> case rc_is_name_start(c) of {
                         false -> case rc_is_digit(c) of {
-                            true -> rc_pat_scan(s, rc_name_end(s, i), depth, acc);
-                            false -> rc_pat_scan(s, i + 1, depth, acc)
+                            true -> rc_pat_scan(s, rc_name_end(s, i), nest_s, acc);
+                            false -> rc_pat_scan(s, i + 1, nest_s, acc)
                         };
-                        true -> rc_pat_word(s, i, rc_name_end(s, i), depth, acc)
+                        true -> rc_pat_word(s, i, rc_name_end(s, i), nest_s, acc)
                     }
                 }
             }
@@ -805,28 +819,29 @@ fn rc_pat_scan(s: string, i: int64, depth: int64, acc: List[string, mem(normal)]
     }
 }
 
-fn rc_pat_word(s: string, i: int64, j: int64, depth: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+fn rc_pat_word(s: string, i: int64, j: int64, nest_s: string, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
     word: string <- substring(s, i, j);
     next_c: string <- rc_char(s, rc_skip_spaces(s, j));
     is_kw: boolean <- word == "true" or word == "false" or word == "_";
+    in_record: boolean <- rc_pat_in_record(nest_s);
     case rc_char(s, i - 1) == ":" of {
-        true -> rc_pat_scan(s, j, depth, acc);
+        true -> rc_pat_scan(s, j, nest_s, acc);
         false -> case next_c == ":" of {
-            true -> case depth > 0 of {
-                true -> rc_pat_scan(s, j, depth, acc);
+            true -> case in_record of {
+                true -> rc_pat_scan(s, j, nest_s, acc);
                 false -> {
                     acc2: List[string, mem(normal)] <- case is_kw of {
                         true -> acc;
                         false -> rc_str_add(acc, word)
                     };
-                    rc_pat_scan(s, rc_pat_skip_type(s, rc_skip_spaces(s, j) + 1, 0), depth, acc2)
+                    rc_pat_scan(s, rc_pat_skip_type(s, rc_skip_spaces(s, j) + 1, 0), nest_s, acc2)
                 }
             };
-            false -> case rc_prev_nonspace(s, i) == ":" and depth == 0 of {
-                true -> rc_pat_scan(s, j, depth, acc);
+            false -> case rc_prev_nonspace(s, i) == ":" and in_record == false of {
+                true -> rc_pat_scan(s, j, nest_s, acc);
                 false -> case is_kw of {
-                    true -> rc_pat_scan(s, j, depth, acc);
-                    false -> rc_pat_scan(s, j, depth, rc_str_add(acc, word))
+                    true -> rc_pat_scan(s, j, nest_s, acc);
+                    false -> rc_pat_scan(s, j, nest_s, rc_str_add(acc, word))
                 }
             }
         }
@@ -1296,14 +1311,14 @@ fn rc_report_function(decl: { tag: int64, name: string, parameters: List[{ name:
 // `  region check: <fn> F=<n> M=<m> lifetimes=<L:here,L2:param or ->`
 fn rc_print_report_line(fn_name: string, f_count: int64, m_count: int64, lifetimes_text: string) -> int64 {
     sequence proc[DeviceIO]
-        _: int8 <- print("  region check: ");
-        _: int8 <- print(fn_name);
-        _: int8 <- print(" F=");
-        _: int8 <- print_int64(f_count);
-        _: int8 <- print(" M=");
-        _: int8 <- print_int64(m_count);
-        _: int8 <- print(" lifetimes=");
-        _: int8 <- println(lifetimes_text);
+        _: atom <- print("  region check: ");
+        _: atom <- print(fn_name);
+        _: atom <- print(" F=");
+        _: atom <- print_int64(f_count);
+        _: atom <- print(" M=");
+        _: atom <- print_int64(m_count);
+        _: atom <- print(" lifetimes=");
+        _: atom <- println(lifetimes_text);
         result: int64 <- 0
     produces
         pure result
@@ -1312,7 +1327,7 @@ fn rc_print_report_line(fn_name: string, f_count: int64, m_count: int64, lifetim
 
 fn rc_print_stage_line() -> int64 {
     sequence proc[DeviceIO]
-        _: int8 <- println("  Region check (report mode)...");
+        _: atom <- println("  Region check (report mode)...");
         result: int64 <- 0
     produces
         pure result

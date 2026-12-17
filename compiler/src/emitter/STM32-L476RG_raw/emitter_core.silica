@@ -74,6 +74,11 @@ use arm_vr;
 use arm_isa;
 use arm_mem;
 use arm_frame;
+use native_emitter;
+use native_islands;
+use term_child_spec;
+use call;
+use record_shape;
 
 export emit_module/1;
 export unsupported_prim_reason/1;
@@ -670,13 +675,78 @@ fn param_reg_for_index(param_types: string, idx: int64, param_type: string) -> s
     param_reg_for_aapcs_slots(gs, fs, param_type)
 }
 
+// param_types joins the parameter types with a bare "|", and a sum type spells its own bars " | "
+// (`:none | (:level, float64)`), at the top of a parameter's type or inside a record or tuple type.
+// This split the list at every "|", so each type after a sum-typed parameter was read one or more
+// places early: in `mk(t: :none | (:level, float64), n: float64)` parameter 1 was ` (:level, float64)`,
+// not float64, so the callee read `n` from X1 while every caller passed it in D0
+// (trials/nested_patterns_in_record_fields_addition/float_element_in_nested_record_field).
+// The list is split at parameter boundaries only (param_types_boundary). A parameter whose own type
+// is a sum is still answered by its first alternative, as it always was (`:none ` for the type
+// above): every caller of this function classifies a sum-typed parameter from that text, and that
+// classification is not changed here. A record or tuple type that holds a sum is answered whole.
 fn param_type_at_index(param_types: string, idx: int64) -> string {
-    pipe: int64 <- find_pipe_in_param_names(param_types, 0);
-    case pipe < 0 of {
-        true -> param_types;
-        false -> case idx of {
-            0 -> substring(param_types, 0, pipe);
-            _: int64 -> param_type_at_index(substring(param_types, pipe + 1, length_bytes(param_types)), idx - 1)
+    e: int64 <- param_types_boundary(param_types, 0, 0);
+    case idx <= 0 or e >= length_bytes(param_types) of {
+        true -> param_type_first_alternative(substring(param_types, 0, e));
+        false -> param_type_at_index(substring(param_types, e + 1, length_bytes(param_types)), idx - 1)
+    }
+}
+
+// A sum bar: a "|" written with a space on each side.
+fn param_types_sum_bar(s: string, i: int64) -> boolean {
+    case i < 1 or i + 1 >= length_bytes(s) of {
+        true -> false;
+        false -> substring(s, i - 1, i) == " " and substring(s, i + 1, i + 2) == " "
+    }
+}
+
+// The next parameter boundary at or after i: a "|" outside every (), {} and [] that is not a sum bar;
+// the length of s when there is none.
+fn param_types_boundary(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> length_bytes(s);
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> param_types_boundary(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> param_types_boundary(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 and param_types_sum_bar(s, i) == false of {
+                        true -> i;
+                        false -> param_types_boundary(s, i + 1, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One parameter's type up to its first sum bar outside every (), {} and []; the whole type when it
+// has none.
+fn param_type_first_alternative(t: string) -> string {
+    b: int64 <- param_type_top_bar(t, 0, 0);
+    case b < 0 of {
+        true -> t;
+        false -> substring(t, 0, b)
+    }
+}
+
+fn param_type_top_bar(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> param_type_top_bar(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> param_type_top_bar(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 of {
+                        true -> i;
+                        false -> param_type_top_bar(s, i + 1, depth)
+                    }
+                }
+            }
         }
     }
 }
@@ -1664,11 +1734,17 @@ fn fpb_count_from(s: string, i: int64, n: int64, pat: string, m: int64, acc: int
 // branches to the body. Kind 5 (a whole-body tail call) keeps its own path.
 // Same design as emitter/apple_silicon_mac (which restores SP from X29 and the prologue size).
 // See trials/recursive_function_addition/tail_recursion_runs_in_constant_stack.
+// A function whose result is a record or tuple loops too (it used to be left out, as on the hosted
+// targets, so `spin(r, k) -> { ... }` took a frame per turn and 200 turns overran main's auxiliary
+// chunk: trials/tail_loop_string_param_reclaim_addition). Nothing of the result convention is per
+// turn: the caller's result buffer (X8) is saved in a frame slot by the prologue, ahead of the loop
+// head, and only the turn that returns reaches the epilogue's copy; its result is built in the
+// dynamic part (`_dynagg`), which the caller adopts or evacuates as after any call. A function of
+// the behaviour shape stays out (use_actor_reply_sret_buffer).
 fn tco_eligible(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     fs_is_program_main_name(fn_val.name) == false
         and sir_term_root_node(fn_val.body).kind != 5
         and use_actor_reply_sret_buffer(fn_val) == false
-        and reg_conventions@is_aggregate_struct_or_tuple_return_type(fn_val.return_type) == false
         and tco_body_allocates_region(fn_val.body) == false
         and fs_count_params(fn_val.param_names) <= 8
 }
@@ -1886,12 +1962,346 @@ fn dr_value_frame_free(term: { nodes: List[{ kind: int64, type_name: string, val
 // A parameter that can hold a pointer may name a node this frame allocated or adopted in an earlier
 // iteration, so such a loop keeps its dynamic part across the jump (SP back to the floor: only the
 // transient pushes go); a loop over scalars drops it with the slabs.
+// param_types joins the parameter types with a bare "|", and a sum type spells its own bars " | "
+// (parser_tuples extract_atom_option_tail_from_slots), so param_type_at_index, which splits at every "|",
+// hands `acc: :none | (:some, int64)` over as `:none ` and ` (:some, int64)`: the loop was judged by
+// `:none` alone and dropped the dynamic part `acc` points into
+// (trials/tail_loop_sum_param_addition). The list is split here at parameter boundaries only
+// (tco_param_boundary), and a list that does not split into one type a parameter (a sum spelled
+// without spaces) keeps the dynamic part.
 fn tco_params_frame_free(param_types: string, n: int64, i: int64) -> boolean {
     case i >= n of {
         true -> true;
-        false -> case reg_conventions@is_frame_free_scalar_type(param_type_at_index(param_types, i)) of {
-            false -> false;
-            true -> tco_params_frame_free(param_types, n, i + 1)
+        false -> tco_param_pieces(param_types, 0) == n and tco_param_pieces_frame_free(param_types, 0)
+    }
+}
+
+// A sum bar: a "|" written with a space on each side.
+fn tco_sum_bar(s: string, i: int64) -> boolean {
+    case i < 1 or i + 1 >= length_bytes(s) of {
+        true -> false;
+        false -> substring(s, i - 1, i) == " " and substring(s, i + 1, i + 2) == " "
+    }
+}
+
+// The next parameter boundary at or after i: a "|" outside every (), {} and [] that is not a sum bar;
+// the length of s when there is none.
+fn tco_param_boundary(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> length_bytes(s);
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> tco_param_boundary(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> tco_param_boundary(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 and tco_sum_bar(s, i) == false of {
+                        true -> i;
+                        false -> tco_param_boundary(s, i + 1, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// How many parameter types s holds from i on.
+fn tco_param_pieces(s: string, i: int64) -> int64 {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case e >= length_bytes(s) of {
+        true -> 1;
+        false -> 1 + tco_param_pieces(s, e + 1)
+    }
+}
+
+// Every parameter type of s from i on is frame-free.
+fn tco_param_pieces_frame_free(s: string, i: int64) -> boolean {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case reg_conventions@is_frame_free_scalar_type(substring(s, i, e)) of {
+        false -> false;
+        true -> case e >= length_bytes(s) of {
+            true -> true;
+            false -> tco_param_pieces_frame_free(s, e + 1)
+        }
+    }
+}
+
+// --- the reclaim of a self-tail-call loop (strings, lists and other described parameters) -----------
+//
+// A loop that keeps its dynamic part (above) kept everything every turn allocated until the function
+// returned: spin(concat(substring(s, ..), substring(s, ..)), k - 1) made three strings a turn and 20 turns
+// filled main's 2 KiB auxiliary chunk (trials/tail_loop_string_param_reclaim_addition). When every
+// parameter that can hold a pointer has a type the descriptors follow (term_message_copy
+// ev_loop_type_described), the self tail call hands the next turn's parameters to the runtime
+// (arm_frame loop_reclaim_*, rt_frame.S silica_rt_loop_reclaim): once the loop's dynamic part has passed
+// its limit they are evacuated to the loop floor and the rest of the dynamic part is dropped. The
+// descriptor of the parameter tuple is `L_lr_<entry label>` (term_message_copy ev_loop_descriptor_rodata).
+// Flat records and tuples keep their loop homes on the native path (native_emitter lh_code).
+
+fn lr_desc_label(entry_label: string) -> string {
+    concat("L_lr_", entry_label)
+}
+
+fn lr_line_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == "\n" of {
+            true -> i;
+            false -> lr_line_end(s, i + 1)
+        }
+    }
+}
+
+// Every type of `types` (each followed by a newline) is one the descriptors follow.
+fn lr_types_described(types: string, i: int64) -> boolean {
+    case i >= length_bytes(types) of {
+        true -> true;
+        false -> {
+            e: int64 <- lr_line_end(types, i);
+            term_message_copy@ev_loop_type_described(substring(types, i, e)) and lr_types_described(types, e + 1)
+        }
+    }
+}
+
+// Native path. `ptl`: the parameter types, each followed by a newline (native_emitter param_type_list).
+// The indices of the parameters that can hold a pointer, each followed by a comma.
+fn lr_native_members(ptl: string, i: int64, idx: int64) -> string {
+    case i >= length_bytes(ptl) of {
+        true -> "";
+        false -> {
+            e: int64 <- lr_line_end(ptl, i);
+            rest: string <- lr_native_members(ptl, e + 1, idx + 1);
+            case reg_conventions@is_frame_free_scalar_type(substring(ptl, i, e)) of {
+                true -> rest;
+                false -> concat(atom_table@int64_to_decimal_string(idx), concat(",", rest))
+            }
+        }
+    }
+}
+
+// Their types, each followed by a newline.
+fn lr_native_types(ptl: string, i: int64) -> string {
+    case i >= length_bytes(ptl) of {
+        true -> "";
+        false -> {
+            e: int64 <- lr_line_end(ptl, i);
+            rest: string <- lr_native_types(ptl, e + 1);
+            case reg_conventions@is_frame_free_scalar_type(substring(ptl, i, e)) of {
+                true -> rest;
+                false -> concat(substring(ptl, i, e), concat("\n", rest))
+            }
+        }
+    }
+}
+
+// The marker the native emitter reads ("|rcl=<label>|rcm=<indices>"), "" when the loop does not reclaim.
+fn lr_native_marker(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, entry_label: string, tco_nodes: string) -> string {
+    case length_bytes(tco_nodes) == 0 of {
+        true -> "";
+        false -> {
+            ptl: string <- native_emitter@param_type_list(fn_val.param_names, fn_val.param_types, fn_val.body.nodes);
+            case length_bytes(ptl) == 0 or substring(ptl, 0, 1) == "!" of {
+                true -> "";
+                false -> {
+                    members: string <- lr_native_members(ptl, 0, 0);
+                    case length_bytes(members) > 0 and lr_types_described(lr_native_types(ptl, 0), 0) of {
+                        false -> "";
+                        true -> concat("|rcl=", concat(lr_desc_label(entry_label), concat("|rcm=", members)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// VR path. A sum-typed parameter (`nd: :empty | (:node, int64, int64)`) is described by its whole type:
+// param_type_at_index answers a sum by its first alternative (`:empty `), which is what the register
+// classification reads, but the descriptor of the parameter tuple must follow the tuple, string, record
+// or list variant too. A loop with a sum parameter was refused the reclaim outright (the list was
+// required to hold one "|" a parameter boundary), so it kept everything every turn allocated and ran
+// out of main's auxiliary chunk (trials/tail_loop_sum_param_addition, 500 and 1,000 turns).
+// One parameter's whole type: the list is cut at parameter boundaries only (param_types_boundary).
+fn lr_param_type_whole(param_types: string, idx: int64) -> string {
+    e: int64 <- param_types_boundary(param_types, 0, 0);
+    case idx <= 0 or e >= length_bytes(param_types) of {
+        true -> substring(param_types, 0, e);
+        false -> lr_param_type_whole(substring(param_types, e + 1, length_bytes(param_types)), idx - 1)
+    }
+}
+
+// The general-register parameters: their whole types, each followed by a newline ...
+fn lr_vr_types(param_types: string, idx: int64, n: int64) -> string {
+    case idx >= n of {
+        true -> "";
+        false -> {
+            ptype: string <- param_type_at_index(param_types, idx);
+            case param_consumes_fp_only(ptype) of {
+                true -> lr_vr_types(param_types, idx + 1, n);
+                false -> concat(lr_param_type_whole(param_types, idx), concat("\n", lr_vr_types(param_types, idx + 1, n)))
+            }
+        }
+    }
+}
+
+// ... and the X registers their arguments arrive in, each followed by a comma.
+fn lr_vr_regs(param_types: string, idx: int64, n: int64) -> string {
+    case idx >= n of {
+        true -> "";
+        false -> {
+            ptype: string <- param_type_at_index(param_types, idx);
+            case param_consumes_fp_only(ptype) of {
+                true -> lr_vr_regs(param_types, idx + 1, n);
+                false -> concat(fs_x_view_of_abi(param_reg_for_index(param_types, idx, ptype)), concat(",", lr_vr_regs(param_types, idx + 1, n)))
+            }
+        }
+    }
+}
+
+// Whether a VR-path TCO loop reclaims: it keeps its dynamic part, its parameter list holds exactly one
+// type a parameter (tco_param_pieces; a sum spelled without spaces over-splits and keeps the old
+// behaviour) and every general-register parameter's type is described.
+fn lr_vr_reclaims(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, tco_on: boolean) -> boolean {
+    n: int64 <- fs_count_params(fn_val.param_names);
+    case tco_on and n > 0 and tco_param_pieces(fn_val.param_types, 0) == n and tco_params_frame_free(fn_val.param_types, n, 0) == false of {
+        false -> false;
+        true -> lr_types_described(lr_vr_types(fn_val.param_types, 0, n), 0)
+    }
+}
+
+fn lr_count_lines(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0;
+        false -> 1 + lr_count_lines(s, lr_line_end(s, i) + 1)
+    }
+}
+
+// --- loop homes: flat record and tuple parameters of a self tail call have a home in the frame ------
+//
+// A loop whose parameters can carry pointers keeps its dynamic part across the restart, so every turn's
+// allocations stay until the reclaim (above) runs. When the result is a scalar and every parameter is a
+// scalar or a FLAT record or tuple (every field a scalar word, term_message_copy@ev_type_flat_aggregate),
+// nothing but those parameter nodes can outlive a turn and each is one node of a known size. Such a
+// function has a home for each of them at the deep end of its [X29, #-N] slot area, below every frame
+// region and spill slot (the hosted emitters' tco_home_bytes; the STM32 native path's lh_code). Its
+// restart copies each argument node into its home, points the argument register at the home and drops
+// the dynamic part like a loop over scalars, so its literals are built in frame regions (no `_dynagg`),
+// it runs in a constant frame and it needs no reclaim. With two or more homes the nodes go through a
+// staging area of the same size under the homes first: an argument may be another parameter's home (two
+// parameters exchanged). Parameters are classified by their whole types, cut at parameter boundaries
+// (lr_param_type_whole): a sum of atoms is a scalar word, any other sum keeps the loop out.
+// See trials/loop_homes_addition.
+
+// The home bytes of parameter i: 0 for a scalar word (both predicates: is_frame_free_scalar_type alone
+// also answers true for `:none | int64`), the node's bytes for a flat record or tuple that arrives as a
+// pointer in an X register, -1 for anything else.
+fn tco_home_param_bytes(param_types: string, i: int64) -> int64 {
+    t: string <- lr_param_type_whole(param_types, i);
+    case reg_conventions@is_frame_free_scalar_type(t) and term_message_copy@ev_type_scalar_word(t) of {
+        true -> 0;
+        false -> case term_message_copy@ev_type_flat_aggregate(t) and (reg_conventions@is_tuple_type(t) == false or reg_conventions@is_sret_tuple_type(t)) of {
+            false -> 0 - 1;
+            true -> {
+                b: int64 <- prims_tuple@sret_aggregate_copy_bytes(t);
+                r: string <- param_reg_for_index(param_types, i, param_type_at_index(param_types, i));
+                case b > 0 and b % 8 == 0 and length_bytes(r) >= 2 and substring(r, 0, 1) == "X" of {
+                    true -> b;
+                    false -> 0 - 1
+                }
+            }
+        }
+    }
+}
+
+// The bytes of all homes from parameter i on; -1 when a parameter is neither a scalar word nor homed.
+fn tco_home_sum(param_types: string, n: int64, i: int64) -> int64 {
+    case i >= n of {
+        true -> 0;
+        false -> {
+            b: int64 <- tco_home_param_bytes(param_types, i);
+            rest: int64 <- tco_home_sum(param_types, n, i + 1);
+            case b < 0 or rest < 0 of {
+                true -> 0 - 1;
+                false -> b + rest
+            }
+        }
+    }
+}
+
+fn tco_home_count(param_types: string, n: int64, i: int64) -> int64 {
+    case i >= n of {
+        true -> 0;
+        false -> case tco_home_param_bytes(param_types, i) > 0 of {
+            true -> 1 + tco_home_count(param_types, n, i + 1);
+            false -> tco_home_count(param_types, n, i + 1)
+        }
+    }
+}
+
+// The bytes of the homes a function has, 0 when it has none: it has a self tail call, a scalar result,
+// a parameter list that splits into one type a parameter (tco_param_pieces), at least one flat aggregate
+// parameter and no other pointer-carrying one, and at most 256 bytes of homes (as the native path).
+fn tco_home_bytes(return_type: string, param_types: string, n: int64, tco_on: boolean) -> int64 {
+    case tco_on and n > 0 and tco_param_pieces(param_types, 0) == n and reg_conventions@is_frame_free_scalar_type(return_type) and term_message_copy@ev_type_scalar_word(return_type) of {
+        false -> 0;
+        true -> {
+            h: int64 <- tco_home_sum(param_types, n, 0);
+            case h > 0 and h <= 256 of {
+                true -> h;
+                false -> 0
+            }
+        }
+    }
+}
+
+// The slot bytes the homes take: the homes rounded to 16, twice that with the staging area (two or more
+// homes). They lie under the slot area of frame_spill_bytes: [X29, #-(spill + area)] .. [X29, #-spill].
+fn tco_home_area(param_types: string, n: int64, home_bytes: int64) -> int64 {
+    ha: int64 <- (home_bytes + 15) / 16 * 16;
+    case home_bytes <= 0 of {
+        true -> 0;
+        false -> case tco_home_count(param_types, n, 0) >= 2 of {
+            true -> ha * 2;
+            false -> ha
+        }
+    }
+}
+
+// The homed parameters in order, `off` the running offset of each one's home from the homes' deep end.
+// The homes are [X29, #-(spill + ha)] .. [X29, #-spill]: the home at offset `off` is at depth
+// spill + ha - off, and its place in the staging area (phase 1 with staging) at depth spill + 2 * ha - off.
+// Phase 1: the argument node into its home or its staging place; phase 3: the register at the home.
+fn tco_home_walk(param_types: string, n: int64, i: int64, off: int64, phase: int64, spill: int64, ha: int64, staged: boolean) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            b: int64 <- tco_home_param_bytes(param_types, i);
+            case b > 0 of {
+                false -> tco_home_walk(param_types, n, i + 1, off, phase, spill, ha, staged);
+                true -> {
+                    reg: string <- fs_x_view_of_abi(param_reg_for_index(param_types, i, param_type_at_index(param_types, i)));
+                    one: string <- case phase == 3 of {
+                        true -> arm_frame@loop_home_point_asm(reg, spill + ha - off);
+                        false -> case staged of {
+                            true -> arm_frame@loop_home_copy_in_asm(reg, spill + ha + ha - off, b);
+                            false -> arm_frame@loop_home_copy_in_asm(reg, spill + ha - off, b)
+                        }
+                    };
+                    concat(one, tco_home_walk(param_types, n, i + 1, off + b, phase, spill, ha, staged))
+                }
+            }
+        }
+    }
+}
+
+// The restart's home sequence, ahead of the SP reset: the argument nodes into the homes (through the
+// staging area when there are two or more), then the argument registers at the homes. "" for none.
+fn tco_home_asm(param_types: string, n: int64, home_bytes: int64, spill: int64) -> string {
+    ha: int64 <- (home_bytes + 15) / 16 * 16;
+    case home_bytes <= 0 of {
+        true -> "";
+        false -> case tco_home_count(param_types, n, 0) >= 2 of {
+            true -> concat(concat(tco_home_walk(param_types, n, 0, 0, 1, spill, ha, true), arm_frame@loop_home_move_asm(spill + ha + ha, spill + ha, home_bytes, 0)), tco_home_walk(param_types, n, 0, 0, 3, spill, ha, false));
+            false -> concat(tco_home_walk(param_types, n, 0, 0, 1, spill, ha, false), tco_home_walk(param_types, n, 0, 0, 3, spill, ha, false))
         }
     }
 }
@@ -1900,10 +2310,14 @@ fn tco_params_frame_free(param_types: string, n: int64, i: int64) -> boolean {
 // keep_dynamic: SP goes back to the floor (xt_frame sp_to_floor_asm) so the dynamic part survives;
 // otherwise SP and the floor both go back to the body's entry SP (floor_reset_asm): the iteration's
 // frame allocations go with its slabs.
-fn tco_restart_stub(entry_label: string, param_moves: string, keep_dynamic: boolean) -> string {
-    head: string <- concat(concat("L_tco_", entry_label), ":\n");
+// `homes`: the loop-home sequence (tco_home_asm) of a loop with homes, run first, while the argument
+// nodes are still where the turn left them; such a loop does not keep its dynamic part.
+// `reclaim`: the loop-reclaim sequence of a keeping loop whose parameters the descriptors follow
+// (lr_vr_reclaim_asm), run once SP is back at the floor and before the parameter moves; "" for none.
+fn tco_restart_stub(entry_label: string, param_moves: string, keep_dynamic: boolean, homes: string, reclaim: string) -> string {
+    head: string <- concat(concat(concat("L_tco_", entry_label), ":\n"), homes);
     reset: string <- case keep_dynamic of {
-        true -> arm_frame@sp_to_floor_asm();
+        true -> concat(arm_frame@sp_to_floor_asm(), reclaim);
         false -> concat(arm_isa@xt_mov("SP", "X18"), arm_frame@floor_reset_asm())
     };
     concat(concat(head, reset), concat(param_moves, arm_isa@xt_b(concat("L_tcob_", entry_label))))
@@ -2843,7 +3257,488 @@ fn sret_outer_markers(fn_val: { name: string, return_type: string, effects: stri
     }
 }
 
+// --- the native emitter (PQC item 20 stage d) ------------------------------------------------------
+//
+// A function whose signature and body are in the native emitter's subset (emitter_shared/
+// native_emitter.silica: W and P scalars, lets, cases on scalars, integer arithmetic and compares,
+// user calls and self tail calls; since slice 2 buffers and views, shifts, prints and main) is emitted for physical registers through the Thumb-2 machine
+// layer (native/native_machine.silica); every other function goes through the VR path below,
+// unchanged (emit_sir_function_vr). Both kinds share the call boundary, the frame record, FRAME_ENTER
+// and the epilogues of control.silica, so they call each other freely.
+
+// "\nname\nname\n": the module's own functions, the callees the native emitter may call by bare name.
+fn native_fn_names(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> string {
+    case fns.is_nil of {
+        true -> "\n";
+        false -> concat(concat("\n", fns.head.name), native_fn_names(fns.tail))
+    }
+}
+
+fn native_nil_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        result: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure result
+    end
+}
+
+// "|lexeme=index" for a list of lexemes (as the record_shape scanners return them). Atoms get the
+// index the VR path gives them (atoms/const_atoms.silica: first-added order, 0 for a lexeme the table
+// lacks, `:none` among them); record shapes (`shapes`) their shape number, and no entry when the
+// table lacks one.
+fn native_lexeme_entries(lexemes: List[string, mem(normal)], table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, shapes: boolean) -> string {
+    case lexemes.is_nil of {
+        true -> "";
+        false -> {
+            others: string <- native_lexeme_entries(lexemes.tail, table, shapes);
+            index: int64 <- case shapes of {
+                true -> atom_table@atom_lexeme_to_index(table, lexemes.head);
+                false -> atom_table@lexeme_to_index_first_added_order(table, lexemes.head)
+            };
+            case index < 0 and shapes of {
+                true -> others;
+                false -> {
+                    index_str: string <- case index >= 0 of {
+                        true -> atom_table@int64_to_decimal_string(index);
+                        false -> "0"
+                    };
+                    concat(others, concat("|", concat(lexemes.head, concat("=", index_str))))
+                }
+            }
+        }
+    }
+}
+
+// The entries of the atoms and record shapes a type names (a case's scrutinee type, the type of a
+// tuple or record arm): what the native emitter's tuple and record patterns compare against
+// (emitter_shared/native_emitter.silica pat_guards, lex_cmp).
+fn native_type_lexemes(type_str: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
+    concat(native_lexeme_entries(record_shape@atom_lexemes_in_type(type_str, native_nil_strings()), table, false),
+        native_lexeme_entries(record_shape@record_lexemes_in_type(type_str, native_nil_strings()), table, true))
+}
+
+// "|lexeme=index" for every atom constant and atom pattern of a body, with the index the VR path
+// gives it (atoms/const_atoms.silica), and for every atom and record shape that a case's scrutinee
+// type, a tuple or record arm's type and such an arm's pattern text name (native_type_lexemes).
+fn native_atom_map(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            lexeme: string <- case h.kind == 0 and h.type_name == "atom" of {
+                true -> h.value;
+                false -> case h.kind == 8 and h.value == "atom" of {
+                    true -> h.name;
+                    false -> ""
+                }
+            };
+            named: string <- case h.kind == 3 of {
+                true -> native_type_lexemes(h.value, table);
+                false -> case h.kind == 8 and (h.value == "tuple" or h.value == "record") of {
+                    true -> concat(native_type_lexemes(h.type_name, table), native_lexeme_entries(record_shape@atom_lexemes_in_pattern(h.name, native_nil_strings()), table, false));
+                    false -> ""
+                }
+            };
+            others: string <- concat(native_atom_map(nodes.tail, table), named);
+            case length_bytes(lexeme) == 0 of {
+                true -> others;
+                false -> {
+                    index: int64 <- atom_table@lexeme_to_index_first_added_order(table, lexeme);
+                    index_str: string <- case index >= 0 of {
+                        true -> atom_table@int64_to_decimal_string(index);
+                        false -> "0"
+                    };
+                    concat(others, concat("|", concat(lexeme, concat("=", index_str))))
+                }
+            }
+        }
+    }
+}
+
+// "|<node index>=L_str_<n>:<bytes>" for every string constant of a body: its label in the module's
+// string pool and its length, for the native emitter (which has no pool of its own). `idx` is the
+// index of the list's head node (the newest node comes first).
+fn native_str_map(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_str_map(nodes.tail, idx - 1, string_literal_table);
+            case h.kind == 0 and h.type_name == "string" of {
+                false -> others;
+                true -> {
+                    label: string <- concat("L_str_", atom_table@int64_to_decimal_string(string_literal_pool@string_literal_value_to_index(string_literal_table, h.value)));
+                    concat(others, concat("|", concat(atom_table@int64_to_decimal_string(idx), concat("=", concat(label, concat(":", atom_table@int64_to_decimal_string(string_literal_pool@raw_byte_length(h.value))))))))
+                }
+            }
+        }
+    }
+}
+
+// Slice 5h: "|f8:<text>=L_f64_<n>" / "|f4:<text>=L_f32_<n>" for every float literal of a case
+// pattern ("|lit|lit|", prims_tuple tuple_pattern_float_literals): its pool label, under which the VR
+// path's tuple_pat_float_check loads it (terms/const: the literal's text picks the entry); for
+// native_emitter pat_float. A literal the pool does not hold gets no entry.
+fn native_pat_flt(lits: string, is64: boolean, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }) -> string {
+    case length_bytes(lits) == 0 of {
+        true -> "";
+        false -> case substring(lits, 0, 1) == "|" of {
+            true -> native_pat_flt(substring(lits, 1, length_bytes(lits)), is64, pools);
+            false -> {
+                stop_i: int64 <- native_bar_at(lits, 0);
+                lit: string <- substring(lits, 0, stop_i);
+                rest: string <- substring(lits, stop_i, length_bytes(lits));
+                n: int64 <- case is64 of {
+                    true -> float64_literal_pool@float64_literal_value_to_index(pools.float64_literal_table, lit);
+                    false -> float32_literal_pool@float32_literal_value_to_index(pools.float32_literal_table, lit)
+                };
+                here: string <- case n < 0 of {
+                    true -> "";
+                    false -> case is64 of {
+                        true -> concat("|f8:", concat(lit, concat("=L_f64_", atom_table@int64_to_decimal_string(n))));
+                        false -> concat("|f4:", concat(lit, concat("=L_f32_", atom_table@int64_to_decimal_string(n))))
+                    }
+                };
+                concat(here, native_pat_flt(rest, is64, pools))
+            }
+        }
+    }
+}
+
+// The index of the first "|" of s from i on, or the length of s.
+fn native_bar_at(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == "|" of {
+            true -> i;
+            false -> native_bar_at(s, i + 1)
+        }
+    }
+}
+
+// "|<node index>=L_f64_<n>:8" / "|<node index>=L_f32_<n>:4" for every float64 / float32 constant of a
+// body: its label in the module's float literal pool, as the VR path's constant emitters name it
+// (terms/const/const_float64, const_float32: the constant's own type picks the pool), for the native
+// emitter (native_emitter ev_const0; slice 5c). The entries ride with the string labels (fx.strs): a
+// node is one or the other. A constant the pool does not hold gets no entry, and the native emitter
+// then leaves the function to the VR path.
+fn native_flt_map(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_flt_map(nodes.tail, idx - 1, pools);
+            // slice 5e: a float16 constant is the float32 pool's word narrowed at run time
+            // (terms/const/const_float16; native_machine nm_f16const), so it gets the L_f32_ label
+            case h.kind == 0 and (h.type_name == "float64" or h.type_name == "float32" or h.type_name == "float16") of {
+                // slice 5h: the float literals of a tuple or record case pattern (pattern text, which the
+                // pools collect from the branch node as float64_literal_pool / float32_literal_pool do)
+                false -> case h.kind == 8 and (h.value == "tuple" or h.value == "record") of {
+                    false -> others;
+                    true -> {
+                        l64: string <- case h.value == "tuple" of {
+                            true -> prims_tuple@tuple_pattern_float_literals(h.name, h.type_name, true);
+                            false -> prims_tuple@record_pattern_float_literals(h.name, h.type_name, true)
+                        };
+                        l32: string <- case h.value == "tuple" of {
+                            true -> prims_tuple@tuple_pattern_float_literals(h.name, h.type_name, false);
+                            false -> prims_tuple@record_pattern_float_literals(h.name, h.type_name, false)
+                        };
+                        concat(others, concat(native_pat_flt(l64, true, pools), native_pat_flt(l32, false, pools)))
+                    }
+                };
+                true -> {
+                    is64: boolean <- h.type_name == "float64";
+                    n: int64 <- case is64 of {
+                        true -> float64_literal_pool@float64_literal_value_to_index(pools.float64_literal_table, h.value);
+                        false -> float32_literal_pool@float32_literal_value_to_index(pools.float32_literal_table, h.value)
+                    };
+                    case n < 0 of {
+                        true -> others;
+                        false -> {
+                            label: string <- case is64 of {
+                                true -> concat("L_f64_", concat(atom_table@int64_to_decimal_string(n), ":8"));
+                                false -> concat("L_f32_", concat(atom_table@int64_to_decimal_string(n), ":4"))
+                            };
+                            concat(others, concat("|", concat(atom_table@int64_to_decimal_string(idx), concat("=", label))))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// "|<node index>=<shape number>" for every record_make node of a body: the build-wide number of its
+// record type (atoms/record_shape; the atom table holds one for every record_make node), which a
+// record literal stores in its first word. A node whose type has no number gets no entry, and the
+// native emitter then leaves the function to the VR path.
+fn native_shape_map(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_shape_map(nodes.tail, idx - 1, table);
+            case h.kind == 6 and h.name == "record_make" of {
+                false -> others;
+                true -> {
+                    shape: int64 <- atom_table@atom_lexeme_to_index(table, record_shape@record_shape_lexeme(h.type_name));
+                    // slice 5d: the child_info link of a supervisor reply literal also names the shape
+                    // of the record embedded there, "|<node index>c=<number>": the number the VR path
+                    // stores for a spliced literal (terms/term_emit_kind_compound_part1
+                    // emit_record_shape_store with the FIELD's type; native_emitter sreply_stores)
+                    emb: string <- case h.value == "child_info" and term_child_spec@is_supervisor_reply_record_type(h.type_name) of {
+                        false -> "";
+                        true -> {
+                            cshape: int64 <- atom_table@atom_lexeme_to_index(table, record_shape@record_shape_lexeme(prims_record@find_field_type_in_record(h.type_name, "child_info")));
+                            case cshape < 0 of {
+                                true -> "";
+                                false -> concat("|", concat(atom_table@int64_to_decimal_string(idx), concat("c=", atom_table@int64_to_decimal_string(cshape))))
+                            }
+                        }
+                    };
+                    case shape < 0 of {
+                        true -> concat(others, emb);
+                        false -> concat(concat(others, concat("|", concat(atom_table@int64_to_decimal_string(idx), concat("=", atom_table@int64_to_decimal_string(shape))))), emb)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The site macros of a native function's calls whose result is a record or tuple (native_machine
+// nm_call_user_agg names NPOST<node index> after the call): each holds what the VR path emits there
+// (terms/call.silica call_post_sp_asm: the callee's frame adopted, or the result evacuated through
+// its type descriptor, which is emitted with it). `defs` true: the definitions, which go ahead of
+// the function; false: the `.purgem` lines after it, so the next function can use the names again.
+// Only the sites the emitted text names are answered.
+fn native_post_macros(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, text: string, outer: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, defs: boolean) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_post_macros(nodes.tail, idx - 1, body, text, outer, table, defs);
+            name: string <- concat("NPOST", atom_table@int64_to_decimal_string(idx));
+            case (h.kind == 4 or h.kind == 5) and contains(text, concat(concat("    ", name), "\n")) of {
+                false -> others;
+                true -> case defs of {
+                    true -> concat(others, concat(concat(".macro ", concat(name, "\n")), concat(call@call_post_sp_asm(sir_term_at(body, idx), outer, table), ".endm\n")));
+                    false -> concat(others, concat(".purgem ", concat(name, "\n")))
+                }
+            }
+        }
+    }
+}
+
+// The site macros of a native function's child spec record literals (native_emitter ev_lit names
+// NCSP<node index> once the spelled fields are stored and the record's address is in X28): each holds
+// the VR path's own text for the record's two hidden words, the supervisor trampoline at 72 and the
+// initial state's descriptor at 80 with its rodata (terms/term_child_spec
+// emit_child_spec_hidden_words_at; X27 stands in for the VR path's X9, so only scratch registers are
+// written). `defs` true: the definitions, ahead of the function; false: the `.purgem` lines after it.
+fn native_csp_macros(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, text: string, outer: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, defs: boolean) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_csp_macros(nodes.tail, idx - 1, body, text, outer, table, defs);
+            name: string <- concat("NCSP", atom_table@int64_to_decimal_string(idx));
+            case h.kind == 6 and h.name == "record_make" and contains(text, concat(concat("    ", name), "\n")) of {
+                false -> others;
+                true -> case defs of {
+                    true -> concat(others, concat(concat(".macro ", concat(name, "\n")), concat(term_child_spec@emit_child_spec_hidden_words_at(sir_term_at(body, idx), h.type_name, "X28", "X27", outer, table), "\n.endm\n")));
+                    false -> concat(others, concat(".purgem ", concat(name, "\n")))
+                }
+            }
+        }
+    }
+}
+
+// The site macros of a native function's actor primitives (native_emitter ev_island names
+// NISL<node index> once the operands are in X9 / X10 / X11): each holds the VR path's own sequence
+// for that node (terms/prims/prims_actors, with dest X0), the message copy and its descriptor, the
+// runtime entry and the result mapping included. `defs` true: the definitions, ahead of the
+// function; false: the `.purgem` lines after it. Only the sites the emitted text names are answered.
+fn native_island_macros(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, text: string, outer: string, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, defs: boolean) -> string {
+    case nodes.is_nil of {
+        true -> "";
+        false -> {
+            h: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- nodes.head;
+            others: string <- native_island_macros(nodes.tail, idx - 1, body, text, outer, pools, defs);
+            name: string <- concat("NISL", atom_table@int64_to_decimal_string(idx));
+            case (h.kind == 6 or h.kind == 4) and contains(text, concat(concat("    ", name), "\n")) of {
+                false -> others;
+                true -> case defs of {
+                    true -> {
+                        // an actor primitive: its own sequence, operands in X9 / X10 / X11 (slice 4); any other
+                        // island: the operation's VR text with its operands in the park VRs (slice 5,
+                        // native/native_islands.silica)
+                        op: string <- case h.kind == 6 and prims_actors@is_actor_prim(h.name) of {
+                            true -> case prims_actors@actor_prim_is_nullary(h.name) of {
+                                true -> prims_actors@emit_prim_op(sir_term_at(body, idx), "X0");
+                                false -> prims_actors@emit_prim_op_with_atoms(sir_term_at(body, idx), "X0", pools.table, outer)
+                            };
+                            false -> native_islands@island_macro_body(body, idx, outer, pools)
+                        };
+                        concat(others, concat(concat(".macro ", concat(name, "\n")), concat(op, "\n.endm\n")))
+                    };
+                    false -> concat(others, concat(".purgem ", concat(name, "\n")))
+                }
+            }
+        }
+    }
+}
+
+// The literal pools of a module as the term emitters take them.
+fn native_pools(ctx: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }, debug: boolean, module_name: string, foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], trait_layouts: string }) -> { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } } {
+    r: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } } <- { table: ctx.table, int64_table: ctx.int64_table, int32_table: ctx.int32_table, int16_table: ctx.int16_table, int8_table: ctx.int8_table, literal_table: ctx.literal_table, float64_literal_table: ctx.float64_literal_table, float32_literal_table: ctx.float32_literal_table, string_literal_table: ctx.string_literal_table };
+    r
+}
+
+// The markers a function's islands are emitted under, as the VR path gives them to its term emitters
+// (module, label, copy and trait markers).
+fn native_island_outer(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, ctx: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }, debug: boolean, module_name: string, foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], trait_layouts: string }) -> string {
+    entry_label: string <- module_linkage@asm_symbol_for_definition(ctx.module_name, fn_val.name);
+    concat(concat("X0|_lm=", ctx.module_name), concat(concat(term_message_copy@md_fn_label_marker(entry_label), term_message_copy@fn_copy_markers(fn_val)), term_message_copy@md_fn_trait_marker(ctx.trait_layouts, fn_val)))
+}
+
+// The island map of a function for the native emitter (native_emitter fx.isl; slice 5).
+fn native_island_map(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, ctx: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }, debug: boolean, module_name: string, foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], trait_layouts: string }) -> string {
+    native_islands@island_map(fn_val.body, native_island_outer(fn_val, ctx), native_pools(ctx))
+}
+
+// The whole text of a natively emitted function, or "" when it is not in the subset. The frame is the
+// VR path's: [sp, #0 .. SFP) slots, the frame record at SFP, the saved lr under SFRAME; the slot
+// bytes come back from the emitted text (native_emitter@frame_slots).
+fn emit_native_function(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, all_functions: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], ctx: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }, debug: boolean, module_name: string, foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], trait_layouts: string }) -> string {
+    is_program_main: boolean <- fs_is_program_main_name(fn_val.name);
+    // main is native too (slice 2) unless its body is one whole-body call, which the VR path gives its
+    // own entry sequence (recursion_support@main_kind5_body_uses_non_tail_call).
+    // (slice 5c: so is a main whose result is a float, which the VR path turns into the exit code)
+    main_refused: boolean <- is_program_main and (sir_term_root_node(fn_val.body).kind == 5 or fn_val.return_type == "float64" or fn_val.return_type == "float32" or fn_val.return_type == "float16");
+    // slice 4: a function of the behaviour shape ((:reply, R, S) / (:no_reply, S)) gets the VR path's
+    // convention word and epilogue boundary work around the native body; one whose body is a single
+    // call hands its own incoming buffer on (`_x2root`) and is left to the VR path.
+    is_beh: boolean <- behavior_return_uses_actor_sret_tuple(fn_val.return_type);
+    beh_refused: boolean <- is_beh and sir_term_root_node(fn_val.body).kind == 5;
+    case main_refused or beh_refused or native_emitter@sig_ok(fn_val.param_names, fn_val.param_types, fn_val.return_type) == false of {
+        true -> "";
+        false -> {
+            entry_label: string <- module_linkage@asm_symbol_for_definition(ctx.module_name, fn_val.name);
+            tco_nodes: string <- case tco_eligible(fn_val) of {
+                true -> tco_tail_self_calls(fn_val.body, fn_val.name);
+                false -> ""
+            };
+            // Where the literals of the body are built, as the VR path decides it (`_dynagg` in
+            // emit_sir_function_vr): in the frame's dynamic part when the result is a node or when a
+            // self-tail-call loop's parameters can carry pointers.
+            params_frame_free: boolean <- tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0);
+            result_node: boolean <- length_bytes(fn_val.return_type) > 0 and term_message_copy@ev_type_has_node_root(fn_val.return_type);
+            dyn_makes: boolean <- result_node or (length_bytes(tco_nodes) > 0 and params_frame_free == false);
+            // the loop reclaim of a loop with string, list or other described pointer parameters
+            // (lr_native_marker; native_emitter lr_block)
+            lr_marker: string <- lr_native_marker(fn_val, entry_label, tco_nodes);
+            fx: { md: string, uid: string, tco: string, atoms: string, fns: string, strs: string, ok: string, dr: string, shp: string, dag: string, tff: string, isl: string } <- { md: ctx.module_name, uid: entry_label, tco: tco_nodes, atoms: native_atom_map(fn_val.body.nodes, ctx.table), fns: native_fn_names(all_functions), strs: concat(native_str_map(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, ctx.string_literal_table), native_flt_map(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, native_pools(ctx))), ok: atom_table@int64_to_decimal_string(atom_table@ok_atom_index(ctx.table)), dr: dr_call_nodes(fn_val.body), shp: native_shape_map(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, ctx.table), dag: case dyn_makes of { true -> "1"; false -> "0" }, tff: case params_frame_free of { true -> "1"; false -> "0" }, isl: concat(native_island_map(fn_val, ctx), lr_marker) };
+            text: string <- native_emitter@emit_fn(fn_val.body, fn_val.param_names, fn_val.param_types, fn_val.return_type, fx);
+            // an answer that starts with "!" is a refusal with its reason: handed on as it is
+            case length_bytes(text) == 0 or substring(text, 0, 1) == "!" of {
+                true -> text;
+                false -> {
+                    eff_comment: string <- emitter_effects@fn_effect_annotation(fn_val.effects);
+                    prologue: string <- control@function_prologue_with_effects(entry_label, fn_val.effects);
+                    epilogue: string <- case frame_clears_on_return(fn_val) of {
+                        true -> control@function_epilogue_tail_clearing(fn_val.effects);
+                        false -> control@function_epilogue_tail_with_effects(fn_val.effects, fn_epilogue_adopts(fn_val))
+                    };
+                    fname_record: string <- concat("    .section .rodata.silica_fnames, \"ao\", %progbits, ", concat(entry_label, concat("\n    .p2align 2\n    .word ", concat(entry_label, concat("\n    .word L_fname_", concat(entry_label, concat("\nL_fname_", concat(entry_label, concat(":\n    .asciz \"", concat(entry_label, "\"\n    .text\n"))))))))));
+                    space_refusal: string <- prims_memory_spaces@signature_refusal(fn_val.param_types, fn_val.return_type, fn_val.effects);
+                    // main sets the actor runtime up first, as on the VR path (registry_init_inject there).
+                    registry_init: string <- case is_program_main of {
+                        true -> concat(arm_isa@xt_call("_silica_pid_registry_init"), concat(arm_isa@xt_call("_silica_dangerous_pid_registry_init"), arm_isa@xt_call("_silica_device_pid_registry_init")));
+                        false -> ""
+                    };
+                    // after the epilogue: the function's out-of-line bounds failure, when a check uses it
+                    // a behaviour-shaped function: the convention word ahead of the entry and the epilogue's
+                    // boundary work on the result tuple in X0, both as emit_sir_function_vr has them
+                    state_release_proven: boolean <- is_beh and length_bytes(sir_state_release@behaviour_release_reason(fn_val)) == 0;
+                    conv_head: string <- case is_beh of {
+                        true -> behaviour_convention_head(entry_label, fn_val.return_type, state_release_proven);
+                        false -> ""
+                    };
+                    behaviour_move: string <- case is_beh of {
+                        true -> prims_actors@behaviour_result_move_asm(term_message_copy@md_resolve_type(fn_val.return_type, ctx.trait_layouts), entry_label, state_release_proven, ctx.table);
+                        false -> ""
+                    };
+                    // the descriptor of the parameter tuple of a loop that reclaims (the walker used the marker)
+                    lr_rodata: string <- case length_bytes(lr_marker) > 0 and contains(text, "silica_rt_loop_reclaim") of {
+                        true -> term_message_copy@md_rodata_block(term_message_copy@ev_loop_descriptor_rodata(lr_native_types(native_emitter@param_type_list(fn_val.param_names, fn_val.param_types, fn_val.body.nodes), 0), lr_desc_label(entry_label), ctx.table));
+                        false -> ""
+                    };
+                    fn_text: string <- concat(concat(conv_head, concat(prologue, concat("\n", registry_init))), concat(concat(text, "\n"), concat(behaviour_move, concat(epilogue, concat(native_emitter@fn_tail(text, entry_label), lr_rodata)))));
+                    // the site macros of the calls whose result is a record or tuple (native_post_macros)
+                    rp_nodes: string <- sir_return_position@rp_call_nodes(fn_val.body, fn_val.name);
+                    post_outer: string <- concat(concat(concat("X0|_lm=", ctx.module_name), term_message_copy@md_fn_label_marker(entry_label)), case length_bytes(rp_nodes) > 0 of {
+                        true -> concat("|_rpn=", rp_nodes);
+                        false -> ""
+                    });
+                    post_defs: string <- native_post_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, post_outer, ctx.table, true);
+                    post_purges: string <- native_post_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, post_outer, ctx.table, false);
+                    // the site macros of the actor primitives (native_island_macros): the function's markers
+                    // as the VR path gives them to prims_actors (module, label, copy and trait markers)
+                    isl_outer: string <- native_island_outer(fn_val, ctx);
+                    isl_defs: string <- native_island_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, native_pools(ctx), true);
+                    isl_purges: string <- native_island_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, native_pools(ctx), false);
+                    // the site macros of the child spec record literals (native_csp_macros), under the same markers
+                    csp_defs: string <- native_csp_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, ctx.table, true);
+                    csp_purges: string <- native_csp_macros(fn_val.body.nodes, sir_term_nodes_len(fn_val.body.nodes) - 1, fn_val.body, text, isl_outer, ctx.table, false);
+                    // The frame. The walker's slots are [0, slots); the homes of the virtual registers the
+                    // VR sequences of this function name (the site macros, the behaviour epilogue) follow,
+                    // 8 bytes each, as xt_frame_header lays them out for a VR function; then the frame record.
+                    vr_text: string <- concat(csp_defs, concat(isl_defs, concat(post_defs, behaviour_move)));
+                    vr_base: int64 <- (native_emitter@frame_slots(text) + 7) / 8 * 8;
+                    bx: int64 <- xt_bytes_x(vr_text, 10);
+                    bd: int64 <- xt_bytes_d(vr_text, 8);
+                    uses_lc: boolean <- contains(vr_text, "SVR_LC");
+                    lc: int64 <- case uses_lc of { true -> 32; false -> 0 };
+                    sfp: int64 <- xt_align16(vr_base + bx + bd + lc);
+                    sframe: int64 <- xt_align16(sfp + arm_frame@frame_record_bytes() + 16);
+                    lc_set: string <- case uses_lc of {
+                        true -> concat(".set SVR_LC, ", concat(atom_table@int64_to_decimal_string(vr_base + bx + bd), "\n"));
+                        false -> ""
+                    };
+                    head: string <- concat(concat(concat(".set SFRAME, ", concat(atom_table@int64_to_decimal_string(sframe), "\n")), concat(".set SFP, ", concat(atom_table@int64_to_decimal_string(sfp), "\n"))), concat(concat(xt_sets_x(vr_text, 10, vr_base), xt_sets_d(vr_text, 8, vr_base + bx)), lc_set));
+                    // a VR sequence that names one of the VR path's [X29, #-N] slots has no such slot here
+                    case contains(vr_text, "SFP-") of {
+                        true -> "!a VR sequence of this function uses a frame slot";
+                        false -> concat(concat(eff_comment, "\n"), concat(space_refusal, concat(post_defs, concat(isl_defs, concat(csp_defs, concat(head, concat(fn_text, concat(fname_record, concat(post_purges, concat(isl_purges, csp_purges))))))))))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The fallback report (design 3.9): true puts one comment line ahead of every function the native
+// emitter refused, with its reason. It changes the text of those functions, so it stays false in a
+// compiler whose output is compared with goldens; set it to true in a scratch build to see what
+// still falls back.
+fn native_report_fallbacks() -> boolean {
+    false
+}
+
 fn emit_sir_function(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, all_functions: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], ctx: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }, debug: boolean, module_name: string, foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], trait_layouts: string }) -> string {
+    native_text: string <- emit_native_function(fn_val, all_functions, ctx);
+    case length_bytes(native_text) > 0 and (substring(native_text, 0, 1) == "!") == false of {
+        true -> native_text;
+        false -> case native_report_fallbacks() and length_bytes(native_text) > 0 of {
+            true -> concat(native_emitter@fallback_note(fn_val.name, native_text, fn_val.body, concat(native_fn_names(all_functions), concat(native_emitter@fnv_names(fn_val.body, fn_val.param_names, fn_val.param_types), native_island_map(fn_val, ctx)))), emit_sir_function_vr(fn_val, all_functions, ctx));
+            false -> emit_sir_function_vr(fn_val, all_functions, ctx)
+        }
+    }
+}
+
+fn emit_sir_function_vr(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, all_functions: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], ctx: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] }, debug: boolean, module_name: string, foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], trait_layouts: string }) -> string {
     entry_label: string <- module_linkage@asm_symbol_for_definition(ctx.module_name, fn_val.name);
         // Chunk 15 phase 3c: the state-release proof of design §4.1 (sir_state_release). It goes into the
         // convention prefix word (the runtime reads it at every dispatch start) and the epilogue's flag.
@@ -2930,7 +3825,19 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // the sends, spawns and reply that transfer instead of copying.
         copy_markers: string <- concat(concat(term_message_copy@md_fn_label_marker(entry_label), term_message_copy@fn_copy_markers(fn_val)), term_message_copy@md_fn_trait_marker(ctx.trait_layouts, fn_val));
         param_outer_emit_fnret: string <- concat(concat(concat(concat(param_outer_emit_ffi, concat("|_fnret=", fn_val.return_type)), sret_outer_markers(fn_val)), reply_buffer_outer_markers(fn_val)), copy_markers);
-        frame_spill_nbytes: int64 <- frame_spill_bytes(fn_val);
+        tco_nodes: string <- case tco_eligible(fn_val) of {
+            true -> tco_tail_self_calls(fn_val.body, fn_val.name);
+            false -> ""
+        };
+        tco_on: boolean <- length_bytes(tco_nodes) > 0;
+        // Loop homes (tco_home_bytes): the homes of a self tail call's flat aggregate parameters lie under
+        // the slot area frame_spill_bytes counts (below every frame region, spill slot and the X8 slot).
+        frame_spill_base: int64 <- frame_spill_bytes(fn_val);
+        tco_home_nbytes: int64 <- tco_home_bytes(fn_val.return_type, fn_val.param_types, fs_count_params(fn_val.param_names), tco_on);
+        frame_spill_nbytes: int64 <- frame_spill_base + tco_home_area(fn_val.param_types, fs_count_params(fn_val.param_names), tco_home_nbytes);
+        // A loop keeps its dynamic part across the restart when a parameter can carry a pointer and it has
+        // no homes (with homes the argument nodes are copied home and the dynamic part is dropped).
+        tco_keeps_dynamic: boolean <- tco_on and tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0) == false and tco_home_nbytes == 0;
         // The [X29, #-N] slot area is part of the fixed frame (xt_frame_header), and callee-saved VRs
         // live in per-frame homes, so nothing moves SP and nothing is pushed or popped here.
         frame_spill_alloc: string <- "";
@@ -3045,11 +3952,6 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // _aggb: size of the aggregate REGION area, the shallow end of the frame
         // spill allocation. Regions are indexed by SIR node within [0, _aggb);
         // register spill slots start below it, so the two never overlap.
-        tco_nodes: string <- case tco_eligible(fn_val) of {
-            true -> tco_tail_self_calls(fn_val.body, fn_val.name);
-            false -> ""
-        };
-        tco_on: boolean <- length_bytes(tco_nodes) > 0;
         tco_outer: string <- case tco_on of {
             true -> concat("|_tco=L_tco_", concat(entry_label, concat("|_tcon=", tco_nodes)));
             false -> ""
@@ -3085,7 +3987,9 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // (records_addition train_records_recparam: the area of a returned record read 128 for 88;
         // tuples_addition let_record_packed_in_returned_tuple printed the next calls' frame words).
         result_node: boolean <- length_bytes(fn_val.return_type) > 0 and term_message_copy@ev_type_has_node_root(fn_val.return_type);
-        dyn_outer: string <- case result_node or (tco_on and tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0) == false) of {
+        // A loop with homes builds its literals in frame regions: nothing of a turn but the argument nodes,
+        // which its restart copies home, is read by the next turn.
+        dyn_outer: string <- case result_node or tco_keeps_dynamic of {
             true -> "|_dynagg=1";
             false -> ""
         };
@@ -3100,13 +4004,29 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
             };
             false -> term_emitter@term_to_asm_debug_with_outer(fn_val.body, dest_reg, { table: ctx.table, int64_table: ctx.int64_table, int32_table: ctx.int32_table, int16_table: ctx.int16_table, int8_table: ctx.int8_table, literal_table: ctx.literal_table, float64_literal_table: ctx.float64_literal_table, float32_literal_table: ctx.float32_literal_table, string_literal_table: ctx.string_literal_table }, body_outer_root, ctx.debug)
         };
+        // The loop reclaim (lr_vr_reclaims): the limit word starts at 0 ahead of the loop head, the stub
+        // runs the reclaim sequence, and the parameter tuple's descriptor follows the stub.
+        // A loop with homes has no reclaim: it drops its dynamic part at every restart.
+        lr_on: boolean <- lr_vr_reclaims(fn_val, tco_on and tco_home_nbytes == 0);
+        lr_types: string <- case lr_on of {
+            true -> lr_vr_types(fn_val.param_types, 0, fs_count_params(fn_val.param_names));
+            false -> ""
+        };
+        lr_asm: string <- case lr_on of {
+            true -> arm_frame@loop_reclaim_vr_asm(lr_desc_label(entry_label), lr_vr_regs(fn_val.param_types, 0, fs_count_params(fn_val.param_names)), lr_count_lines(lr_types, 0));
+            false -> ""
+        };
+        lr_rodata: string <- case lr_on of {
+            true -> term_message_copy@md_rodata_block(term_message_copy@ev_loop_descriptor_rodata(lr_types, lr_desc_label(entry_label), ctx.table));
+            false -> ""
+        };
         tco_body_label: string <- case tco_on of {
-            true -> concat(arm_isa@xt_mov("X18", "SP"), concat(concat("L_tcob_", entry_label), ":\n"));
+            true -> concat(arm_isa@xt_mov("X18", "SP"), concat(case lr_on of { true -> arm_frame@loop_limit_init_asm(); false -> "" }, concat(concat("L_tcob_", entry_label), ":\n")));
             false -> ""
         };
         // The prologue's parameter moves, in prologue order (its pushes are empty on this target).
         tco_stub: string <- case tco_on of {
-            true -> concat("\n", tco_restart_stub(entry_label, concat(shadow_prologue, concat(int64_abi_shadow_asm, concat(aggregate_x11_mov, actor_sret_mov))), tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0) == false));
+            true -> concat(concat("\n", tco_restart_stub(entry_label, concat(shadow_prologue, concat(int64_abi_shadow_asm, concat(aggregate_x11_mov, actor_sret_mov))), tco_keeps_dynamic, tco_home_asm(fn_val.param_types, fs_count_params(fn_val.param_names), tco_home_nbytes, frame_spill_base), lr_asm)), lr_rodata);
             false -> ""
         };
         float_to_exit: string <- case kind5_tail_returns_directly of {

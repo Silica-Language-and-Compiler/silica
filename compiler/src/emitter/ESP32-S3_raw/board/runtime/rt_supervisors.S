@@ -1909,7 +1909,10 @@ silica_rt_supervisor_which_children:
     retw
     .size   silica_rt_supervisor_which_children, . - silica_rt_supervisor_which_children
 
-// silica_rt_supervisor_terminate_child / remove_child (X0 sup, X1 id) -> 0, or -2 when the running
+// silica_rt_supervisor_terminate_child / remove_child (X0 sup, X1 id) -> 0 when the child of the live
+// row with that id was stopped; all ones (-1) when no live row holds the id (the id names no child,
+// or its child has ended or been stopped): nothing is stopped and the reply's error is :not_found,
+// its tag and status the operation's own (silica_rt_sup_op_error below; spec 15.4.8.3); -2 when the running
 // actor is a row child of this supervisor naming its own row: it would end itself and then wait,
 // in silica_rt_supervisor_stop_child, for an exit only it can complete (the running actor ends
 // after its behaviour returns, silica_rt_end_actor). The lowering turns -2 into the error reply
@@ -1950,15 +1953,20 @@ silica_rt_supervisor_remove_child:
     mov     a10, a6
     mov     a11, a7
     call8   silica_rt_live_row_by_id
-    beqz    a10, 9f
+    beqz    a10, 7f
     mov     a5, a10
     mov     a10, a6
     mov     a11, a5
     call8   silica_rt_supervisor_stop_child
     mov     a10, a5
     call8   silica_rt_row_release_child
-9:  movi    a2, 0
+    movi    a2, 0
     movi    a3, 0
+    mov     a10, a6
+    call8   silica_rt_child_table_leave
+    retw
+7:  movi    a2, -1                      // no live row holds the id: all ones, nothing stopped
+    movi    a3, -1
     mov     a10, a6
     call8   silica_rt_child_table_leave
     retw
@@ -2075,7 +2083,8 @@ silica_rt_sup_op_tag:
 
 // silica_rt_sup_op_error(X0 = the answer, X1 = the error atom of the operation's own reply, :ok)
 // -> X1, or :language_error for the -2 answer, :not_found (silica_rt_sup_not_found_atom, this
-// build's :not_found or -1) for the -3 answer of silica_rt_supervisor_terminate_actor.
+// build's :not_found or -1) for the -3 answer of silica_rt_supervisor_terminate_actor and for the
+// all-ones (-1) answer of terminate_child / remove_child / restart_child (no live row holds the id).
     .align  4
     .global silica_rt_sup_op_error
     .type   silica_rt_sup_op_error, @function
@@ -2083,11 +2092,12 @@ silica_rt_sup_op_error:
     entry   a1, 32
     movi    a6, -1
     bne     a3, a6, 1f
+    beq     a2, a6, 4f                  // -1: terminate_child / remove_child / restart_child, no live row
     movi    a6, -2
     beq     a2, a6, 2f
     movi    a6, -3
     bne     a2, a6, 1f
-    movi    a6, silica_rt_sup_not_found_atom
+4:  movi    a6, silica_rt_sup_not_found_atom
     j       3f
 2:  movi    a6, silica_rt_sup_self_error_atom
 3:  l32i    a4, a6, 0
@@ -2112,6 +2122,27 @@ silica_rt_sup_op_child:
     movi    a3, 0
 1:  retw
     .size   silica_rt_sup_op_child, . - silica_rt_sup_op_child
+
+// silica_rt_sup_child_error(X0 = the child identity of :get_child's reply, the child field of the
+// record silica_rt_supervisor_get_child_info answers: all ones when no live row holds the id;
+// X1 = the error atom of the reply for a child that was found, :ok) -> X1, or :not_found
+// (silica_rt_sup_not_found_atom, this build's :not_found or -1) for all ones (spec 15.4.8.3;
+// sir_generator actor_calls build_supervisor_child_error_prim).
+    .align  4
+    .global silica_rt_sup_child_error
+    .type   silica_rt_sup_child_error, @function
+silica_rt_sup_child_error:
+    entry   a1, 32
+    movi    a6, -1
+    bne     a2, a6, 1f
+    bne     a3, a6, 1f
+    movi    a6, silica_rt_sup_not_found_atom
+    l32i    a4, a6, 0
+    srai    a5, a4, 31
+1:  mov     a2, a4
+    mov     a3, a5
+    retw
+    .size   silica_rt_sup_child_error, . - silica_rt_sup_child_error
 
 // silica_rt_supervisor_restart_child(X0 sup, X1 id) -> the restarted child (all ones when the id is
 // unknown), or -2 when the running actor is a row child of this supervisor whose restart would stop

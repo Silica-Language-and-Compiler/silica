@@ -1,0 +1,94 @@
+// Values of no interest: a function called only for its effect (put writes one buffer element and its atom result is thrown
+// away; `unit` is not a function result type, so the function answers the atom write_buf returns) and a case of type unit
+// whose three arms are a write_buf, a cast and a print. act(k) runs the arm k selects: 0 writes 42 to element 0 of the
+// buffer, 1 casts 5 to the sink actor, anything else prints "printed". main runs the arms 0, 1, 2, reads element 0 back (42), then
+// casts 99, which makes the sink print its total (5) and end the program.
+// Expected: printed, 42, sink 5, exit status 0 (the sink's line comes after main's because main casts 99 last).
+
+fn put(r: region(L1, normal), b: buf(L1, normal, int64, 4), i: int64, v: int64) -> atom {
+    sequence proc[mem(normal)]
+        a: atom <- write_buf(b, i, v)
+    produces
+        pure a
+    end
+}
+
+fn act(r: region(L1, normal), b: buf(L1, normal, int64, 4), sink: actor_ref, k: int64) -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: unit <- case k of {
+            0 -> {
+                _: atom <- write_buf(b, 0, 42);
+                ()
+            };
+            1 -> {
+                _: boolean <- cast(sink, 5 impl ActorMessage {});
+                ()
+            };
+            _: int64 -> {
+                _: atom <- println("printed");
+                ()
+            }
+        }
+    produces
+        pure k
+    end
+}
+
+fn sink_beh(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: boolean <- case msg == 99 of {
+            true -> {
+                _: atom <- print("sink ");
+                _: atom <- print_int64(state);
+                _: atom <- println("");
+                cast_exit(0)
+            };
+            false -> true
+        }
+    produces
+        pure (:no_reply, state + msg)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println("failure report");
+        _: boolean <- cast_exit(70)
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+
+fn start_reporter() -> actor_ref {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure reporter_ref
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        _: actor_ref <- start_reporter();
+        sink: actor_ref <- spawn(0, sink_beh, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int64, 4) <- alloc_buf(r, 4);
+        _: atom <- put(r, b, 1, 8);
+        _: int64 <- act(r, b, sink, 0);
+        _: int64 <- act(r, b, sink, 1);
+        _: int64 <- act(r, b, sink, 2);
+        v: int64 <- read_buf(b, 0);
+        print_int64(v);
+        println("");
+        _: boolean <- cast(sink, 99 impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

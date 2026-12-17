@@ -1,0 +1,1063 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// Machine layer of the native emitter (emitter_shared/native_emitter.silica) for the Cortex-M4F
+// (STM32L476RG, Thumb-2). PQC item 20 stage (d), slice 1.
+//
+// The native emitter walks SIR and names PHYSICAL registers; this module turns each of its machine
+// operations into Thumb-2 text and describes the register file and the call boundary. A second ISA
+// (Xtensa, ESP32-S3_raw) supplies a module of the same name with the same exports; nothing else of the
+// native emitter is per target.
+//
+// The interface (every register is a physical register name; `v` operands are int64 constants of
+// which the low 32 bits are meant unless stated):
+//   register file   nm_temps (expression temporaries, lost over a call), nm_homes (binding homes, lost
+//                   over a call too in call protocol step 1), nm_s0 / nm_s1 (the scratch pair the
+//                   walker may use between two operations), nm_ret_lo / nm_ret_hi (result pair)
+//   one word        nm_mov, nm_movi, nm_bin (add sub mul and orr eor), nm_bini, nm_div (sdiv udiv
+//                   srem urem, with the zero-divisor abort), nm_cmp_br / nm_cmpi_br (compare and
+//                   branch when the condition holds), nm_cmp_set / nm_cmpi_set (0 / 1),
+//                   nm_load / nm_store (a word of the frame's slot area), nm_jump, nm_label
+//   pair (int64)    nm_bin2 / nm_bin2i (add sub and orr eor), nm_cmp2_br / nm_cmp2i_br,
+//                   nm_cmp2_set / nm_cmp2i_set
+//   boundary        nm_arg_lo / nm_arg_hi (where argument i is staged or arrives), nm_arg_put,
+//                   nm_arg_from_ret, nm_param_fetch, nm_call_user, nm_ret_w, nm_abort
+//   text            nm_note (a comment line; the walker's frame-size and fallback markers)
+// Conditions are the AArch64 names the rest of the emitter uses (EQ NE LT GE GT LE LO HS HI LS).
+// No operation leaves flags for the next one: compares are fused with their consumer, so the short
+// flag-setting encodings (adds, subs, movs, ands ...) are used freely.
+//
+// Call protocol step 1 (today's boundary convention, so native and VR functions call each other):
+// argument i is the 64-bit VR X<i>: X0-X2 in r0:r1, r2:r3, r4:r5, X3-X7 in the register block at
+// [r9, #(i-3)*8]; a one-word value is passed and returned with its high word ZERO (arm_isa: "a W write
+// zeroes the high word"); the result is X0 in r0:r1; every register is lost over a call; X8 (the
+// indirect-result pointer, [r9, #40]) is cleared before a call that returns a scalar, as
+// terms/call.silica does; after a call that returns a scalar the auxiliary SP goes back to the frame's
+// entry SP ([SFP]: a native frame never moves the auxiliary SP itself, so its pre-call SP is its
+// entry SP), with arm_vr's restore check.
+// Machine-internal scratch: r10, r11 (never visible to the walker). r9 is the register block base.
+
+use arm_vr;
+use arm_isa;
+use arm_frame;
+
+export nm_temps/0;
+export nm_homes/0;
+export nm_s0/0;
+export nm_s1/0;
+export nm_ret_lo/0;
+export nm_ret_hi/0;
+export nm_mov/2;
+export nm_movi/2;
+export nm_bin/4;
+export nm_bini/4;
+export nm_div/4;
+export nm_cmp_br/4;
+export nm_cmpi_br/4;
+export nm_cmp_set/4;
+export nm_cmpi_set/4;
+export nm_load/2;
+export nm_store/2;
+export nm_jump/1;
+export nm_label/1;
+export nm_bin2/7;
+export nm_bin2i/6;
+export nm_cmp2_br/6;
+export nm_cmp2i_br/5;
+export nm_cmp2_set/6;
+export nm_cmp2i_set/5;
+export nm_arg_lo/1;
+export nm_arg_hi/1;
+export nm_arg_put/2;
+export nm_arg_from_ret/2;
+export nm_param_fetch/2;
+export nm_call_user/1;
+export nm_ret_w/0;
+export nm_abort/1;
+export nm_note/1;
+export nm_shift/4;
+export nm_shifti/4;
+export nm_rot/5;
+export nm_roti/5;
+export nm_ext/3;
+export nm_not/2;
+export nm_neg/2;
+export nm_mem/6;
+export nm_memi/5;
+export nm_mem2/6;
+export nm_mem2i/5;
+export nm_rev/3;
+export nm_rev2/4;
+export nm_sym/2;
+export nm_mul2/6;
+export nm_shift2i/6;
+export nm_rot2i/6;
+export nm_neg2/4;
+export nm_stub/2;
+export nm_call_rt/1;
+export nm_frame_addr/1;
+export nm_dyn_alloc/2;
+export nm_zero_fill/2;
+export nm_call_user_dyn/2;
+export nm_aux_sp/1;
+export nm_buf_move/3;
+export nm_slot_addr/2;
+export nm_x8_save/1;
+export nm_sret_copy/2;
+export nm_call_user_agg/3;
+export nm_dyn_reset/0;
+export nm_copy_to_slots/4;
+export nm_vr_put/2;
+export nm_vr_put_sx/1;
+export nm_vr_mov/2;
+export nm_vr_set/2;
+export nm_macro/1;
+export nm_fn_addr/2;
+export nm_loop_init/0;
+export nm_loop_open/2;
+export nm_loop_put/3;
+export nm_loop_call/0;
+export nm_loop_get/3;
+export nm_loop_close/0;
+export nm_fconst/3;
+export nm_f16const/2;
+export nm_farg_put/2;
+export nm_farg_from_ret/2;
+export nm_fparam_fetch/2;
+export nm_fret_put/1;
+export nm_fret_get/2;
+export nm_fpat_ne/6;
+
+// --- register file ---------------------------------------------------------------------------
+
+fn nm_temps() -> string {
+    "r0,r1,r2,r3,"
+}
+
+fn nm_homes() -> string {
+    "r4,r5,r6,r7,"
+}
+
+fn nm_s0() -> string {
+    "r12"
+}
+
+fn nm_s1() -> string {
+    "r8"
+}
+
+fn nm_ret_lo() -> string {
+    "r0"
+}
+
+fn nm_ret_hi() -> string {
+    "r1"
+}
+
+// --- text helpers ----------------------------------------------------------------------------
+
+fn ins(op: string, args: string) -> string {
+    arm_vr@xt_ins(op, args)
+}
+
+fn a2(x: string, y: string) -> string {
+    concat(x, concat(", ", y))
+}
+
+fn a3(x: string, y: string, z: string) -> string {
+    concat(x, concat(", ", concat(y, concat(", ", z))))
+}
+
+fn imm(n: int64) -> string {
+    concat("#", arm_vr@xt_itos(n))
+}
+
+fn is_low(r: string) -> boolean {
+    r == "r0" or r == "r1" or r == "r2" or r == "r3" or r == "r4" or r == "r5" or r == "r6" or r == "r7"
+}
+
+// Low word as an unsigned value 0 .. 2^32-1, as a signed 32-bit value, and the signed high word.
+fn lo32u(n: int64) -> int64 {
+    r: int64 <- n % 4294967296;
+    case r < 0 of {
+        true -> r + 4294967296;
+        false -> r
+    }
+}
+
+fn lo32s(n: int64) -> int64 {
+    u: int64 <- lo32u(n);
+    case u >= 2147483648 of {
+        true -> u - 4294967296;
+        false -> u
+    }
+}
+
+fn hi32s(n: int64) -> int64 {
+    (n - lo32u(n)) / 4294967296
+}
+
+fn tp_word(op: string, r: string, off: int64) -> string {
+    ins(op, concat(r, concat(", [r9, #", concat(arm_vr@xt_itos(off), "]"))))
+}
+
+// --- one-word operations ---------------------------------------------------------------------
+
+fn nm_mov(d: string, s: string) -> string {
+    case d == s of {
+        true -> "";
+        false -> ins("mov", a2(d, s))
+    }
+}
+
+// d = the low 32 bits of v: MOVS #imm8 (2 bytes), MVN #imm8 for the small negatives, else MOVW (+MOVT).
+fn nm_movi(d: string, v: int64) -> string {
+    u: int64 <- lo32u(v);
+    case is_low(d) and u <= 255 of {
+        true -> ins("movs", a2(d, imm(u)));
+        false -> case u >= 4294967040 of {
+            true -> ins("mvn", a2(d, imm(4294967295 - u)));
+            false -> arm_vr@movi32(d, u)
+        }
+    }
+}
+
+fn bin_mnemonic(op: string) -> string {
+    case op of {
+        "add" -> "adds";
+        "sub" -> "subs";
+        "mul" -> "mul";
+        "and" -> "ands";
+        "orr" -> "orrs";
+        "eor" -> "eors";
+        _: string -> ".error"
+    }
+}
+
+fn nm_bin(op: string, d: string, a: string, b: string) -> string {
+    ins(bin_mnemonic(op), a3(d, a, b))
+}
+
+fn bin_scratch(op: string, d: string, a: string, v: int64) -> string {
+    concat(nm_movi("r10", v), nm_bin(op, d, a, "r10"))
+}
+
+fn nm_bini(op: string, d: string, a: string, v: int64) -> string {
+    s: int64 <- lo32s(v);
+    case op == "add" or op == "sub" of {
+        true -> case s == 0 of {
+            true -> nm_mov(d, a);
+            false -> case s > 0 and s <= 255 of {
+                true -> ins(bin_mnemonic(op), a3(d, a, imm(s)));
+                false -> case s < 0 and s >= 0 - 255 of {
+                    true -> ins(case op == "add" of { true -> "subs"; false -> "adds" }, a3(d, a, imm(0 - s)));
+                    false -> bin_scratch(op, d, a, v)
+                }
+            }
+        };
+        false -> case op == "mul" of {
+            true -> bin_scratch(op, d, a, v);
+            false -> case lo32u(v) <= 255 of {
+                true -> ins(bin_mnemonic(op), a3(d, a, imm(lo32u(v))));
+                false -> bin_scratch(op, d, a, v)
+            }
+        }
+    }
+}
+
+// Division with the zero-divisor abort of terms/prims/arithmetic.silica (silica_rt_badarith does not
+// return). The remainder is the truncating one: a - (a / b) * b.
+fn nm_div(op: string, d: string, a: string, b: string) -> string {
+    check: string <- concat(concat(ins("cmp", a2(b, "#0")), ins("bne", "1f")), concat(arm_isa@xt_call("_silica_rt_badarith"), "1:\n"));
+    body: string <- case op of {
+        "sdiv" -> ins("sdiv", a3(d, a, b));
+        "udiv" -> ins("udiv", a3(d, a, b));
+        "srem" -> concat(ins("sdiv", a3("r10", a, b)), ins("mls", concat(a3(d, "r10", b), concat(", ", a))));
+        "urem" -> concat(ins("udiv", a3("r10", a, b)), ins("mls", concat(a3(d, "r10", b), concat(", ", a))));
+        _: string -> ins(".error", "\"native: unknown division\"")
+    };
+    concat(check, body)
+}
+
+fn cc_of(cond: string) -> string {
+    case cond of {
+        "EQ" -> "eq";
+        "NE" -> "ne";
+        "LT" -> "lt";
+        "GE" -> "ge";
+        "GT" -> "gt";
+        "LE" -> "le";
+        "LO" -> "lo";
+        "HS" -> "hs";
+        "HI" -> "hi";
+        "LS" -> "ls";
+        _: string -> "al"
+    }
+}
+
+fn cc_inverse(c: string) -> string {
+    case c of {
+        "eq" -> "ne";
+        "ne" -> "eq";
+        "lt" -> "ge";
+        "ge" -> "lt";
+        "gt" -> "le";
+        "le" -> "gt";
+        "lo" -> "hs";
+        "hs" -> "lo";
+        "hi" -> "ls";
+        "ls" -> "hi";
+        _: string -> "al"
+    }
+}
+
+fn cmp_imm(a: string, v: int64) -> string {
+    s: int64 <- lo32s(v);
+    case s >= 0 and s <= 255 of {
+        true -> ins("cmp", a2(a, imm(s)));
+        false -> case s < 0 and s >= 0 - 255 of {
+            true -> ins("cmn", a2(a, imm(0 - s)));
+            false -> concat(nm_movi("r10", v), ins("cmp", a2(a, "r10")))
+        }
+    }
+}
+
+// d = 1 when condition suffix c holds, else 0.
+fn set_cc(d: string, c: string) -> string {
+    concat(ins("ite", c), concat(ins(concat("mov", c), a2(d, "#1")), ins(concat("mov", cc_inverse(c)), a2(d, "#0"))))
+}
+
+fn nm_cmp_br(cond: string, a: string, b: string, label: string) -> string {
+    concat(ins("cmp", a2(a, b)), ins(concat("b", cc_of(cond)), label))
+}
+
+fn nm_cmpi_br(cond: string, a: string, v: int64, label: string) -> string {
+    concat(cmp_imm(a, v), ins(concat("b", cc_of(cond)), label))
+}
+
+fn nm_cmp_set(d: string, cond: string, a: string, b: string) -> string {
+    concat(ins("cmp", a2(a, b)), set_cc(d, cc_of(cond)))
+}
+
+fn nm_cmpi_set(d: string, cond: string, a: string, v: int64) -> string {
+    concat(cmp_imm(a, v), set_cc(d, cc_of(cond)))
+}
+
+// A word of the frame's slot area ([sp, #off], below the frame record; arm_vr's XL32 / XS32 macros).
+fn nm_load(d: string, off: int64) -> string {
+    ins("XL32", a2(d, arm_vr@xt_itos(off)))
+}
+
+fn nm_store(s: string, off: int64) -> string {
+    ins("XS32", a3(s, arm_vr@xt_itos(off), "r10"))
+}
+
+fn nm_jump(label: string) -> string {
+    ins("b", label)
+}
+
+fn nm_label(label: string) -> string {
+    concat(label, ":\n")
+}
+
+// --- pair (int64 / uint64) operations --------------------------------------------------------
+//
+// A destination pair is the first source pair, the second source pair, or disjoint from both (the
+// walker never makes partly overlapping pairs), so the low words can be combined before the high.
+
+fn nm_bin2(op: string, dl: string, dh: string, al: string, ah: string, bl: string, bh: string) -> string {
+    case op of {
+        "add" -> concat(ins("adds", a3(dl, al, bl)), ins("adcs", a3(dh, ah, bh)));
+        "sub" -> concat(ins("subs", a3(dl, al, bl)), ins("sbcs", a3(dh, ah, bh)));
+        _: string -> concat(nm_bin(op, dl, al, bl), nm_bin(op, dh, ah, bh))
+    }
+}
+
+fn nm_bin2i(op: string, dl: string, dh: string, al: string, ah: string, v: int64) -> string {
+    case op == "add" or op == "sub" of {
+        true -> case v >= 0 and v <= 255 of {
+            true -> case op == "add" of {
+                true -> concat(ins("adds", a3(dl, al, imm(v))), ins("adcs", a3(dh, ah, "#0")));
+                false -> concat(ins("subs", a3(dl, al, imm(v))), ins("sbcs", a3(dh, ah, "#0")))
+            };
+            false -> concat(concat(nm_movi("r10", v), nm_movi("r11", hi32s(v))), nm_bin2(op, dl, dh, al, ah, "r10", "r11"))
+        };
+        false -> concat(nm_bini(op, dl, al, lo32u(v)), nm_bini(op, dh, ah, hi32s(v)))
+    }
+}
+
+// Flags for `a cond b` on pairs. Equality: the XOR of the words ORed (Z). Order: SUBS / SBCS leaves N,
+// V and C as the 64-bit subtraction's; GT / LE / HI / LS swap the operands and use LT / GE / LO / HS,
+// because Z of the pair is the high word's only. The second pair may be (r10, r11).
+fn pair_flags(cond: string, al: string, ah: string, bl: string, bh: string) -> string {
+    case cond == "EQ" or cond == "NE" of {
+        true -> concat(ins("eor", a3("r10", al, bl)), concat(ins("eor", a3("r11", ah, bh)), ins("orrs", "r10, r10, r11")));
+        false -> case cond == "GT" or cond == "LE" or cond == "HI" or cond == "LS" of {
+            true -> concat(ins("subs", a3("r10", bl, al)), ins("sbcs", a3("r10", bh, ah)));
+            false -> concat(ins("subs", a3("r10", al, bl)), ins("sbcs", a3("r10", ah, bh)))
+        }
+    }
+}
+
+fn pair_cc(cond: string) -> string {
+    case cond of {
+        "GT" -> "lt";
+        "LE" -> "ge";
+        "HI" -> "lo";
+        "LS" -> "hs";
+        _: string -> cc_of(cond)
+    }
+}
+
+fn nm_cmp2_br(cond: string, al: string, ah: string, bl: string, bh: string, label: string) -> string {
+    concat(pair_flags(cond, al, ah, bl, bh), ins(concat("b", pair_cc(cond)), label))
+}
+
+fn nm_cmp2i_br(cond: string, al: string, ah: string, v: int64, label: string) -> string {
+    concat(concat(nm_movi("r10", v), nm_movi("r11", hi32s(v))), nm_cmp2_br(cond, al, ah, "r10", "r11", label))
+}
+
+fn nm_cmp2_set(d: string, cond: string, al: string, ah: string, bl: string, bh: string) -> string {
+    concat(pair_flags(cond, al, ah, bl, bh), set_cc(d, pair_cc(cond)))
+}
+
+fn nm_cmp2i_set(d: string, cond: string, al: string, ah: string, v: int64) -> string {
+    concat(concat(nm_movi("r10", v), nm_movi("r11", hi32s(v))), nm_cmp2_set(d, cond, al, ah, "r10", "r11"))
+}
+
+// --- the call boundary (call protocol step 1) ------------------------------------------------
+
+// Where argument / parameter i is staged: its register pair for X0-X2, the scratch pair for X3-X7
+// (nm_arg_put then stores it to the register block; nm_param_fetch loads it from there).
+fn nm_arg_lo(i: int64) -> string {
+    case i of {
+        0 -> "r0";
+        1 -> "r2";
+        2 -> "r4";
+        _: int64 -> "r12"
+    }
+}
+
+fn nm_arg_hi(i: int64) -> string {
+    case i of {
+        0 -> "r1";
+        1 -> "r3";
+        2 -> "r5";
+        _: int64 -> "r8"
+    }
+}
+
+fn block_off(i: int64) -> int64 {
+    (i - 3) * 8
+}
+
+// Argument i of class c ("W" one word, "P" pair) is in (nm_arg_lo(i), nm_arg_hi(i)): finish it. A
+// one-word argument gets its high word zeroed; X3-X7 go to the register block.
+fn nm_arg_put(i: int64, c: string) -> string {
+    case i < 3 of {
+        true -> case c == "P" of {
+            true -> "";
+            false -> ins("movs", a2(nm_arg_hi(i), "#0"))
+        };
+        false -> case c == "P" of {
+            true -> concat(tp_word("str", "r12", block_off(i)), tp_word("str", "r8", block_off(i) + 4));
+            false -> concat(tp_word("str", "r12", block_off(i)), concat(ins("movw", "r8, #0"), tp_word("str", "r8", block_off(i) + 4)))
+        }
+    }
+}
+
+// Argument i of class c was computed in the result pair (r0:r1): move it to its place.
+fn nm_arg_from_ret(i: int64, c: string) -> string {
+    case i == 0 of {
+        true -> case c == "P" of {
+            true -> "";
+            false -> ins("movs", "r1, #0")
+        };
+        false -> case i < 3 of {
+            true -> case c == "P" of {
+                true -> concat(nm_mov(nm_arg_lo(i), "r0"), nm_mov(nm_arg_hi(i), "r1"));
+                false -> concat(nm_mov(nm_arg_lo(i), "r0"), ins("movs", a2(nm_arg_hi(i), "#0")))
+            };
+            false -> case c == "P" of {
+                true -> concat(tp_word("str", "r0", block_off(i)), tp_word("str", "r1", block_off(i) + 4));
+                false -> concat(tp_word("str", "r0", block_off(i)), concat(ins("movw", "r8, #0"), tp_word("str", "r8", block_off(i) + 4)))
+            }
+        }
+    }
+}
+
+// Parameter i at function entry: after this it is in (nm_arg_lo(i), nm_arg_hi(i)); a one-word
+// parameter is read from its low word only.
+fn nm_param_fetch(i: int64, c: string) -> string {
+    case i < 3 of {
+        true -> "";
+        false -> case c == "P" of {
+            true -> concat(tp_word("ldr", "r12", block_off(i)), tp_word("ldr", "r8", block_off(i) + 4));
+            false -> tp_word("ldr", "r12", block_off(i))
+        }
+    }
+}
+
+// The call instruction of a user call. `sym` is the callee's symbol, or "*<off>" for a call through
+// a function value: the callee's address is the word at byte <off> of the frame's slot area (the low
+// word of the value's home), called as arm_isa xt_callr does (the Thumb bit forced on). r10 is free
+// here: the X8 and SP words before the call are written by then.
+fn call_ins(sym: string) -> string {
+    case length_chars(sym) > 1 and substring(sym, 0, 1) == "*" of {
+        true -> concat(ins("XL32", a2("r10", substring(sym, 1, length_chars(sym)))), concat(ins("orr", "r10, r10, #1"), ins("blx", "r10")));
+        false -> arm_isa@xt_call(sym)
+    }
+}
+
+// A user call whose result is a scalar: X8 = 0 (terms/call.silica sret_x8_setup), the call, and the
+// auxiliary SP back to this frame's entry SP (arm_frame postcall_sp_restore_asm with [SFP] for
+// [SFP+8]; arm_vr's restore check pops the callee's chunks). The result is in r0:r1.
+fn nm_call_user(sym: string) -> string {
+    x8: string <- concat(ins("movw", "r10, #0"), concat(tp_word("str", "r10", 40), tp_word("str", "r10", 44)));
+    restore: string <- concat(ins("XL32", "r11, SFP"), arm_vr@vr_put("SP", "r11", "r11"));
+    concat(x8, concat(call_ins(sym), restore))
+}
+
+// A one-word result leaves with its high word zero.
+fn nm_ret_w() -> string {
+    ins("movs", "r1, #0")
+}
+
+// A runtime abort entry (does not return).
+fn nm_abort(name: string) -> string {
+    arm_isa@xt_call(name)
+}
+
+fn nm_note(text: string) -> string {
+    concat("    # ", concat(text, "\n"))
+}
+
+// --- slice 2: shifts, rotates, extensions ----------------------------------------------------
+
+fn sh_mn(op: string) -> string {
+    case op of {
+        "lsl" -> "lsls";
+        "lsr" -> "lsrs";
+        "asr" -> "asrs";
+        _: string -> ".error"
+    }
+}
+
+// d = a shifted by the amount in b modulo 32 (the VR path's rule, arm_isa shift32_reg).
+fn nm_shift(op: string, d: string, a: string, b: string) -> string {
+    concat(ins("and", a3("r10", b, "#31")), ins(sh_mn(op), a3(d, a, "r10")))
+}
+
+// d = a shifted by the constant k, 0 .. 31.
+fn nm_shifti(op: string, d: string, a: string, k: int64) -> string {
+    case k == 0 of {
+        true -> nm_mov(d, a);
+        false -> ins(sh_mn(op), a3(d, a, imm(k)))
+    }
+}
+
+// The narrowing of a type's width: zero or sign extension from 8 or 16 bits, a move for a word.
+fn nm_ext(t: string, d: string, s: string) -> string {
+    case t of {
+        "uint8" -> ins("uxtb", a2(d, s));
+        "uint16" -> ins("uxth", a2(d, s));
+        "int8" -> ins("sxtb", a2(d, s));
+        "int16" -> ins("sxth", a2(d, s));
+        _: string -> nm_mov(d, s)
+    }
+}
+
+// r10 = a repeated across the word for an 8- or 16-bit rotate (arm_isa xt_rot), else a.
+fn rot_spread(bits: int64, a: string) -> string {
+    case bits of {
+        8 -> concat(ins("uxtb", a2("r10", a)), concat(ins("orr", "r10, r10, r10, lsl #8"), ins("orr", "r10, r10, r10, lsl #16")));
+        16 -> concat(ins("uxth", a2("r10", a)), ins("orr", "r10, r10, r10, lsl #16"));
+        _: int64 -> nm_mov("r10", a)
+    }
+}
+
+fn rot_cut(bits: int64, d: string) -> string {
+    case bits of {
+        8 -> ins("uxtb", a2(d, "r10"));
+        16 -> ins("uxth", a2(d, "r10"));
+        _: int64 -> nm_mov(d, "r10")
+    }
+}
+
+// d = a rotated left (or right) by the amount in b within `bits` (8, 16 or 32), the amount modulo
+// `bits`: ROR by a register counts modulo 32 and a left rotate is a right rotate by the negated amount.
+fn nm_rot(left: boolean, bits: int64, d: string, a: string, b: string) -> string {
+    amount: string <- case left of {
+        true -> ins("rsb", a3("r11", b, "#0"));
+        false -> nm_mov("r11", b)
+    };
+    concat(concat(amount, rot_spread(bits, a)), concat(ins("ror", "r10, r10, r11"), rot_cut(bits, d)))
+}
+
+// The same by a constant amount.
+fn nm_roti(left: boolean, bits: int64, d: string, a: string, k: int64) -> string {
+    m: int64 <- k % bits;
+    m2: int64 <- case m < 0 of { true -> m + bits; false -> m };
+    right: int64 <- case left of { true -> (bits - m2) % bits; false -> m2 };
+    rotp: string <- case right == 0 of {
+        true -> "";
+        false -> ins("ror", a3("r10", "r10", imm(right)))
+    };
+    concat(rot_spread(bits, a), concat(rotp, rot_cut(bits, d)))
+}
+
+fn nm_not(d: string, a: string) -> string {
+    ins("mvns", a2(d, a))
+}
+
+fn nm_neg(d: string, a: string) -> string {
+    ins("rsbs", a3(d, a, "#0"))
+}
+
+// --- slice 2: memory -------------------------------------------------------------------------
+//
+// One element or word at base + (index << sh) (nm_mem) or base + off (nm_memi). `kind`: "b" / "sb"
+// byte (zero / sign extended on a load), "h" / "sh" half, "w" word. `store`: true writes register x,
+// false loads into it. The Cortex-M4 loads and stores bytes, halves and words at any address.
+
+fn mem_mn(kind: string, store: boolean) -> string {
+    case store of {
+        true -> case kind of {
+            "b" -> "strb";
+            "sb" -> "strb";
+            "h" -> "strh";
+            "sh" -> "strh";
+            _: string -> "str"
+        };
+        false -> case kind of {
+            "b" -> "ldrb";
+            "sb" -> "ldrsb";
+            "h" -> "ldrh";
+            "sh" -> "ldrsh";
+            _: string -> "ldr"
+        }
+    }
+}
+
+fn nm_mem(store: boolean, kind: string, x: string, base: string, idx: string, sh: int64) -> string {
+    addr: string <- case sh == 0 of {
+        true -> concat("[", concat(a2(base, idx), "]"));
+        false -> concat("[", concat(a3(base, idx, concat("lsl #", arm_vr@xt_itos(sh))), "]"))
+    };
+    ins(mem_mn(kind, store), a2(x, addr))
+}
+
+// off: -255 .. 4095 is encodable; anything else goes through r10.
+fn nm_memi(store: boolean, kind: string, x: string, base: string, off: int64) -> string {
+    case off >= 0 - 255 and off <= 4095 of {
+        true -> ins(mem_mn(kind, store), a2(x, concat("[", concat(a2(base, imm(off)), "]"))));
+        false -> concat(nm_movi("r10", off), nm_mem(store, kind, x, base, "r10", 0))
+    }
+}
+
+// A two-word value (low word first) at base + (index << sh) or base + off. The address is formed in
+// r10 first, so a loaded pair may overlap the base or the index.
+fn mem2_at_r10(store: boolean, xl: string, xh: string) -> string {
+    concat(nm_memi(store, "w", xl, "r10", 0), nm_memi(store, "w", xh, "r10", 4))
+}
+
+fn nm_mem2(store: boolean, xl: string, xh: string, base: string, idx: string, sh: int64) -> string {
+    at: string <- case sh == 0 of {
+        true -> idx;
+        false -> concat(idx, concat(", lsl #", arm_vr@xt_itos(sh)))
+    };
+    concat(ins("add", a3("r10", base, at)), mem2_at_r10(store, xl, xh))
+}
+
+fn nm_mem2i(store: boolean, xl: string, xh: string, base: string, off: int64) -> string {
+    case off >= 0 and off <= 4091 of {
+        // both words are in reach of the base: a loaded pair whose low register is the base takes
+        // its high word first
+        true -> case store == false and xl == base of {
+            true -> concat(nm_memi(store, "w", xh, base, off + 4), nm_memi(store, "w", xl, base, off));
+            false -> concat(nm_memi(store, "w", xl, base, off), nm_memi(store, "w", xh, base, off + 4))
+        };
+        false -> concat(concat(nm_movi("r10", off), ins("add", a3("r10", "r10", base))), mem2_at_r10(store, xl, xh))
+    }
+}
+
+// Byte-order reversal of a 16-bit (the result zero-extended) or 32-bit word, and of a pair (each word
+// reversed and the two exchanged).
+fn nm_rev(width: int64, d: string, s: string) -> string {
+    case width == 2 of {
+        true -> concat(ins("rev16", a2(d, s)), ins("uxth", a2(d, d)));
+        false -> ins("rev", a2(d, s))
+    }
+}
+
+fn nm_rev2(dl: string, dh: string, sl: string, sh: string) -> string {
+    concat(concat(ins("rev", a2("r10", sh)), ins("rev", a2("r11", sl))), concat(nm_mov(dl, "r10"), nm_mov(dh, "r11")))
+}
+
+fn nm_sym(d: string, sym: string) -> string {
+    arm_vr@movsym(d, sym)
+}
+
+// --- slice 2: more pair operations -----------------------------------------------------------
+
+// (dl, dh) = (al, ah) * (bl, bh), the low 64 bits. lr is free inside a frame (FRAME_ENTER saved it).
+fn nm_mul2(dl: string, dh: string, al: string, ah: string, bl: string, bh: string) -> string {
+    crossp: string <- concat(ins("mul", a3("r10", al, bh)), ins("mla", concat(a3("r10", ah, bl), ", r10")));
+    lowp: string <- concat(ins("umull", concat(a3("r11", "lr", al), concat(", ", bl))), ins("add", "lr, lr, r10"));
+    concat(concat(crossp, lowp), concat(nm_mov(dl, "r11"), nm_mov(dh, "lr")))
+}
+
+// (dl, dh) = (al, ah) shifted by the constant k, 0 .. 63 (arm_isa lsl64_imm / lsr64_imm), built in
+// r10:r11 so the destination may be the source.
+fn nm_shift2i(op: string, dl: string, dh: string, al: string, ah: string, k: int64) -> string {
+    ks: string <- imm(k);
+    rs: string <- arm_vr@xt_itos(32 - k);
+    hi_op: string <- case op == "asr" of { true -> "asr"; false -> "lsr" };
+    body: string <- case k == 0 of {
+        true -> concat(nm_mov("r10", al), nm_mov("r11", ah));
+        false -> case op == "lsl" of {
+            true -> case k < 32 of {
+                true -> concat(concat(ins("lsl", a3("r11", ah, ks)), ins("orr", concat("r11, r11, ", concat(al, concat(", lsr #", rs))))), ins("lsl", a3("r10", al, ks)));
+                false -> case k == 32 of {
+                    true -> concat(nm_mov("r11", al), ins("movw", "r10, #0"));
+                    false -> concat(ins("lsl", a3("r11", al, imm(k - 32))), ins("movw", "r10, #0"))
+                }
+            };
+            false -> case k < 32 of {
+                true -> concat(concat(ins("lsr", a3("r10", al, ks)), ins("orr", concat("r10, r10, ", concat(ah, concat(", lsl #", rs))))), ins(hi_op, a3("r11", ah, ks)));
+                false -> concat(case k == 32 of {
+                        true -> nm_mov("r10", ah);
+                        false -> ins(hi_op, a3("r10", ah, imm(k - 32)))
+                    }, case op == "asr" of {
+                        true -> ins("asr", a3("r11", ah, "#31"));
+                        false -> ins("movw", "r11, #0")
+                    })
+            }
+        }
+    };
+    concat(body, concat(nm_mov(dl, "r10"), nm_mov(dh, "r11")))
+}
+
+// (dl, dh) = (al, ah) rotated left (or right) by the constant k within 64 bits.
+fn nm_rot2i(left: boolean, dl: string, dh: string, al: string, ah: string, k: int64) -> string {
+    m: int64 <- k % 64;
+    m2: int64 <- case m < 0 of { true -> m + 64; false -> m };
+    lf: int64 <- case left of { true -> m2; false -> (64 - m2) % 64 };
+    // a left rotate by 32 or more is the words exchanged and a left rotate by the rest
+    xl: string <- case lf >= 32 of { true -> ah; false -> al };
+    xh: string <- case lf >= 32 of { true -> al; false -> ah };
+    r: int64 <- lf % 32;
+    body: string <- case r == 0 of {
+        true -> concat(nm_mov("r10", xl), nm_mov("r11", xh));
+        false -> concat(concat(ins("lsl", a3("r10", xl, imm(r))), ins("orr", concat("r10, r10, ", concat(xh, concat(", lsr #", arm_vr@xt_itos(32 - r)))))),
+            concat(ins("lsl", a3("r11", xh, imm(r))), ins("orr", concat("r11, r11, ", concat(xl, concat(", lsr #", arm_vr@xt_itos(32 - r)))))))
+    };
+    concat(body, concat(nm_mov(dl, "r10"), nm_mov(dh, "r11")))
+}
+
+fn nm_neg2(dl: string, dh: string, al: string, ah: string) -> string {
+    concat(ins("rsbs", a3(dl, al, "#0")), ins("sbc", a3(dh, ah, concat(ah, ", lsl #1"))))
+}
+
+// --- slice 2: aborts, runtime calls, frame allocations ---------------------------------------
+
+// The function's shared abort site for `entry` (a runtime abort entry, which does not return and
+// reports the function its return address lies in).
+fn nm_stub(label: string, entry: string) -> string {
+    concat(nm_label(label), arm_isa@xt_call(entry))
+}
+
+// A runtime entry (bl silica_rt_*): arguments and result as the entry documents them; the walker
+// treats every register as lost.
+fn nm_call_rt(sym: string) -> string {
+    arm_isa@xt_call(sym)
+}
+
+// d = the address of the frame record (the value of a normal-space region: its lifetime witness,
+// terms/prims/prims_memory emit_prim_op).
+fn nm_frame_addr(d: string) -> string {
+    ins("XADDR", a2(d, "SFP"))
+}
+
+// d = a frame allocation of `bytes` (a multiple of 16) in this frame's dynamic part (arm_frame
+// dyn_alloc_asm: the size and the answer go through VRG_ARG; r0-r7 are kept).
+fn nm_dyn_alloc(d: string, nbytes: int64) -> string {
+    concat(concat(arm_vr@movi32("r10", nbytes), tp_word("str", "r10", 136)), concat(ins("bl", "silica_rt_dyn_alloc"), tp_word("ldr", d, 136)))
+}
+
+// Zero `nbytes` bytes (a multiple of 8, at least 8) from the address in p. p is left past the end.
+fn nm_zero_fill(p: string, nbytes: int64) -> string {
+    concat(concat(ins("movw", "r10, #0"), arm_vr@movi32("r11", nbytes / 4)), concat("1:\n", concat(ins("str", concat("r10, [", concat(p, "], #4"))), concat(ins("subs", "r11, r11, #1"), ins("bne", "1b")))))
+}
+
+// nm_call_user for a frame that makes frame allocations: the auxiliary SP is saved in the frame
+// record before the call and comes back from there (arm_frame precall_sp_save_asm /
+// postcall_sp_restore_asm), because the entry SP no longer is the pre-call SP. `release`: the call
+// is one before which the frame's dynamic part is dropped (emitter_core dr_call_nodes; arm_frame
+// dyn_release_asm, r10 and r11 only, so the staged arguments stay).
+fn nm_call_user_dyn(sym: string, release: boolean) -> string {
+    x8: string <- concat(ins("movw", "r10, #0"), concat(tp_word("str", "r10", 40), tp_word("str", "r10", 44)));
+    drop: string <- case release of {
+        true -> arm_frame@dyn_release_asm();
+        false -> ""
+    };
+    savep: string <- concat(tp_word("ldr", "r11", arm_vr@vr_vsp_off()), ins("XS32", "r11, SFP+8, r10"));
+    restore: string <- concat(ins("XL32", "r11, SFP+8"), arm_vr@vr_put("SP", "r11", "r11"));
+    concat(concat(drop, concat(savep, x8)), concat(call_ins(sym), restore))
+}
+
+// d = the auxiliary stack pointer (the value of fresh_lifetime, terms/prims/prims_memory).
+fn nm_aux_sp(d: string) -> string {
+    tp_word("ldr", d, arm_vr@vr_vsp_off())
+}
+
+// copy_buf / xor_buf (arm_isa xt_buf_move, the VR path's own loop): the destination buffer's address
+// is in nm_arg_lo(1) and the source's in nm_arg_lo(2) (the registers of the VRs X1 and X2); r8, r10
+// and r12 are used. view_count: "" for two buffers (their length words are compared first), the
+// literal element count for two views.
+fn nm_buf_move(with_xor: boolean, sh: int64, view_count: string) -> string {
+    arm_isa@xt_buf_move(with_xor, "X1", "X2", sh, "silica_rt_buf_bounds_failed", view_count)
+}
+
+// --- slice 3: aggregates ---------------------------------------------------------------------
+
+// d = the address of byte `off` of the frame's slot area (a record or tuple literal's frame region).
+fn nm_slot_addr(d: string, off: int64) -> string {
+    ins("XADDR", a2(d, arm_vr@xt_itos(off)))
+}
+
+// At entry of a function whose result is a record or tuple: the caller's result buffer (the low
+// word of X8, [r9, #40]; 0 for none) goes to the frame slot at `off`, before any call overwrites X8
+// (emitter_core sret_save_x8).
+fn nm_x8_save(off: int64) -> string {
+    concat(tp_word("ldr", "r12", 40), ins("XS32", a3("r12", arm_vr@xt_itos(off), "r10")))
+}
+
+fn sret_copy_words(i: int64, n: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            o: string <- concat("#", arm_vr@xt_itos(i * 4));
+            concat(concat(ins("ldr", concat("r1, [r0, ", concat(o, "]"))), ins("str", concat("r1, [r2, ", concat(o, "]")))), sret_copy_words(i + 1, n))
+        }
+    }
+}
+
+// At the end of such a function, the result's address in r0 (emitter_core sret_tuple_epilogue_copy):
+// with a buffer saved at `off` that is not the result itself, the result's `words` 8-byte words are
+// copied there and the buffer is the answer; with none (0) the result stays where the body built it,
+// in this frame, which the caller adopts or evacuates. r1 and r2 are free (the result is one word).
+fn nm_sret_copy(off: int64, words: int64) -> string {
+    head: string <- concat(concat(ins("XL32", a2("r2", arm_vr@xt_itos(off))), concat(ins("cmp", "r2, #0"), ins("beq.w", "84f"))), concat(ins("cmp", "r0, r2"), ins("beq.w", "84f")));
+    concat(head, concat(sret_copy_words(0, words * 2), concat(ins("mov", "r0, r2"), "84:\n")))
+}
+
+// A user call whose result is a record or tuple: X8 = 0 (no result buffer: the callee leaves its
+// result in its own frame), the pre-call SP saved in the frame record, the call, and then `post`, the
+// assembler macro the target's emitter_core defines for this call site with the text of
+// terms/call.silica call_post_sp_asm (the callee's frame is adopted, or the result is evacuated
+// through its type descriptor). The result's address is in r0. `release` as nm_call_user_dyn.
+fn nm_call_user_agg(sym: string, release: boolean, post: string) -> string {
+    x8: string <- concat(ins("movw", "r10, #0"), concat(tp_word("str", "r10", 40), tp_word("str", "r10", 44)));
+    drop: string <- case release of {
+        true -> arm_frame@dyn_release_asm();
+        false -> ""
+    };
+    savep: string <- concat(tp_word("ldr", "r11", arm_vr@vr_vsp_off()), ins("XS32", "r11, SFP+8, r10"));
+    concat(concat(drop, concat(savep, x8)), concat(call_ins(sym), ins(post, "")))
+}
+
+// Before the jump of a self tail call whose parameters are all frame-free scalars: the iteration's
+// dynamic part (frame allocations, adopted and evacuated results) is dropped, SP and the floor back
+// at the frame's entry SP (emitter_core tco_restart_stub; arm_frame dyn_release_asm, whose test
+// always holds in a native frame: it has no transient pushes).
+fn nm_dyn_reset() -> string {
+    arm_frame@dyn_release_asm()
+}
+
+// Copy `nbytes` bytes (a multiple of 4, at least 4) from the address in p to byte `off` of the
+// frame's slot area (a self tail call's argument node into its loop home, native_emitter lh_code).
+// p is left past the end of the source; x is a free register; r10 and r11 are used.
+fn nm_copy_to_slots(p: string, x: string, off: int64, nbytes: int64) -> string {
+    head: string <- concat(ins("XADDR", a2("r11", arm_vr@xt_itos(off))), concat(arm_vr@movi32("r10", nbytes), ins("add", a3("r10", "r10", p))));
+    step: string <- concat(ins("ldr", concat(x, concat(", [", concat(p, "], #4")))), ins("str", concat(x, ", [r11], #4")));
+    concat(head, concat("1:\n", concat(step, concat(ins("cmp", a2(p, "r10")), ins("bne", "1b")))))
+}
+
+// --- slice 4: islands of VR code (actor primitives) ------------------------------------------
+//
+// An actor primitive's own sequence is the VR path's text, placed in the native function as a site
+// macro (emitter_core native_island_macros). Its operands go to virtual registers, whose homes are
+// arm_vr's: X9 in r6:r7, any other in a frame slot SVR_X<nn> that emitter_core lays out above the
+// walker's slots.
+
+// The result pair (r0:r1), a value of class c, into virtual register vr (arm_vr vr_put). A one-word
+// value goes with a zero high word.
+fn nm_vr_put(vr: string, c: string) -> string {
+    case c == "P" of {
+        true -> arm_vr@vr_put(vr, "r0", "r1");
+        false -> concat(ins("movs", "r1, #0"), arm_vr@vr_put(vr, "r0", "r1"))
+    }
+}
+
+// The result register's word into virtual register vr with its high word the SIGN of the low word:
+// an atom-typed operand of an actor primitive. The runtime's atom-typed answers are sign-extended
+// words (an atom's index, or a negative code such as the supervisor operations' -2 / -3, which
+// silica_rt_sup_op_tag / _op_error test on both words); the walker keeps the low word, and this
+// gives the 64-bit word back. An atom's index is below 2^31, so its high word stays zero.
+fn nm_vr_put_sx(vr: string) -> string {
+    concat(ins("asrs", "r1, r0, #31"), arm_vr@vr_put(vr, "r0", "r1"))
+}
+
+// Virtual register vr = the one-word value in register lo, with a zero high word (slice 5b: the
+// address of a child spec record for its site macro). The second scratch register is used.
+fn nm_vr_set(vr: string, lo: string) -> string {
+    concat(ins("movw", "r8, #0"), arm_vr@vr_put(vr, lo, "r8"))
+}
+
+// Virtual register dst = virtual register src (both words).
+fn nm_vr_mov(dst: string, src: string) -> string {
+    arm_isa@xt_mov(dst, src)
+}
+
+// A site macro (emitter_core defines it ahead of the function).
+fn nm_macro(name: string) -> string {
+    ins(name, "")
+}
+
+// d = the address of function `sym` (a function's name used as a value; arm_isa xt_adr).
+fn nm_fn_addr(d: string, sym: string) -> string {
+    arm_vr@movsym(d, arm_isa@xt_sym(sym))
+}
+
+// --- the reclaim of a self-tail-call loop ----------------------------------------------------
+//
+// A loop whose parameters can hold pointers (strings, lists, records with such fields) hands them to
+// the runtime at the self tail call (arm_frame loop_reclaim_*, rt_frame.S silica_rt_loop_reclaim): the
+// values the next turn needs are evacuated to the loop floor once the loop's dynamic part has passed
+// its limit, and the rest of it is dropped. nm_loop_init: once at entry, before the loop head.
+// nm_loop_open(n, label): a root block for n words with the descriptor `label`; nm_loop_put(j, lo, hi):
+// word j = the registers (hi "": a one-word value); nm_loop_call; nm_loop_get(j, lo, hi): the registers
+// = word j as the runtime answers it; nm_loop_close: the block is dropped. r8, r10, r11 are used
+// between open and close; every temporary and home register is kept by the call.
+fn nm_loop_init() -> string {
+    arm_frame@loop_limit_init_asm()
+}
+
+fn nm_loop_open(nwords: int64, label: string) -> string {
+    arm_frame@loop_reclaim_open_asm(nwords, label, "")
+}
+
+fn nm_loop_put(j: int64, lo: string, hi: string) -> string {
+    arm_frame@loop_word_store_asm(j, lo, hi)
+}
+
+fn nm_loop_call() -> string {
+    arm_frame@loop_reclaim_call_asm()
+}
+
+fn nm_loop_get(j: int64, lo: string, hi: string) -> string {
+    arm_frame@loop_word_load_asm(j, lo, hi)
+}
+
+fn nm_loop_close() -> string {
+    arm_frame@sp_to_floor_asm()
+}
+
+// --- floats (slice 5c) -----------------------------------------------------------------------
+//
+// A float is its bits in core registers: a float32 one word, a float64 a pair (low word first), as
+// a float VR's home holds them (shared/arm_float). At the call boundary the VR path passes float
+// argument j in D<j> / S<j> and a float result in D0 / S0, and those VRs live in the register block
+// ([r9, #48 + 8 * j]; shared/arm_vr global_off), so passing one is a store to the block and
+// receiving one a load from it. `c`: "P" for a float64 (the VR D<j>, both words), "W" for a
+// float32 (the VR S<j>: its low word; the high word of the home is not written, as arm_vr vr_put
+// leaves it for an S destination).
+
+fn fvr(j: int64, c: string) -> string {
+    concat(case c == "P" of { true -> "D"; false -> "S" }, arm_vr@xt_itos(j))
+}
+
+// lo (and hi, "" for a float32) = the constant at `label` of the module's float literal pool
+// (L_f64_<n>: 8 bytes, L_f32_<n>: 4 bytes). The address goes through r10.
+fn nm_fconst(lo: string, hi: string, label: string) -> string {
+    addr: string <- arm_vr@movsym("r10", arm_isa@xt_sym(label));
+    case length_chars(hi) == 0 of {
+        true -> concat(addr, ins("ldr", a2(lo, "[r10]")));
+        false -> concat(addr, concat(ins("ldr", a2(lo, "[r10]")), ins("ldr", a2(hi, "[r10, #4]"))))
+    }
+}
+
+// d = the float16 constant whose float32 pool word is at `label`: the word narrowed by the runtime's
+// silica_rt_f2h (r0 -> r0, round to nearest even; it writes r0-r3, r12 and lr), exactly the VR path's
+// terms/const/const_float16 (LDR S then FCVT H, S, which shared/arm_float xt_fcvt stages through the
+// same routine). The walker counts the constant as a call (native_emitter is_f16_const), so nothing
+// is live in those registers here. The answer is the half bits, zero-extended.
+fn nm_f16const(d: string, label: string) -> string {
+    concat(nm_fconst("r0", "", label), concat(nm_call_rt("silica_rt_f2h"), nm_mov(d, "r0")))
+}
+
+// Float argument j is in the scratch pair (nm_s0, nm_s1): to its register.
+fn nm_farg_put(j: int64, c: string) -> string {
+    arm_vr@vr_put(fvr(j, c), "r12", "r8")
+}
+
+// Float argument j is in the result pair: to its register.
+fn nm_farg_from_ret(j: int64, c: string) -> string {
+    arm_vr@vr_put(fvr(j, c), "r0", "r1")
+}
+
+// Float parameter j at function entry: after this it is in the scratch pair.
+fn nm_fparam_fetch(j: int64, c: string) -> string {
+    case c == "P" of {
+        true -> concat(tp_word("ldr", "r12", 48 + j * 8), tp_word("ldr", "r8", 52 + j * 8));
+        false -> tp_word("ldr", "r12", 48 + j * 8)
+    }
+}
+
+// The function's float result, in the result pair, to D0 / S0.
+fn nm_fret_put(c: string) -> string {
+    arm_vr@vr_put(fvr(0, c), "r0", "r1")
+}
+
+// lo (and hi, "" for a float32) = the float result of the call just made (D0 / S0).
+fn nm_fret_get(lo: string, hi: string) -> string {
+    case length_chars(hi) == 0 of {
+        true -> tp_word("ldr", lo, 48);
+        false -> concat(tp_word("ldr", lo, 48), tp_word("ldr", hi, 52))
+    }
+}
+
+// Slice 5h: a float literal of a case pattern against the float element at byte `off` behind the
+// pointer in `base`: a branch to `fail` unless they are equal, as the VR path decides it
+// (terms/term_case_patterns tuple_pat_float_check). The literal is the module's pool word(s) at `label`.
+//   - float32: the VR path's own VCMP (shared/arm_float s_flag with NE: element in s1, literal in s2;
+//     unordered is NE), so the FPU decides exactly as it does there;
+//   - float64: the VR path calls __aeabi_dcmpeq (this FPU is single precision). Against a literal,
+//     which is never a NaN, IEEE equality is equality of the bits, except that +0.0 and -0.0 are equal:
+//     so a zero literal (`zero`) matches any value whose bits other than the sign are 0, and any other
+//     literal matches exactly its bits. A NaN element matches no literal either way. No call is made.
+// r8, r10, r11, r12 and s1, s2 are written; no temporary and no home.
+fn nm_fpat_ne(is64: boolean, zero: boolean, base: string, off: int64, label: string, fail: string) -> string {
+    case is64 of {
+        true -> case zero of {
+            true -> concat(nm_mem2i(false, "r12", "r8", base, off), concat(ins("bic", "r8, r8, #0x80000000"), concat(ins("orrs", "r8, r8, r12"), ins("bne", fail))));
+            false -> concat(nm_mem2i(false, "r12", "r8", base, off), concat(arm_vr@movsym("r10", arm_isa@xt_sym(label)), concat(concat(ins("ldr", "r11, [r10]"), ins("ldr", "r10, [r10, #4]")), concat(concat(ins("cmp", "r12, r11"), ins("bne", fail)), concat(ins("cmp", "r8, r10"), ins("bne", fail))))))
+        };
+        false -> concat(nm_memi(false, "w", "r10", base, off), concat(arm_vr@movsym("r11", arm_isa@xt_sym(label)), concat(ins("ldr", "r11, [r11]"), concat(concat(ins("vmov", "s1, r10"), ins("vmov", "s2, r11")), concat(concat(ins("vcmp.f32", "s1, s2"), ins("vmrs", "APSR_nzcv, fpscr")), ins("bne", fail))))))
+    }
+}

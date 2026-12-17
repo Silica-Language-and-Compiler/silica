@@ -199,6 +199,7 @@
 #define ACHUNK_CAP       2048
 #define MCHUNK_HEADROOM  1024
 #define ACHUNK_HEADROOM  256
+#define LOOP_RECLAIM_MIN 256    /* a self-tail-call loop's dynamic part below this is never reclaimed (rt_frame.S silica_rt_loop_reclaim) */
 #define AUX_MIRROR_MAX   512
 
 /* Child table row and child spec (rt_supervisors.S). */

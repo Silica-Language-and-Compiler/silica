@@ -41,7 +41,7 @@
 // State: `:unmapped` until :init; then (:mapped, gpio, mux, system, i2c0), one flat tuple of the four
 // windows.
 //
-// Messages: { op: :init | :read | :hold | :probe | :init_unclocked | :reclock, count: int64,
+// Messages: { op: :init | :read | :hold | :probe | :init_unclocked | :reclock, count: uint32,
 // reply_to: actor_ref }.
 //   :init   maps the windows, brings the controller and the pads up, asks the part who it is and
 //           configures it. Answer to reply_to: (:accel_ready, who) with who the WHO_AM_I byte (42, hex
@@ -104,8 +104,8 @@ fn spin(n: int64) -> int64 {
 }
 
 // About a millisecond per tick at the 40 MHz hand-off clock (device_esp32s3_gpio's count).
-fn hold_ticks(n: int64) -> int64 {
-    case n <= 0 of {
+fn hold_ticks(n: uint32) -> int64 {
+    case n == 0 of {
         true -> 0;
         false -> {
             _: int64 <- spin(400);
@@ -114,12 +114,14 @@ fn hold_ticks(n: int64) -> int64 {
     }
 }
 
-// One axis from its two bytes: 12 bits, two's complement, left-justified.
-fn axis(msb: uint32, lsb: uint32) -> int64 {
-    raw: uint32 <- (msb shl 4) bor (lsb shr 4);
+// One axis from its two bytes: 12 bits, two's complement, left-justified. The bytes are int64 values
+// 0..255, and shl/bor take unsigned operands only (spec 7.3.1), so the 12 bits are put together with
+// arithmetic: msb * 16 is (msb shl 4), and lsb / 16 (lsb is never negative) is (lsb shr 4).
+fn axis(msb: int64, lsb: int64) -> int64 {
+    raw: int64 <- msb * 16 + lsb / 16;
     case raw >= 2048 of {
-        true -> to_int64(raw) - 4096;
-        false -> to_int64(raw)
+        true -> raw - 4096;
+        false -> raw
     }
 }
 
@@ -163,12 +165,12 @@ fn bring_up(i: device_window(L, (:esp32s3_i2c0))) -> (device_window(L, (:esp32s3
 fn reading(i: device_window(L, (:esp32s3_i2c0))) -> (device_window(L, (:esp32s3_i2c0)), atom, int64, int64, int64) {
     sequence proc[register_rwr]
         (i1, how) <- device_esp32s3_i2c0@i2c0_read_start(i, board_pack@accelerometer_i2c_address(), reg_out_x_msb(), 6);
-        (i2, xm) <- device_esp32s3_i2c0@i2c0_rx_byte(i1);
-        (i3, xl) <- device_esp32s3_i2c0@i2c0_rx_byte(i2);
-        (i4, ym) <- device_esp32s3_i2c0@i2c0_rx_byte(i3);
-        (i5, yl) <- device_esp32s3_i2c0@i2c0_rx_byte(i4);
-        (i6, zm) <- device_esp32s3_i2c0@i2c0_rx_byte(i5);
-        (i7, zl) <- device_esp32s3_i2c0@i2c0_rx_byte(i6)
+        (i2, xm) <- device_esp32s3_i2c0@i2c0_rx_byte_int64(i1);
+        (i3, xl) <- device_esp32s3_i2c0@i2c0_rx_byte_int64(i2);
+        (i4, ym) <- device_esp32s3_i2c0@i2c0_rx_byte_int64(i3);
+        (i5, yl) <- device_esp32s3_i2c0@i2c0_rx_byte_int64(i4);
+        (i6, zm) <- device_esp32s3_i2c0@i2c0_rx_byte_int64(i5);
+        (i7, zl) <- device_esp32s3_i2c0@i2c0_rx_byte_int64(i6)
     produces
         pure (i7, how, axis(xm, xl), axis(ym, yl), axis(zm, zl))
     end
@@ -218,7 +220,7 @@ fn tell_reading(to: actor_ref, how: atom, x: int64, y: int64, z: int64) -> boole
     end
 }
 
-fn accelerometer_worker(msg: { op: atom, count: int64, reply_to: actor_ref }, state: :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), device_window(L, (:esp32s3_i2c0)))) -> (:no_reply, :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), device_window(L, (:esp32s3_i2c0)))) {
+fn accelerometer_worker(msg: { op: atom, count: uint32, reply_to: actor_ref }, state: :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), device_window(L, (:esp32s3_i2c0)))) -> (:no_reply, :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), device_window(L, (:esp32s3_i2c0)))) {
     sequence proc[register_rwr]
         next: :unmapped | (:mapped, device_window(L, (:esp32s3_gpio)), device_window(L, (:esp32s3_io_mux)), device_window(L, (:esp32s3_system)), device_window(L, (:esp32s3_i2c0))) <- case state of {
             :unmapped -> case msg.op of {
@@ -262,7 +264,7 @@ fn accelerometer_worker(msg: { op: atom, count: int64, reply_to: actor_ref }, st
                     state
                 };
                 :probe -> {
-                    (i1, how, byte) <- who_at(i, to_uint32(msg.count));
+                    (i1, how, byte) <- who_at(i, msg.count);
                     _: boolean <- tell_probed(msg.reply_to, how, byte);
                     (s1, i2) <- healed(s, i1, how);
                     (:mapped, g, m, s1, i2)

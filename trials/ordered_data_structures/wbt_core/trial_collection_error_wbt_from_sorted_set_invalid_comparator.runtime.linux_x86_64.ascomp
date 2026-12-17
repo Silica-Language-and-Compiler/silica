@@ -3565,6 +3565,78 @@ L_c2s_alloc:
 	mov	QWORD PTR [rdi + 16], rax
 	leave
 	ret
+# program_args() -> List[string, mem(normal)] (spec §5.4.1): argv[1 .. argc - 1], the arguments after the
+# program's name, in order, from silica_rt_argc / silica_rt_argv (stored by main's prologue,
+# emitter_core program_args_capture_asm). Each element is a string header {-1, bytes, strlen} over the
+# argument's bytes where the host put them: argv's strings live, unchanged, for the whole process, as a
+# literal's rodata does (silica_rt_cstr_to_string); no UTF-8 check. The headers, an n-word element array
+# and the list are taken from a destination area reserved in this frame (8 n + 24 n + 24 + 32 * ((n + 1)
+# / 2) bytes and slack, its pair at [rbp-32] / [rbp-24]); the leave lowers rsp onto it and goes through
+# rbp, and the emitted call site adopts it into main's frame (chunk 15 stage 4e, as
+# silica_rt_get_efficiency_cores). No arguments answer 0 (the empty list) with rsp as it was. Nothing is
+# kept in a machine register across a call (regs/README.md: X19..X28 are frame slots on this target).
+# frame: [rbp-40] n (X19), [rbp-48] argv (X20), [rbp-56] the element array (X21), [rbp-64] i (X22)
+	.globl	silica_rt_program_args
+	.p2align	2
+silica_rt_program_args:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	rax, QWORD PTR [rip + silica_rt_argc]
+	mov	rcx, QWORD PTR [rip + silica_rt_argv]
+	sub	rax, 1
+	jle	LBBpa_nil
+	test	rcx, rcx
+	jz	LBBpa_nil
+	mov	QWORD PTR [rbp - 40], rax
+	mov	QWORD PTR [rbp - 48], rcx
+	lea	rdx, [rax + 1]
+	shr	rdx, 1
+	shl	rdx, 5
+	mov	r10, rax
+	shl	r10, 5
+	add	rdx, r10
+	add	rdx, 72
+	and	rdx, -16
+	mov	r10, rsp
+	sub	rsp, rdx
+	mov	QWORD PTR [rbp - 32], r10
+	mov	QWORD PTR [rbp - 24], rsp
+	lea	rdi, [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	shl	rsi, 3
+	call	silica_rt_dest_take
+	mov	QWORD PTR [rbp - 56], rdi
+	mov	QWORD PTR [rbp - 64], 0
+LBBpa_loop:
+	mov	rax, QWORD PTR [rbp - 64]
+	cmp	rax, QWORD PTR [rbp - 40]
+	jae	LBBpa_build
+	mov	rcx, QWORD PTR [rbp - 48]
+	mov	rdi, QWORD PTR [rcx + rax*8 + 8]
+	lea	rsi, [rbp - 32]
+	call	silica_rt_cstr_to_string
+	mov	rax, QWORD PTR [rbp - 64]
+	mov	rcx, QWORD PTR [rbp - 56]
+	mov	QWORD PTR [rcx + rax*8], rdi
+	add	rax, 1
+	mov	QWORD PTR [rbp - 64], rax
+	jmp	LBBpa_loop
+LBBpa_build:
+	mov	rdi, QWORD PTR [rbp - 56]
+	mov	rsi, QWORD PTR [rbp - 40]
+	lea	rdx, [rbp - 32]
+	call	silica_rt_build_list_from_words
+	mov	rax, QWORD PTR [rbp - 32]
+	and	rax, -16
+	mov	rsp, rax
+	mov	rax, QWORD PTR [rbp + 8]
+	mov	rbp, QWORD PTR [rbp]
+	jmp	rax
+LBBpa_nil:
+	xor	edi, edi
+	leave
+	ret
 # Machine-wide sysctl hw.optional.* flags -> List[string, mem(normal)] of their names (see
 # cpu_topology_implementation_plan): each present flag's name becomes a string header
 # (silica_rt_cstr_to_string) in the 8-word frame array at [rbp-144 .. rbp-80) (the AArch64
@@ -4284,6 +4356,15 @@ Lrrn_ret:
 # Lines owed for failure reports that could not be allocated (silica_rt_exit_oom_write).
 .globl	silica_rt_exit_oom_owed
 .comm	silica_rt_exit_oom_owed,8,8
+# §5.4.1 program_args: argc and argv as the host passed them to main (crt1's _start calls main as a C
+# function, so they are edi and rsi at its entry). The emitted main of a program that calls
+# program_args stores them here before anything else runs (emitter_core program_args_capture_asm; argc
+# as its 32-bit int into the zeroed word); silica_rt_program_args reads them. Only main reads them, so no
+# ordering is needed. 0 (no arguments) in a program that never calls it.
+.globl	silica_rt_argc
+.comm	silica_rt_argc,8,8
+.globl	silica_rt_argv
+.comm	silica_rt_argv,8,8
 	.text
 	.globl	silica_rt_migrate_actor
 	.p2align	2
@@ -4417,83 +4498,6 @@ LBBrw_oom:
 	mov	rdi, rax
 	leave
 	ret
-# -- End function
-	.globl	silica_rt_actor_supervision_ingress_enqueue
-	.p2align	2
-# Phase B: synthetic exit / trial hook; bounded queue
-silica_rt_actor_supervision_ingress_enqueue:
-# rdi = reference: resolved and held for the body below (silica_rt_ref_call).
-	lea	r10, [rip + silica_rt_actor_supervision_ingress_enqueue_acb]
-	jmp	silica_rt_ref_call
-	.p2align	2
-silica_rt_actor_supervision_ingress_enqueue_acb:
-# rdi=target actor_ref, rsi=int64 payload -> rdi=:ok (0). Cast-shaped 152 B node; +8 = inline int64; +24 = 1 (trial; not heap payload).
-# frame: [rbp-8] actor (X19), [rbp-16] node (X20), [rbp-24] payload (X21)
-	push	rbp
-	mov	rbp, rsp
-	sub	rsp, 80
-	mov	QWORD PTR [rbp - 8], rdi
-	mov	QWORD PTR [rbp - 24], rsi
-	test	rdi, rdi
-	jz	Lsie_fail_nolock
-	add	rdi, 16
-	call	silica_rt_lock_lock
-	mov	rdi, QWORD PTR [rbp - 8]
-	call	silica_rt_sb_require
-	mov	r10d, DWORD PTR [rdi + 16]
-	cmp	r10d, 1024
-	jae	Lsie_full
-	mov	edi, 1
-	mov	esi, 152
-	call	silica_rt_nc_calloc
-	test	rax, rax
-	jz	Lsie_unlock_fail
-	mov	QWORD PTR [rbp - 16], rax
-	mov	rcx, QWORD PTR [rbp - 24]
-	mov	QWORD PTR [rax + 8], rcx
-	mov	DWORD PTR [rax + 16], 0
-	mov	DWORD PTR [rax + 24], 1
-	mov	rdi, QWORD PTR [rbp - 8]
-	mov	rdi, QWORD PTR [rdi + 216]
-	mov	rsi, rax
-	call	silica_rt_q_enqueue_locked
-	mov	rax, QWORD PTR [rbp - 8]
-	mov	rcx, QWORD PTR [rax + 216]
-	mov	r10d, DWORD PTR [rcx + 16]
-	add	r10d, 1
-	mov	DWORD PTR [rcx + 16], r10d
-	mov	rdi, rax
-	call	silica_rt_actor_mail_signal
-	mov	rdi, QWORD PTR [rbp - 8]
-	add	rdi, 16
-	call	silica_rt_lock_unlock
-	xor	edi, edi
-	leave
-	ret
-Lsie_unlock_fail:
-	mov	rdi, QWORD PTR [rbp - 8]
-	add	rdi, 16
-	call	silica_rt_lock_unlock
-Lsie_fail_nolock:
-	xor	edi, edi
-	leave
-	ret
-# A full ingress ends its owner as silica_rt_sup_enqueue_exit does (Lsee_full): (:explicit,
-# :ingress_full) when it has a supervisor, the whole program (status 71) when it has none. The
-# message is not queued.
-Lsie_full:
-	mov	r10, QWORD PTR [rbp - 8]
-	cmp	QWORD PTR [r10 + 192], 0
-	je	Lsie_abort
-	lea	rdi, [r10 + 16]
-	call	silica_rt_lock_unlock
-	mov	rdi, QWORD PTR [rbp - 8]
-	mov	esi, 4
-	mov	rdx, QWORD PTR [rip + silica_rt_ingress_full_atom]
-	call	silica_rt_actor_stop
-	jmp	Lsie_fail_nolock
-Lsie_abort:
-	call	silica_rt_abort_ingress_full
 # -- End function
 	.globl	silica_rt_sb_require
 	.p2align	2
@@ -8152,7 +8156,7 @@ Lsbh_10:
 Lsterm_find:
 	mov	rax, QWORD PTR [rbp - 40]
 	test	rax, rax
-	jz	Lsterm_release
+	jz	Lsterm_none
 	mov	rcx, QWORD PTR [rax]
 	mov	QWORD PTR [rbp - 32], rcx
 	test	rcx, rcx
@@ -8189,6 +8193,15 @@ Lsterm_release:
 	call	silica_rt_sup_restart_release
 Lsterm_done:
 	xor	edi, edi
+	jmp	Lsterm_ret
+# No live row of the supervisor holds the id (the id names no child, or its child has ended or
+# been stopped): -1, and nothing is stopped. The reply's error is then :not_found, its tag and
+# status the operation's own (silica_rt_sup_op_error; spec 15.4.8.3). :remove_child answers the
+# same (silica_rt_supervisor_remove_child_acb calls this routine).
+Lsterm_none:
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_sup_restart_release
+	mov	rdi, -1
 	jmp	Lsterm_ret
 Lsterm_self:
 	mov	rdi, -2
@@ -8785,7 +8798,7 @@ Lsrs_bad:
 	.p2align	3
 	.globl	silica_registry_slots
 silica_registry_slots:
-	.quad	106
+	.quad	107
 	.globl	silica_rt_reply_tag
 silica_rt_reply_tag:
 	.quad	-1
@@ -8841,6 +8854,9 @@ Lsot_own:
 silica_rt_sup_op_error:
 	cmp	rdi, -3
 	je	Lsoe_not_found
+# -1: :terminate_child / :remove_child (and :restart_child) for an id no live row holds.
+	cmp	rdi, -1
+	je	Lsoe_not_found
 	cmp	rdi, -2
 	jne	Lsoe_own
 	mov	rsi, QWORD PTR [rip + silica_rt_sup_self_error_atom]
@@ -8859,6 +8875,20 @@ silica_rt_sup_op_child:
 	jne	Lsoc_own
 	xor	edi, edi
 Lsoc_own:
+	ret
+# silica_rt_sup_child_error(rdi = the child identity of :get_child's reply, the child field of
+# the record silica_rt_supervisor_get_child_info answers: -1 when no live row holds the id;
+# rsi = the error atom of the reply for a child that was found, :ok) -> rdi = rsi, or :not_found
+# (silica_rt_sup_not_found_atom) for -1 (spec 15.4.8.3; sir_generator actor_calls
+# build_supervisor_child_error_prim). Leaf.
+	.globl	silica_rt_sup_child_error
+	.p2align	2
+silica_rt_sup_child_error:
+	cmp	rdi, -1
+	jne	Lsce_own
+	mov	rsi, QWORD PTR [rip + silica_rt_sup_not_found_atom]
+Lsce_own:
+	mov	rdi, rsi
 	ret
 # PID registry primitive actor (spec §20.3.1).
 # State layout: one calloc block of silica_registry_slots * 16 B; the first slots words are the
@@ -10773,6 +10803,8 @@ silica_rt_atom_name_104:
 	.byte  0x3a, 0x73, 0x74, 0x61, 0x63, 0x6b, 0x5f, 0x72, 0x65, 0x73, 0x65, 0x72, 0x76, 0x65, 0x5f, 0x66, 0x61, 0x69, 0x6c, 0x65, 0x64, 0
 silica_rt_atom_name_105:
 	.byte  0x3a, 0x69, 0x6e, 0x67, 0x72, 0x65, 0x73, 0x73, 0x5f, 0x66, 0x75, 0x6c, 0x6c, 0
+silica_rt_atom_name_106:
+	.byte  0x3a, 0x65, 0x6e, 0x74, 0x72, 0x6f, 0x70, 0x79, 0x5f, 0x75, 0x6e, 0x61, 0x76, 0x61, 0x69, 0x6c, 0x61, 0x62, 0x6c, 0x65, 0
 	.section .data.rel.ro,"aw",@progbits
 	.p2align	3
 	.globl	silica_rt_atom_names
@@ -10883,9 +10915,10 @@ silica_rt_atom_names:
 	.quad	silica_rt_atom_name_103
 	.quad	silica_rt_atom_name_104
 	.quad	silica_rt_atom_name_105
+	.quad	silica_rt_atom_name_106
 	.globl	silica_rt_atom_name_count
 silica_rt_atom_name_count:
-	.quad	106
+	.quad	107
 	.text
 
 	.globl	silica_rt_badarith
@@ -15020,6 +15053,53 @@ Lsrm_probe_last:
 Lsrm_fail_reason:
 	call	silica_rt_actor_fail_current
 	jmp	silica_rt_abort_region_overflow
+	.data
+	.p2align	3
+	.globl	silica_rt_entropy_unavailable_atom
+silica_rt_entropy_unavailable_atom:
+	.quad	106
+	.section .rodata
+Lrnd_r_entropy:
+	.asciz	"the random source is unavailable"
+	.text
+	.globl	silica_rt_random_bytes
+	.p2align	4
+silica_rt_random_bytes:
+# rdi = the first byte, rsi = the byte count (the emitted code checked it against the buffer's length).
+# They stay the next byte and the bytes left: the system call keeps every register but rax, rcx and r11.
+Lrnd_next:
+	test	rsi, rsi
+	jz	Lrnd_done
+	xor	edx, edx
+	mov	eax, 318
+	syscall
+	test	rax, rax
+	jg	Lrnd_got
+	cmp	rax, -4
+	je	Lrnd_next
+	jmp	silica_rt_entropy_failed
+Lrnd_got:
+	add	rdi, rax
+	sub	rsi, rax
+	jmp	Lrnd_next
+Lrnd_done:
+	ret
+	.globl	silica_rt_entropy_failed
+	.p2align	4
+silica_rt_entropy_failed:
+# The return address is the emitted call site, which the abort in main reports.
+	push	rbp
+	mov	rbp, rsp
+	call	silica_rt_tls_current_actor_get
+	test	rdi, rdi
+	jz	Lrnd_main
+	lea	rax, [rip + silica_rt_entropy_unavailable_atom]
+	mov	rsi, QWORD PTR [rax]
+	call	silica_rt_actor_fail_current
+Lrnd_main:
+	pop	rbp
+	lea	rdi, [rip + Lrnd_r_entropy]
+	jmp	silica_rt_abort_with
 # Native-stack calls (hosted_chained_stack_chunks.md §9, D7). The runtime's calls into the C library go
 # through silica_rt_nc_<name>: libc's stack depth is not the runtime's to bound, so while a thread is on
 # an actor's stack the call is made on the thread's native stack instead. That is the case exactly when
@@ -15836,8 +15916,10 @@ silica_rt_stack_chunk_of:
 # starts at the anchor that follows the context (context + 80): a header with no stack part (index 0,
 # every bound 0, so no address is ever in it) whose next word is the actor's first chunk, index 1, or 0
 # while the actor holds none. The top itself counts: an
-# empty chunk's rsp is its stack top. The context's current chunk is tried first, then the chain from the
-# first chunk. Only rax, r11 and the flags change; the one word used below rsp is cleared.
+# empty chunk's rsp is its stack top. The search starts at the context's current chunk and goes toward
+# older chunks (+8), then through the chunks deeper than the current one (+0): rsp is in or next to the
+# current chunk, so a deep chain is not walked from its first chunk. A context that names no chunk is
+# searched from its first chunk word. Only rax, r11 and the flags change; the one word used below rsp is cleared.
 	mov	r11, QWORD PTR fs:silica_rt_stack_ctx@tpoff
 	.globl	silica_rt_stack_chunk_in
 silica_rt_stack_chunk_in:
@@ -15849,10 +15931,19 @@ silica_rt_stack_chunk_in:
 	mov	r11, QWORD PTR [r11 + 16]
 	test	r11, r11
 	jz	Lsco_chain
+Lsco_older:
 	cmp	rax, QWORD PTR [r11 + 48]
-	jb	Lsco_chain
+	jb	Lsco_older_next
 	cmp	rax, QWORD PTR [r11 + 32]
 	jbe	Lsco_done
+Lsco_older_next:
+	mov	r11, QWORD PTR [r11 + 8]
+	test	r11, r11
+	jnz	Lsco_older
+	mov	r11, QWORD PTR [rsp]
+	mov	r11, QWORD PTR [r11 + 16]
+	mov	r11, QWORD PTR [r11]
+	jmp	Lsco_walk
 Lsco_chain:
 	mov	r11, QWORD PTR [rsp]
 	mov	r11, QWORD PTR [r11 + 32]

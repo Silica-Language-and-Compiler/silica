@@ -36,6 +36,9 @@ def normalized_text(path):
     text = text.replace("\r", "\n")
     text = re.sub(r"(?m)^(\d+)(\[silica\])", r"\1\n\2", text)
     text = re.sub(r"(?m)^(done)(\[silica\])", r"\1\n\2", text)
+    # The runtime writes this note to stderr, so it can land inside a line the trial is printing
+    # ("other: " + note + "0"). Strip exactly that text and the newline that ends it, leaving the stdout part.
+    text = re.sub(r"(?<=[^\n])\[silica\] root actor exited \(no supervisor\)\n", "", text)
     # glibc's %p prints a null pointer as "(nil)"; Darwin prints "0x0". Same value either way.
     text = re.sub(r"(?m)^actor_id:\s*(?:0x[0-9a-fA-F]+|\(nil\)|[0-9]+)\s*$", "actor_id:        <PTR>", text)
     text = re.sub(r"(?m)^supervisor_acb:\s*(?:0x[0-9a-fA-F]+|\(nil\))\s*$", "supervisor_acb:  <PTR>", text)

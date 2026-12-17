@@ -570,13 +570,78 @@ fn param_reg_for_index(param_types: string, idx: int64, param_type: string) -> s
     param_reg_for_aapcs_slots(gs, fs, param_type)
 }
 
+// param_types joins the parameter types with a bare "|", and a sum type spells its own bars " | "
+// (`:none | (:level, float64)`), at the top of a parameter's type or inside a record or tuple type.
+// This split the list at every "|", so each type after a sum-typed parameter was read one or more
+// places early: in `mk(t: :none | (:level, float64), n: float64)` parameter 1 was ` (:level, float64)`,
+// not float64, so the callee read `n` from X1 while every caller passed it in D0
+// (trials/nested_patterns_in_record_fields_addition/float_element_in_nested_record_field).
+// The list is split at parameter boundaries only (param_types_boundary). A parameter whose own type
+// is a sum is still answered by its first alternative, as it always was (`:none ` for the type
+// above): every caller of this function classifies a sum-typed parameter from that text, and that
+// classification is not changed here. A record or tuple type that holds a sum is answered whole.
 fn param_type_at_index(param_types: string, idx: int64) -> string {
-    pipe: int64 <- find_pipe_in_param_names(param_types, 0);
-    case pipe < 0 of {
-        true -> param_types;
-        false -> case idx of {
-            0 -> substring(param_types, 0, pipe);
-            _: int64 -> param_type_at_index(substring(param_types, pipe + 1, length_bytes(param_types)), idx - 1)
+    e: int64 <- param_types_boundary(param_types, 0, 0);
+    case idx <= 0 or e >= length_bytes(param_types) of {
+        true -> param_type_first_alternative(substring(param_types, 0, e));
+        false -> param_type_at_index(substring(param_types, e + 1, length_bytes(param_types)), idx - 1)
+    }
+}
+
+// A sum bar: a "|" written with a space on each side.
+fn param_types_sum_bar(s: string, i: int64) -> boolean {
+    case i < 1 or i + 1 >= length_bytes(s) of {
+        true -> false;
+        false -> substring(s, i - 1, i) == " " and substring(s, i + 1, i + 2) == " "
+    }
+}
+
+// The next parameter boundary at or after i: a "|" outside every (), {} and [] that is not a sum bar;
+// the length of s when there is none.
+fn param_types_boundary(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> length_bytes(s);
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> param_types_boundary(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> param_types_boundary(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 and param_types_sum_bar(s, i) == false of {
+                        true -> i;
+                        false -> param_types_boundary(s, i + 1, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One parameter's type up to its first sum bar outside every (), {} and []; the whole type when it
+// has none.
+fn param_type_first_alternative(t: string) -> string {
+    b: int64 <- param_type_top_bar(t, 0, 0);
+    case b < 0 of {
+        true -> t;
+        false -> substring(t, 0, b)
+    }
+}
+
+fn param_type_top_bar(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> param_type_top_bar(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> param_type_top_bar(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 of {
+                        true -> i;
+                        false -> param_type_top_bar(s, i + 1, depth)
+                    }
+                }
+            }
         }
     }
 }
@@ -1550,11 +1615,18 @@ fn fpb_count_from(s: string, i: int64, n: int64, pat: string, m: int64, acc: int
 // saved again: the frame already holds the caller's values from the first entry, and the one real
 // epilogue restores them. Kind 5 (a whole-body tail call) keeps its own path.
 // See trials/recursive_function_addition/tail_recursion_runs_in_constant_stack.
+// A record or tuple result does not keep a function out. The caller's result buffer (X8) is
+// parked in its frame slot once, by the prologue ahead of the loop head (sret_save_x8); no restart
+// touches the slot, and only the turn that returns reaches the epilogue copy (sret_tuple_epilogue_copy).
+// A self call that needs a result block of its own (term_emit_kind_call: sret_alloc_bytes > 0, a
+// let-bound or behaviour-shaped tuple that is not an sret tuple) stays a real call. With a
+// pointer-carrying parameter the loop keeps its dynamic part and builds its makes in it (`_dynagg`),
+// so a turn's allocations stay until the function returns, as in a loop with a string or list result.
+// See trials/tail_loop_string_param_reclaim_addition.
 fn tco_eligible(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
     fs_is_program_main_name(fn_val.name) == false
         and sir_term_root_node(fn_val.body).kind != 5
         and use_actor_reply_sret_buffer(fn_val) == false
-        and reg_conventions@is_aggregate_struct_or_tuple_return_type(fn_val.return_type) == false
         and tco_body_allocates_region(fn_val.body) == false
         and fs_count_params(fn_val.param_names) <= 8
 }
@@ -1651,13 +1723,77 @@ fn tco_prologue_moves_from(s: string, i: int64, n: int64, acc: string) -> string
 // A parameter that can hold a pointer may name a node this frame allocated or adopted in an earlier
 // iteration, so such a loop keeps its dynamic part across the jump (SP back to the floor: only the
 // transient pushes go); a loop over scalars drops it with the slabs.
+// param_types joins the parameter types with a bare "|", and a sum type spells its own bars " | "
+// (parser_tuples extract_atom_option_tail_from_slots), so param_type_at_index, which splits at every "|",
+// hands `acc: :none | (:some, int64)` over as `:none ` and ` (:some, int64)`: the loop was judged by
+// `:none` alone and dropped the dynamic part `acc` points into
+// (trials/tail_loop_sum_param_addition). The list is split here at parameter boundaries only
+// (tco_param_boundary), and a list that does not split into one type a parameter (a sum spelled
+// without spaces) keeps the dynamic part.
 fn tco_params_frame_free(param_types: string, n: int64, i: int64) -> boolean {
     case i >= n of {
         true -> true;
-        false -> case reg_conventions@is_frame_free_scalar_type(param_type_at_index(param_types, i)) of {
-            false -> false;
-            true -> tco_params_frame_free(param_types, n, i + 1)
+        false -> tco_param_pieces(param_types, 0) == n and tco_param_pieces_frame_free(param_types, 0)
+    }
+}
+
+// A sum bar: a "|" written with a space on each side.
+fn tco_sum_bar(s: string, i: int64) -> boolean {
+    case i < 1 or i + 1 >= length_bytes(s) of {
+        true -> false;
+        false -> substring(s, i - 1, i) == " " and substring(s, i + 1, i + 2) == " "
+    }
+}
+
+// The next parameter boundary at or after i: a "|" outside every (), {} and [] that is not a sum bar;
+// the length of s when there is none.
+fn tco_param_boundary(s: string, i: int64, depth: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> length_bytes(s);
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "(" or c == "{" or c == "[" of {
+                true -> tco_param_boundary(s, i + 1, depth + 1);
+                false -> case c == ")" or c == "}" or c == "]" of {
+                    true -> tco_param_boundary(s, i + 1, depth - 1);
+                    false -> case c == "|" and depth == 0 and tco_sum_bar(s, i) == false of {
+                        true -> i;
+                        false -> tco_param_boundary(s, i + 1, depth)
+                    }
+                }
+            }
         }
+    }
+}
+
+// How many parameter types s holds from i on.
+fn tco_param_pieces(s: string, i: int64) -> int64 {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case e >= length_bytes(s) of {
+        true -> 1;
+        false -> 1 + tco_param_pieces(s, e + 1)
+    }
+}
+
+// Every parameter type of s from i on is frame-free.
+fn tco_param_pieces_frame_free(s: string, i: int64) -> boolean {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case reg_conventions@is_frame_free_scalar_type(substring(s, i, e)) of {
+        false -> false;
+        true -> case e >= length_bytes(s) of {
+            true -> true;
+            false -> tco_param_pieces_frame_free(s, e + 1)
+        }
+    }
+}
+
+// Parameter idx's whole type: the list split at parameter boundaries only (tco_param_boundary), a
+// sum-typed parameter answered with every alternative, where param_type_at_index answers its first.
+fn tco_param_type_whole(s: string, i: int64, idx: int64) -> string {
+    e: int64 <- tco_param_boundary(s, i, 0);
+    case idx <= 0 or e >= length_bytes(s) of {
+        true -> substring(s, i, e);
+        false -> tco_param_type_whole(s, e + 1, idx - 1)
     }
 }
 
@@ -1681,16 +1817,20 @@ fn tco_params_frame_free(param_types: string, n: int64, i: int64) -> boolean {
 
 // The home bytes of parameter i: 0 for a scalar word (both predicates: is_frame_free_scalar_type alone
 // also answers true for a sum such as `:none | string`), the node's bytes rounded to 16 for a flat record
-// or tuple that arrives as a pointer in an X register, -1 for anything else.
+// or tuple that arrives as a pointer in an X register, -1 for anything else. The type is judged whole
+// (tco_param_type_whole): a sum-typed parameter is a scalar word only when every alternative is an atom
+// or a scalar, so `:up | :down` has no home and `:none | string` stops the homes; judged by its first
+// alternative (param_type_at_index), `:none | string` would pass as the atom `:none`. The register is
+// still found from param_type_at_index's text, as every other caller of param_reg_for_index does.
 fn tco_home_param_bytes(param_types: string, i: int64) -> int64 {
-    t: string <- param_type_at_index(param_types, i);
+    t: string <- tco_param_type_whole(param_types, 0, i);
     case reg_conventions@is_frame_free_scalar_type(t) and term_message_copy@ev_type_scalar_word(t) of {
         true -> 0;
         false -> case term_message_copy@ev_type_flat_aggregate(t) and (reg_conventions@is_tuple_type(t) == false or reg_conventions@is_sret_tuple_type(t)) of {
             false -> 0 - 1;
             true -> {
                 b: int64 <- prims_tuple@sret_aggregate_copy_bytes(t);
-                r: string <- param_reg_for_index(param_types, i, t);
+                r: string <- param_reg_for_index(param_types, i, param_type_at_index(param_types, i));
                 case b > 0 and b % 8 == 0 and length_bytes(r) >= 2 and substring(r, 0, 1) == "X" of {
                     true -> (b + 15) / 16 * 16;
                     false -> 0 - 1
@@ -1717,7 +1857,12 @@ fn tco_home_sum(param_types: string, n: int64, i: int64, acc: int64) -> int64 {
 // result, at least one flat aggregate parameter and no other pointer-carrying one. `spill` is its slot
 // area without the homes; the home base must stay within one SUB immediate of X29.
 fn tco_home_bytes(return_type: string, param_types: string, nparams: int64, tco_on: boolean, spill: int64) -> int64 {
-    case tco_on and reg_conventions@is_frame_free_scalar_type(return_type) and term_message_copy@ev_type_scalar_word(return_type) of {
+    // The homes read each parameter's whole type (tco_param_type_whole), so a sum-typed parameter or a
+    // record with a sum field (`{ mode: :on | :off, n: int64 }`) is judged like any other; only a list
+    // that does not split into one type a parameter (tco_param_pieces) has none. The old test (no "|"
+    // in any type) left such a loop on its dynamic part, 32 bytes of stack a turn
+    // (trials/loop_homes_addition/atom_field_and_atom_sum_param_1m_turns faulted off main's 8 MB stack).
+    case tco_on and tco_param_pieces(param_types, 0) == nparams and reg_conventions@is_frame_free_scalar_type(return_type) and term_message_copy@ev_type_scalar_word(return_type) of {
         false -> 0;
         true -> {
             h: int64 <- tco_home_sum(param_types, nparams, 0, 0);

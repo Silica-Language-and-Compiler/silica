@@ -95,6 +95,6 @@ link down :closed
    Apple Silicon compiler placed `st` in X0 and then evaluated `to_int64(rid)` in X0, so the callee received the id as
    its state record. On the Mac this was a fault at address 0x9 in `serve_accel`. On the board, with the same source,
    the run failed in a way that fits the same defect: the carrier ended with `(:explicit, :actor_not_found)`, and the run
-   timed out. With the workaround it matched. The Xtensa assembly was not inspected. Both ends now bind `id: int64 <- to_int64(rid)` before the call.
+   timed out. With the workaround it matched. The Xtensa assembly was not inspected. The conversion builtins have since been removed; both ends now decode the id as an `int64` and pass it on directly.
 
 Both defects were seen on 2026-11-10, the first time this pair ran, and neither is fixed in the compiler.

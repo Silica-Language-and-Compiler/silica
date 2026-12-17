@@ -214,7 +214,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
 | E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
-| E2000 to E2020 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
+| E2000 to E2021 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
 | E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
 | E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
 | E2236, E2241, E2243 | Failure reporter start order, ending the calling actor, supervisor operation names | §15.4.13.4, §15.1.2.3, §15.4.8.3 |
@@ -229,7 +229,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
 | E2318 | Comparison of regions, references, buffers | §12.2.4 |
 | E2321, W2300, E4037, E4039 | State release proof | §15.1.1.2 |
-| E2401 to E2418, W2401 | Wire transport, carriers, links; E2003 and E2005 for the transport built-ins | §16.4.1 to §16.4.11, §22.19 |
+| E2401 to E2419, W2401 | Wire transport, carriers, links; E2003 and E2005 for the transport built-ins | §16.4.1 to §16.4.11, §22.19 |
 | E3000 to E3014 | Effect checker | §9.3.1, §9.3.3 |
 | E4001 | Internal check in the SIR generator; a program does not cause it | §1.6.4 |
 | E4036, E4038 | Pinned FFI actors | §26.3.8 |
@@ -1887,7 +1887,7 @@ inline_fn twice(x: uint64, k: uint64) -> uint64 {
 | E4028 | The function is recursive, directly or through other `inline_fn` functions; the message lists the functions in the cycle. |
 | E4029 | The body, with the `inline_fn` calls inside it expanded, is larger than 200 SIR nodes. |
 | E4035 | The body calls something that is not an `inline_fn`. Only operators, the `to_<integer type>` conversions and other `inline_fn` functions may be called. |
-| E4050 | The body holds an operation or form that cannot be copied. A body is built from arithmetic, comparisons, bitwise operators (including `bxor`, `sar`, `rotl`, `rotr`), boolean operators, the `to_<integer type>` conversions, `case` whose patterns are literals, names or `_`, let bindings, and calls of other `inline_fn` functions. Strings are accepted as parameters and results (passed through or chosen by `case`), in `==` and `!=`, and as literals in the body, including literals returned by a `case` over integers; every other string operation (`concat` and the other string built-ins) is not accepted, nor is a string-literal pattern in a `case`, nor a string literal whose source text contains a raw line break (the `\n` escape inside a literal is accepted). Tuples, records, list patterns, buffer reads, sum-typed parameters, generic `inline_fn` functions and overloaded `inline_fn` functions are not accepted. |
+| E4050 | The body holds an operation or form that cannot be copied. A body is built from arithmetic, comparisons, bitwise operators (including `bxor`, `sar`, `rotl`, `rotr`), boolean operators, `case` whose patterns are literals, names or `_`, let bindings, and calls of other `inline_fn` functions. Strings are accepted as parameters and results (passed through or chosen by `case`), in `==` and `!=`, and as literals in the body, including literals returned by a `case` over integers; every other string operation (`concat` and the other string built-ins) is not accepted, nor is a string-literal pattern in a `case`, nor a string literal whose source text contains a raw line break (the `\n` escape inside a literal is accepted). Tuples, records, list patterns, buffer reads, sum-typed parameters, generic `inline_fn` functions and overloaded `inline_fn` functions are not accepted. |
 | E4051 | A call names an `inline_fn` of another module whose `.iface` file carries no usable body for it (the `inline_fn=` record is missing or cannot be parsed). |
 | E1082 | `inline_fn` is not followed by a function name (for example, it is written where a function type is expected). |
 
@@ -2270,8 +2270,9 @@ inhabit, and:
 1. **Exactly one viable implementation**: that implementation is selected and the literal takes
    its parameter type. No annotation is needed. `Shape@double_area(5)` where the only numeric
    implementation is `impl fn area(side: int32)` resolves to `int32`.
-2. **More than one viable implementation**: the call is not rejected and there is no ambiguity error. The
-   compiler selects one implementation by this rule, verified against the compiler:
+2. **More than one viable implementation, integer argument**: the call is not rejected and there is no
+   ambiguity error for an integer. The compiler selects one implementation by this rule, verified against the
+   compiler:
    - if an `int64` implementation is among the viable ones, it is selected (an untyped integer literal
      defaults to `int64`), whatever the order of the `impl fn` declarations;
    - otherwise the first viable implementation in declaration order is selected (with `impl fn format(n: int16)`
@@ -2280,7 +2281,22 @@ inhabit, and:
 
    The rule is positional and implicit, so a program that depends on it is fragile. Bind the value to a typed
    name and pass that name to choose the implementation explicitly.
-3. **No viable implementation**: the call is rejected with the ordinary argument type error E2003, reported
+3. **Untyped float literal, two or more float widths**: a float literal without a width, or arithmetic on
+   only such literals (`1.5 * 2.0`), either in parentheses (`(1.5)`), as the **first argument** of a
+   module-qualified trait call whose implementations cover two or more float widths (`float16`, `float32`,
+   `float64`) is ambiguous and is rejected with **E2021**. There is no default width to fall back on, so the
+   compiler does not guess. The error is reported at the first argument, and the message names the widths the
+   implementations cover:
+
+   ```
+   ambiguous float width: ScaledBothFloats@twice has float32 and float64 implementations; give the argument a typed binding
+   ```
+
+   (With three widths the message reads `float16, float32 and float64 implementations`.) Bind the value to a
+   typed name (`y: float64 <- 1.5`) and pass the name: a typed binding still selects its matching
+   implementation. When the implementations cover only **one** float width, the literal is not ambiguous and
+   takes that width. This rule applies to floats only; rule 2 holds for integers.
+4. **No viable implementation**: the call is rejected with the ordinary argument type error E2003, reported
    against the call's parameter type (see the sample below). There is no trait-specific error code for this case.
 
 **Choosing an implementation explicitly (the typed form always selects the matching implementation):**
@@ -3170,7 +3186,7 @@ The parser stops at the first syntax error and reports one code. Each subsection
 
 #### 3.10.3 Unused Variables
 
-- **E1055.** A name bound with `name: Type <- expr;` must be used later in its scope: read in an expression, passed to a function, returned, or put in a value the scope produces. A binding whose value is wanted only for its effect binds to `_` (`_: int8 <- println("x");`). The check is made after the whole function is parsed; the error names the first binding that is never read.
+- **E1055.** A name bound with `name: Type <- expr;` must be used later in its scope: read in an expression, passed to a function, returned, or put in a value the scope produces. A binding whose value is wanted only for its effect binds to `_` (`_: atom <- println("x");`). A typed discard `_: T <- e` checks `e` against `T` exactly as `name: T <- e` would, so `_: int32 <- x64 + y64` with `int64` operands is rejected with E2003 as the named binding is; `_: unit <- e` accepts a value of any type. The check is made after the whole function is parsed; the error names the first binding that is never read.
 
 #### 3.10.4 Incomplete List Types
 
@@ -3470,6 +3486,8 @@ Examples:
 **Internal Representation**: Lists are composed of sets of buffers. The buffer size is chosen by the implementation, not by the program, and is not part of the language's rules. An implementation may size the buffers to the vector processing units of its target so that list operations can be vectorized: for example, 128-bit or 256-bit buffers for NEON/SVE on AArch64 (§21.1, §21.2). When a non-primitive type is stored in a list, a reference to a Silica region is placed in the buffer at the correct location relative to existing region references.
 
 A `List` type names its memory space, `List[T, mem(S)]`; `List[int64]` is **E2015** (§10.3.7).
+
+A collection type is written with all of its bracket arguments, the last of them `mem(Space)`: `OrderedSet[ItemType, mem(Space)]`, `OrderedMap[KeyType, ValueType, mem(Space)]` (and likewise `Heap`, `SearchTree`, `Tree`, `BinaryTree` with one type and the space, `DirectedGraph`, `UndirectedGraph`, `PriorityQueue` with two, `WeightedGraph` with three). A collection type with too few or too many bracket arguments, or whose last argument is not `mem(Space)`, is **E2015** where it is written: in a binding, a parameter, a result type, and inside a record, tuple or function type there (`OrderedSet type must be written OrderedSet[ItemType, mem(Space)] (got OrderedSet[int64])`).
 
 #### 4.2.5 Variant Types
 Variant types represent sum types with the form `Constructor1 [Type1] | Constructor2 [Type2] | ...`.
@@ -4380,6 +4398,16 @@ p / q       // integer division (truncates toward zero)
 r % s       // integer remainder
 ```
 
+Arithmetic operators also work on the float types `float16`, `float32` and `float64`; both operands have the same type, and there is no conversion between widths.
+
+**Literal operands.** A numeric literal has no width of its own. It is unsized until context fixes it:
+
+1. A literal takes the type its position expects: the declared type of a binding, a parameter, a function result, a record field, a tuple or list element, or a typed tuple pattern. `x: float32 <- 1.5` is a `float32`; `print_float32(1.5)` passes a `float32`.
+2. Otherwise, as an operand of an arithmetic or comparison operator it takes the type of the other operand: with `x: float32`, `x + 1.5` and `x < 1.5` are `float32` operations; with `f() -> float64`, `f() + 1.5` is `float64`. This applies through parentheses and through arithmetic made only of literals: in `x == 3.0 - 1.5` the right-hand side is a `float32`.
+3. Where nothing fixes it, an integer literal is `int64` and a float literal is `float64`: `1.5 + 2.5 == 4.0` is a `float64` comparison, and `(a, n) <- (1.5, 2)` binds `a: float64`.
+
+Two operands that are not literals must have the same type; `x32 + y64` is E2003.
+
 ### 7.3.1 Bitwise Expressions
 Bitwise expressions are available on every unsigned integer width: `uint8`, `uint16`, `uint32` and `uint64`; the arithmetic shift `sar` is available on every signed width: `int8`, `int16`, `int32` and `int64`. The width is part of the language on every target and does not change by phase.
 
@@ -4397,13 +4425,13 @@ a rotr n    // rotate right by n bits within the width of a
 
 `bor`, `band`, `bxor`, `bnot`, `shl`, `shr`, `sar`, `rotl`, and `rotr` are keyword operations. These operations are pure and have effect `[]`.
 
-- `bor`, `band`, and `bxor` take two operands of the same unsigned type T and return T. An integer literal operand takes the type of the other operand, so `1023 band status` on a `uint32` is a `uint32`.
+- `bor`, `band`, and `bxor` take two operands of the same unsigned type T and return T. An integer literal operand takes the type of the other operand, so `1023 band status` on a `uint32` is a `uint32`. Float literals follow the same rule (§7.3).
 - `bnot` takes one operand of unsigned type T and returns T. It complements the bits within the width of T: `bnot` of the `uint8` value 2 is 253, and `bnot` of the `uint16` value 0 is 65535.
 - `shl` and `shr` take a left operand of unsigned type T and a shift amount, and return T. The amount is an `int64`, or a value of type T (so `one shl (pin band 31)` on `uint32` values is allowed). A literal amount must be in the range `0..W-1`, where W is the bit width of T (`0..7`, `0..15`, `0..31` or `0..63`); a literal outside that range is `E2003`. `shl` shifts in zeros and discards the bits shifted out of the width of T, so `3 shl 7` on `uint8` values is 128 and `255 shl 8` on `uint16` values is 65280. `shr` is a logical shift: it shifts in zeros.
 - `sar` takes a left operand of signed type S (`int8`, `int16`, `int32` or `int64`) and a shift amount, and returns S. It is an arithmetic shift: the sign bit is copied into the vacated high bits (sign-extending, rounding toward negative infinity), so `sar` of the `int8` value -128 by 1 is -64, of -1 by 7 is -1, and of 127 by 6 is 1. The amount is an `int64` or a value of type S; a literal amount must be in `0..W-1` for the width W of S, and a literal outside that range is `E2003`. `sar` has the same precedence and associativity as `shl` and `shr`. An unsigned operand to `sar` is `E2003` (use `shr`), and a signed operand to `shr` is `E2003` (use `sar`).
 - `rotl` and `rotr` take a left operand of unsigned type T and a rotate amount, and return T. The bits rotated out of one end of the width of T re-enter at the other end, so `rotl` of the `uint8` value 129 (0x81) by 1 is 3 and `rotr` of 129 by 1 is 192 (0xC0). The amount is an `int64` or a value of type T, as for `shl` and `shr`, and counts modulo the width W of T: an amount of 0 or W returns the operand and W+1 rotates by 1. Unlike the shifts, a literal rotate amount is not range-checked. `rotl` and `rotr` have the same precedence and associativity as `shl` and `shr`. A signed operand is `E2003`.
 - Every result is truncated to the width of its operand type T; no operation widens its operands.
-- Both operands of `bor`, `band`, and `bxor`, and the operand of `bnot`, must have the same unsigned type. A signed operand (`int8`, `int16`, `int32`, `int64`) or a mix of widths is `E2003`; convert with `to_uint8`, `to_uint16`, `to_uint32` or `to_uint64` (§22.19) first.
+- Both operands of `bor`, `band`, and `bxor`, and the operand of `bnot`, must have the same unsigned type. A signed operand (`int8`, `int16`, `int32`, `int64`) or a mix of widths is `E2003`, and the language has no conversion: produce each operand in the unsigned type it is used in.
 
 ### 7.3.2 Constant-Time Builtins
 
@@ -4446,6 +4474,19 @@ u >= v      // greater than or equal
 
 The six comparison operators are also defined on the actor reference types (`actor_ref`, `dangerous_actor_ref`, `device_actor_ref`, `supervisor_ref`). They compare actor identities as the pair (position, child number) (§15.1.4). Both operands must have the same reference type; mixing reference types is an error (`E2003`). The built-in functions `actor_ref_equal` and `actor_ref_not_equal` (§22.4) are equivalent to `==` and `!=`.
 
+**Equality on sum values.** `==` and `!=` on a value of a sum type compare identity, not contents. A sum value is held in one word. For an atom variant the word is the atom, so `:none == :none` is true and a comparison against an atom literal behaves as written. For a variant with fields (a tagged tuple such as `(:some, 4)` or a record variant) the word is a reference to the payload, so `==` is true only when both sides are the same value: the same binding, or a value derived by passing that same reference. Two separately built `(:some, 4)` values are not `==` (`!=` is true). Contents are never compared. A value with fields that is copied into another actor by a message or a reply is a copy (§15.4.7.3), so the copy is a different value and is not `==` to the original; an atom variant is still the same atom. To compare contents, match with `case` on the variant and compare the fields. `==` and `!=` on a tuple or a record are rejected at compile time as E2003 (§10.3.1). Trial `native_emitter_actors_addition/sum_equality_identity`.
+
+```
+fn same(a: :none | (:some, int64), b: :none | (:some, int64)) -> boolean {
+    a == b                       // identity
+}
+x: :none | (:some, int64) <- (:some, 4);
+same(x, x)                       // true
+same((:some, 4), (:some, 4))     // false: two separately built values
+same(:none, :none)               // true
+// contents: case a of { (:some, p: int64) -> case b of { (:some, q: int64) -> p == q; :none -> false }; :none -> false }
+```
+
 The comparison built-ins take two operands of one type; a wrong operand count is **E2005** and a result position of another type is E2003.
 
 ### 7.5 Logical Expressions
@@ -4473,6 +4514,28 @@ Parentheses can be used to group expressions and override precedence:
 (2 + 3) * 4         // evaluates to 20, not 14
 not (p and q)       // equivalent to (not p) or (not q)
 ```
+
+### 7.8 Order of Evaluation of Operands
+
+**This describes the order the compiler implements today; the language does not yet guarantee it.** When both operands of a binary operator, or of a two-operand built-in called like a function such as `concat(x, y)`, are calls with effects (for example both print), the order in which the two calls run depends on where the operation stands in the program. The Mac host and ESP32 compilers follow the same rule; the Nucleo board compiler follows them. A program must not rely on side effects in both operands of one operator: bind the operands first, in the order wanted (`x: T <- left(); y: T <- right(); x + y`).
+
+Measured on the Mac host with operands that each print a line (trials `native_emitter_islands_addition/operand_order_*`):
+
+- **The operation is the whole body of a function** (`fn f(p, q) -> int64 { a(p) + b(q) }`): the RIGHT operand runs first (`b`, then `a`). Measured for `+`, `/`, `<`, `==` on int64, `concat` and `==` on string, and for `+` with a case whose arm is a block as the right operand.
+- **The operation follows a named binding in the function body** (`k: int64 <- p; a(k) + b(q)`): the LEFT operand runs first. Measured for the same six operations.
+- **The operation is the body of a typed case arm** (`n: int64 -> a(n) + b(q)`): the LEFT operand runs first. Measured for the same six operations.
+- **The value of a discarded binding** (`_: int64 <- a(p) + b(q)` in a sequence block): the RIGHT operand runs first. Measured for `+`, `/`, `<`, `==` on int64, `concat` and `==` on string.
+- **Inside the sequence block of `main`**: `concat(a(), b())` as an argument of `println` runs the RIGHT operand first; `na() + nb()` and `na() - nb()` as arguments of `print_int64`, and `a() == b()` on strings as a case scrutinee, run the LEFT operand first. The order differs between the built-in and the operators in the same block.
+- **Arguments of a call to a user function** are separate from operator operands and are always evaluated from left to right (`sub(a(p), b(q))` runs `a`, then `b`), as for an `inline_fn` (§3.4.1.2).
+
+Example (Mac host):
+
+```
+fn f(p: int64, q: int64) -> int64 { a(p) + b(q) }                  // prints b, then a
+fn g(p: int64, q: int64) -> int64 { k: int64 <- p; a(k) + b(q) }   // prints a, then b
+```
+
+Other positions (int32 operands, a case as the left or right operand of a function-body operation) have not been measured and nothing is stated for them.
 
 ## 8. Type System
 
@@ -5245,8 +5308,12 @@ The window of a device is as large as its highest `offset + width / 8`. The base
 
 `peek(window, :register)` is one volatile read and `poke(window, :register, value)` one volatile write of a register named by an atom literal. Each access carries a width marker, `impl Register8`, `impl Register16`, `impl Register32` or `impl Register64` (§9.2.2).
 
+A `peek` is produced in the integer type its context expects when that type holds every value of the register's type: `x: int64 <- peek(w, :r) impl Register32 {}` reads a `uint32` and gives an `int64` of the same value. A `uint8` may be produced as `uint16`, `uint32`, `uint64`, `int16`, `int32` or `int64`; a `uint16` as `uint32`, `uint64`, `int32` or `int64`; a `uint32` as `uint64` or `int64`. With no integer type expected the read is the marker's type. This is not a conversion: no value of one type is turned into another; the hardware word is read into a register of the wider type (zero extension), and Silica has no data type conversions.
+
+A call into a board pack module (`board_pack` or `board_pack_*`) is produced in the integer type its context expects under the same rule: `sclk: int64 <- board_pack@crystal_hz()`. A narrower integer type is E2003. Only a marked `peek` and a board-pack fact widen: a marker on any other expression asserts its type exactly, and an ordinary call never widens.
+
 - **E2211.** A `peek` or a `poke` value has no `RegisterN` marker.
-- **E2212.** The marked expression has another type than the marker's: `impl Register32 {}` needs a `uint32`.
+- **E2212.** The marked expression has another type than the marker's (`impl Register32 {}` needs a `uint32`), or a `peek` is bound to an integer type that cannot hold every value of its register's type (`impl Register32 {}` into a `uint16` or an `int32`). Only a `peek` is produced in a wider type; a marker on any other expression asserts the marker's type exactly.
 - **E2213.** The first argument of `map_device` is not a device tag such as `(:my_uart)`, the first argument of `peek` or `poke` is not a `device_window`, or the register is not an atom literal that the device's description lists.
 - **E2214.** The marker's width differs from the register's described width.
 - **E2215.** A `poke` to a `:read_only` register, or a `peek` of a `:write_only` register.
@@ -6152,12 +6219,15 @@ Where:
 #### 10.1.2 Literal Typing
 ```
 Γ ⊢ n : int ! []          where n is an integer literal
+Γ ⊢ f : float ! []        where f is a float literal
 Γ ⊢ true : boolean ! []
 Γ ⊢ false : boolean ! []
 Γ ⊢ 'c' : char ! []
 Γ ⊢ "s" : string ! []
 Γ ⊢ () : unit ! []
 ```
+
+`int` and `float` are the unsized literal types. A literal is given a sized type by its context (§7.3): the type its position expects, or else the type of the other operand of an arithmetic or comparison operator. Where nothing fixes it, `int` is `int64` and `float` is `float64`.
 
 #### 10.1.3 Variable Typing
 ```
@@ -6364,6 +6434,7 @@ Variable x is not in scope
 - **E2002.** A name is not bound where it is used: `undefined identifier: y_`. Bind it before use, spell it as bound, or import the module that defines it. The message adds a hint for common near misses (`bool is unknown, was boolean desired?`).
 - **E2007.** A call names a function that does not exist: `unknown function: my_apply`. A function of another module is called module-qualified, `module@name(...)` (§19.3.3), and the module needs a `use`.
 - **E2020.** A call is ambiguous because the name is both a built-in and a function of this module. Call the module's function as `module@name(...)` (§19.3.3).
+- **E2021.** An untyped float literal (or arithmetic on only such literals, in parentheses) is the first argument of a module-qualified trait call whose implementations cover two or more float widths: `ambiguous float width: ScaledBothFloats@twice has float32 and float64 implementations; give the argument a typed binding`. Bind the value to a typed name (`y: float64 <- 1.5`) and pass the name (§3.4.12).
 
 #### 10.3.4 Arity Mismatch
 ```
@@ -6388,7 +6459,7 @@ Function expects n arguments, but got m
 
 #### 10.3.7 Collections
 
-- **E2015.** A `List` type names its memory space: `List[T, mem(S)]`. The same holds for `OrderedSet` and `OrderedMap`, which name `mem(Space)` (§4.2.4).
+- **E2015.** A `List` type names its memory space: `List[T, mem(S)]`. The same holds for the collection types: each is written with its full list of bracket arguments ending in `mem(Space)`; a wrong number of arguments, or a last argument that is not `mem(Space)`, is E2015 at the declaration (§4.2.4).
 - **E2016.** A list operation whose element type is `Collectable` needs a concrete `List` type in context: a typed binding, a parameter or a return type (§8.2.4). `empty[Collectable, S]()` needs a typed binding on the left.
 - **E2017.** A collection declaration or lookup is malformed: a lookup that returns a status other than `:not_found | :found`, a constructor record with an unexpected field, a placeholder type with no collection declaration in scope, or a module that does not match the collection binding's type (§4.2.4, §8.2.4).
 
@@ -9702,24 +9773,30 @@ The expected replies are:
 | Message | Successful reply |
 |---------|------------------|
 | `{ op: :add_child, child: child_spec }` | `{ tag: :child_started, child: actor_ref, ... }` |
-| `{ op: :remove_child, id: atom }` | `{ tag: :ok, status: :removed, ... }` |
-| `{ op: :restart_child, id: atom }` | `{ tag: :child_started, child: actor_ref, ... }` |
-| `{ op: :terminate_child, id: atom }` | `{ tag: :ok, status: :terminated, ... }` |
+| `{ op: :remove_child, id: atom }` | `{ tag: :ok, status: :removed, error: :ok, ... }` |
+| `{ op: :restart_child, id: atom }` | `{ tag: :child_started, child: actor_ref, error: :ok, ... }` |
+| `{ op: :terminate_child, id: atom }` | `{ tag: :ok, status: :terminated, error: :ok, ... }` |
 | `{ op: :terminate_actor, child: actor_ref }` | `{ tag: :ok, status: :terminated, ... }` |
 | `{ op: :set_report_sink, sink: actor_ref }` | `{ tag: :ok, status: :sink_set, ... }` |
 | `{ op: :which_children }` | `{ tag: :children, children: List[child_info, mem(normal)], ... }` |
 | `{ op: :count_children }` | `{ tag: :count, count: int64, ... }` |
-| `{ op: :get_child, id: atom }` | `{ tag: :child_info, child_info: child_info, ... }` |
+| `{ op: :get_child, id: atom }` | `{ tag: :child_info, child_info: child_info, error: :ok, ... }` |
 
-Any operation can return `{ tag: :error, error: reason_atom, ... }`.
+Any operation can return `{ tag: :error, error: reason_atom, ... }`; `:get_child`, `:restart_child`, `:terminate_child` and `:remove_child` for an unknown id are not that reply (below).
 
 The `op` of a message is one of the nine operations above. A message whose literal `op` atom names none of them is rejected when the program is compiled (E2243 UnknownSupervisorOperation). The operation is chosen from that literal: a message that is not a record literal at the call, or whose `op` is not a literal atom, names no operation the compiler can choose, and the call replies `{ tag: :error, error: :unknown_supervisor_op, ... }` with nothing done.
 
 **`:terminate_actor`** names the child by its actor reference (§15.1.4), not by its `id`. If the row with that reference no longer holds it, because the child has since ended or been restarted, the reply is `{ tag: :error, error: :not_found, ... }` and nothing is terminated. A request aimed at an old reference therefore never reaches that child's replacement. A reference that names no child of the supervisor gets the same reply. The child ends as `:terminate_child` ends it, and a child that names its own reference gets the reply `:terminate_child` gives a child that names its own `id`: `{ tag: :error, error: :language_error, ... }`, with nothing terminated.
 
+**`:get_child`** names the child by its `id`. When a live child has that id, the reply is `{ tag: :child_info, child: <the child>, child_info: { id, agent_type, child, restart }, error: :ok, ... }`. When no child of the supervisor has that id, the reply still has tag `:child_info`, and its `error` is `:not_found`: `child` and `child_info.child` are then the reference that names no actor, and the other fields of `child_info` hold no meaningful value. A program tests `error` before it uses the child (trial `supervisor_unknown_id_addition/get_child_unknown_id`).
+
+**`:restart_child`** names the child by its `id`. When a child of the supervisor has that id, it is stopped if it is running and started again, and the reply is `{ tag: :child_started, child: <the new child>, status: :ok, error: :ok, ... }`. When no child of the supervisor has that id, nothing is stopped or started; the reply still has tag `:child_started` and status `:ok`, and its `error` is `:not_found`: `child` is then the reference that names no actor. A program tests `error` before it uses the child (trial `supervisor_unknown_id_addition/restart_child_unknown_id`). A restart that starts no child for another reason (the child's registered name is held by another actor) gives the same reply. A child that names its own `id` gets `{ tag: :error, error: :language_error, ... }`, with nothing restarted.
+
+**`:terminate_child`** and **`:remove_child`** name the child by its `id`. When a child of the supervisor has that id, it is stopped and the reply is `{ tag: :ok, status: :terminated, error: :ok, ... }` (`status: :removed` for `:remove_child`). When no child of the supervisor has that id, nothing is stopped; the reply keeps tag `:ok` and its status (`:terminated` or `:removed`), and its `error` is `:not_found`. A program tests `error` to learn whether a child was stopped (trials `supervisor_unknown_id_addition/terminate_child_unknown_id` and `remove_child_unknown_id`). `:not_found` means that no live child holds the id, so a child that has already ended or been stopped is no longer a child for this purpose: a second `:terminate_child` of the same id, and a `:remove_child` after a `:terminate_child`, answer `:not_found`, as `:get_child` does (trial `supervisor_unknown_id_addition/terminate_child_twice_not_found`). A child that names its own `id` gets `{ tag: :error, error: :language_error, ... }`, with nothing stopped.
+
 **`:set_report_sink`** names the actor that receives this supervisor's exit reports (§15.4.10.5).
 
-**Implementation status (2026-11-28).** Every operation is implemented. `:terminate_actor` is in the type checker, the SIR lowering, the five emitters and their runtimes (trials `supervisors_addition/working_terminate_actor_*`); the `supervisors_addition` suite passes with it on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw. A row is matched by the identity of the child it holds (§15.1.4), after the exits already in the supervision ingress are handled (§15.4.9.4). The exit it causes is the operation's own, as `:terminate_child`'s is, and is not reported to a report sink (§15.4.10.5). The compile-time rejection of an unknown `op` (E2243) has the trials `error_enforcement_addition/supervisor_unknown_op_*`. `:set_report_sink`, with the report sink of §15.4.10.5, is implemented on all targets (trials `supervisor_exit_reports_addition`): it answers `{ tag: :error, ... }` when `sink` names no live actor or a call-only one. `:get_child` finds a child by its `id` (trials `supervisors_addition/phase_d_protocol_restart_and_lookup`).
+**Implementation status (2026-11-28).** Every operation is implemented. `:terminate_actor` is in the type checker, the SIR lowering, the five emitters and their runtimes (trials `supervisors_addition/working_terminate_actor_*`); the `supervisors_addition` suite passes with it on apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw and STM32-L476RG_raw. A row is matched by the identity of the child it holds (§15.1.4), after the exits already in the supervision ingress are handled (§15.4.9.4). The exit it causes is the operation's own, as `:terminate_child`'s is, and is not reported to a report sink (§15.4.10.5). The compile-time rejection of an unknown `op` (E2243) has the trials `error_enforcement_addition/supervisor_unknown_op_*`. `:set_report_sink`, with the report sink of §15.4.10.5, is implemented on all targets (trials `supervisor_exit_reports_addition`): it answers `{ tag: :error, ... }` when `sink` names no live actor or a call-only one. `:get_child` finds a child by its `id` (trials `supervisors_addition/phase_d_protocol_restart_and_lookup`). `:restart_child` and `:get_child` for an id that names no child answer error `:not_found` on all five targets (trials `supervisor_unknown_id_addition`). `:terminate_child` and `:remove_child` for an id that names no child answer error `:not_found` on all five targets.
 
 There is no `cast_supervisor`, and `cast(supervisor_ref, ...)` is invalid. `call(supervisor_ref, ...)` is invalid; ordinary actor `call()` accepts `actor_ref`, not `supervisor_ref`.
 
@@ -11100,8 +11177,8 @@ An `encode` or `recreate` whose result type cannot be taken from its binding is 
 | Type (§4) | Crosses | On the wire |
 | --- | --- | --- |
 | `unit`, `boolean` | yes | the unit value; a boolean |
-| `int8` … `int64`, `uint8` … `uint64` | yes | an integer; narrowed on decode, out of range is `:out_of_range` |
-| `float16`, `float32`, `float64` | yes | a `float64`; narrowed by rounding, never rejected for precision |
+| `int8` … `int64`, `uint8` … `uint64` | yes | an integer; decoded in its own width, a number outside the width is `:out_of_range` |
+| `float16`, `float32`, `float64` | `float64`: yes. `float16`, `float32`: only under a protocol that has a form for them | a `float64`. `(:etf)` has no form for `float16` or `float32`, so a type holding one is **E2419** at the call |
 | `char` | yes | its Unicode scalar value as an integer; surrogates and values above U+10FFFF are `:out_of_range` |
 | `string` | yes | a byte string; longer than `max_length` is `:too_long`; `utf8: true` rejects malformed text with `:bad_utf8` |
 | `atom`, atom literal | yes | the atom's name; a name the program has no atom for is `:unknown_atom`, a literal position another name is `:bad_variant` |
@@ -11140,7 +11217,11 @@ the compiler, keyed by its tag. The set is closed: `WireFormat` and `Carrier` ar
 implement (E2409). The language names these tags: `(:etf)` (§16.4.6, the BEAM external term format) and
 `(:cbor)` (reserved; no build provides it yet). A build provides the protocols and carriers its target's
 transport pack lists; a tag the language names but the pack does not list is E2410 at the call, wherever
-the tag appears.
+the tag appears. A `wire_<tag>` module holds one encoder and one decoder per scalar kind (`enc_int8`, `enc_int16`,
+`enc_int32`, `enc_int64`, `enc_uint8`, `enc_uint16`, `enc_uint32`, `enc_uint64`, `enc_float64` and `dec_` of each, with the
+char, atom, string and `actor_ref` ones); each works in its own type from first to last, and a decoder checks the width of
+its type on the frame's bytes and answers `:out_of_range`. Silica has no data type conversions, so no decoder makes a wider
+value and narrows it.
 
 #### 16.4.6 The ETF binding, `(:etf)`
 
@@ -11153,7 +11234,7 @@ accepts every listed form.
 | unit | `SMALL_TUPLE_EXT` (104) of arity 0 | an arity-0 tuple only |
 | boolean | the atoms `true` / `false` | those two atom names |
 | integer | `SMALL_INTEGER_EXT` (97) for 0..255; `INTEGER_EXT` (98) for the signed 32-bit range; `SMALL_BIG_EXT` (110) with up to 8 digit bytes otherwise | 97, 98, 110; `LARGE_BIG_EXT` (111) is `:out_of_range` or `:unsupported` |
-| float | `NEW_FLOAT_EXT` (70), IEEE big-endian | 70; `FLOAT_EXT` (99) is `:unsupported` |
+| float | `NEW_FLOAT_EXT` (70), IEEE big-endian, for a `float64`; `float32` and `float16` have no ETF form (E2419) | 70; `FLOAT_EXT` (99) is `:unsupported` |
 | char | as integer | as integer, then the range check |
 | string | `BINARY_EXT` (109) | 109; `STRING_EXT` (107, a byte list) and `NIL_EXT` (106) also decode into a `string` |
 | atom | `SMALL_ATOM_UTF8_EXT` (119) or `ATOM_UTF8_EXT` (118) | 119, 118, `ATOM_EXT` (100), `SMALL_ATOM_EXT` (115) |
@@ -11403,6 +11484,7 @@ C UART on the STM32-L476RG_raw; D network links on boards, later.
 | E2402 | a variable-sized `T` decoded without `max_bytes`; a limits argument that is not a literal record; a region argument for a type without slots, or none for a type with slots |
 | E2403 | `decode`'s result type cannot be resolved from context |
 | E2404 | two variants of a sum in `T` share one wire form |
+| E2419 | a component the call's wire protocol has no form for: a `float32` or `float16` under `(:etf)`; names the path and the component |
 | E2406 | `decode` on external-danger-touched bytes outside an `external_danger` block or an FFI result-cast handler |
 | E2408 | a protocol tag that is not a literal, or that the language does not name |
 | E2409 | a program `impl` of `WireFormat` or `Carrier` |
@@ -11411,7 +11493,7 @@ C UART on the STM32-L476RG_raw; D network links on boards, later.
 | E2412 to E2415, E2417, E2418 | carrier link diagnostics, with E1081 for a malformed `carried_on` line or a `spawn_dangerous_carrier` of a name that is not a `carried_on` declaration of the module: §16.4.9 |
 | W2401 | advisory: a decoder was derived; foreign bytes become values here |
 
-E2405 and E2416 are not used: the compiler does not emit them. The numbers stay unassigned.
+E2405 and E2416 are not used: the compiler does not emit them. The numbers stay unassigned. E2419 is checked per protocol: a later protocol with a `float32` form would not reject it.
 
 #### 16.4.11 Storage carriers
 
@@ -13233,7 +13315,7 @@ The standard collection modules (ordered sets, ordered maps, heaps and graphs) a
 
 - **`list_at(list, index)` and `list_nth`.** They take two arguments, the list and an `int64` index, and return the element type. A call with another argument count is **E2005** (`list_at expects 2 arguments`); a result bound to a type other than the element type is **E2003** (`list_at yields <type>`). An out-of-range index ends the actor with `(:explicit, :list_index)` (§12.3.3).
 - **List operations on `List[Collectable, Space]`.** A list operation whose element type is the placeholder `Collectable` needs a concrete `List` type in context, from a typed binding, a parameter or a return type; if there is none, the operation is **E2016** (`cannot resolve List[Collectable, Space] for length without a concrete List type in context`).
-- **Collection declarations.** `OrderedSet` and `OrderedMap` declare `mem(Space)` (E2015). The collection's constructor record has exactly the fields its declaration names, and its comparison function's type witnesses the item type; a lookup returns the status atoms `:not_found | :found`. A violation is **E2017** (`constructor record has unexpected field extra_field`, `collection lookup status must be :not_found | :found`, `module <m> does not match collection binding type <t>`).
+- **Collection declarations.** `OrderedSet[ItemType, mem(Space)]` and `OrderedMap[KeyType, ValueType, mem(Space)]` are written with exactly those bracket arguments; another count, or a last argument that is not `mem(Space)`, is **E2015** where the type is written (`OrderedSet type must be written ...`, `OrderedSet requires mem(Space): ...`). The collection's constructor record has exactly the fields its declaration names, and its comparison function's type witnesses the item type; a lookup returns the status atoms `:not_found | :found`. A violation is **E2017** (`constructor record has unexpected field extra_field`, `collection lookup status must be :not_found | :found`, `module <m> does not match collection binding type <t>`).
 - **Comparator results.** `comparator_result_validate(r: atom) -> atom` and `comparator_result_valid(r: atom) -> boolean` check the atom a comparison function returns. The argument is an atom. A result position of another type is **E2003** (`comparator_result_valid returns boolean, got <type>`), and any other name in this family is **E2005** (`unknown collection result built-in`).
 - **Ordering identities.** `ordering_identity_fresh_env() -> int64`, `ordering_identity_materialize(f) -> int64`, `ordering_identity_same(a, b) -> boolean` and the bundle built-ins give a comparison function an identity that two collections can compare. The identity is an `int64`; a result position of another type is **E2003**; the argument of `ordering_identity_materialize` must be a function value, otherwise **E2010** (`ordering_identity_materialize: argument must be a function value`); an unknown name in this family is **E2005**.
 
@@ -16224,30 +16306,30 @@ Pure. `(true, result)` when the result fits in `int64`; `(false, _)` on overflow
 
 ### 22.19 Wire Transport Builtins
 
-Shared by every target; `encode` and `decode` themselves are §16.4.1. The byte-string builtins `byte_at`, `byte_slice`, `bytes_of` and `join_bytes` are transport operations: they are called inside a sequence that declares `transport` (§9.1.1), beside a `mem(...)` effect of any kind for the three that build a string (`byte_at` needs `transport` alone). The bit, atom and width conversions below are pure.
+Shared by every target; `encode` and `decode` themselves are §16.4.1. The byte-string builtins `byte_at`, `byte_slice`, `bytes_of` and `join_bytes` are transport operations: they are called inside a sequence that declares `transport` (§9.1.1), beside a `mem(...)` effect of any kind for the three that build a string (`byte_at` needs `transport` alone). The bit, atom and char built-ins below are pure.
 
 ```
-byte_at(s: string, i: int64) -> int64                       // the byte at i; out of range is a run-time failure
+byte_at(s: string, i: int64) -> int64                       // the byte at i, 0 to 255; out of range is a run-time failure. Inside the built-in wire modules (compiler/stdlib/wire_*) only: any integer type T the context names, `b: uint8 <- byte_at(s, i)`
 byte_slice(s: string, start: int64, end: int64) -> string    // bytes start..end-1
-bytes_of(parts: List[int64, S]) -> string                    // a string from byte values
+bytes_of(parts: List[int64, S]) -> string                    // a string from byte values. Inside the built-in wire modules only: a List of any integer type, the low byte of each element
 join_bytes(parts: List[string, S]) -> string                 // one-allocation concatenation
 atom_name(a: atom) -> string                                 // the name without its colon
 atom_index_of_name(s: string) -> int64                       // the atom's index, or -1
 atom_of_bits(i: int64) -> atom                               // the atom at index i
 float64_bits(f: float64) -> int64,  float64_of_bits(b: int64) -> float64
 float32_bits(f: float32) -> int64,  float32_of_bits(b: int64) -> float32
-float32_to_float64(f: float32) -> float64,  float64_to_float32(f: float64) -> float32
-float16_to_float32(h: float16) -> float32,  float32_to_float16(f: float32) -> float16
 char_code(c: char) -> int64,  char_of_code(n: int64) -> char
-to_int64(x: <any integer type>) -> int64,  to_uint64(x: <any integer type>) -> uint64
-to_int8(n: int64) -> int8 ... to_uint32(n: int64) -> uint32   // truncating width conversions
 actor_ref_bits(a: actor_ref) -> int64,  actor_ref_of_word(w: int64) -> actor_ref
 ```
 
-The byte builtins answer `int64`, not `uint8`, because arithmetic on the result is what every decoder does
-next.
+Silica has no data type conversions. In user code `byte_at` answers `int64` and `bytes_of` takes a `List[int64, S]`;
+using `byte_at` with another integer type expected, or `bytes_of` over a list of another element type, is **E2003**. The
+built-in wire modules (`compiler/stdlib/wire_*`) alone have the typed forms: there `byte_at` answers the byte in the
+integer type its context expects (0 to 255, and for `int8` the byte's two's complement value, so 128 to 255 are -128 to -1)
+and `bytes_of` takes a list of any integer type and writes the low byte of each element. A value therefore goes to and
+from bytes in its own type, inside the wire module, and no built-in turns a value of one type into a value of another.
 
-**Errors.** A call with another argument count than the signature has is **E2005** (`byte_at expects 2 argument(s)`). `to_int64` and `to_uint64` take an integer value bound to a typed name; any other argument type, or an expression whose type the compiler does not infer, is **E2003** (`to_int64 expects an integer argument bound to a typed name; got string`). A result position of another type than the built-in returns is **E2003** (`byte_at returns int64, got expected type string`). The `con_time_*` built-ins have their own rules in §7.3.2.
+**Errors.** A call with another argument count than the signature has is **E2005** (`byte_at expects 2 argument(s)`). A call to `to_int8`, `to_int16`, `to_int32`, `to_int64`, `to_uint8`, `to_uint16`, `to_uint32` or `to_uint64`, or to `float32_to_float64`, `float64_to_float32`, `float16_to_float32` or `float32_to_float16`, is **E2007**: those built-ins do not exist. A result position of another type than the built-in returns is **E2003** (`byte_at returns int64, got expected type string`). The `con_time_*` built-ins have their own rules in §7.3.2.
 ## 23. Runtime System
 
 ### 23.1 Execution Environment

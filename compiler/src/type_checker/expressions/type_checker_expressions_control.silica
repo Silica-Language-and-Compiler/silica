@@ -56,24 +56,36 @@ fn expr_references_name(e: { nodes: List[{ kind: int64, value: string, name: str
 }
 
 // A guard on a tuple pattern must read one of the element bindings (same rule as records).
-fn case_tuple_guard_refs_any(branch: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, pat_str: string) -> boolean {
+// tuple_type is the tuple the pattern matched (for a sum, the variant): a record sub-pattern element
+// is walked with its element type, so the names its fields bind count as well.
+fn case_tuple_guard_refs_any(branch: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, pat_str: string, tuple_type: string) -> boolean {
     p_inner: string <- substring(pat_str, 1, length_bytes(pat_str) - 1);
-    case_tuple_guard_refs_loop(branch, p_inner, 0, type_checker_tuple_decompose_helpers@case_count_tuple_elems(p_inner))
+    tt: string <- type_checker_record_types@strip_spaces_rt(tuple_type);
+    s_inner: string <- case type_checker_tuple_decompose_helpers@case_is_tuple_pattern_form(tt) of {
+        true -> substring(tt, 1, length_bytes(tt) - 1);
+        false -> ""
+    };
+    case_tuple_guard_refs_loop(branch, p_inner, s_inner, 0, type_checker_tuple_decompose_helpers@case_count_tuple_elems(p_inner))
 }
 
-fn case_tuple_guard_refs_loop(branch: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, p_inner: string, idx: int64, n: int64) -> boolean {
+fn case_tuple_guard_refs_loop(branch: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, p_inner: string, s_inner: string, idx: int64, n: int64) -> boolean {
     case idx >= n of {
         true -> false;
         false -> {
+            el_t: string <- case length_bytes(s_inner) == 0 of {
+                true -> "";
+                false -> type_checker_tuple_decompose_helpers@case_tuple_elem_at(s_inner, idx)
+            };
             epi: { is_valid: boolean, pattern_kind: int64, bool_lit: boolean, str_lit: string, int_lit_str: string, bind_name: string, bind_type: string, list_tail_name: string, list_tail_type: string } <- type_checker_tuple_decompose_helpers@case_parse_pattern(type_checker_tuple_decompose_helpers@case_tuple_elem_at(p_inner, idx));
             refs: boolean <- case epi.pattern_kind of {
                 2 -> expr_references_name(type_checker_expressions_helpers@expr_child_inner(branch), epi.bind_name);
-                9 -> case_tuple_guard_refs_any(branch, epi.bind_type);
+                9 -> case_tuple_guard_refs_any(branch, epi.bind_type, type_checker_tuple_decompose_helpers@case_tuple_variant_for_pattern(epi.bind_type, el_t));
+                8 -> case_record_guard_refs_any(branch, epi.bind_type, type_checker_tuple_decompose_helpers@case_record_variant_for_pattern(epi.bind_type, el_t));
                 _: int64 -> false
             };
             case refs of {
                 true -> true;
-                false -> case_tuple_guard_refs_loop(branch, p_inner, idx + 1, n)
+                false -> case_tuple_guard_refs_loop(branch, p_inner, s_inner, idx + 1, n)
             }
         }
     }
@@ -105,7 +117,12 @@ fn case_record_guard_refs_loop(branch: { nodes: List[{ kind: int64, value: strin
                                         true -> true;
                                         false -> case_record_guard_refs_loop(branch, rest2, scrutinee_type)
                                     };
-                                    8 -> case case_record_guard_refs_any(branch, spi.bind_type, fty) of {
+                                    8 -> case case_record_guard_refs_any(branch, spi.bind_type, type_checker_tuple_decompose_helpers@case_record_variant_for_pattern(spi.bind_type, fty)) of {
+                                        true -> true;
+                                        false -> case_record_guard_refs_loop(branch, rest2, scrutinee_type)
+                                    };
+                                    // A tuple sub-pattern in a record field: its element bindings count.
+                                    9 -> case case_tuple_guard_refs_any(branch, spi.bind_type, type_checker_tuple_decompose_helpers@case_tuple_variant_for_pattern(spi.bind_type, fty)) of {
                                         true -> true;
                                         false -> case_record_guard_refs_loop(branch, rest2, scrutinee_type)
                                     };
@@ -142,7 +159,7 @@ fn check_case_guard_invariant(branch: { nodes: List[{ kind: int64, value: string
                 true -> type_checker_core@type_check_ok();
                 false -> type_checker_core@type_check_err("E2014", type_checker_expressions_helpers@expr_loc(type_checker_expressions_helpers@expr_child_inner(branch)), "Guard does not depend on pattern bindings — move it before the case or restructure.", "sect3.6.2")
             };
-            9 -> case case_tuple_guard_refs_any(branch, pi.bind_type) of {
+            9 -> case case_tuple_guard_refs_any(branch, pi.bind_type, type_checker_tuple_decompose_helpers@case_tuple_variant_for_pattern(pi.bind_type, scrutinee_type)) of {
                 true -> type_checker_core@type_check_ok();
                 false -> type_checker_core@type_check_err("E2014", type_checker_expressions_helpers@expr_loc(type_checker_expressions_helpers@expr_child_inner(branch)), "Guard does not depend on pattern bindings — move it before the case or restructure.", "sect3.6.2")
             };

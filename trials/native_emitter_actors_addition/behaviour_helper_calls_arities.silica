@@ -1,0 +1,103 @@
+// A behaviour arm that ends in a call to a helper of the behaviour shape, which builds the result
+// tuple in the caller's reply buffer. The helpers take 0, 2, 3 and 4 arguments (the buffer address
+// travels in the next argument register), and chain calls another helper in result position.
+// State 3: msg 1 -> h2(3, 7) = 37; msg 2 -> h3(37, 1, 2) = 3712; msg 3 -> h4(1, 2, 3, 3712) = 4942;
+// msg 4 -> chain(4942, 5) = h2(5, 4942) = 4992; msg 0 -> h0() = 1000. Message 5 prints the state
+// (show_state is a helper too) and message 9 prints it again and ends.
+// Expected: state 37, 3712, 4942, 4992, 1000, then done 1000, exit status 0.
+
+fn h0() -> (:no_reply, int64) {
+    (:no_reply, 1000)
+}
+
+fn h2(a: int64, b: int64) -> (:no_reply, int64) {
+    (:no_reply, a * 10 + b)
+}
+
+fn h3(a: int64, b: int64, c: int64) -> (:no_reply, int64) {
+    (:no_reply, a * 100 + b * 10 + c)
+}
+
+fn h4(a: int64, b: int64, c: int64, d: int64) -> (:no_reply, int64) {
+    (:no_reply, a * 1000 + b * 100 + c * 10 + d)
+}
+
+fn chain(a: int64, b: int64) -> (:no_reply, int64) {
+    h2(b, a)
+}
+
+fn show_state(state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print("state ");
+        print_int64(state);
+        println("")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn finish(state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        print("done ");
+        print_int64(state);
+        println("");
+        _: boolean <- cast_exit(0)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn dispatcher(msg: int64, state: int64) -> (:no_reply, int64) {
+    case msg of {
+        0 -> h0();
+        1 -> h2(state, 7);
+        2 -> h3(state, 1, 2);
+        3 -> h4(1, 2, 3, state);
+        4 -> chain(state, 5);
+        5 -> show_state(state);
+        _: int64 -> finish(state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: actor_ref <- start_reporter();
+        d: actor_ref <- spawn(3, dispatcher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(d, 1 impl ActorMessage {});
+        _: boolean <- cast(d, 5 impl ActorMessage {});
+        _: boolean <- cast(d, 2 impl ActorMessage {});
+        _: boolean <- cast(d, 5 impl ActorMessage {});
+        _: boolean <- cast(d, 3 impl ActorMessage {});
+        _: boolean <- cast(d, 5 impl ActorMessage {});
+        _: boolean <- cast(d, 4 impl ActorMessage {});
+        _: boolean <- cast(d, 5 impl ActorMessage {});
+        _: boolean <- cast(d, 0 impl ActorMessage {});
+        _: boolean <- cast(d, 5 impl ActorMessage {});
+        _: boolean <- cast(d, 9 impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println("failure report");
+        _: boolean <- cast_exit(70)
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+
+fn start_reporter() -> actor_ref {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure reporter_ref
+    end
+}

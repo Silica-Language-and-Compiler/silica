@@ -21,8 +21,9 @@
 // the emitter and have no routine here.
 //
 // Layouts are the emitter's: a string is the 24-byte header of rt_string.S (+8 data, +16 length), a
-// list the handle and data chunks of rt_list.S ([0] length, [8] first chunk, [16] cursor; 8-byte
-// slots, two per 16-byte chunk data area, the next chunk at [chunk + 16]). The atom tables are the
+// list the handle and data chunks of rt_list.S ([0] length, [8] first chunk, [16] cursor; slots of
+// the element's width, 8 bytes for an int64, packed in a 16-byte chunk data area, the next chunk
+// at [chunk + 16]). The atom tables are the
 // runtime unit's silica_rt_atom_name_count and silica_rt_atom_names (the NUL-terminated lexemes one
 // after another in atom index order, with no pointer table: a RAM image pays one byte per atom beyond
 // its name, and atom i is found by passing i NULs; weak zero defaults below for a hand-written
@@ -32,7 +33,7 @@
 // Silica pair ABI (X0 = r0:r1, X1 = r2:r3, X2 = r4:r5; result X0; every other register kept):
 //   silica_rt_tr_byte_at(s, i)           -> int64   byte i of s; i outside [0, length) fails
 //   silica_rt_tr_byte_slice(s, b0, b1)   -> string  bytes [b0, b1) of s; b1 > length or b0 > b1 fails
-//   silica_rt_tr_bytes_of(xs)            -> string  the low byte of each int64 of xs
+//   silica_rt_tr_bytes_of(xs, w)         -> string  the low byte of each element of xs (slot width w)
 //   silica_rt_tr_join_bytes(parts)       -> string  the strings of parts, concatenated once
 //   silica_rt_tr_atom_name(a)            -> string  the name of atom a; an index past the table fails
 //   silica_rt_tr_atom_index(s)           -> int64   the atom whose name is s, or -1
@@ -121,9 +122,13 @@ silica_rt_atom_names:
 9:  bl      silica_rt_buf_bounds_failed
     .size   silica_rt_tr_byte_slice, . - silica_rt_tr_byte_slice
 
-// r6 = the list handle (0 = nil), r4 = element count; the walk: r2 = chunk, r3 = cursor.
+// r2 = the slot width of the list's elements (X1: 1, 2, 4 or 8; a list packs its elements at their
+// own width, the emitter's chunk_elem_slot_bytes), kept in r8 across rt_tr_string_alloc (AAPCS keeps
+// r4-r11). r6 = the list handle (0 = nil), r4 = element count; the walk: r2 = chunk, r3 = cursor,
+// r1 = the byte. A slot's first byte is the element's low byte (little-endian), whatever its width.
     FUNC silica_rt_tr_bytes_of
     ENTRY_SAVE
+    mov     r8, r2                          // slot width
     movw    r4, #0
     cmp     r0, #0
     beq.w   1f
@@ -139,9 +144,9 @@ silica_rt_atom_names:
     ldr     r3, [r6, #16]                   // cursor
 2:  cmp     r4, #0
     beq.w   3f
-    ldr     r8, [r2, r3]                    // the element's low word
-    strb    r8, [r7], #1
-    add     r3, r3, #8
+    ldrb    r1, [r2, r3]                    // the element's low byte
+    strb    r1, [r7], #1
+    add     r3, r3, r8
     cmp     r3, #16
     blo.w   4f
     ldr     r2, [r2, #16]                   // next chunk

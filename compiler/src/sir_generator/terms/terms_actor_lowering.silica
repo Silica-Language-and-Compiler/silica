@@ -59,8 +59,9 @@ fn actor_message_literal(msg: { nodes: List[{ kind: int64, value: string, name: 
 // float64 here, as an integer literal has int64: the message is the float64's bits, and a float32 or
 // float16 behaviour is sent a value of that type by binding it to a typed name first (there is no
 // conversion between float widths, and none is made here).
-// The text is a float literal when a digit precedes its first '.' (lexer decimal_float and
-// scientific_float both have one; a char literal starts with a quote and never matches).
+// The text is a float literal when a digit precedes its first '.', after an optional leading '-'
+// (lexer decimal_float and scientific_float both have one; a char literal starts with a quote and
+// never matches, and a hex or binary literal stops at its 'x' or 'b').
 fn message_literal_is_float(value: string, i: int64, seen_digit: boolean) -> boolean {
     case i >= length_bytes(value) of {
         true -> false;
@@ -70,7 +71,11 @@ fn message_literal_is_float(value: string, i: int64, seen_digit: boolean) -> boo
                 true -> seen_digit;
                 false -> case c == "0" or c == "1" or c == "2" or c == "3" or c == "4" or c == "5" or c == "6" or c == "7" or c == "8" or c == "9" of {
                     true -> message_literal_is_float(value, i + 1, true);
-                    false -> false
+                    // A negative literal carries its sign in the lexeme (`-2.25`).
+                    false -> case c == "-" and i == 0 of {
+                        true -> message_literal_is_float(value, i + 1, false);
+                        false -> false
+                    }
                 }
             }
         }
@@ -186,6 +191,10 @@ fn build_call_supervisor_count_reply(count: { nodes: List[{ kind: int64, type_na
     )
 }
 
+// The reply of :get_child (spec §15.4.8.3): tag :child_info whether or not the id names a child.
+// `child_ref` is a variable holding the `child` field of `child_info`, all ones when no live row
+// holds the id; the error field is then :not_found, and :ok when the child was found
+// (actor_calls@build_supervisor_child_error_prim).
 fn build_call_supervisor_child_info_reply(child_ref: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, child_info: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
     build_call_supervisor_reply(
         terms_helpers@sir_atom_const(":child_info"),
@@ -194,7 +203,7 @@ fn build_call_supervisor_child_info_reply(child_ref: { nodes: List[{ kind: int64
         terms_helpers@sir_int64_const("0"),
         terms_helpers@sir_int64_const("0"),
         child_info,
-        terms_helpers@sir_atom_const(":ok")
+        actor_calls@build_supervisor_child_error_prim(child_ref, terms_helpers@sir_atom_const(":ok"))
     )
 }
 
@@ -204,6 +213,9 @@ fn build_call_supervisor_child_info_reply(child_ref: { nodes: List[{ kind: int64
 // at run time from the answer bound to `answer` (actor_calls@build_supervisor_op_*_prim), so the
 // reply is the operation's own (own_tag, own_status, the child) or the error shape (tag and status
 // :error, error :language_error, child 0) with no atom added to the program.
+// :terminate_child / :remove_child for an id no live row of the supervisor holds: the runtime
+// operation answers -1 and supervisor_op_error turns that into error :not_found, while tag and
+// status stay the operation's own (:ok, and :terminated / :removed); nothing is stopped.
 fn build_call_supervisor_op_reply(answer: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, own_tag: string, own_status: string, child: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
     build_call_supervisor_reply(
         actor_calls@build_supervisor_op_tag_prim(answer, terms_helpers@sir_atom_const(own_tag)),
@@ -213,6 +225,26 @@ fn build_call_supervisor_op_reply(answer: { nodes: List[{ kind: int64, type_name
         terms_helpers@sir_int64_const("0"),
         terms_helpers@sir_int64_const("0"),
         actor_calls@build_supervisor_op_error_prim(answer, terms_helpers@sir_atom_const(":ok"))
+    )
+}
+
+// The reply of :restart_child (spec §15.4.8.3). `answer` is a variable holding the runtime
+// operation's answer: the started child's identity, -1 (all ones) when no child was started
+// because no row of the supervisor bears the id, or -2 for the asking actor's own row (the error
+// shape, as build_call_supervisor_op_reply). `own_error` is a variable holding the error of the
+// operation's own reply, chosen from the same answer: :not_found for the all-ones answer, :ok
+// otherwise (actor_calls@build_supervisor_child_error_prim, the choice :get_child's reply makes).
+// The tag stays :child_started and the status :ok for an unknown id; `child` is then the
+// reference that names no actor.
+fn build_call_supervisor_restart_reply(answer: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, own_error: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    build_call_supervisor_reply(
+        actor_calls@build_supervisor_op_tag_prim(answer, terms_helpers@sir_atom_const(":child_started")),
+        actor_calls@build_supervisor_op_child_prim(answer),
+        actor_calls@build_supervisor_op_tag_prim(answer, terms_helpers@sir_atom_const(":ok")),
+        terms_helpers@sir_int64_const("0"),
+        terms_helpers@sir_int64_const("0"),
+        terms_helpers@sir_int64_const("0"),
+        actor_calls@build_supervisor_op_error_prim(answer, own_error)
     )
 }
 
@@ -399,8 +431,12 @@ fn lower_call_supervisor_expr(context: { env: List[{ name: string, type_name: st
                                 true -> {
                                     restarted_rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- actor_calls@build_supervisor_restart_child_prim(sup_sir, id_sir_rs);
                                     restarted_var: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- terms_helpers@sir_var("%_supervisor_restarted_child", "actor_ref");
-                                    reply_restarted: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- build_call_supervisor_op_reply(restarted_var, ":child_started", ":ok", actor_calls@build_supervisor_op_child_prim(restarted_var));
-                                    sir_ast@make_sir_term(2, types@type_name_to_sir("actor_ref"), "", "%_supervisor_restarted_child", restarted_rt, reply_restarted)
+                                    // An id no row bears: the answer is all ones and the reply's error is :not_found.
+                                    restart_error_rt: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- actor_calls@build_supervisor_child_error_prim(restarted_var, terms_helpers@sir_atom_const(":ok"));
+                                    restart_error_var: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- terms_helpers@sir_var("%_supervisor_restart_error", "atom");
+                                    reply_restarted: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- build_call_supervisor_restart_reply(restarted_var, restart_error_var);
+                                    bind_restart_error: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(2, types@type_name_to_sir("atom"), "", "%_supervisor_restart_error", restart_error_rt, reply_restarted);
+                                    sir_ast@make_sir_term(2, types@type_name_to_sir("actor_ref"), "", "%_supervisor_restarted_child", restarted_rt, bind_restart_error)
                                 };
                                 false -> build_call_supervisor_error_reply(":badarg")
                             }

@@ -1,0 +1,47 @@
+// UART0's :date register (a plain 32-bit read/write version word; nothing on the board depends on it) as a
+// device worker, window 0 of board_pack.silica at 0x60000000. :probe saves the word, writes 0x80000001 (bit 31
+// set, so a sign-extending read would give a negative int64), reads it back as an int64, a uint64 and a uint32
+// (device reads are produced in the binding's integer type when it holds every uint32, spec section 9.2.2.3),
+// restores the saved word and casts the three values to reply_to.
+// Messages: { op: :init | :probe, reply_to: actor_ref }. The reply is { a: int64, b: uint64, c: uint32 }.
+use device_esp32s3_uart_registers;
+
+export reads_worker/2;
+
+fn probe(w: device_window(L, (:esp32s3_uart))) -> (device_window(L, (:esp32s3_uart)), { a: int64, b: uint64, c: uint32 }) {
+    sequence proc[register_rwr]
+        saved: uint32 <- peek(w, :date) impl Register32 {};
+        pattern: uint32 <- 0x80000001;
+        _: atom <- poke(w, :date, pattern impl Register32 {});
+        a: int64 <- peek(w, :date) impl Register32 {};
+        b: uint64 <- peek(w, :date) impl Register32 {};
+        c: uint32 <- peek(w, :date) impl Register32 {};
+        _: atom <- poke(w, :date, saved impl Register32 {})
+    produces
+        pure (w, { a: a, b: b, c: c })
+    end
+}
+
+fn reads_worker(msg: { op: atom, reply_to: actor_ref }, state: :unmapped | (:mapped, device_window(L, (:esp32s3_uart)))) -> (:no_reply, :unmapped | (:mapped, device_window(L, (:esp32s3_uart)))) {
+    sequence proc[register_rwr, concurrency]
+        next: :unmapped | (:mapped, device_window(L, (:esp32s3_uart))) <- case state of {
+            :unmapped -> case msg.op of {
+                :init -> {
+                    w: device_window(L, (:esp32s3_uart)) <- map_device((:esp32s3_uart), 0x60000000);
+                    (:mapped, w)
+                };
+                _: atom -> :unmapped
+            };
+            (:mapped, w: device_window(L, (:esp32s3_uart))) -> case msg.op of {
+                :probe -> {
+                    (w2: device_window(L, (:esp32s3_uart)), r: { a: int64, b: uint64, c: uint32 }) <- probe(w);
+                    _: boolean <- cast(msg.reply_to, r impl ActorMessage {});
+                    (:mapped, w2)
+                };
+                _: atom -> (:mapped, w)
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}

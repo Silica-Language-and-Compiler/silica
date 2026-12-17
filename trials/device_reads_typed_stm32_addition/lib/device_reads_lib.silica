@@ -1,0 +1,63 @@
+// GPIOA's :moder (window 0 of the STM32-L476RG_raw board_pack.silica at 0x48000000, described by
+// device_stm32l4_gpioa_registers) as a device worker. The register resets to 0xABFFFFFF and PA15 (bits 31:30 =
+// 10, JTDI alternate function) is never reconfigured by the runtime, so bit 31 is set. :probe reads it as an
+// int64, a uint64 and a uint32 (device reads are produced in the binding's integer type when it holds every
+// uint32, spec section 9.2.2.3) and casts one flag per read: 1 when the value lies in [2^31, 2^32) (bit 31
+// set and no sign extension), else 0. The low bits depend on what the runtime configured, so only the
+// flags are reported.
+// Messages: { op: :init | :probe, reply_to: actor_ref }. The reply is { a: int64, b: int64, c: int64 }
+// (the flags for the int64, uint64 and uint32 reads).
+use device_stm32l4_gpioa_registers;
+
+export reads_worker/2;
+
+fn probe(w: device_window(L, (:stm32l4_gpioa))) -> (device_window(L, (:stm32l4_gpioa)), { a: int64, b: int64, c: int64 }) {
+    sequence proc[register_rwr]
+        a: int64 <- peek(w, :moder) impl Register32 {};
+        b: uint64 <- peek(w, :moder) impl Register32 {};
+        c: uint32 <- peek(w, :moder) impl Register32 {};
+        lo: int64 <- 2147483648;
+        hi: int64 <- 4294967296;
+        lo64: uint64 <- 2147483648;
+        hi64: uint64 <- 4294967296;
+        lo32: uint32 <- 2147483648;
+        fa: int64 <- case a >= lo and a < hi of {
+            true -> 1;
+            false -> 0
+        };
+        fb: int64 <- case b >= lo64 and b < hi64 of {
+            true -> 1;
+            false -> 0
+        };
+        fc: int64 <- case c >= lo32 of {
+            true -> 1;
+            false -> 0
+        }
+    produces
+        pure (w, { a: fa, b: fb, c: fc })
+    end
+}
+
+fn reads_worker(msg: { op: atom, reply_to: actor_ref }, state: :unmapped | (:mapped, device_window(L, (:stm32l4_gpioa)))) -> (:no_reply, :unmapped | (:mapped, device_window(L, (:stm32l4_gpioa)))) {
+    sequence proc[register_rwr, concurrency]
+        next: :unmapped | (:mapped, device_window(L, (:stm32l4_gpioa))) <- case state of {
+            :unmapped -> case msg.op of {
+                :init -> {
+                    w: device_window(L, (:stm32l4_gpioa)) <- map_device((:stm32l4_gpioa), 0x48000000);
+                    (:mapped, w)
+                };
+                _: atom -> :unmapped
+            };
+            (:mapped, w: device_window(L, (:stm32l4_gpioa))) -> case msg.op of {
+                :probe -> {
+                    (w2: device_window(L, (:stm32l4_gpioa)), r: { a: int64, b: int64, c: int64 }) <- probe(w);
+                    _: boolean <- cast(msg.reply_to, r impl ActorMessage {});
+                    (:mapped, w2)
+                };
+                _: atom -> (:mapped, w)
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}

@@ -26,11 +26,18 @@
 // accumulator, last fragment first, so that the whole frame comes out in order), and
 // `__tr_dec_<fmt>_<id>_<k>` (a cursor decoder answering (:ok, value, next) | (:rejected, reason)).
 //
-// Format modules. The walk calls `wire_<fmt>@...`: term_prefix, enc_unit, enc_boolean, enc_int64,
-// enc_uint64, enc_float64, enc_string, enc_atom, enc_atom_name, tuple_header, list_header,
-// list_tail, map_header, enc_key; dec_prefix, dec_int64, dec_uint64, dec_float64, dec_boolean,
-// dec_unit, dec_string, dec_atom_name, dec_tag, dec_tuple_arity, dec_list_length, dec_list_tail,
-// dec_map_size, dec_key, peek_kind, dec_end. The ETF module is wire_etf.
+// Format modules. The walk calls `wire_<fmt>@...`: term_prefix, enc_unit, enc_boolean, enc_int8 ..
+// enc_int64, enc_uint8 .. enc_uint64, enc_float64, enc_string, enc_atom, enc_atom_name,
+// tuple_header, list_header, list_tail, map_header, enc_key; dec_prefix, dec_int8 .. dec_int64,
+// dec_uint8 .. dec_uint64, dec_float64, dec_boolean, dec_unit, dec_string, dec_atom_name, dec_tag,
+// dec_tuple_arity, dec_list_length, dec_list_tail, dec_map_size, dec_key, peek_kind, dec_end. The
+// ETF module is wire_etf.
+//
+// No type conversions. The language has none, so the walk never changes a value's type: a scalar
+// of kind K is handed to the format module's own enc_K and built by its own dec_K, which also
+// answers :out_of_range for a number outside K (the check is made in the format module, on the
+// frame's bytes). A scalar the format has no form for never reaches this generator: the type
+// checker rejects the call (E2419: a float32 or float16 under (:etf)).
 //
 // Requests. The SIR lowering wraps the value of each call in a `tr_type_marker` prim whose value
 // is "<kind>|<fmt>|<T>"; requests_from_functions collects them from a unit's SIR.
@@ -313,14 +320,14 @@ fn scalar_fragment(fmt: string, k: string, t: string) -> string {
         "int64" -> concat(wire(fmt, "enc_int64"), "(v)");
         "uint64" -> concat(wire(fmt, "enc_uint64"), "(v)");
         "float64" -> concat(wire(fmt, "enc_float64"), "(v)");
-        "float32" -> concat(wire(fmt, "enc_float64"), "(float32_to_float64(v))");
-        "float16" -> concat(wire(fmt, "enc_float64"), "(float32_to_float64(float16_to_float32(v)))");
         "char" -> concat(wire(fmt, "enc_int64"), "(char_code(v))");
         "actor_ref" -> concat(wire(fmt, "enc_actor_ref"), "(actor_ref_bits(v))");
         "string" -> concat(wire(fmt, "enc_string"), "(v)");
         "atom" -> concat(wire(fmt, "enc_atom"), "(v)");
         "atom_lit" -> j3(wire(fmt, "enc_atom_name"), "(", concat(q(transport_types@atom_lit_name(t)), ")"));
-        _: string -> concat(wire(fmt, "enc_int64"), "(to_int64(v))")
+        // Every other scalar kind (int8 .. int32, uint8 .. uint32) has the format module's encoder
+        // of its own name.
+        _: string -> concat(wire(fmt, concat("enc_", k)), "(v)")
     }
 }
 
@@ -479,21 +486,6 @@ fn reject_arm(r: string) -> string {
     j5("(:rejected, ", r, ": atom) -> (:rejected, ", r, ");\n")
 }
 
-fn narrow_bounds(k: string) -> string {
-    case k of {
-        "int8" -> "w < -128 or w > 127";
-        "int16" -> "w < -32768 or w > 32767";
-        "int32" -> "w < -2147483648 or w > 2147483647";
-        "uint8" -> "w < 0 or w > 255";
-        "uint16" -> "w < 0 or w > 65535";
-        _: string -> "w < 0 or w > 4294967295"
-    }
-}
-
-fn narrow_conv(k: string) -> string {
-    concat("to_", k)
-}
-
 fn scalar_dec_body(fmt: string, k: string, t: string, lim: { found: boolean, type_text: string, max_bytes: int64, max_depth: int64, max_length: int64, utf8: boolean }) -> string {
     case k of {
         "int64" -> j3("    ", wire(fmt, "dec_int64"), "(bs, pos)\n");
@@ -501,14 +493,14 @@ fn scalar_dec_body(fmt: string, k: string, t: string, lim: { found: boolean, typ
         "float64" -> j3("    ", wire(fmt, "dec_float64"), "(bs, pos)\n");
         "boolean" -> j3("    ", wire(fmt, "dec_boolean"), "(bs, pos)\n");
         "string" -> j5("    ", wire(fmt, "dec_string"), "(bs, pos, ", it(lim.max_length), ")\n");
-        "float32" -> j5("    case ", wire(fmt, "dec_float64"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, f: float64, p0: int64) -> (:ok, float64_to_float32(f), p0)\n    }\n");
-        "float16" -> j5("    case ", wire(fmt, "dec_float64"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, f: float64, p0: int64) -> (:ok, float32_to_float16(float64_to_float32(f)), p0)\n    }\n");
         "char" -> j5("    case ", wire(fmt, "dec_int64"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, w: int64, p0: int64) -> case w < 0 or w > 1114111 or (w >= 55296 and w <= 57343) of {\n            true -> (:rejected, :out_of_range);\n            false -> (:ok, char_of_code(w), p0)\n        }\n    }\n");
         "actor_ref" -> j5("    case ", wire(fmt, "dec_actor_ref"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, w: int64, p0: int64) -> (:ok, actor_ref_of_word(w), p0)\n    }\n");
         "unit" -> j5("    case ", wire(fmt, "dec_unit"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, p0: int64) -> (:ok, (), p0)\n    }\n");
         "atom" -> j5("    case ", wire(fmt, "dec_atom_name"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, nm: string, p0: int64) -> {\n            i: int64 <- atom_index_of_name(nm);\n            case i < 0 of {\n                true -> (:rejected, :unknown_atom);\n                false -> (:ok, atom_of_bits(i), p0)\n            }\n        }\n    }\n");
         "atom_lit" -> j8("    case ", wire(fmt, "dec_atom_name"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, nm: string, p0: int64) -> case nm == ", q(transport_types@atom_lit_name(t)), " of {\n            true -> (:ok, :", concat(transport_types@atom_lit_name(t), ", p0);\n            false -> (:rejected, :bad_variant)\n        }\n    }\n"));
-        _: string -> j8("    case ", wire(fmt, "dec_int64"), "(bs, pos) of {\n        ", reject_arm("r0"), "        (:ok, w: int64, p0: int64) -> case ", narrow_bounds(k), " of {\n            true -> (:rejected, :out_of_range);\n            false -> (:ok, ", concat(narrow_conv(k), "(w), p0)\n        }\n    }\n"))
+        // Every other scalar kind (int8 .. int32, uint8 .. uint32) has the format module's decoder
+        // of its own name, which answers :out_of_range for a number outside the kind.
+        _: string -> j3("    ", wire(fmt, concat("dec_", k)), "(bs, pos)\n")
     }
 }
 
@@ -744,17 +736,30 @@ fn list_dec_body(fmt: string, tid: string, k: int64, e: string, lim: { found: bo
     j5(part1, part1b, part2, part3, concat(bytes_close, "    }\n"))
 }
 
-// The byte-list builder: n bytes of raw from i, each widened to the element type.
+// The byte-list builder: n bytes of raw from i, each read in the element type (byte_at answers the
+// byte in the integer type its binding names, so no element is converted). An int8 element cannot
+// hold 128 .. 255: such a byte is :out_of_range, tested on the byte read as an int64 through the
+// family's <name>_b before the walk goes on.
 fn bytes_list_fn(fmt: string, tid: string, k: int64, e: string) -> string {
     le: string <- spell(e);
-    conv: string <- case le == "int64" of { true -> "byte_at(raw, i)"; false -> case le == "uint64" of { true -> "to_uint64(byte_at(raw, i))"; false -> j3("to_", le, "(byte_at(raw, i))") } };
     name: string <- j6("__tr_decb_", fmt, "_", tid, "_", it(k));
+    is_int8: boolean <- le == "int8";
+    byte_fn: string <- case is_int8 of {
+        true -> j3("fn ", name, "_b(raw: string, i: int64) -> int64 {\n    sequence proc[transport]\n        b: int64 <- byte_at(raw, i)\n    produces\n        pure b\n    end\n}\n");
+        false -> ""
+    };
+    guard_open: string <- case is_int8 of {
+        true -> j3("        false -> case ", name, "_b(raw, i) > 127 of {\n            true -> (:rejected, :out_of_range);\n            false -> case ");
+        false -> "        false -> case "
+    };
+    guard_close: string <- case is_int8 of { true -> "        }\n"; false -> "" };
     j8(j5("fn ", name, "(raw: string, i: int64, n: int64, after: int64) -> (:ok, List[", le, ", mem(normal)], int64) | (:rejected, atom) {\n"),
        j3("    case i >= n of {\n        true -> {\n            sequence proc[mem(normal)]\n                e: List[", le, ", mem(normal)] <- empty["),
-       j3(le, ", mem(normal)]()\n            produces\n                pure (:ok, e, after)\n            end\n        };\n        false -> case ", name),
+       j4(le, ", mem(normal)]()\n            produces\n                pure (:ok, e, after)\n            end\n        };\n", guard_open, name),
        j3("(raw, i + 1, n, after) of {\n            ", reject_arm("r"), "            (:ok, t: List["),
-       j5(le, ", mem(normal)], p: int64) -> {\n                sequence proc[mem(normal), transport]\n                    out: List[", le, ", mem(normal)] <- prepend[", concat(le, ", mem(normal)](")),
-       j3(conv, ", t)\n                produces\n                    pure (:ok, out, p)\n                end\n            }\n        }\n    }\n}\n", ""), "", "")
+       j5(le, ", mem(normal)], p: int64) -> {\n                sequence proc[mem(normal), transport]\n                    x: ", le, " <- byte_at(raw, i);\n                    out: List[", le),
+       j3(", mem(normal)] <- prepend[", le, ", mem(normal)](x, t)\n                produces\n                    pure (:ok, out, p)\n                end\n            }\n        }\n"),
+       j3(guard_close, "    }\n}\n", byte_fn), "")
 }
 
 fn list_walker_dec(fmt: string, tid: string, subs: List[string, mem(normal)], k: int64, e: string) -> string {

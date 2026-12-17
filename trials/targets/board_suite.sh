@@ -150,6 +150,19 @@ if [ "${1:-}" = "--fail-one" ]; then
     tmp=$(mktemp -d)
     ln -s "$src/$stem.silica" "$tmp/$stem.silica"
     echo "$stem.silica" > "$tmp/silica.config"
+    # Suite-local helper modules: a `use <Module>;` the suite itself provides in $src/lib/ or $src/traits/ (the host
+    # Makefile, e.g. compile_defects_ambiguous_float_width_addition, links it right after the trial); trial_* modules
+    # and the per-trial app directories are not helpers
+    for m in $(LC_ALL=C sed -nE 's/^use ([A-Za-z0-9_]+);.*/\1/p' "$src/$stem.silica"); do
+        case "$m" in trial_*) continue ;; esac
+        for d in lib traits; do
+            if [ -f "$src/$d/$m.silica" ] && ! grep -qx "$m.silica" "$tmp/silica.config"; then
+                ln -sfn "$src/$d/$m.silica" "$tmp/$m.silica"
+                echo "$m.silica" >> "$tmp/silica.config"
+                break
+            fi
+        done
+    done
     # Item M: the trial-support module the trial uses, then Supervisor (TRIAL_SUPPORT_IN_TMP's order)
     for m in $(sed -nE 's/^use (trial_[a-z0-9_]+);.*/\1/p' "$src/$stem.silica"); do
         ln -sfn "$TRIALS_ROOT/lib_trial_support/$m.silica" "$tmp/$m.silica"
@@ -350,8 +363,16 @@ while IFS= read -r f; do
     programs+=("$stem")
     ln -s "$src/$f" "src/$f"
     staged=$((staged + 1))
-done < <(cd "$src" && find . -type f -name '*.silica' -not -path './.*' | sed 's|^\./||' | LC_ALL=C sort)
-# -type f, as the host Makefiles' `find "$PWD" -type f -name '*.silica'`: a suite's lib/ may hold
+done < <(cd "$src" && {
+        find . -type f -name '*.silica' -not -path './.*'
+        # Symlinked units the suite's Makefile names as a relative path of its own (`echo lib/wbt_map.silica`,
+        # compile_defects_trait_typed_record_call_x8_addition): the host's silica.config lists them by that
+        # path, so the board stages them too. Paths that start with . or / (the stdlib named by path, see
+        # below) are not matched, so those are never staged twice.
+        grep -oE 'echo +"?[A-Za-z0-9_][A-Za-z0-9_./-]*\.silica' Makefile 2>/dev/null | sed 's/^echo *"*//' | LC_ALL=C sort -u |
+            while IFS= read -r _l; do [ -L "$_l" ] && printf './%s\n' "$_l"; done
+    } | sed 's|^\./||' | LC_ALL=C sort -u)
+# Regular files by find, as the host Makefiles' `find "$PWD" -type f -name '*.silica'`: a suite's lib/ may hold
 # symlinks to the stdlib modules its Makefile also names by path (compile_defects_priority_queue_
 # supervisor_addition). Staging those too compiled every such module twice, and the two objects
 # defined every function of the module again (ld: multiple definition of `brodal_okasaki_...`).

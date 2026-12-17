@@ -1,0 +1,89 @@
+// Slice 5g, out of temporaries: the :restart_child reply bound in a helper with an int64 result and a call after
+// the binding; the restarted child's actor_ref, bound inside the reply's let, needs a register pair.
+// restart_and_call(sup, id, m) restarts the child and calls the new one with m; it answers -1 when the
+// reply's tag is not :child_started. The worker answers and keeps state + msg (:tm_w1 starts at 10, :tm_w2 at 20).
+// Expected output: 17 (10 + 7, after 10 + 1 before the restart), 23 (20 + 3), 12 (10 + 2), then exit status 0.
+
+use Supervisor;
+
+impl RestartHelperSup for Supervisor;
+
+fn worker(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, state + msg, state + msg)
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 20, restarts_time_frame: 10 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [
+            { id: :tm_w1, agent_type: :worker, initial_state: 10, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) },
+            { id: :tm_w2, agent_type: :worker, initial_state: 20, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces pure (flags, children) end
+}
+
+fn restart_and_call(sup: supervisor_ref, id: atom, m: int64) -> int64 {
+    sequence proc[concurrency]
+        rs: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :restart_child, id: id } impl SupervisorMessage {});
+        v: int64 <- case rs.tag of {
+            :child_started -> call(rs.child, m impl ActorMessage {});
+            _: atom -> 0 - 1
+        }
+    produces pure v end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(RestartHelperSup, 0, :tm_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        got: { tag: :child_started | :ok | :children | :count | :child_info | :error, child: actor_ref, status: atom, children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)], count: int64, child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, error: atom } <- call_supervisor(sup, { op: :get_child, id: :tm_w1 } impl SupervisorMessage {});
+        _: int64 <- call(got.child, 1 impl ActorMessage {});
+        _: atom <- print_int64(restart_and_call(sup, :tm_w1, 7));
+        println("");
+        _: atom <- print_int64(restart_and_call(sup, :tm_w2, 3));
+        println("");
+        _: atom <- print_int64(restart_and_call(sup, :tm_w1, 2));
+        println("");
+        _: boolean <- cast_exit(0);
+        code: int64 <- wait_for_exit()
+    produces pure code end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// True for the root supervisor's own report (see supervisors_addition); only that report ends the program with status 70.
+// Every other report (a restarted worker's normal stop) is dropped, so it prints nothing between the trial's lines.
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        root: boolean <- report_is_from_root_supervisor(report);
+        _: atom <- case root of {
+            true -> println_stderr(report);
+            false -> :ok
+        };
+        _: boolean <- case root of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}

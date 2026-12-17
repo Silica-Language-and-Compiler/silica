@@ -234,8 +234,8 @@ binding say how the format spells it.
 | --- | --- | --- | --- |
 | `unit` (§4.1.1) | yes | the unit value | accept only the unit form |
 | `boolean` (§4.1.2) | yes | boolean | accept only the two booleans |
-| `int8` to `int64`, `uint8` to `uint64` (§4.1.3) | yes | an integer; the walk widens to `int64` or `uint64` before the format sees it | narrow and range-check against the declared width; out of range is `:out_of_range` |
-| `float16`, `float32`, `float64` (§4.1.4) | yes | a `float64`; the walk widens | narrow by IEEE round-to-nearest; never rejected for precision (decision 4, §12) |
+| `int8` to `int64`, `uint8` to `uint64` (§4.1.3) | yes | an integer; the format has an encoder per width and takes the value in its own type (no widening: Silica has no data type conversions, 2026-12-15) | decode in the declared width, range-checked on the frame's bytes; out of range is `:out_of_range` |
+| `float16`, `float32`, `float64` (§4.1.4) | yes | `float64`: a `float64`. `float16`, `float32`: only under a protocol with a form for them; `(:etf)` has none, so a type holding one is E2419 at the call (2026-12-15, replacing the widen-and-narrow rule of decision 4, §12) | `float64` as written |
 | `char` (§4.1.5) | yes | an integer, the Unicode scalar value | reject surrogates and values above U+10FFFF: `:out_of_range` |
 | `string` (§4.1.6) | yes | a byte sequence, length explicit | `max_length` applies; `utf8: true` on the declaration adds a validity check (`:bad_utf8`) |
 | `atom` (§4.1.7) | yes | the atom's name | the name must be in the program's atom table (`:unknown_atom`); if the position's type is an atom union such as `:ok \| :error`, the name must be one of its literals (`:bad_variant`) |
@@ -363,7 +363,7 @@ to its own bytes.
 | Form | Produced by the walk for |
 | --- | --- |
 | term prefix, term end | the whole frame |
-| unit, boolean, integer (`int64`/`uint64`), float (`float64`), char, byte string, atom name | the primitives, after widening |
+| unit, boolean, integer (`int64`/`uint64`), float (`float64`), char, byte string, atom name | the primitives, each in its own type |
 | actor reference: `{ node: string, creation: uint32, id: uint32, serial: uint32 }` | `actor_ref`, with `id` the child number and `serial` the position (specification §15.1.4 names this mapping) |
 | tuple begin (arity) / end | tuples and tagged tuples |
 | list begin (length) / end | lists |
@@ -383,7 +383,7 @@ supported OTP release decodes.
 | term prefix | `131` | `131`; `131 80` (compressed) is `:unsupported`; a distribution header (`131 68/69/70`) is `:unsupported` here and handled by the distribution layer (§7) |
 | unit | `SMALL_TUPLE_EXT` (104) arity 0, Erlang `{}` | arity-0 tuple only |
 | boolean | `SMALL_ATOM_UTF8_EXT` (119) `true` / `false` | any atom tag spelling `true` or `false` |
-| integer | `SMALL_INTEGER_EXT` (97) for 0..255; `INTEGER_EXT` (98) for the signed 32-bit range; `SMALL_BIG_EXT` (110) with up to 8 digit bytes otherwise (needed for `uint64` above `int64` max and for `int64` below the 32-bit range) | 97, 98, 110 with n <= 8 and the value in the target's range; `LARGE_BIG_EXT` (111) and wider bigs are `:unsupported` |
+| integer | `SMALL_INTEGER_EXT` (97) for 0..255; `INTEGER_EXT` (98) for the signed 32-bit range; `SMALL_BIG_EXT` (110) with up to 8 digit bytes otherwise (needed for `uint64` above `int64` max and for `int64` below the 32-bit range) | 97, 98, 110 with the value in the target's range; a 110 wider than 8 digit bytes is decoded by value (high zero digits are accepted, a value outside the width is `:out_of_range`); `LARGE_BIG_EXT` (111) is `:unsupported` |
 | float | `NEW_FLOAT_EXT` (70), IEEE big-endian | 70; `FLOAT_EXT` (99, 31-byte text) `:unsupported` |
 | char | as integer | as integer, then the char range check |
 | byte string | `BINARY_EXT` (109) | 109; `STRING_EXT` (107, a byte list) and `NIL_EXT` (106, the empty list) also decode into a `string`, so an Erlang charlist arrives as bytes; `BIT_BINARY_EXT` (77) `:unsupported` |
@@ -1203,11 +1203,10 @@ All in the shared front end and the runtime of every port; none change an emitte
 
 | Builtin | Why |
 | --- | --- |
-| `byte_at(s: string, i: int64) -> uint8` | a string has no byte accessor today (the UART worker spells characters through a `case` table). Every decoder needs it. Bounds-checked; out of range is a run-time failure |
+| `byte_at(s: string, i: int64) -> int64` | a string has no byte accessor today (the UART worker spells characters through a `case` table). Every decoder needs it. Bounds-checked; out of range is a run-time failure. Inside the built-in wire modules only, the result is the integer type the context expects (`b: uint8 <- byte_at(s, i)`; for `int8` the two's complement value); in user code it is `int64` |
 | `join_bytes(parts: List[string, S]) -> string` | one-allocation concatenation for the fragment lists of §4.4 and §5 |
-| `bytes_of(parts: List[uint8, S]) -> string`, `byte_string(n: uint64, bytes: ...)` form to be settled | building a short fragment from computed bytes (a tag byte and a big-endian length). The ETF binding is written against whichever form is chosen; decision 8 in §12 |
-| `float64_to_bits(f: float64) -> uint64`, `float64_from_bits(b: uint64) -> float64`, and the `float32` pair | IEEE bytes on the wire. `float16` widens through `float32` |
-| `float16_to_float32(h: float16) -> float32`, `float32_to_float16(f: float32) -> float16` | the only conversions `float16` has; the walk widens a `float16` through `float32` to the `float64` on the wire and narrows it back by rounding |
+| `bytes_of(parts: List[int64, S]) -> string` | building a short fragment from computed bytes (a tag byte and a big-endian length). Inside the built-in wire modules only, a list of any integer type, the low byte of each element; decision 8 in §12 |
+| `float64_bits(f: float64) -> int64`, `float64_of_bits(b: int64) -> float64` | IEEE bytes on the wire, for a `float64` only |
 | `char_code(c: char) -> int64`, `char_of_code(n: int64) -> char` | a `char` crosses as its Unicode scalar value; the decoder range-checks the integer before `char_of_code` |
 | `atom_name(a: atom) -> string` | encode atoms by name. The runtime already keeps the names for printing; this exposes the table |
 | `atom_of_name(s: string) -> (:ok, atom) \| :none` | decode atoms by name. The compiler emits a sorted name table with binary search only for programs that decode into an atom-typed position, so programs that never do pay nothing |
@@ -1568,7 +1567,7 @@ write `mem(any)`). A missing `transport` is E3013 (`effect_checker_capabilities`
 stays E3002, an unneeded `transport` stays E3010; effects stay local. `wire_etf`, `wireframe` and the three
 carriers declare it (their pure decoders reach the byte builtins through one-binding `transport` sequences,
 `tag_at` / `slice` / `at`), and the derived encoders (`transport_derive`) declare it where they call
-`join_bytes` and `byte_at`. The scalar conversions of §9.2 (`atom_name`, `float64_bits`, `to_int64`, ...) stay
+`join_bytes` and `byte_at`. The scalar built-ins of §9.2 (`atom_name`, `float64_bits`, ...) stay
 pure; `recreate` keeps its allocation classification (none) and needs `transport` alone.
 
 **Builtins (§9.2), all pure, Apple Silicon emission in `emitter/apple_silicon_mac/terms/prims/prims_transport.silica`:**
@@ -1576,11 +1575,13 @@ pure; `recreate` keeps its allocation classification (none) and needs `transport
 `join_bytes`, `atom_name`, `atom_index_of_name` (-1 when the program has no such atom) and `atom_of_bits`
 (these two replace the design's `atom_of_name`: a builtin answers a scalar, and the decoder turns the
 index into the atom), `float64_bits` / `float64_of_bits`, `float32_bits` / `float32_of_bits`,
-`float32_to_float64` / `float64_to_float32`, `float16_to_float32` / `float32_to_float16`, `char_code` /
-`char_of_code`, and the integer width conversions `to_int64`, `to_uint64`
-(any integer type in), `to_int8`, `to_int16`, `to_int32`, `to_uint8`, `to_uint16`, `to_uint32`
-(`int64` in, truncating). The byte builtins answer `int64`, not `uint8`, because the language has no
-implicit widening and byte arithmetic is written in `int64`. The atom helpers read the runtime unit's
+`char_code` / `char_of_code`. The float width builtins (`float32_to_float64`, `float64_to_float32`, `float16_to_float32`,
+`float32_to_float16`) and the integer width builtins (`to_int8` ... `to_uint64`) were removed on 2026-12-15: Silica has no
+data type conversions, and a call to one is E2007. The wire module has an encoder and a decoder per integer width
+(`enc_int8` ... `enc_uint32`, `dec_int8` ... `dec_uint32`, beside the 64-bit pair and `float64`), each working in its
+own type. In user code the byte builtins answer `int64` and `bytes_of` takes a `List[int64]`; only the built-in wire
+modules (`compiler/stdlib/wire_*`) have the typed forms, `b: uint8 <- byte_at(s, i)` and `bytes_of` over a list of any
+integer type. The atom helpers read the runtime unit's
 program-wide atom table, since a per-module table misses the atoms of units compiled later. Trial:
 `trials/transport_addition/transport_builtins`.
 
@@ -1602,8 +1603,7 @@ with a `tr_type_marker` prim naming the (format, type); `transport_pipeline.sili
 family's source (`sir_generator/transport_derive.silica`), parses it, appends it to the unit and compiles
 the unit again. The source is kept beside the unit as `<unit>.derived`. Record fields decode in any key
 order through one slot parameter per field; an Erlang list of small integers (STRING_EXT) decodes into an
-integer list. Since 2026-11-05 the derivation also covers `float16` (widened through `float32` to the
-`float64` on the wire, narrowed back by rounding), `char` (its scalar value as an integer; surrogates and
+integer list. Since 2026-11-05 the derivation also covers `char` (its scalar value as an integer; surrogates and
 values above U+10FFFF are `:out_of_range`), `actor_ref` (`NEW_PID_EXT` with node `nonode@nohost` and
 creation 0 through the pure `actor_ref_bits` / `actor_ref_of_word`; any other node or creation is
 `:foreign_actor`), one record variant of a sum (the map among the atoms and tuples; the compiler was taught

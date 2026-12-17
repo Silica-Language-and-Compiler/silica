@@ -150,9 +150,13 @@ export md_fn_label_of/1;
 export md_type_label/2;
 export md_type_descriptors_block/3;
 export ev_type_described/1;
+export ev_type_flat_aggregate/1;
+export ev_type_scalar_word/1;
 export ev_type_has_node_root/1;
 export ev_type_boundary_root/1;
 export ev_site_descriptor_rodata/3;
+export ev_loop_type_described/1;
+export ev_loop_descriptor_rodata/3;
 export md_fn_trait_marker/2;
 export md_site_type/2;
 export md_resolve_type/2;
@@ -612,12 +616,118 @@ fn ev_fields_described(t: string, i: int64, depth: int64, bound: boolean) -> boo
     }
 }
 
+// A record or tuple type whose every field is a scalar word (kind 0, ev_word_type_ok): a value of it is one
+// node that holds no pointer, so copying its words copies the whole value. A child spec (its record has
+// hidden words) and every type with a nested node answer false. emitter_core gives such a parameter of a
+// self tail call a home in the frame (tco_home_bytes: the loop homes of the VR path).
+fn ev_type_flat_aggregate(t0: string) -> boolean {
+    t: string <- mc_strip(t0);
+    case length_bytes(t) > 2 and mc_kind_of(t, false) == 4 of {
+        false -> false;
+        true -> case mc_is_record(t) of {
+            true -> case mc_is_child_spec(t) of {
+                true -> false;
+                false -> ev_flat_fields(substring(t, 1, length_bytes(t) - 1), 0)
+            };
+            false -> ev_flat_elems(substring(t, 1, length_bytes(t) - 1), 0)
+        }
+    }
+}
+
+// A scalar word: a builtin scalar, or a sum of atoms only (an atom word; reg_conventions@
+// is_frame_free_scalar_type reads the same spelling: it starts with ':' and holds no bracket or comma).
+fn ev_flat_word(t0: string) -> boolean {
+    t: string <- mc_strip(t0);
+    length_bytes(t) > 0 and ((mc_kind_of(t, true) == 0 and ev_word_type_ok(t)) or (mc_starts_with(t, ":") and ev_flat_atoms_only(t, 0)))
+}
+
+// The same test for a parameter or result type (emitter_core tco_home_bytes).
+fn ev_type_scalar_word(t0: string) -> boolean {
+    ev_flat_word(t0)
+}
+
+fn ev_flat_atoms_only(t: string, i: int64) -> boolean {
+    case i >= length_bytes(t) of {
+        true -> true;
+        false -> {
+            c: string <- substring(t, i, i + 1);
+            case c == "(" or c == "{" or c == "[" or c == "," of {
+                true -> false;
+                // Every alternative is an atom: `:none | string` holds a pointer and is not a word here.
+                false -> case c == "|" and (i + 1 >= length_bytes(t) or substring(t, i + 1, i + 2) != ":") of {
+                    true -> false;
+                    false -> ev_flat_atoms_only(t, i + 1)
+                }
+            }
+        }
+    }
+}
+
+fn ev_flat_elems(t: string, i: int64) -> boolean {
+    case i >= length_bytes(t) of {
+        true -> true;
+        false -> {
+            e: int64 <- mc_top_sep(t, i, 0, ",");
+            case ev_flat_word(substring(t, i, e)) of {
+                false -> false;
+                true -> ev_flat_elems(t, e + 1)
+            }
+        }
+    }
+}
+
+fn ev_flat_fields(t: string, i: int64) -> boolean {
+    case i >= length_bytes(t) of {
+        true -> true;
+        false -> {
+            e: int64 <- mc_top_sep(t, i, 0, ",");
+            seg: string <- substring(t, i, e);
+            colon: int64 <- mc_top_sep(seg, 0, 0, ":");
+            fty: string <- case colon >= length_bytes(seg) of { true -> ""; false -> substring(seg, colon + 1, length_bytes(seg)) };
+            case ev_flat_word(fty) of {
+                false -> false;
+                true -> ev_flat_fields(t, e + 1)
+            }
+        }
+    }
+}
+
 // The descriptor an evacuation site passes: `<label>_0: .quad 1, -1` and the one entry that describes
 // the result word (the site loads KIND and AUX from <label>_0 + 16), then what the entry points at.
 fn ev_site_descriptor_rodata(t0: string, label: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
     t: string <- mc_strip(t0);
     e: { line: string, child: string, k: int64 } <- mc_entry(t, label, 1, table, 0, "");
     concat(mc_lbl(label, 0), concat(":\n    .quad 1, -1\n", concat(e.line, e.child)))
+}
+
+// ---- the parameter tuple of a self-tail-call loop (the runtime's silica_rt_loop_reclaim) ----------
+//
+// A loop whose parameters can hold pointers hands the next turn's parameters to the runtime as one
+// by-value tuple, one 8-byte word a parameter, so that one evacuation sees them together. Its descriptor
+// is built here from the parameter types (`types`: each type followed by a newline): the root-word form
+// `<label>_0: .quad 1, -1; .quad 4, <label>_1`, then `<label>_1: .quad N, -1` and one entry a word. The
+// entries are built with NO enclosing tuple (a parameter's `rec` is unbound: KIND 10) and one level
+// down, so a parameter type is eligible exactly when ev_loop_type_described answers true for it.
+fn ev_loop_type_described(t0: string) -> boolean {
+    ev_described_at(mc_strip(t0), 1, false)
+}
+
+fn ev_loop_entries(types: string, i: int64, label: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, acc: { entries: string, children: string, n: int64, ridx: int64, k: int64 }) -> { entries: string, children: string, n: int64, ridx: int64, k: int64 } {
+    e: int64 <- mc_find_from(types, "\n", i);
+    case e < 0 of {
+        true -> acc;
+        false -> {
+            en: { line: string, child: string, k: int64 } <- mc_entry(mc_strip(substring(types, i, e)), label, acc.k, table, 1, "");
+            ev_loop_entries(types, e + 1, label, table, { entries: concat(acc.entries, en.line), children: concat(acc.children, en.child), n: acc.n + 1, ridx: acc.ridx, k: en.k })
+        }
+    }
+}
+
+fn ev_loop_descriptor_rodata(types: string, label: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
+    a: { entries: string, children: string, n: int64, ridx: int64, k: int64 } <- ev_loop_entries(types, 0, label, table, { entries: "", children: "", n: 0, ridx: 0 - 1, k: 2 });
+    root: string <- concat(mc_lbl(label, 0), concat(":\n    .quad 1, -1\n", mc_label_entry(4, mc_lbl(label, 1))));
+    tuple: string <- concat(mc_lbl(label, 1), concat(":\n    .quad ", concat(mc_itos(a.n), ", -1\n")));
+    concat(concat(root, tuple), concat(a.entries, a.children))
 }
 
 // ---- what the descriptors can follow -----------------------------------------------------------
@@ -888,7 +998,14 @@ fn mc_agg_desc(t: string, base: string, k: int64, table: { is_empty: boolean, in
 fn mc_agg_desc_plain(t: string, inner: string, base: string, k: int64, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, depth: int64, encl: string) -> { text: string, k: int64 } {
     case mc_is_record(t) of {
         true -> {
-            a: { entries: string, children: string, n: int64, ridx: int64, k: int64 } <- mc_field_entries(inner, 0, base, k + 1, table, depth, encl, { entries: "", children: "", n: 1, ridx: 0 - 1, k: k + 1 });
+            // The supervisor reply (prims_record@record_type_keeps_inline_layout) splices child_info
+            // into its own words: its entries follow the spliced words, not one pointer word
+            // (mc_field_entries_inline). A pointer entry there sent the evacuation into the nested
+            // record's shape word (trials/native_emitter_subslices_addition/reply_records_follow_ups).
+            a: { entries: string, children: string, n: int64, ridx: int64, k: int64 } <- case prims_record@record_type_keeps_inline_layout(t) of {
+                true -> mc_field_entries_inline(inner, 0, base, k + 1, table, depth, encl, { entries: "", children: "", n: 1, ridx: 0 - 1, k: k + 1 });
+                false -> mc_field_entries(inner, 0, base, k + 1, table, depth, encl, { entries: "", children: "", n: 1, ridx: 0 - 1, k: k + 1 })
+            };
             head: string <- concat(mc_lbl(base, k), concat(":\n    .quad ", concat(mc_itos(a.n), concat(", ", concat(mc_itos(a.ridx), "\n    .quad 0, 0\n")))));
             { text: concat(head, concat(a.entries, a.children)), k: a.k }
         };
@@ -912,6 +1029,33 @@ fn mc_field_entries(content: string, i: int64, base: string, k0: int64, table: {
             en: { line: string, child: string, k: int64 } <- mc_entry(fty, base, acc.k, table, depth, encl);
             ridx2: int64 <- case acc.ridx < 0 and mc_kind_of(fty, false) == 1 of { true -> acc.n; false -> acc.ridx };
             mc_field_entries(content, e + 1, base, k0, table, depth, encl, { entries: concat(acc.entries, en.line), children: concat(acc.children, en.child), n: acc.n + 1, ridx: ridx2, k: en.k })
+        }
+    }
+}
+
+// The fields of a record the runtime lays out inline (prims_record@record_type_keeps_inline_layout): a
+// record-typed field is spliced into the outer record's words, its own shape word first (one scalar
+// entry), then its fields by the same rule; every other field is one word, as in mc_field_entries.
+fn mc_field_entries_inline(content: string, i: int64, base: string, k0: int64, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }, depth: int64, encl: string, acc: { entries: string, children: string, n: int64, ridx: int64, k: int64 }) -> { entries: string, children: string, n: int64, ridx: int64, k: int64 } {
+    case i >= length_bytes(content) of {
+        true -> acc;
+        false -> {
+            e: int64 <- mc_top_sep(content, i, 0, ",");
+            seg: string <- substring(content, i, e);
+            colon: int64 <- mc_top_sep(seg, 0, 0, ":");
+            fty: string <- case colon >= length_bytes(seg) of { true -> ""; false -> substring(seg, colon + 1, length_bytes(seg)) };
+            case mc_is_record(fty) of {
+                true -> {
+                    shaped: { entries: string, children: string, n: int64, ridx: int64, k: int64 } <- { entries: concat(acc.entries, "    .quad 0, 0\n"), children: acc.children, n: acc.n + 1, ridx: acc.ridx, k: acc.k };
+                    spliced: { entries: string, children: string, n: int64, ridx: int64, k: int64 } <- mc_field_entries_inline(substring(fty, 1, length_bytes(fty) - 1), 0, base, k0, table, depth + 1, encl, shaped);
+                    mc_field_entries_inline(content, e + 1, base, k0, table, depth, encl, spliced)
+                };
+                false -> {
+                    en: { line: string, child: string, k: int64 } <- mc_entry(fty, base, acc.k, table, depth, encl);
+                    ridx2: int64 <- case acc.ridx < 0 and mc_kind_of(fty, false) == 1 of { true -> acc.n; false -> acc.ridx };
+                    mc_field_entries_inline(content, e + 1, base, k0, table, depth, encl, { entries: concat(acc.entries, en.line), children: concat(acc.children, en.child), n: acc.n + 1, ridx: ridx2, k: en.k })
+                }
+            }
         }
     }
 }

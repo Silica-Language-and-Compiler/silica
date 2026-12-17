@@ -184,7 +184,7 @@ impl uint32;                 impl uint64;
 
 - **Closed.** No other implementation exists or may be added. Unlike `expr impl ActorMessage {}`, the postfix `expr impl RegisterN {}` never establishes an implementation; it asserts that `expr` has the marker's one type.
 - **Required.** The marker is written directly on every `peek` call and directly on every `poke` value, even when the type is already known. A missing marker is a compile-time error.
-- **Agreement.** The marked expression's type must be the marker's type. `word impl Register32 {}` with `word: uint64` is an error, and so is binding `peek(...) impl Register32 {}` to a `uint16`. An unsized integer literal takes the marker's type, because exactly one implementation is viable (spec §3.4.11), so `784 impl Register32 {}` is a `uint32`.
+- **Agreement.** The marked expression's type must be the marker's type. `word impl Register32 {}` with `word: uint64` is an error, and so is binding `peek(...) impl Register32 {}` to a `uint16` or an `int32`, while binding it to a `uint64` or an `int64` reads the register into that type (spec §9.2.2.3). An unsized integer literal takes the marker's type, because exactly one implementation is viable (spec §3.4.11), so `784 impl Register32 {}` is a `uint32`.
 
 The marker makes the width the programmer's explicit statement at every access, and the checker compares it with the register's width in the device description (§4.9). The width is written twice, at the access and in the description, and the two must agree.
 
