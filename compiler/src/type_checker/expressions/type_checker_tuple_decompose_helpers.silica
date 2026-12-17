@@ -37,6 +37,10 @@ export float_literal_adapts/1;
 export float_operand_width/4;
 export types_differ_only_in_float_width/2;
 export decompose_rhs_type_for_literal/3;
+export float_width_is_literal_default/1;
+export infer_expr_type_with_float_width/2;
+export call_site_float_formals/1;
+export with_call_site_float_formals/2;
 export infer_binop_left_preferred_operand_type/2;
 export infer_binop_operand_type_for_sir/3;
 export infer_struct_literal_type/2;
@@ -501,6 +505,127 @@ fn infer_binary_expr_type(expr: { nodes: List[{ kind: int64, value: string, name
             }
         }
         }
+    }
+}
+
+// True when `expr` has no float width of its own: a float literal (it infers the float64 default,
+// infer_literal_type), arithmetic over such operands (`1.5 * 2.0`), or either in parentheses. The width
+// of such an expression comes from the parameter it is passed to, never from its default
+// (terms_helpers@sir_float_width_is_literal_default is the SIR generator's reading of the same rule).
+// float_literal_adapts answers the same question for an operand beside another operand.
+fn float_width_is_literal_default(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    case parser_ast@expr_root_kind(expr) of {
+        0 -> is_floatish_type_infer(infer_literal_type(parser_ast@expr_root_value(expr)));
+        2 -> case register_marker_value_type(parser_ast@expr_root_value(expr)) == "" of {
+            true -> float_width_is_literal_default(parser_ast@expr_at(expr, parser_ast@expr_root_inner(expr)));
+            false -> false
+        };
+        3 -> case is_arithmetic_op_infer(parser_ast@expr_root_value(expr)) of {
+            true -> float_width_is_literal_default(parser_ast@expr_at(expr, parser_ast@expr_root_inner(expr))) and float_width_is_literal_default(parser_ast@expr_at(expr, parser_ast@expr_root_right(expr)));
+            false -> false
+        };
+        _: int64 -> false
+    }
+}
+
+// The one float width the typed operands of float arithmetic give it: "" when no operand has a width
+// of its own (float literals alone), the type when every typed operand has that one float type
+// (`x * 10.0` and `(x + 1.0) * y` with x, y: float64), "?" for anything else (two widths, an operand
+// that is not a float, an operand with no inferred type).
+fn float_arith_width_merge(a: string, b: string) -> string {
+    case length_bytes(a) == 0 of {
+        true -> b;
+        false -> case length_bytes(b) == 0 or a == b of {
+            true -> a;
+            false -> "?"
+        }
+    }
+}
+
+fn float_arith_operand_width(t: string) -> string {
+    case t == "float16" or t == "float32" or t == "float64" of {
+        true -> t;
+        false -> "?"
+    }
+}
+
+fn float_arith_width(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) -> string {
+    case parser_ast@expr_root_kind(expr) of {
+        0 -> case is_floatish_type_infer(infer_literal_type(parser_ast@expr_root_value(expr))) of {
+            true -> "";
+            false -> "?"
+        };
+        2 -> case register_marker_value_type(parser_ast@expr_root_value(expr)) == "" of {
+            true -> float_arith_width(parser_ast@expr_at(expr, parser_ast@expr_root_inner(expr)), context);
+            false -> "?"
+        };
+        3 -> case is_arithmetic_op_infer(parser_ast@expr_root_value(expr)) of {
+            true -> float_arith_width_merge(float_arith_width(parser_ast@expr_at(expr, parser_ast@expr_root_inner(expr)), context), float_arith_width(parser_ast@expr_at(expr, parser_ast@expr_root_right(expr)), context));
+            false -> "?"
+        };
+        _: int64 -> float_arith_operand_width(infer_expr_type(expr, context))
+    }
+}
+
+// infer_expr_type for an argument that selects an implementation or is matched with a formal of a
+// qualified call. infer_binary_expr_type answers "" when the operand types differ and neither is a
+// width-less float literal expression (float_operand_width); when this was written a float literal
+// (float32 by default then) beside a float64 operand was such a case: `x * 10.0` with x: float64.
+// The literal has no width of its own, so the arithmetic has the typed operands' width when they
+// share one (float_arith_width). Without this `Scaled@twice(x * 10.0)` had no receiver
+// type: the type checker reported E2005 "cannot infer concrete type for qualified call argument"
+// and the link name was the first declared implementation's
+// (traits_addition/trait_call_float_literal_typed_operand). Any other expression, and arithmetic
+// with two widths or none, keeps infer_expr_type's answer.
+fn infer_expr_type_with_float_width(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) -> string {
+    inferred: string <- infer_expr_type(expr, context);
+    case length_bytes(inferred) > 0 of {
+        true -> inferred;
+        false -> float_width_or_none(float_arith_width(expr, context))
+    }
+}
+
+fn float_width_or_none(w: string) -> string {
+    case w == "?" of {
+        true -> "";
+        false -> w
+    }
+}
+
+// The float formals of the declaration a call was bound to, as qualified_call_mangler wrote them on
+// the call node: the parameter tuple with every float16 / float32 / float64 formal in its place and
+// every other formal empty, `(float64)` or `(, float64)`; "" when the call carries none. The SIR
+// generator has only the env, where the link name of one implementation among several
+// (`Scaled@twice__float64__ret_float64`) has no row, so without this it lowered a float literal
+// argument of such a call with the literal's default width (float64), not the formal's
+// (`ScaledFloat32Only@twice(1.5)` against `impl fn twice(n: float32)`). The text is kept as a pattern binding
+// of the call node (kind 4), which has none of its own, under a name no program can write.
+fn call_site_float_formals_name() -> string {
+    "__silica_float_formals"
+}
+
+fn float_formals_in_bindings(bindings: List[{ name: string, path: string, type_str: string }, mem(normal)]) -> string {
+    case bindings.is_nil of {
+        true -> "";
+        false -> case bindings.head.name == call_site_float_formals_name() of {
+            true -> bindings.head.type_str;
+            false -> float_formals_in_bindings(bindings.tail)
+        }
+    }
+}
+
+fn call_site_float_formals(call_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> string {
+    case parser_ast@expr_root_kind(call_expr) == 4 of {
+        true -> float_formals_in_bindings(parser_ast@expr_root_node(call_expr).pattern_bindings);
+        false -> ""
+    }
+}
+
+// `bindings` with `formals` recorded for call_site_float_formals; unchanged when `formals` is "".
+fn with_call_site_float_formals(bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], formals: string) -> List[{ name: string, path: string, type_str: string }, mem(normal)] {
+    case length_bytes(formals) == 0 of {
+        true -> bindings;
+        false -> parser_ast@cons_tuple_decompose_binding(parser_ast@make_tuple_decompose_binding(call_site_float_formals_name(), "", formals), bindings)
     }
 }
 

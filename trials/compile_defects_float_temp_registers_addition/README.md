@@ -13,6 +13,10 @@ before the fix. Unlike the rejection defects, none of these stops the compile, s
   earlier one. Trials `float_args_*`, `float32_args_computed`.
 - Defect B: a list literal with computed float elements stores zeros. Trials `float_list_*`,
   `float32_list_literal_computed_elements`.
+- Float left operand not saved across a user call on the right (found 2026-12-12): in a function with any binding, a
+  float sum, difference, product or comparison whose left side is a prim and whose right side is a user call lost the
+  left value, because the callee used D1/S1/H1. Trials `float_sum_kept_across_call_*` (`_int_guard` pins the integer
+  equivalents, which were already right).
 - Float literal in a message position (found 2026-12-04, trial_fix12 reproducers). An `actor_ref` carries no message
   type, so a bare float literal sent to a behaviour had no receiving type and was lexed as an integer; it is now a
   float64 value. Trials `float_literal_message_call_float64_*`, `float_literal_message_cast_float64_*` pin the

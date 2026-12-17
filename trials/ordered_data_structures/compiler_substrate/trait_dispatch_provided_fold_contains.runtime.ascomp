@@ -3533,6 +3533,75 @@ L_c2s_alloc:
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #48
 	ret
+; program_args() -> List[string, mem(normal)] (spec §5.4.1): argv[1 .. argc - 1], the arguments after the
+; program's name, in order, from _silica_rt_argc / _silica_rt_argv (stored by main's prologue). Each element
+; is a string header {-1, bytes, strlen} over the argument's bytes where the host put them: argv's strings
+; live, unchanged, for the whole process, as a literal's rodata does (_silica_rt_cstr_to_string); no UTF-8
+; check. The headers, an n-word element array and the list are taken from a destination area reserved in
+; this frame (8 n + 24 n + 24 + 32 * ((n + 1) / 2) bytes and slack, its pair at [x29, #16]); the leave
+; lowers SP onto it and goes through X29, and the emitted call site adopts it into main's frame (chunk 15
+; stage 4e, as _silica_rt_get_efficiency_cores). No arguments answer 0 (the empty list) with SP as it was.
+	.globl	_silica_rt_program_args
+	.p2align	2
+_silica_rt_program_args:
+	.cfi_startproc
+	stp	x22, x21, [sp, #-64]!
+	stp	x20, x19, [sp, #16]
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	adrp	x9, _silica_rt_argc@PAGE
+	ldr	x19, [x9, _silica_rt_argc@PAGEOFF]
+	adrp	x9, _silica_rt_argv@PAGE
+	ldr	x20, [x9, _silica_rt_argv@PAGEOFF]
+	sub	x19, x19, #1
+	cmp	x19, #0
+	b.le	LBBpa_nil
+	cbz	x20, LBBpa_nil
+	add	x9, x19, #1
+	lsr	x9, x9, #1
+	lsl	x9, x9, #5
+	lsl	x10, x19, #5
+	add	x9, x9, x10
+	add	x9, x9, #72
+	and	x9, x9, #0xfffffffffffffff0
+	mov	x10, sp
+	sub	sp, sp, x9
+	mov	x11, sp
+	stp	x10, x11, [x29, #16]
+	add	x0, x29, #16
+	lsl	x1, x19, #3
+	bl	_silica_rt_dest_take
+	mov	x21, x0
+	mov	x22, #0
+LBBpa_loop:
+	cmp	x22, x19
+	b.hs	LBBpa_build
+	add	x9, x22, #1
+	ldr	x0, [x20, x9, lsl #3]
+	add	x1, x29, #16
+	bl	_silica_rt_cstr_to_string
+	str	x0, [x21, x22, lsl #3]
+	add	x22, x22, #1
+	b	LBBpa_loop
+LBBpa_build:
+	mov	x0, x21
+	mov	x1, x19
+	add	x2, x29, #16
+	bl	_silica_rt_build_list_from_words
+	ldr	x9, [x29, #16]
+	and	x9, x9, #0xfffffffffffffff0
+	mov	sp, x9
+	ldp	x20, x19, [x29, #-16]
+	ldp	x22, x21, [x29, #-32]
+	ldp	x29, x30, [x29]
+	ret
+LBBpa_nil:
+	mov	x0, #0
+	ldp	x29, x30, [sp, #32]
+	ldp	x20, x19, [sp, #16]
+	ldp	x22, x21, [sp], #64
+	ret
+	.cfi_endproc
 ; Machine-wide sysctl hw.optional.* flags -> List[string, mem(normal)] of their names (see
 ; cpu_topology_implementation_plan): each present flag's name becomes a string header
 ; (_silica_rt_cstr_to_string) in the 8-word frame array at [x29, #64], and the list is built over
@@ -4438,91 +4507,6 @@ LBBrw_oom:
 	ldp	x29, x30, [sp, #16]
 	ldp	x20, x19, [sp], #32
 	ret
-                                        ; -- End function
-	.globl	_silica_rt_actor_supervision_ingress_enqueue ; Phase B — synthetic exit / trial hook; bounded queue
-	.p2align	2
-_silica_rt_actor_supervision_ingress_enqueue:
-; X0 = reference: resolved and held for the body below (_silica_rt_ref_call).
-	adrp	x9, _silica_rt_actor_supervision_ingress_enqueue_acb@PAGE
-	add	x9, x9, _silica_rt_actor_supervision_ingress_enqueue_acb@PAGEOFF
-	b	_silica_rt_ref_call
-	.p2align	2
-_silica_rt_actor_supervision_ingress_enqueue_acb:
-	.cfi_startproc
-; X0=target actor_ref, X1=int64 payload → X0=:ok (0). Cast-shaped 152 B node; +8 = inline int64; +24 = 1 (trial; not heap payload).
-	stp	x22, x21, [sp, #-48]!
-	stp	x20, x19, [sp, #16]
-	stp	x29, x30, [sp, #32]
-	add	x29, sp, #32
-	.cfi_def_cfa w29, 16
-	.cfi_offset w30, -8
-	.cfi_offset w29, -16
-	.cfi_offset w19, -24
-	.cfi_offset w20, -32
-	.cfi_offset w21, -40
-	.cfi_offset w22, -48
-	mov	x19, x0
-	mov	x21, x1
-	cbz	x19, Lsie_fail_nolock
-	add	x0, x19, #16
-	bl	_silica_rt_nc_os_unfair_lock_lock
-	mov	x0, x19
-	bl	_silica_rt_sb_require
-	ldr	w9, [x0, #16]
-	cmp	w9, #1024
-	b.hs	Lsie_full
-	mov	w0, #1
-	mov	w1, #152
-	bl	_silica_rt_nc_calloc
-	cbz	x0, Lsie_unlock_fail
-	mov	x20, x0
-	str	x21, [x20, #8]
-	str	wzr, [x20, #16]
-	mov	w9, #1
-	str	w9, [x20, #24]
-	ldr	x0, [x19, #216]
-	mov	x1, x20
-	bl	_silica_rt_q_enqueue_locked
-	ldr	x8, [x19, #216]
-	ldr	w9, [x8, #16]
-	add	w9, w9, #1
-	str	w9, [x8, #16]
-	mov	x0, x19
-	bl	_silica_rt_actor_mail_signal
-	add	x0, x19, #16
-	bl	_silica_rt_nc_os_unfair_lock_unlock
-	mov	x0, #0
-	ldp	x29, x30, [sp, #32]
-	ldp	x20, x19, [sp, #16]
-	ldp	x22, x21, [sp], #48
-	ret
-Lsie_unlock_fail:
-	add	x0, x19, #16
-	bl	_silica_rt_nc_os_unfair_lock_unlock
-Lsie_fail_nolock:
-	mov	x0, #0
-	ldp	x29, x30, [sp, #32]
-	ldp	x20, x19, [sp, #16]
-	ldp	x22, x21, [sp], #48
-	ret
-; A full ingress ends its owner as _silica_rt_sup_enqueue_exit does (Lsee_full): (:explicit,
-; :ingress_full) when it has a supervisor, the whole program (status 71) when it has none. The
-; message is not queued.
-Lsie_full:
-	ldr	x9, [x19, #192]
-	cbz	x9, Lsie_abort
-	add	x0, x19, #16
-	bl	_silica_rt_nc_os_unfair_lock_unlock
-	mov	x0, x19
-	mov	x1, #4
-	adrp	x8, _silica_rt_ingress_full_atom@PAGE
-	add	x8, x8, _silica_rt_ingress_full_atom@PAGEOFF
-	ldr	x2, [x8]
-	bl	_silica_rt_actor_stop
-	b	Lsie_fail_nolock
-Lsie_abort:
-	bl	_silica_rt_abort_ingress_full
-	.cfi_endproc
                                         ; -- End function
 	.globl	_silica_rt_sb_require
 	.p2align	2
@@ -8029,7 +8013,7 @@ Lsterm_not_self:
 	ldr	x23, [x23, #24]
 Lsbh_11:
 Lsterm_find:
-	cbz	x23, Lsterm_release
+	cbz	x23, Lsterm_none
 	ldr	x22, [x23]
 	cbz	x22, Lsterm_next
 	ldr	x8, [x23, #8]
@@ -8061,6 +8045,15 @@ Lsterm_release:
 	bl	_silica_rt_sup_restart_release
 Lsterm_done:
 	mov	x0, #0
+	b	Lsterm_ret
+; No live row of the supervisor holds the id (the id names no child, or its child has ended or
+; been stopped): -1, and nothing is stopped. The reply's error is then :not_found, its tag and
+; status the operation's own (_silica_rt_sup_op_error; spec 15.4.8.3). :remove_child answers
+; the same (_silica_rt_supervisor_remove_child_acb calls this routine).
+Lsterm_none:
+	mov	x0, x19
+	bl	_silica_rt_sup_restart_release
+	mov	x0, #-1
 	b	Lsterm_ret
 Lsterm_self:
 	mov	x0, #-2
@@ -8602,6 +8595,14 @@ Lsrs_ret:
 ; A common symbol, 0 unless the module holding the declaration links in its definition (.quad 1).
 .globl	_silica_rt_stdin_owned
 .comm	_silica_rt_stdin_owned,8,3
+; §5.4.1 program_args: argc and argv as the host passed them to main (dyld calls main as a C function,
+; so they are X0 and X1 at its entry). The emitted main of a program that calls program_args stores them
+; here before anything else runs (emitter_core program_args_capture_asm); _silica_rt_program_args reads them.
+; Only main reads them, so no ordering is needed. 0 (no arguments) in a program that never calls it.
+.globl	_silica_rt_argc
+.comm	_silica_rt_argc,8,3
+.globl	_silica_rt_argv
+.comm	_silica_rt_argv,8,3
 ; Global slot for the PID registry actor_ref (written by _silica_rt_register_actor / read by _silica_rt_get_registry_actor).
 .globl	_silica_pid_registry_ref
 .comm	_silica_pid_registry_ref,8,3
@@ -8622,10 +8623,10 @@ Lsrs_ret:
 	.p2align	3
 	.globl	_silica_registry_slots
 _silica_registry_slots:
-	.quad	103
+	.quad	104
 	.globl	_silica_rt_reply_tag
 _silica_rt_reply_tag:
-	.quad	81
+	.quad	82
 	.globl	_silica_rt_no_reply_tag
 _silica_rt_no_reply_tag:
 	.quad	75
@@ -8680,6 +8681,9 @@ Lsot_own:
 _silica_rt_sup_op_error:
 	cmn	x0, #3
 	b.eq	Lsoe_not_found
+; -1: :terminate_child / :remove_child (and :restart_child) for an id no live row holds.
+	cmn	x0, #1
+	b.eq	Lsoe_not_found
 	cmn	x0, #2
 	b.ne	Lsoe_own
 	adrp	x8, _silica_rt_sup_self_error_atom@PAGE
@@ -8702,6 +8706,22 @@ _silica_rt_sup_op_child:
 	b.ne	Lsoc_own
 	mov	x0, xzr
 Lsoc_own:
+	ret
+; _silica_rt_sup_child_error(X0 = the child identity of :get_child's reply, the child field of
+; the record _silica_rt_supervisor_get_child_info answers: -1 when no live row holds the id;
+; X1 = the error atom of the reply for a child that was found, :ok) -> X0 = X1, or :not_found
+; (_silica_rt_sup_not_found_atom) for -1 (spec 15.4.8.3; sir_generator actor_calls
+; build_supervisor_child_error_prim). Leaf.
+	.globl	_silica_rt_sup_child_error
+	.p2align	2
+_silica_rt_sup_child_error:
+	cmn	x0, #1
+	b.ne	Lsce_own
+	adrp	x8, _silica_rt_sup_not_found_atom@PAGE
+	add	x8, x8, _silica_rt_sup_not_found_atom@PAGEOFF
+	ldr	x1, [x8]
+Lsce_own:
+	mov	x0, x1
 	ret
 ; PID registry primitive actor (spec §20.3.1).
 ; State layout: one calloc block of _silica_registry_slots * 16 B; the first slots words are the
@@ -10669,13 +10689,13 @@ silica_rt_atom_name_79:
 silica_rt_atom_name_80:
 	.byte  0x3a, 0x6b, 0x65, 0x65, 0x70, 0x5f, 0x6c, 0x61, 0x73, 0x74, 0x5f, 0x6d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0
 silica_rt_atom_name_81:
-	.byte  0x3a, 0x72, 0x65, 0x70, 0x6c, 0x79, 0
-silica_rt_atom_name_82:
-	.byte  0x3a, 0x74, 0x79, 0x70, 0x65, 0x5f, 0x73, 0x75, 0x72, 0x66, 0x61, 0x63, 0x65, 0x5f, 0x63, 0x61, 0x63, 0x68, 0x65, 0
-silica_rt_atom_name_83:
-	.byte  0x3a, 0x6b, 0x65, 0x65, 0x70, 0x5f, 0x68, 0x69, 0x67, 0x68, 0x5f, 0x77, 0x61, 0x74, 0x65, 0x72, 0
-silica_rt_atom_name_84:
 	.byte  0x3a, 0x73, 0x75, 0x70, 0x65, 0x72, 0x76, 0x69, 0x73, 0x6f, 0x72, 0
+silica_rt_atom_name_82:
+	.byte  0x3a, 0x72, 0x65, 0x70, 0x6c, 0x79, 0
+silica_rt_atom_name_83:
+	.byte  0x3a, 0x74, 0x79, 0x70, 0x65, 0x5f, 0x73, 0x75, 0x72, 0x66, 0x61, 0x63, 0x65, 0x5f, 0x63, 0x61, 0x63, 0x68, 0x65, 0
+silica_rt_atom_name_84:
+	.byte  0x3a, 0x6b, 0x65, 0x65, 0x70, 0x5f, 0x68, 0x69, 0x67, 0x68, 0x5f, 0x77, 0x61, 0x74, 0x65, 0x72, 0
 silica_rt_atom_name_85:
 	.byte  0x3a, 0x6e, 0x61, 0x6d, 0x65, 0x5f, 0x74, 0x61, 0x6b, 0x65, 0x6e, 0
 silica_rt_atom_name_86:
@@ -10712,6 +10732,8 @@ silica_rt_atom_name_101:
 	.byte  0x3a, 0x73, 0x74, 0x61, 0x63, 0x6b, 0x5f, 0x72, 0x65, 0x73, 0x65, 0x72, 0x76, 0x65, 0x5f, 0x66, 0x61, 0x69, 0x6c, 0x65, 0x64, 0
 silica_rt_atom_name_102:
 	.byte  0x3a, 0x69, 0x6e, 0x67, 0x72, 0x65, 0x73, 0x73, 0x5f, 0x66, 0x75, 0x6c, 0x6c, 0
+silica_rt_atom_name_103:
+	.byte  0x3a, 0x65, 0x6e, 0x74, 0x72, 0x6f, 0x70, 0x79, 0x5f, 0x75, 0x6e, 0x61, 0x76, 0x61, 0x69, 0x6c, 0x61, 0x62, 0x6c, 0x65, 0
 	.section	__DATA_CONST,__const
 	.p2align	3
 	.globl	_silica_rt_atom_names
@@ -10819,9 +10841,10 @@ _silica_rt_atom_names:
 	.quad	silica_rt_atom_name_100
 	.quad	silica_rt_atom_name_101
 	.quad	silica_rt_atom_name_102
+	.quad	silica_rt_atom_name_103
 	.globl	_silica_rt_atom_name_count
 _silica_rt_atom_name_count:
-	.quad	103
+	.quad	104
 	.section	__TEXT,__text,regular,pure_instructions
 
 	.globl	_silica_rt_badarith
@@ -14494,6 +14517,73 @@ Lsrm_fail_reason:
 	ldr	x1, [x8]
 	bl	_silica_rt_actor_fail_current
 	b	_silica_rt_abort_region_overflow
+	.section	__DATA,__data
+	.p2align	3
+	.globl	_silica_rt_entropy_unavailable_atom
+_silica_rt_entropy_unavailable_atom:
+	.quad	103
+	.section	__TEXT,__cstring,cstring_literals
+Lrnd_r_entropy:
+	.asciz	"the random source is unavailable"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_silica_rt_random_bytes
+	.p2align	2
+_silica_rt_random_bytes:
+; X0 = the first byte, X1 = the byte count (the emitted code checked it against the buffer's length).
+; X19 = the next byte, X20 = the bytes left, [sp, #32] = the size of the request in flight.
+	stp	x29, x30, [sp, #-48]!
+	mov	x29, sp
+	stp	x19, x20, [sp, #16]
+	mov	x19, x0
+	mov	x20, x1
+Lrnd_next:
+	cbz	x20, Lrnd_done
+	mov	x1, #256
+	cmp	x20, x1
+	csel	x1, x20, x1, lo
+	str	x1, [sp, #32]
+	mov	x0, x19
+	bl	_silica_rt_nc_getentropy
+	cbnz	w0, Lrnd_fail
+	ldr	x1, [sp, #32]
+	add	x19, x19, x1
+	sub	x20, x20, x1
+	b	Lrnd_next
+Lrnd_done:
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #48
+	ret
+Lrnd_fail:
+; getentropy answered -1 (it has no retryable error). The link is the emitted call site, which the
+; abort in main reports.
+	ldp	x19, x20, [sp, #16]
+	ldp	x29, x30, [sp], #48
+	.globl	_silica_rt_entropy_failed
+_silica_rt_entropy_failed:
+	stp	x29, x30, [sp, #-16]!
+	mov	x29, sp
+	bl	_silica_rt_tls_current_actor_get
+	cbz	x0, Lrnd_main
+	adrp	x8, _silica_rt_entropy_unavailable_atom@PAGE
+	add	x8, x8, _silica_rt_entropy_unavailable_atom@PAGEOFF
+	ldr	x1, [x8]
+	bl	_silica_rt_actor_fail_current
+Lrnd_main:
+	ldp	x29, x30, [sp], #16
+	adrp	x0, Lrnd_r_entropy@PAGE
+	add	x0, x0, Lrnd_r_entropy@PAGEOFF
+	b	_silica_rt_abort_with
+	.globl	_silica_rt_nc_getentropy
+	.p2align	2
+_silica_rt_nc_getentropy:
+	mov	x16, x30
+	bl	_silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	_silica_rt_nc_in
+	bl	_getentropy
+	b	_silica_rt_nc_out
+1:	b	_getentropy
 ; Native-stack calls (hosted_chained_stack_chunks.md §9, D7). The runtime's calls into the platform's C
 ; library go through silica_rt_nc_<name>: libc's stack depth is not the runtime's to bound, so while a
 ; thread is on an actor's stack the call is made on the thread's native stack instead. That is the case
@@ -15249,8 +15339,10 @@ _silica_rt_stack_chunk_of:
 ; (context + 80): a header with no stack part (index 0, every bound 0, so no address is ever in it)
 ; whose next word is the actor's first chunk, index 1, or 0 while the actor holds none. The top itself
 ; counts: an empty chunk's SP is its stack top, and no other
-; chunk's stack part starts below its own low. The context's current chunk is tried first, then the
-; chain from the first chunk. Only X16, X17 and the flags change.
+; chunk's stack part starts below its own low. The search starts at the context's current chunk and goes
+; toward older chunks (+8), then through the chunks deeper than the current one (+0): SP is in or next
+; to the current chunk, so a deep chain is not walked from its first chunk. A context that names no
+; chunk is searched from its first chunk word. Only X16, X17 and the flags change.
 	mov	x17, x28
 	.globl	_silica_rt_stack_chunk_in
 _silica_rt_stack_chunk_in:
@@ -15260,12 +15352,19 @@ _silica_rt_stack_chunk_in:
 	mov	x10, x17
 	ldr	x17, [x10, #16]
 	cbz	x17, Lsco_chain
+Lsco_older:
 	ldr	x9, [x17, #48]
 	cmp	x16, x9
-	b.lo	Lsco_chain
+	b.lo	Lsco_older_next
 	ldr	x9, [x17, #32]
 	cmp	x16, x9
 	b.ls	Lsco_done
+Lsco_older_next:
+	ldr	x17, [x17, #8]
+	cbnz	x17, Lsco_older
+	ldr	x17, [x10, #16]
+	ldr	x17, [x17]
+	b	Lsco_walk
 Lsco_chain:
 	ldr	x17, [x10, #32]
 Lsco_walk:

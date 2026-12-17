@@ -150,6 +150,19 @@ if [ "${1:-}" = "--fail-one" ]; then
     tmp=$(mktemp -d)
     ln -s "$src/$stem.silica" "$tmp/$stem.silica"
     echo "$stem.silica" > "$tmp/silica.config"
+    # Suite-local helper modules: a `use <Module>;` the suite itself provides in $src/lib/ or $src/traits/ (the host
+    # Makefile, e.g. compile_defects_ambiguous_float_width_addition, links it right after the trial); trial_* modules
+    # and the per-trial app directories are not helpers
+    for m in $(LC_ALL=C sed -nE 's/^use ([A-Za-z0-9_]+);.*/\1/p' "$src/$stem.silica"); do
+        case "$m" in trial_*) continue ;; esac
+        for d in lib traits; do
+            if [ -f "$src/$d/$m.silica" ] && ! grep -qx "$m.silica" "$tmp/silica.config"; then
+                ln -sfn "$src/$d/$m.silica" "$tmp/$m.silica"
+                echo "$m.silica" >> "$tmp/silica.config"
+                break
+            fi
+        done
+    done
     # Item M: the trial-support module the trial uses, then Supervisor (TRIAL_SUPPORT_IN_TMP's order)
     for m in $(sed -nE 's/^use (trial_[a-z0-9_]+);.*/\1/p' "$src/$stem.silica"); do
         ln -sfn "$TRIALS_ROOT/lib_trial_support/$m.silica" "$tmp/$m.silica"

@@ -214,7 +214,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
 | E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
-| E2000 to E2020 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
+| E2000 to E2021 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
 | E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
 | E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
 | E2236, E2241, E2243 | Failure reporter start order, ending the calling actor, supervisor operation names | §15.4.13.4, §15.1.2.3, §15.4.8.3 |
@@ -2270,8 +2270,9 @@ inhabit, and:
 1. **Exactly one viable implementation**: that implementation is selected and the literal takes
    its parameter type. No annotation is needed. `Shape@double_area(5)` where the only numeric
    implementation is `impl fn area(side: int32)` resolves to `int32`.
-2. **More than one viable implementation**: the call is not rejected and there is no ambiguity error. The
-   compiler selects one implementation by this rule, verified against the compiler:
+2. **More than one viable implementation, integer argument**: the call is not rejected and there is no
+   ambiguity error for an integer. The compiler selects one implementation by this rule, verified against the
+   compiler:
    - if an `int64` implementation is among the viable ones, it is selected (an untyped integer literal
      defaults to `int64`), whatever the order of the `impl fn` declarations;
    - otherwise the first viable implementation in declaration order is selected (with `impl fn format(n: int16)`
@@ -2280,7 +2281,22 @@ inhabit, and:
 
    The rule is positional and implicit, so a program that depends on it is fragile. Bind the value to a typed
    name and pass that name to choose the implementation explicitly.
-3. **No viable implementation**: the call is rejected with the ordinary argument type error E2003, reported
+3. **Untyped float literal, two or more float widths**: a float literal without a width, or arithmetic on
+   only such literals (`1.5 * 2.0`), either in parentheses (`(1.5)`), as the **first argument** of a
+   module-qualified trait call whose implementations cover two or more float widths (`float16`, `float32`,
+   `float64`) is ambiguous and is rejected with **E2021**. There is no default width to fall back on, so the
+   compiler does not guess. The error is reported at the first argument, and the message names the widths the
+   implementations cover:
+
+   ```
+   ambiguous float width: ScaledBothFloats@twice has float32 and float64 implementations; give the argument a typed binding
+   ```
+
+   (With three widths the message reads `float16, float32 and float64 implementations`.) Bind the value to a
+   typed name (`y: float64 <- 1.5`) and pass the name: a typed binding still selects its matching
+   implementation. When the implementations cover only **one** float width, the literal is not ambiguous and
+   takes that width. This rule applies to floats only; rule 2 holds for integers.
+4. **No viable implementation**: the call is rejected with the ordinary argument type error E2003, reported
    against the call's parameter type (see the sample below). There is no trait-specific error code for this case.
 
 **Choosing an implementation explicitly (the typed form always selects the matching implementation):**
@@ -6418,6 +6434,7 @@ Variable x is not in scope
 - **E2002.** A name is not bound where it is used: `undefined identifier: y_`. Bind it before use, spell it as bound, or import the module that defines it. The message adds a hint for common near misses (`bool is unknown, was boolean desired?`).
 - **E2007.** A call names a function that does not exist: `unknown function: my_apply`. A function of another module is called module-qualified, `module@name(...)` (§19.3.3), and the module needs a `use`.
 - **E2020.** A call is ambiguous because the name is both a built-in and a function of this module. Call the module's function as `module@name(...)` (§19.3.3).
+- **E2021.** An untyped float literal (or arithmetic on only such literals, in parentheses) is the first argument of a module-qualified trait call whose implementations cover two or more float widths: `ambiguous float width: ScaledBothFloats@twice has float32 and float64 implementations; give the argument a typed binding`. Bind the value to a typed name (`y: float64 <- 1.5`) and pass the name (§3.4.12).
 
 #### 10.3.4 Arity Mismatch
 ```
