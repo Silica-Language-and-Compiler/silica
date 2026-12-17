@@ -18,7 +18,6 @@
 // Supervisor child_spec / trampoline helpers for record emission.
 
 use prims_record;
-use prims_tuple;
 use reg_conventions;
 use term_sir_helpers;
 use term_message_copy;
@@ -78,25 +77,15 @@ fn child_spec_fn_label_from_term(term: { nodes: List[{ kind: int64, type_name: s
 fn child_spec_start_fn_label(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
     case term_sir_helpers@sir_term_root_node(term).kind == 6 and term_sir_helpers@sir_term_root_node(term).name == "record_make" of {
         false -> "";
-        true -> case term_sir_helpers@sir_term_root_node(term).value == "start" and term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).inner)).kind == 6 and term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).inner)).name == "tuple_make" of {
+        true -> case term_sir_helpers@sir_term_root_node(term).value == "behavior" of {
             true -> {
-                e1w: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).inner), term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).inner)).right_expr);
-                e1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- case term_sir_helpers@sir_term_root_node(e1w).kind == 6 and term_sir_helpers@sir_term_root_node(e1w).name == "tuple_make" of {
-                    true -> term_sir_helpers@sir_term_at(e1w, term_sir_helpers@sir_term_root_node(e1w).inner);
-                    false -> e1w
-                };
-                child_spec_fn_label_from_term(e1)
+                label: string <- child_spec_fn_label_from_term(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).inner));
+                case length_bytes(label) > 0 of {
+                    true -> label;
+                    false -> child_spec_start_fn_label(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr))
+                }
             };
-            false -> case term_sir_helpers@sir_term_root_node(term).value == "behavior" of {
-                true -> {
-                    label: string <- child_spec_fn_label_from_term(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).inner));
-                    case length_bytes(label) > 0 of {
-                        true -> label;
-                        false -> child_spec_start_fn_label(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr))
-                    }
-                };
-                false -> child_spec_start_fn_label(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr))
-            }
+            false -> child_spec_start_fn_label(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr))
         }
     }
 }
@@ -134,9 +123,8 @@ fn child_spec_agent_type_atom(term: { nodes: List[{ kind: int64, type_name: stri
 fn is_child_spec_record_type(R: string) -> boolean {
     length_bytes(prims_record@find_field_type_in_record(R, "id")) > 0
         and length_bytes(prims_record@find_field_type_in_record(R, "agent_type")) > 0
-        and (length_bytes(prims_record@find_field_type_in_record(R, "start")) > 0
-            or (length_bytes(prims_record@find_field_type_in_record(R, "initial_state")) > 0
-                and length_bytes(prims_record@find_field_type_in_record(R, "behavior")) > 0))
+        and length_bytes(prims_record@find_field_type_in_record(R, "initial_state")) > 0
+        and length_bytes(prims_record@find_field_type_in_record(R, "behavior")) > 0
         and length_bytes(prims_record@find_field_type_in_record(R, "restart")) > 0
         and length_bytes(prims_record@find_field_type_in_record(R, "shutdown")) > 0
 }
@@ -206,7 +194,7 @@ fn mem_off_sp(off: int64) -> string {
 // state_policy slot at 64 is a spelled field, required by the type checker since phase 3d): the
 // supervisor trampoline at 72 and, chunk 15 phase 3b, the root descriptor of the initial state's type
 // at 80 (design §5.4 Q14: materialize and start_child copy it into the row, and every start and restart
-// of the row's child hands it to the runtime's state copier, so start.0 is copied into the new child's
+// of the row's child hands it to the runtime's state copier, so the initial state is copied into the new child's
 // state chain with one copier table per slot). outer_reg names the function (site-unique descriptor
 // labels), table the atoms (sum tags).
 fn emit_child_spec_hidden_trampoline_store(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, R: string, store_base: string, outer_reg: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64 }, lexemes: List[string, mem(normal)] }) -> string {
@@ -227,19 +215,9 @@ fn emit_child_spec_hidden_words_at(term: { nodes: List[{ kind: int64, type_name:
     }
 }
 
-// The child's initial-state type: the `initial_state` field, or the first element of the `start` tuple.
+// The child's initial-state type: the `initial_state` field.
 fn child_spec_state_type(R: string) -> string {
-    s: string <- prims_record@find_field_type_in_record(R, "initial_state");
-    case length_bytes(s) > 0 of {
-        true -> s;
-        false -> {
-            st: string <- prims_record@strip_spaces_rt(prims_record@find_field_type_in_record(R, "start"));
-            case reg_conventions@is_tuple_type(st) of {
-                true -> prims_tuple@tuple_type_nth_element(st, 0);
-                false -> ""
-            }
-        }
-    }
+    prims_record@find_field_type_in_record(R, "initial_state")
 }
 
 // The word at 80: the address of `L_sdc_<fn>_<node>_0`, a root-word descriptor of the initial-state
@@ -290,7 +268,7 @@ fn emit_child_spec_hidden_trampoline_word(term: { nodes: List[{ kind: int64, typ
 }
 
 // The child-spec ABI the actor runtime reads (shape word at 0): id@8, agent_type@16,
-// initial_state / start.0@24, behavior / start.1@32, restart@40, shutdown@48, flavor@56,
+// initial_state@24, behavior@32, restart@40, shutdown@48, flavor@56,
 // state_policy@64 (decision 40; a required spelled field since phase 3d), hidden supervisor trampoline@72,
 // hidden initial-state descriptor@80 (phase 3b; emit_child_spec_state_descriptor_word). The record is
 // 88 bytes (term_record_layout allocates 96; a child-spec list cell is 88, prims_list).
@@ -303,9 +281,7 @@ fn child_spec_field_abi_offset(fname: string) -> int64 {
                 true -> 24;
                 false -> case fname == "behavior" of {
                     true -> 32;
-                    false -> case fname == "start" of {
-                        true -> 24;
-                        false -> case fname == "restart" of {
+                    false -> case fname == "restart" of {
                             true -> 40;
                             false -> case fname == "shutdown" of {
                                 true -> 48;
@@ -314,7 +290,6 @@ fn child_spec_field_abi_offset(fname: string) -> int64 {
                                     false -> case fname == "state_policy" of {
                                         true -> 64;
                                         false -> -1
-                                    }
                                 }
                             }
                         }
