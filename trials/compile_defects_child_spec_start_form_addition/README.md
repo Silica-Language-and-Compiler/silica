@@ -11,5 +11,6 @@ emitters' leftover `start:` layout code was removed with this check.
 1. `add_child_start_form_rejected`: a literal `start:`-form child. E2092 naming initial_state and behavior.
 2. `add_child_bound_start_form_rejected`: the same spec bound to a name first, `child: spec`. E2092 at `spec`.
 3. `add_child_missing_behavior_rejected`: `initial_state` without `behavior`. E2092 naming behavior only.
+4. `add_child_function_result_start_form_rejected`: the `start:`-form spec built by a function and given as `child: make_spec()`. E2092 at the call.
 
 The `.golden_fail` files are the real compiler output.
