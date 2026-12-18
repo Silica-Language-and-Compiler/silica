@@ -109,7 +109,7 @@ The order to work in, from your first edit to a new fixed point, is in
 | Script | What it does |
 | ------ | ------------ |
 | [`programmer_tools/build_all_platforms.sh`](programmer_tools/build_all_platforms.sh) | Builds Silica for every platform you name, from whatever machine you start on. |
-| [`programmer_tools/run_trials_all_platforms.sh`](programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. |
+| [`programmer_tools/run_trials_all_platforms.sh`](programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. A full local run asks first (`--full` skips the question); the pre-push check is only the suites a change adds or affects, and CI runs the whole set (`programmer_tools/dispatch_ci.sh`). |
 | [`programmer_tools/build_and_trial_all_platforms.sh`](programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one. |
 
 Each prints its own manual with `-h`, and shows what a run would do — without doing it — with `--list`.
@@ -173,7 +173,7 @@ CI trials live under [trials/](trials/). Each suite directory (for example `atom
 
 ```bash
 bash programmer_tools/run_trials_all_platforms.sh --list      # what it would run
-bash programmer_tools/run_trials_all_platforms.sh             # every platform it knows
+bash programmer_tools/run_trials_all_platforms.sh             # every platform it knows (asks first; --full skips the question)
 bash programmer_tools/run_trials_all_platforms.sh --targets linux_x86_64
 bash programmer_tools/run_trials_all_platforms.sh --sync --board
 ```

@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Run the full Silica trial tree on every platform, each with that platform's own compiler.
 #
-#   bash programmer_tools/run_trials_all_platforms.sh                      # every platform it knows
+# Project rule (Lee 2026-12-18): a LOCAL FULL RUN is not the pre-push gate. Before pushing, run only the suites a
+# change adds or affects (that suite's Makefile, or --targets); the whole set is the CI Trials workflow
+# (gh workflow run trials.yml --ref <branch> -f target=all), and the PR is opened after that run is clean or
+# its failures are explained (programmer_tools/dispatch_ci.sh dispatches and watches that CI run).
+# A run with no platform selection (no --targets, no platform names) is a full local run and asks
+# "Run the full set locally anyway? [y/N]" on a terminal; without a terminal it refuses unless --full is
+# given. --full skips the question. --list, --sync-only, --targets and named platforms are not asked.
+#
+#   bash programmer_tools/run_trials_all_platforms.sh                      # every platform it knows: a FULL local run, asks first
+#   bash programmer_tools/run_trials_all_platforms.sh --full               # the same, without the question (needed when stdin is not a terminal)
 #   bash programmer_tools/run_trials_all_platforms.sh --list               # what it would run, then stop
 #   bash programmer_tools/run_trials_all_platforms.sh --check-ascomp       # also compare the assembly goldens
 #   bash programmer_tools/run_trials_all_platforms.sh --targets linux_x86_64
@@ -29,6 +38,7 @@
 #                       that platform's goldens back, deletes what this tree no longer has, pushes;
 #                       built artifacts excluded: see sync_excludes.sh)
 #   --sync-only         do that copy and stop; no trial runs
+#   --full              confirm a full local run (no --targets / platform names) without the question
 #   --board-pools mixed   with --board: a board target that has an emulator pool (STM32-L476RG_raw, the one with a
 #                       trials/targets/<target>.hardware_only) runs ONE run that uses BOTH its physical board and its emulator: the
 #                       listed suites on the board, everything else in QEMU, at the same time, then every emulator failure rerun on the
@@ -120,6 +130,7 @@ SYNC_ONLY=0
 DO_BOARD=0
 LIST_ONLY=0
 SELECTED=""
+FULL_OK=0
 CHECK_ASCOMP=0
 BOARD_POOLS=""
 
@@ -151,6 +162,7 @@ while [ $# -gt 0 ]; do
         --sync-only) DO_SYNC=1; SYNC_ONLY=1 ;;
         --board)    DO_BOARD=1 ;;
         --list)     LIST_ONLY=1 ;;
+        --full)     FULL_OK=1 ;;
         --check-ascomp) CHECK_ASCOMP=1 ;;
         --board-pools) [ $# -ge 2 ] || { echo "--board-pools needs mixed" >&2; exit 1; }
                     case "$2" in mixed) BOARD_POOLS=mixed ;; hardware) BOARD_POOLS="" ;; *) echo "--board-pools: 'mixed' (or 'hardware', the default), not '$2'" >&2; exit 1 ;; esac
@@ -445,6 +457,19 @@ if [ "$DO_SYNC" = 1 ] && [ -n "$RUN_REMOTE" ]; then
 fi
 
 [ "$SYNC_ONLY" = 1 ] && { echo "sync only: done"; exit 0; }
+
+# A run with no platform selection is a full local run: confirm it (Lee 2026-12-18).
+if [ -z "$SELECTED" ] && [ "$FULL_OK" != 1 ]; then
+    _msg="This is a full local trial run; the pre-push check is only the added or affected suites, and the whole set runs in CI (programmer_tools/dispatch_ci.sh)."
+    if [ -t 0 ]; then
+        printf '%s Run the full set locally anyway? [y/N] ' "$_msg" >&2
+        read -r _ans
+        case "$_ans" in y|Y|yes|YES) ;; *) echo "not run." >&2; exit 1 ;; esac
+    else
+        echo "$_msg Refusing without a terminal: pass --full to run the full set locally, or --targets <platforms> for a narrower run." >&2
+        exit 1
+    fi
+fi
 
 # ---------------------------------------------------------------- compilers
 

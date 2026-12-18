@@ -50,8 +50,8 @@ Today each emit target is a complete copy of an emitter. The planned layout spli
 | Script | What it does |
 | ------ | ------------ |
 | [`programmer_tools/build_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_all_platforms.sh) | Builds Silica for every platform you name, from whatever machine you start on. |
-| [`programmer_tools/run_trials_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. |
-| [`programmer_tools/build_and_trial_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one. |
+| [`programmer_tools/run_trials_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. Asks for confirmation (or `--full` off a terminal) when no platforms are named. Not the pre-push gate: before pushing run only the suites a change adds or affects, and let the CI workflow run the whole set (see "Which runs, and when"). |
+| [`programmer_tools/build_and_trial_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one (a local full run, for when one is asked for; not part of the pre-push flow). |
 | [`programmer_tools/rebuild_refresh_verify.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/rebuild_refresh_verify.sh) | Per platform: rebuild, run the whole tree, re-record the assembly goldens of trials whose output already matched, run the tree again. Steps 5 and 6 of [A change, end to end](#a-change-end-to-end). |
 | [`programmer_tools/sync_to_hosts.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/sync_to_hosts.sh) | Pushes this checkout to the remote build machines, deleting what the checkout no longer has and pulling each platform's goldens back first. A dry run unless you pass `--apply`. The other scripts call it for you (`--sync`). |
 
@@ -308,7 +308,8 @@ The run ends with a `done:` / `failed:` line, names any platform it skipped for 
 
 ```bash
 bash programmer_tools/run_trials_all_platforms.sh --list     # what it would run
-bash programmer_tools/run_trials_all_platforms.sh            # every platform it knows
+bash programmer_tools/run_trials_all_platforms.sh            # every platform it knows (a full local run: asks first)
+bash programmer_tools/run_trials_all_platforms.sh --full     # the same without the question (required off a terminal)
 bash programmer_tools/run_trials_all_platforms.sh --targets linux_x86_64
 bash programmer_tools/run_trials_all_platforms.sh --remote linux_aarch64=admin@pix.local
 bash programmer_tools/run_trials_all_platforms.sh --sync --board
@@ -471,6 +472,10 @@ Only one trial run PER TARGET can be in progress (`trials/.integrate.lock.<targe
 ## The Trials workflow (CI)
 
 The GitHub Actions workflow [`trials.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/trials.yml) runs the trial tree on macOS, Linux x86-64 and Linux AArch64 runners, and the ESP32-S3 and NUCLEO-L476RG trials in their emulators on Linux AArch64 runners. Started on `main` it installs the latest released compilers; started on any other branch it uses the compilers committed in that branch's `binaries/`, so a branch run checks the branch's compiler changes. It checks run output, exit statuses and compile-failure goldens, and never compares assembly with the `.ascomp` goldens. Releases carry each board's cross compiler for all three hosts (`macos-applesilicon`, `linux-aarch64`, `linux-x86_64`), built by [`compiler.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/compiler.yml).
+
+### Which runs, and when (project rule)
+
+Before pushing, run locally only the suites a change adds or affects, on the hosts and boards concerned; they must pass. Do not run the full tree locally as part of that flow. Then commit, push and dispatch this workflow for the entire set (`gh workflow run trials.yml --ref <branch> -f target=all`). Reproduce every CI failure locally on the same target with the same suite to see whether it is real; a failure that does not reproduce is a CI-environment difference and is reported with the evidence. Fix real failures, test them with the affected suites, commit, push and dispatch the workflow again. Steps: `bash programmer_tools/dispatch_ci.sh` dispatches the workflow for the current branch (it refuses an unpushed branch) and watches it, printing a per-job summary. Open the pull request only once the CI run is clean or its failures are explained. The full-tree scripts above remain available for a local full run when asked for; with no platforms named `run_trials_all_platforms.sh` asks "Run the full set locally anyway? [y/N]" and refuses off a terminal unless `--full` is given.
 
 ## Reading a report
 
