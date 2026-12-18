@@ -23,6 +23,7 @@
 use parser_ast;
 use type_checker_core;
 use type_checker_traits;
+use type_checker_record_types;
 use type_checker_expressions_actors;
 
 export supervisor_init_return_tuple_has_flags_and_children/1;
@@ -33,6 +34,8 @@ export check_init_if_supervisor_impl_phase_e/2;
 export check_supervisor_impl_has_init_phase_b/1;
 export supervisor_walk_validate_child_spec_agent_type_atoms/1;
 export check_call_supervisor_message_op/1;
+export call_supervisor_child_expr/1;
+export check_child_spec_surface_type/2;
 export supervisor_walk_validate_child_spec_flavor_atoms/1;
 export supervisor_walk_validate_dangerous_flavor_constraints/2;
 export validate_supervisor_init_body_literal_agent_types_if_needed/2;
@@ -421,8 +424,146 @@ fn check_call_supervisor_message_op(msg_e: { nodes: List[{ kind: int64, value: s
     }
 }
 
-// Walk an expression AST and validate every inline record field named agent_type used in supervisor child specs.
+// A child spec names its initial state and its behaviour as the fields initial_state and behavior
+// (§15.4.13.2): the runtime reads them at the child-spec ABI offsets 24 and 32. A record that has the
+// other child-spec fields (id, agent_type, restart, shutdown) but not both of these -- for example a
+// `start: (state, behaviour)` field in their place -- is rejected (E2092), naming the missing fields.
+fn child_spec_missing_fields_text(has_init: boolean, has_beh: boolean) -> string {
+    case has_init of {
+        true -> "behavior";
+        false -> case has_beh of {
+            true -> "initial_state";
+            false -> "initial_state and behavior"
+        }
+    }
+}
+
+fn child_spec_shape_err(loc: { file: string, line: int64, column: int64, offset: int64 }, has_init: boolean, has_beh: boolean) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    type_checker_core@type_check_err(
+        "E2092",
+        loc,
+        concat(concat("child_spec is missing ", child_spec_missing_fields_text(has_init, has_beh)), "; a child spec names its initial state and its behaviour as the fields initial_state and behavior (spec §15.4.13.2)"),
+        "sect15.4.13.2"
+    )
+}
+
+// The head of a record literal's field chain is a child spec when it has id, agent_type, restart and shutdown.
+fn record_chain_is_child_spec_shaped(field_chain: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    record_chain_has_field(field_chain, "id")
+        and record_chain_has_field(field_chain, "agent_type")
+        and record_chain_has_field(field_chain, "restart")
+        and record_chain_has_field(field_chain, "shutdown")
+}
+
+fn supervisor_validate_child_spec_record_shape(field_chain: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case record_chain_is_child_spec_shaped(field_chain) of {
+        false -> type_checker_core@type_check_ok();
+        true -> {
+            has_init: boolean <- record_chain_has_field(field_chain, "initial_state");
+            has_beh: boolean <- record_chain_has_field(field_chain, "behavior");
+            case has_init and has_beh of {
+                true -> type_checker_core@type_check_ok();
+                false -> child_spec_shape_err(parser_ast@expr_root_node(field_chain).location, has_init, has_beh)
+            }
+        }
+    }
+}
+
+// Walks expr and checks every record literal (at the head of its field chain; at_field is true for
+// the rest of a chain) with supervisor_validate_child_spec_record_shape.
+fn supervisor_walk_validate_child_spec_shapes(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, at_field: boolean) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(expr);
+    case node.kind < 0 of {
+        true -> type_checker_core@type_check_ok();
+        false -> {
+            here: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case node.kind == 21 and at_field == false of {
+                true -> supervisor_validate_child_spec_record_shape(expr);
+                false -> type_checker_core@type_check_ok()
+            };
+            case here.is_ok of {
+                false -> here;
+                true -> case node.kind == 991 of {
+                    true -> supervisor_walk_validate_child_spec_shapes(parser_ast@expr_at(expr, node.inner), false);
+                    false -> case node.kind == 992 of {
+                        true -> type_checker_core@type_check_ok();
+                        false -> {
+                            rin: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- supervisor_walk_validate_child_spec_shapes(parser_ast@expr_at(expr, node.inner), false);
+                            case rin.is_ok of {
+                                false -> rin;
+                                true -> supervisor_walk_validate_child_spec_shapes(parser_ast@expr_at(expr, node.right_expr), node.kind == 21)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The type (surface text) of the value handed to add_child as `child:`: a record type must have the
+// fields initial_state and behavior (its own fields, not a nested record's). Text that is not a record
+// type (unknown, or another type) is left to the other checks.
+fn check_child_spec_surface_type(surface: string, loc: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    t: string <- type_checker_traits@trim_type_text(surface);
+    case length_bytes(t) > 0 and substring(t, 0, 1) == "{" of {
+        false -> type_checker_core@type_check_ok();
+        true -> {
+            has_init: boolean <- length_bytes(type_checker_record_types@find_field_type_in_record(t, "initial_state")) > 0;
+            has_beh: boolean <- length_bytes(type_checker_record_types@find_field_type_in_record(t, "behavior")) > 0;
+            case has_init and has_beh of {
+                true -> type_checker_core@type_check_ok();
+                false -> child_spec_shape_err(loc, has_init, has_beh)
+            }
+        }
+    }
+}
+
+fn record_chain_field_value(field_chain: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, field_name: string) -> (boolean, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(field_chain);
+    case node.kind == 21 of {
+        false -> (false, field_chain);
+        true -> case node.name == field_name of {
+            true -> (true, parser_ast@expr_at(field_chain, node.inner));
+            false -> record_chain_field_value(parser_ast@expr_at(field_chain, node.right_expr), field_name)
+        }
+    }
+}
+
+fn strip_parens_expr(e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(e);
+    case node.kind == 2 of {
+        true -> strip_parens_expr(parser_ast@expr_at(e, node.inner));
+        false -> e
+    }
+}
+
+// The value of a call_supervisor message's `child:` field (parentheses removed), and whether the
+// message has one. The caller checks its type with check_child_spec_surface_type whatever expression it
+// is (a name bound earlier, a function call, a field read, a case): the lowering hands the value to the
+// runtime as it is, and the runtime reads the state at 24 and the behaviour at 32
+// (trials/compile_defects_child_spec_start_form_addition).
+fn call_supervisor_child_expr(msg_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> (boolean, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) {
+    node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(msg_e);
+    chain: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- case node.kind == 4 and (node.name == "" or node.name == "[AM]") of {
+        true -> parser_ast@expr_at(msg_e, node.inner);
+        false -> msg_e
+    };
+    (child_found: boolean, child_v: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) <- record_chain_field_value(chain, "child");
+    (child_found, strip_parens_expr(child_v))
+}
+
+// Walk an expression AST and validate the child spec records in it: their shape (initial_state and
+// behavior), then every inline record field named agent_type and the state_policy field.
 fn supervisor_walk_validate_child_spec_agent_type_atoms(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    shape: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- supervisor_walk_validate_child_spec_shapes(expr, false);
+    case shape.is_ok of {
+        false -> shape;
+        true -> supervisor_walk_validate_child_spec_agent_type_atoms_fields(expr)
+    }
+}
+
+// Walk an expression AST and validate every inline record field named agent_type used in supervisor child specs.
+fn supervisor_walk_validate_child_spec_agent_type_atoms_fields(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(expr);
     case node.kind < 0 of {
         true -> type_checker_core@type_check_ok();
@@ -440,16 +581,16 @@ fn supervisor_walk_validate_child_spec_agent_type_atoms(expr: { nodes: List[{ ki
             case fld.is_ok of {
                 false -> fld;
                 true -> case node.kind == 991 of {
-                    true -> supervisor_walk_validate_child_spec_agent_type_atoms(parser_ast@expr_at(expr, node.inner));
+                    true -> supervisor_walk_validate_child_spec_agent_type_atoms_fields(parser_ast@expr_at(expr, node.inner));
                     false -> case node.kind == 992 of {
                         true -> type_checker_core@type_check_ok();
                         false -> {
                             inner_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- parser_ast@expr_at(expr, node.inner);
                             right_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- parser_ast@expr_at(expr, node.right_expr);
-                            rin: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- supervisor_walk_validate_child_spec_agent_type_atoms(inner_e);
+                            rin: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- supervisor_walk_validate_child_spec_agent_type_atoms_fields(inner_e);
                             case rin.is_ok of {
                                 false -> rin;
-                                true -> supervisor_walk_validate_child_spec_agent_type_atoms(right_e)
+                                true -> supervisor_walk_validate_child_spec_agent_type_atoms_fields(right_e)
                             }
                         }
                     }
