@@ -329,6 +329,8 @@ do_remote() {
         if [ -n "$built" ] && [ ! -f "$REPO/binaries/$built" ]; then
             if scp -q "$conn:$rpath/binaries/$built" "$REPO/binaries/$built" 2>>"$LOG_DIR/$t-seed.log"; then
                 echo "  brought back binaries/$built"
+                # Thin binaries/: older files of the same platform go (links and newest 2 stay).
+                bash "$REPO/binaries/prune_compilers.bash" --only "${built#silica-??????-}" --keep-file "$built" 2>&1 | sed 's/^/  /'
             else
                 echo "  could not copy $built back; see $LOG_DIR/$t-seed.log"
             fi
