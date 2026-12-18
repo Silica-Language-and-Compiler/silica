@@ -1,5 +1,6 @@
 #!/bin/bash
-# Use the compilers committed in this branch's binaries/ for one trial target. The Trials workflow
+# Use this branch's compilers for one trial target: committed host compilers, and for the board targets the
+# cross compiler built in this CI run when one was provided (SILICA_CI_CROSS_DIR), else the committed one. The Trials workflow
 # runs this on every ref except main (main installs the latest release with install_trial_compiler.sh).
 #
 #   use_branch_compiler.sh <emit target>
@@ -12,12 +13,19 @@
 #       (silica-NNNNNN-seed-<platform>), .local-prebuild and TRIAL_BUILD_ names never match.
 #   Board target, macOS runner: the committed link binaries/silica-compiler-<target> must resolve to an
 #       existing file whose name ends in this runner's platform (-macos-applesilicon).
-#   Board target, Linux runner (the board shards run in QEMU on ubuntu-24.04-arm): the newest (lowest
+#   Board target, Linux runner with SILICA_CI_CROSS_DIR set to a directory holding one
+#       silica-NNNNNN-<token>-<platform> file (the Trials workflow downloads the cross compiler its build_esp32 /
+#       build_stm32 job built from this branch's source): that file is copied to binaries/ as
+#       silica-000000-<token>-<platform> and binaries/silica-compiler-<target> is pointed at it.
+#       An empty or missing directory is an error when the variable is set; unset, the next rule applies.
+#   Board target, Linux runner, no SILICA_CI_CROSS_DIR (the board shards run in QEMU on ubuntu-24.04-arm): the newest (lowest
 #       number) binaries/silica-NNNNNN-<token>-<platform> cross compiler (<token> is the target with
 #       hyphens written as underscores), which binaries/silica-compiler-<target> is re-pointed at. The
 #       committed link points at a macOS build, which cannot run there.
 #   For a board target the host link binaries/silica-compiler is set up as for a host target too,
 #       because a trial run on a board still reads it.
+#
+# SILICA_CI_BUILT_FROM (optional) is the commit the CI-built compiler came from, for the summary.
 #
 # Test-only: SILICA_CI_PLATFORM overrides the runner platform (a platforms.mk host-platform id such as
 # macos-applesilicon, linux-aarch64, linux-x86_64); SILICA_CI_ROOT overrides the directory that holds
@@ -81,11 +89,20 @@ case "$target" in
                 board_name="$(readlink "$link" 2>/dev/null || basename "$link")"
                 ;;
             *)
+              if [ -n "${SILICA_CI_CROSS_DIR:-}" ]; then
+                built="$(find "$SILICA_CI_CROSS_DIR" -maxdepth 1 -type f -name "silica-[0-9][0-9][0-9][0-9][0-9][0-9]-${token}-${platform}" | sort | head -n 1)"
+                [ -n "$built" ] || fail "${SILICA_CI_CROSS_DIR} has no silica-NNNNNN-${token}-${platform} file: the CI build of ${target} produced nothing"
+                board_name="silica-000000-${token}-${platform}"
+                cp -p "$built" "binaries/${board_name}"
+                ln -sfn "$board_name" "$link"
+                built_note="built in CI from ${SILICA_CI_BUILT_FROM:-the branch source} ($(basename "$built"))"
+              else
                 # Lowest number is the newest compiler.
                 board_name="$(find binaries -maxdepth 1 -type f -name "silica-[0-9][0-9][0-9][0-9][0-9][0-9]-${token}-${platform}" \
                     | sort | head -n 1 | sed 's|^binaries/||')"
                 [ -n "$board_name" ] || fail "binaries/ in this branch has no silica-NNNNNN-${token}-${platform} cross compiler; build ${target} on ${platform} and commit it"
                 ln -sfn "$board_name" "$link"
+              fi
                 ;;
         esac
         case "$board_name" in
@@ -93,15 +110,15 @@ case "$target" in
             *) fail "${link} -> ${board_name} is not a ${target} compiler for ${platform}; the ${target} shard runs on a ${platform} runner" ;;
         esac
         chmod +x "binaries/${board_name}"
-        used="${used}; ${link} -> ${board_name}"
+        used="${used}; ${link} -> ${board_name}${built_note:+ (${built_note})}"
         ;;
     *)
         fail "unknown emit target ${target}"
         ;;
 esac
 
-echo "using this branch's binaries/: ${used}"
+echo "using: ${used}"
 {
     echo "### Compiler"
-    echo "Trials for \`${target}\` use the compilers committed in this branch's \`binaries/\` (not a release): ${used}."
+    echo "Trials for \`${target}\` use this branch's compilers (not a release; a board cross compiler is built in CI from the branch's source, the rest are committed in \`binaries/\`): ${used}."
 } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
