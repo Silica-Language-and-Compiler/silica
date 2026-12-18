@@ -298,7 +298,7 @@ SILICA_BOARD_EMULATOR=qemu make integrate TRIAL_TARGET=STM32-L476RG_raw         
 SILICA_BOARD_EMULATOR=qemu bash trials/targets/run_one_trial.sh STM32-L476RG_raw base test  # one trial
 ```
 
-- With `SILICA_BOARD_EMULATOR=qemu` (as for `ESP32-S3_raw` in CI) the same target builds every image for
+- With `SILICA_BOARD_EMULATOR=qemu` (as for `STM32-L476RG_raw` in CI; CI builds the ESP32-S3_raw compiler but runs no ESP32 trials, because Espressif QEMU lacks a CPU behaviour the runtime uses, so those run locally on the boards) the same target builds every image for
   QEMU's STM32L4x5 model and runs it in `qemu-system-arm` instead of on the Nucleo: same compiler, goldens
   and skip list. The conf's `TARGET_EMULATOR_*` settings replace the board's preflight (any Python 3,
   `qemu-system-arm` and the Arm toolchain instead of pyserial, OpenOCD and stlink); the port is the pseudo
@@ -404,7 +404,7 @@ bash trials/targets/trial_target.sh mixed-check STM32-L476RG_raw                
 
 Elsewhere (a CI-like machine) the emulators come from the CI install scripts, which are the way to obtain them:
 `.github/scripts/install_stm32_emulator.sh` (Homebrew on macOS, a pinned build on Linux) and `.github/scripts/install_esp32_emulator.sh`
-(`SILICA_ESP32_TOOLS`, `RUNNER_TEMP` and `GITHUB_ENV` set; it writes `SILICA_QEMU=` there).
+(unused by CI now; `SILICA_ESP32_TOOLS`, `RUNNER_TEMP` and `GITHUB_ENV` set; it writes `SILICA_QEMU=` there).
 
 ## Settings
 

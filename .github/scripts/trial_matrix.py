@@ -47,7 +47,7 @@ RUNNERS = {
 }
 
 # On the matching runner, "host" is that machine. ESP32-S3_raw is the board
-# target; the workflow points it at QEMU. So is STM32-L476RG_raw: the workflow
+# target (CI runs none of its trials, see NO_CI_TRIALS). So is STM32-L476RG_raw: the workflow
 # runs the NUCLEO-L476RG trials in QEMU's STM32L4x5 model (SILICA_BOARD_EMULATOR=qemu).
 TRIAL_TARGET = {
     "apple_silicon_mac": "host",
@@ -66,6 +66,11 @@ OPTIONAL_RELEASE = {
     "ESP32-S3_raw": "ESP32-S3_raw",
     "STM32-L476RG_raw": "STM32-L476RG_raw",
 }
+
+# CI builds the ESP32-S3_raw cross compiler but runs none of its trials: the runtime uses a CPU
+# behaviour Espressif QEMU lacks. Those trials run locally on the boards. The target stays valid
+# (it yields no rows), so dispatching it only builds the compiler.
+NO_CI_TRIALS = ("ESP32-S3_raw",)
 
 HOSTS = ("apple_silicon_mac", "linux_aarch64", "linux_x86_64")
 BOARDS = ("ESP32-S3_raw", "STM32-L476RG_raw")
@@ -126,7 +131,9 @@ def pack(weighted: list[tuple[str, int]], shards: int) -> list[list[str]]:
 
 def matrix(trials: str, target: str, shards: int) -> list[dict[str, object]]:
     if target == "all":
-        chosen = list(TARGETS)
+        chosen = [t for t in TARGETS if t not in NO_CI_TRIALS]
+    elif target in NO_CI_TRIALS:
+        return []
     elif target in TARGETS:
         chosen = [target]
     else:

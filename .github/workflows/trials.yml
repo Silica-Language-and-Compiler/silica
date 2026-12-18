@@ -7,17 +7,21 @@
 #                    compiler changes are tested only once they are released.
 #   any other ref    compilers from that branch, never a release (use_branch_compiler.sh): the Mac link
 #                    silica-compiler on macOS runners, the newest committed silica-NNNNNN-<platform> file on
-#                    Linux runners. The board shards (ESP32-S3_raw, STM32-L476RG_raw; they run in QEMU on
+#                    Linux runners. The STM32-L476RG_raw shards (they run in QEMU on
 #                    ubuntu-24.04-arm runners) use a cross compiler built in this run from the branch's own
-#                    source: one build_esp32 / build_stm32 job per board builds it once with the newest
+#                    source: the build_stm32 job builds it once with the newest
 #                    committed silica-NNNNNN-linux-aarch64 host compiler (the recipe and the build cache of
-#                    compiler.yml) and uploads it; the board shards need that job, download the artifact and
-#                    use it. A failed build fails that job and the board's shards do not run. Without the
+#                    compiler.yml) and uploads it; the shards need that job, download the artifact and
+#                    use it. A failed build fails that job and the board's shards do not run.
+#                    The build_esp32 job likewise builds the ESP32-S3_raw cross compiler, so a broken cross
+#                    build fails CI, but CI runs no ESP32-S3_raw trials: the runtime uses a CPU behaviour
+#                    Espressif QEMU does not support. ESP32 trials run locally on the real boards.
+#                    Dispatching target=ESP32-S3_raw builds that compiler and runs no shards. Without the
 #                    artifact (a test setup) use_branch_compiler.sh falls back to the newest committed
 #                    silica-NNNNNN-<board>-linux-aarch64.
 # A failed shard is the list `gh run view --log-failed` shows.
 #
-# Fifteen shards per target split the suites by source count. error_enforcement_addition
+# Fifteen shards per target (none for ESP32-S3_raw, see above) split the suites by source count. error_enforcement_addition
 # is about half the sources, so every shard runs one slice of it
 # (TRIAL_SUITE_SLICE) and the other suites run whole, each in one shard.
 # Suites with INTEGRATE_PENDING are left out, which is what `make integrate`
@@ -41,11 +45,6 @@
 #                              relative to trials/, with MANIFEST.txt (first line
 #                              target=<target>, then one relative path per line).
 #                              Built by .github/scripts/collect_goldens.py.
-#
-# The ESP32-S3 shards boot each image in Espressif QEMU
-# (SILICA_BOARD_EMULATOR=qemu) on the runner the matrix names (trial_matrix.py). That is not a board: USB, the GPIO matrix, and
-# the wall-clock stamp are absent, and a trial that dies before SILICA:START
-# is a model gap showing up as a failed trial.
 #
 # The STM32-L476RG_raw shards run the NUCLEO-L476RG trials in QEMU's STM32L4x5
 # model (SILICA_BOARD_EMULATOR=qemu; compiler/src/emitter/STM32-L476RG_raw/board/QEMU.md)
@@ -90,6 +89,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       include: ${{ steps.matrix.outputs.include }}
+      count: ${{ steps.matrix.outputs.count }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -103,7 +103,9 @@ jobs:
         run: |
           set -euo pipefail
           include="$(python3 .github/scripts/trial_matrix.py --trials trials --target "$TARGET" --shards 15)"
-          python3 -c 'import json,os,sys; rows=json.loads(sys.argv[1]); print("%d jobs" % len(rows))' "$include"
+          count="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$include")"
+          echo "${count} jobs"
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
           delimiter="$(uuidgen)"
           {
             echo "include<<${delimiter}"
@@ -113,7 +115,7 @@ jobs:
 
   build_esp32:
     name: Build the ESP32-S3_raw cross compiler
-    # Branch dispatches only (main uses the release). Built once per run; the ESP32-S3_raw shards download it.
+    # Branch dispatches only (main uses the release). Built once per run; nothing downloads it (CI runs no ESP32-S3_raw shards); building it keeps a broken cross build failing CI.
     if: ${{ github.ref != 'refs/heads/main' && (inputs.target == 'all' || inputs.target == 'ESP32-S3_raw') }}
     runs-on: ubuntu-24.04-arm
     # A full rebuild (no usable build cache) takes about 3 hours on this runner; 360 is GitHub's limit.
@@ -369,11 +371,12 @@ jobs:
 
   run:
     name: ${{ matrix.target }} ${{ matrix.shard }}
-    needs: [plan, build_esp32, build_stm32]
+    needs: [plan, build_stm32]
     # The matrix context is not available in a job-level if, so this only keeps the job from being skipped
-    # when a build job is skipped (main, or another target). A failed board build is checked in the first
-    # step below, which fails that board's shards before they do anything else.
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    # when the build job is skipped (main, or another target). A failed STM32 build is checked in the first
+    # step below, which fails its shards before they do anything else. An empty plan (target=ESP32-S3_raw,
+    # which runs no trials) skips the job: an empty matrix is an error. A failed build_esp32 fails the run on its own.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     strategy:
@@ -382,11 +385,11 @@ jobs:
         include: ${{ fromJson(needs.plan.outputs.include) }}
     steps:
       - name: Require the cross compiler build of this board
-        if: matrix.target == 'ESP32-S3_raw' || matrix.target == 'STM32-L476RG_raw'
+        if: matrix.target == 'STM32-L476RG_raw'
         env:
           TARGET: ${{ matrix.target }}
-          BUILD_JOB: ${{ matrix.target == 'ESP32-S3_raw' && 'build_esp32' || 'build_stm32' }}
-          BUILD_RESULT: ${{ matrix.target == 'ESP32-S3_raw' && needs.build_esp32.result || needs.build_stm32.result }}
+          BUILD_JOB: build_stm32
+          BUILD_RESULT: ${{ needs.build_stm32.result }}
         shell: bash
         run: |
           set -euo pipefail
@@ -466,19 +469,6 @@ jobs:
           SILICA_STM32_TOOLS: ${{ runner.tool_cache }}/silica-stm32
         run: bash .github/scripts/install_stm32_emulator.sh
 
-      - name: Cache the ESP32 emulator tools
-        if: matrix.target == 'ESP32-S3_raw'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.tool_cache }}/silica-esp32
-          key: silica-esp32-emulator-v2-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install the ESP32 emulator
-        if: matrix.target == 'ESP32-S3_raw'
-        env:
-          SILICA_ESP32_TOOLS: ${{ runner.tool_cache }}/silica-esp32
-        run: bash .github/scripts/install_esp32_emulator.sh
-
       - name: Install the latest released compiler
         if: steps.release.outputs.available == 'true' && github.ref == 'refs/heads/main'
         env:
@@ -486,7 +476,7 @@ jobs:
         run: bash .github/scripts/install_trial_compiler.sh "${{ matrix.target }}"
 
       - name: Download the cross compiler built in this run
-        if: github.ref != 'refs/heads/main' && (matrix.target == 'ESP32-S3_raw' || matrix.target == 'STM32-L476RG_raw')
+        if: github.ref != 'refs/heads/main' && matrix.target == 'STM32-L476RG_raw'
         uses: actions/download-artifact@v4
         with:
           name: ci-cross-${{ matrix.target }}
@@ -495,7 +485,7 @@ jobs:
       - name: Use the compilers of this branch
         if: github.ref != 'refs/heads/main'
         env:
-          # A board shard uses the cross compiler built in this run (its build job); hosts use committed ones.
+          # An STM32 shard uses the cross compiler built in this run (its build job); hosts use committed ones.
           SILICA_CI_CROSS_DIR: ${{ runner.temp }}/ci-cross
           SILICA_CI_BUILT_FROM: ${{ github.sha }}
         run: bash .github/scripts/use_branch_compiler.sh "${{ matrix.target }}"
