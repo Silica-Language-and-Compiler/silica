@@ -54,6 +54,13 @@ ifneq ($(shell uname -s),Darwin)
   FFI_WRAPPER_ARCHIVES += $(FFI_BLE_ARCHIVE)
 endif
 
+# Static-TLS units for app_dangerous_tls_*: one C source built three times, each archive holding a
+# __thread array of its own size (0, 60,000 and 140,000 bytes) and one function that touches it.
+FFI_TLS_SIZES := 0 60000 140000
+FFI_TLS_ARCHIVES := $(foreach n,$(FFI_TLS_SIZES),$(FFI_LIB_DIR)/libsilica_tls_n$(n).a)
+FFI_WRAPPER_ARCHIVES += $(FFI_TLS_ARCHIVES)
+
+
 .PHONY: ffi-wrapper-archives
 
 # Every trial directory runs this target, in parallel under JOBS: the link is made only when absent
@@ -124,3 +131,9 @@ $(FFI_BLE_OBJ): $(FFI_STDLIB_BLE_DIR)/silica_ble_bluez.c | $(FFI_BUILD_DIR)
 $(FFI_BLE_ARCHIVE): $(FFI_BLE_OBJ) | $(FFI_LIB_DIR)
 	ar rcs $@ $^
 endif
+
+$(FFI_BUILD_DIR)/silica_tls_n%.o: $(FFI_SRC_DIR)/silica_tls_big.c | $(FFI_BUILD_DIR)
+	$(FFI_CC) $(FFI_CFLAGS) -DSILICA_TLS_BYTES=$* -c $< -o $@
+
+$(FFI_LIB_DIR)/libsilica_tls_n%.a: $(FFI_BUILD_DIR)/silica_tls_n%.o | $(FFI_LIB_DIR)
+	ar rcs $@ $^

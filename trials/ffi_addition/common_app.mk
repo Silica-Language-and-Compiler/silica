@@ -3,6 +3,7 @@
 #   APP_TRIAL_DIR   - absolute or Make-relative path to the app trial directory
 #   APP_LABEL       - short label for log messages (e.g. app_cast_worker_legacy_add)
 #   APP_LINK_OBJECTS - optional extra .o files to link with each executable (e.g. stub modules)
+#   APP_USES_SUPERVISOR - optional, non-empty when the programs `use Supervisor;` (adds the stdlib module to silica.config)
 # Per-trial environment: a trial that needs a runtime knob keeps it in <trial>.env beside its source,
 # one NAME=value per line, added to the environment of that run only (a trial without the file runs
 # with the caller's environment unchanged). dangerous_foreign_call_from_deep_stack:
@@ -49,7 +50,7 @@ define APP_INTEGRATE_BODY
 		test -f "$$ar" || { echo "  ❌ $(APP_LABEL): missing wrapper archive $$ar (run make fixtures)"; exit 1; }; \
 	done
 	@cd "$(APP_TRIAL_DIR)" && $(call TRIAL_RM_UNTRACKED,$(APP_EXECUTABLES)); rm -f *.sams *.o *.iface  silica.config silica.link .integrate_counts silica.compile.order silica.needs_runtime silica.atoms
-	@cd "$(APP_TRIAL_DIR)" && find "$(APP_TRIAL_DIR)" -maxdepth 1 -name '*.silica' | sed "s|^$(APP_TRIAL_DIR)/||" | sort > silica.config && $(TRIAL_SUPPORT_CONFIG)
+	@cd "$(APP_TRIAL_DIR)" && { find "$(APP_TRIAL_DIR)" -maxdepth 1 -name '*.silica' | sed "s|^$(APP_TRIAL_DIR)/||" | sort; [ -z "$(APP_USES_SUPERVISOR)" ] || echo "../../../compiler/stdlib/Supervisor.silica"; } > silica.config && $(TRIAL_SUPPORT_CONFIG) && $(TRIAL_PRIVATE_SUPERVISOR)
 	@cd "$(APP_TRIAL_DIR)" && if ! { $(RUN_SILICA_COMPILER_ISOLATING); }; then echo "❌❌ $(APP_LABEL): compilation failed"; $(INTEGRATE_DOT_FAIL); printf '%d %d\n' 0 1 > .integrate_counts; exit 1; fi
 	@failed=0; ok=0; ko=0; bf=""; \
 	cd "$(APP_TRIAL_DIR)"; \
