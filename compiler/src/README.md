@@ -2,9 +2,10 @@
 
 This is the compiler, written in Silica. It is the only compiler source tree: there is no bootstrap
 compiler and no separate seed tree. A compiler binary in [`../../binaries/`](../../binaries/),
-reached through `binaries/seed-compiler`, compiles these sources, and the compiler that comes out
-compiles them again until the two agree byte for byte — the **fixed point**. A build that reaches
-its fixed point becomes the next `seed-compiler`.
+reached through `binaries/silica-compiler` (the latest built compiler) on macOS (Linux hosts still use
+`binaries/seed-compiler` for now), compiles these sources in an ordinary build. A fixed-point run starts instead from `binaries/seed-compiler`, and the compiler that
+comes out compiles them again until the two agree byte for byte — the **fixed point**. A build that
+reaches its fixed point becomes the next `seed-compiler`.
 
 ## Building it
 
@@ -26,7 +27,7 @@ They drive the `Makefile` here. Working on the compiler itself, you will also us
 
 | Command | What it does |
 | ------- | ------------ |
-| `make` / `make build` | Full build with `binaries/seed-compiler`: config → compile → objects → link → install. |
+| `make` / `make build` | Full build with `binaries/silica-compiler` (the latest built compiler) on macOS; Linux hosts still use `binaries/seed-compiler`: config → compile → objects → link → install. |
 | `make gen1` | Build with `binaries/seed-compiler`; keep the result as `binaries/silica-gen1`. |
 | `make gen2` | Build again with `binaries/silica-gen1`; keep the result as `binaries/silica-gen2`. |
 | `make fixpoint` | Build gen3 with gen2; pass only if gen3 is byte-identical to gen2. Must follow a fresh `make gen2`. |

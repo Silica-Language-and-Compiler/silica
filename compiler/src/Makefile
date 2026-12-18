@@ -20,7 +20,7 @@
 # Usage:
 #   make help                   # descriptive help (project --help equivalent)
 #   make                        # assembly + objects + link silica-compiler
-#   make assembly               # seed compile only (.sams)
+#   make assembly               # compile only (.sams)
 #   make TARGET=apple_silicon_mac   # explicit emit / emitter backend
 
 THIS_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
@@ -59,10 +59,15 @@ export TRIAL_BUILD
 include $(THIS_DIR)emit_target.mk
 
 BINARIES_DIR := $(abspath $(THIS_DIR)../../binaries)
-# The board cross compilers (ESP32-S3_raw, STM32-L476RG_raw) are built by the latest Mac build
-# (binaries/silica-compiler) because the seed is too old for the board packs' sum return types;
-# every other target is built by the seed.
-ifneq ($(filter ESP32-S3_raw STM32-L476RG_raw,$(TARGET)),)
+# On a macOS host, ordinary builds for every target use the latest built compiler
+# (binaries/silica-compiler), not the fixed-point seed, which only moves on a fixed-point run and
+# so lags the runtime and code generator. The explicit fixed-point targets (gen1, gen2, fixpoint)
+# pass the seed on their own. Linux hosts keep the earlier default for now (Linux follows later):
+# the board cross compilers (ESP32-S3_raw, STM32-L476RG_raw) use binaries/silica-compiler because
+# the seed is too old for the board packs' sum return types; every other target uses the seed.
+ifeq ($(HOST_UNAME_S),Darwin)
+SILICA_COMPILER ?= $(BINARIES_DIR)/silica-compiler
+else ifneq ($(filter ESP32-S3_raw STM32-L476RG_raw,$(TARGET)),)
 SILICA_COMPILER ?= $(BINARIES_DIR)/silica-compiler
 else
 SILICA_COMPILER ?= $(BINARIES_DIR)/seed-compiler
@@ -233,10 +238,10 @@ all: clean build
 check-seed:
 	@if [ ! -x "$(SILICA_COMPILER)" ]; then \
 		echo "Missing compiler host: $(SILICA_COMPILER)"; \
-		echo "Link it to a known-good compiler, newest first (lowest NNNNNN):"; \
+		echo "On macOS, ordinary builds use the latest built compiler (silica-compiler). Link it to the newest compiler (lowest NNNNNN):"; \
 		echo "  (cd $(BINARIES_DIR) && ln -sfn silica-<NNNNNN>-<platform> $$(basename $(SILICA_COMPILER)))"; \
-		echo "Available seeds:"; \
-		ls "$(BINARIES_DIR)" | grep -E '^silica-[0-9]{6}-seed-[a-z0-9-]+$$' | sort | sed 's/^/  /' || true; \
+		echo "Available compilers:"; \
+		ls "$(BINARIES_DIR)" | grep -E '^silica-[0-9]{6}-[a-z0-9-]+$$' | grep -v -- '-seed-' | sort | sed 's/^/  /' || true; \
 		exit 1; \
 	fi
 
@@ -372,7 +377,7 @@ silica.config.regen:
 # .sams built by an older compiler links writers using the old offsets against readers using the
 # new ones. That is a silent wrong-answer build, and it is exactly what a record-field-offset fix
 # produced here -- the emitter modules were recompiled and the rest were not. Hashing the binary
-# $(SILICA_COMPILER) names (following the seed-compiler symlink) means publishing a new seed
+# $(SILICA_COMPILER) names (following the compiler symlink) means publishing a new compiler
 # invalidates the tree on the next build without anyone having to remember to clean.
 #
 # The seed runs with the target's BUILD_DIR as its working directory (see the header): `stage`
@@ -810,8 +815,8 @@ help:
 	@echo "  binaries/TRIAL_BUILD_silica-compiler[-<TARGET>]). TRIAL_BUILD=0 builds the normal compiler."
 	@echo ""
 	@echo "Build targets"
-	@echo "  make / build              create silica.config if missing/stale, then seed → .o → $(EXECUTABLE)"
-	@echo "  assembly                  seed compile only (.sams); keeps up-to-date .sams/.iface"
+	@echo "  make / build              create silica.config if missing/stale, then compiler → .o → $(EXECUTABLE)"
+	@echo "  assembly                  compile only (.sams); keeps up-to-date .sams/.iface"
 	@echo "  objects                   assemble .sams → .o (parallel -j$(JOBS); override with JOBS=N)"
 	@echo "  executables               link $(EXECUTABLE)"
 	@echo "  silica.config             create/update topo-sorted unit list if missing or stale"
@@ -822,10 +827,10 @@ help:
 	@echo "  clean-all                 remove every target's build directory and legacy outputs left in src/"
 	@echo "  stage                     link the units of silica.config into the build directory"
 	@echo "  check-target              validate TARGET against emitter/*/"
-	@echo "  check-seed                ensure binaries/seed-compiler exists"
+	@echo "  check-seed                ensure the build compiler ($(SILICA_COMPILER)) exists"
 	@echo ""
 	@echo "Paths"
-	@echo "  Seed compiler:  $(SILICA_COMPILER)"
+	@echo "  Build compiler: $(SILICA_COMPILER)  (macOS: latest built; Linux: seed; gen1/fixpoint use seed-compiler)"
 	@echo "  Emitter root:   $(EMITTER_ROOT)"
 	@echo "  This tree:      $(THIS_DIR)"
 	@echo "  Build dir:      $(BUILD_DIR)"

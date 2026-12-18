@@ -81,7 +81,7 @@ Tutorials (actors, regions, lists, blocks, and related topics) are in [tutorials
 
 These steps build the self-hosted toolchain ([roadmap](ROADMAP.md) Track 1). The same instructions, with more detail, are on the project site: [Build and test the compiler](https://yenrab.github.io/silica/build-and-test/).
 
-The compiler is written in Silica and builds itself. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` (reached through `binaries/seed-compiler`) compiles the sources in [compiler/src/](compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte — the **fixed point**. Nothing in the build path is written in Rust and nothing needs `cargo`; the retired Rust bootstrap lives only in the repository's history.
+The compiler is written in Silica and builds itself. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` (an ordinary macOS build uses `binaries/silica-compiler`, Linux still uses the seed for now; a fixed-point run starts from `binaries/seed-compiler`) compiles the sources in [compiler/src/](compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte — the **fixed point**. Nothing in the build path is written in Rust and nothing needs `cargo`; the retired Rust bootstrap lives only in the repository's history.
 
 ### Platforms
 
@@ -109,7 +109,7 @@ The order to work in, from your first edit to a new fixed point, is in
 | Script | What it does |
 | ------ | ------------ |
 | [`programmer_tools/build_all_platforms.sh`](programmer_tools/build_all_platforms.sh) | Builds Silica for every platform you name, from whatever machine you start on. |
-| [`programmer_tools/run_trials_all_platforms.sh`](programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. |
+| [`programmer_tools/run_trials_all_platforms.sh`](programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. A full local run asks first (`--full` skips the question); the pre-push check is only the suites a change adds or affects, and CI runs the whole set (`programmer_tools/dispatch_ci.sh`). |
 | [`programmer_tools/build_and_trial_all_platforms.sh`](programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one. |
 
 Each prints its own manual with `-h`, and shows what a run would do — without doing it — with `--list`.
@@ -137,7 +137,7 @@ The Makefile targets the scripts drive (`make gen1`, `make gen2`, `make fixpoint
 
 ### Use the compiler that is already here
 
-Nothing above is needed to compile Silica programs. A checkout already carries built compilers in [`binaries/`](binaries/), reached through stable links: `binaries/silica-compiler` is the newest compiler that runs on **this** machine and emits code for it — the one applications use — `binaries/silica-compiler-<emit target>` is the newest compiler that runs here and emits code for another target, for example `binaries/silica-compiler-ESP32-S3_raw`, and `binaries/seed-compiler` is the one used to build the compiler itself. The links never cross.
+Nothing above is needed to compile Silica programs. A checkout already carries built compilers in [`binaries/`](binaries/), reached through stable links: `binaries/silica-compiler` is the newest compiler that runs on **this** machine and emits code for it — the one applications use — `binaries/silica-compiler-<emit target>` is the newest compiler that runs here and emits code for another target, for example `binaries/silica-compiler-ESP32-S3_raw`, and `binaries/seed-compiler` is the one a fixed-point run starts from. The links never cross.
 
 A compiler binary is named `silica-<NNNNNN>-<platform>` (a cross compiler carries the emit target as an extra token, `silica-<NNNNNN>-<emit_target>-<platform>`). `<platform>` is where the binary **runs**. `<NNNNNN>` is a generation counter that counts **down**: the lowest number is the newest build. Each kind is numbered independently and their links never cross.
 
@@ -173,7 +173,7 @@ CI trials live under [trials/](trials/). Each suite directory (for example `atom
 
 ```bash
 bash programmer_tools/run_trials_all_platforms.sh --list      # what it would run
-bash programmer_tools/run_trials_all_platforms.sh             # every platform it knows
+bash programmer_tools/run_trials_all_platforms.sh             # every platform it knows (asks first; --full skips the question)
 bash programmer_tools/run_trials_all_platforms.sh --targets linux_x86_64
 bash programmer_tools/run_trials_all_platforms.sh --sync --board
 ```

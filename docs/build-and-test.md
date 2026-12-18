@@ -22,7 +22,7 @@ Everything between here and those two sections is for compiler work.
 
 ## The compiler builds itself
 
-Silica's compiler is written in Silica. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` compiles the sources in [compiler/src/](https://github.com/yenrab/silica/tree/main/compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte. That last step is the **fixed point**, and it is what a finished build means. The binary that starts the chain is reached through `binaries/seed-compiler`, and a finished build becomes the next one.
+Silica's compiler is written in Silica. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` compiles the sources in [compiler/src/](https://github.com/yenrab/silica/tree/main/compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte. That last step is the **fixed point**, and it is what a finished build means. On macOS an ordinary build uses the latest built compiler, `binaries/silica-compiler`; Linux hosts still use the seed for now. The fixed-point chain starts from the binary reached through `binaries/seed-compiler`, and a finished fixed-point build becomes the next one.
 
 Nothing in the build path is written in Rust, and nothing needs `cargo`. The retired Rust bootstrap lives only in the repository's history.
 
@@ -50,8 +50,8 @@ Today each emit target is a complete copy of an emitter. The planned layout spli
 | Script | What it does |
 | ------ | ------------ |
 | [`programmer_tools/build_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_all_platforms.sh) | Builds Silica for every platform you name, from whatever machine you start on. |
-| [`programmer_tools/run_trials_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. |
-| [`programmer_tools/build_and_trial_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one. |
+| [`programmer_tools/run_trials_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. Asks for confirmation (or `--full` off a terminal) when no platforms are named. Not the pre-push gate: before pushing run only the suites a change adds or affects, and let the CI workflow run the whole set (see "Which runs, and when"). |
+| [`programmer_tools/build_and_trial_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one (a local full run, for when one is asked for; not part of the pre-push flow). |
 | [`programmer_tools/rebuild_refresh_verify.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/rebuild_refresh_verify.sh) | Per platform: rebuild, run the whole tree, re-record the assembly goldens of trials whose output already matched, run the tree again. Steps 5 and 6 of [A change, end to end](#a-change-end-to-end). |
 | [`programmer_tools/sync_to_hosts.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/sync_to_hosts.sh) | Pushes this checkout to the remote build machines, deleting what the checkout no longer has and pulling each platform's goldens back first. A dry run unless you pass `--apply`. The other scripts call it for you (`--sync`). |
 
@@ -308,7 +308,8 @@ The run ends with a `done:` / `failed:` line, names any platform it skipped for 
 
 ```bash
 bash programmer_tools/run_trials_all_platforms.sh --list     # what it would run
-bash programmer_tools/run_trials_all_platforms.sh            # every platform it knows
+bash programmer_tools/run_trials_all_platforms.sh            # every platform it knows (a full local run: asks first)
+bash programmer_tools/run_trials_all_platforms.sh --full     # the same without the question (required off a terminal)
 bash programmer_tools/run_trials_all_platforms.sh --targets linux_x86_64
 bash programmer_tools/run_trials_all_platforms.sh --remote linux_aarch64=admin@pix.local
 bash programmer_tools/run_trials_all_platforms.sh --sync --board
@@ -348,7 +349,7 @@ Nothing above is needed to compile Silica programs. A checkout already carries b
 | ---- | ----------------- |
 | `binaries/silica-compiler` | The newest compiler that runs on **this** machine and emits code for it. This is the one applications use. |
 | `binaries/silica-compiler-<emit target>` | The newest compiler that runs here and emits code for another target, for example `binaries/silica-compiler-ESP32-S3_raw`. |
-| `binaries/seed-compiler` | The compiler used to **build the compiler**. It advances only when a build reaches its fixed point. Nothing else uses it. |
+| `binaries/seed-compiler` | The compiler a **fixed-point run** starts from (`make gen1`, `make fixpoint`). It advances only when a build reaches its fixed point. Ordinary macOS builds do not use it; Linux builds still do. |
 
 A compiler binary is named `silica-<NNNNNN>-<platform>`, for example `silica-999970-macos-applesilicon`. `<platform>` is where the binary **runs**; a cross compiler carries the emit target as an extra token, `silica-<NNNNNN>-<emit_target>-<platform>`, and a compiler published for building the compiler carries `seed`, `silica-<NNNNNN>-seed-<platform>`. `<NNNNNN>` is a generation counter that counts **down**: the lowest number is the newest build. Each kind is numbered independently and their links never cross.
 
@@ -392,7 +393,7 @@ The scripts drive the Makefile in [compiler/src/](https://github.com/yenrab/sili
 
 | Command (run in `compiler/src/`) | What it does |
 | -------------------------------- | ------------ |
-| `make` / `make build` | Full build with `binaries/seed-compiler`: config → compile → objects → link → install. |
+| `make` / `make build` | Full build with `binaries/silica-compiler` (the latest built compiler; Linux hosts still use `binaries/seed-compiler`): config → compile → objects → link → install. |
 | `make gen1` | Build the compiler with `binaries/seed-compiler`, and keep the result as `binaries/silica-gen1`. |
 | `make gen2` | Build it again with `binaries/silica-gen1`, and keep the result as `binaries/silica-gen2`. Every unit is recompiled: the compiler binary is a staleness input, so there is no incremental path between generations. |
 | `make fixpoint` | Build gen3 with gen2 and pass only if gen3 is byte-identical to gen2 (see below). |
@@ -470,7 +471,11 @@ Only one trial run PER TARGET can be in progress (`trials/.integrate.lock.<targe
 
 ## The Trials workflow (CI)
 
-The GitHub Actions workflow [`trials.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/trials.yml) runs the trial tree on macOS, Linux x86-64 and Linux AArch64 runners, and the ESP32-S3 and NUCLEO-L476RG trials in their emulators on Linux AArch64 runners. Started on `main` it installs the latest released compilers; started on any other branch it uses the compilers committed in that branch's `binaries/`, so a branch run checks the branch's compiler changes. It checks run output, exit statuses and compile-failure goldens, and never compares assembly with the `.ascomp` goldens. Releases carry each board's cross compiler for all three hosts (`macos-applesilicon`, `linux-aarch64`, `linux-x86_64`), built by [`compiler.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/compiler.yml).
+The GitHub Actions workflow [`trials.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/trials.yml) runs the trial tree on macOS, Linux x86-64 and Linux AArch64 runners, and the ESP32-S3 and NUCLEO-L476RG trials in their emulators on Linux AArch64 runners. Started on `main` it installs the latest released compilers; started on any other branch it uses the committed host compilers in that branch's `binaries/`, and for the ESP32-S3 and NUCLEO-L476RG shards a cross compiler that the run itself builds from the branch's source (one `build_esp32` / `build_stm32` job per board, on `ubuntu-24.04-arm`, using the newest committed `silica-NNNNNN-linux-aarch64` host compiler; the board's shards wait for it and do not run if it fails), so a branch run checks the branch's compiler changes. It checks run output, exit statuses and compile-failure goldens, and never compares assembly with the `.ascomp` goldens. Releases carry each board's cross compiler for all three hosts (`macos-applesilicon`, `linux-aarch64`, `linux-x86_64`), built by [`compiler.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/compiler.yml).
+
+### Which runs, and when (project rule)
+
+Before pushing, run locally only the suites a change adds or affects, on the hosts and boards concerned; they must pass. Do not run the full tree locally as part of that flow. Then commit, push and dispatch this workflow for the entire set (`gh workflow run trials.yml --ref <branch> -f target=all`). Reproduce every CI failure locally on the same target with the same suite to see whether it is real; a failure that does not reproduce is a CI-environment difference and is reported with the evidence. Fix real failures, test them with the affected suites, commit, push and dispatch the workflow again. Steps: `bash programmer_tools/dispatch_ci.sh` dispatches the workflow for the current branch (it refuses an unpushed branch) and watches it, printing a per-job summary. Open the pull request only once the CI run is clean or its failures are explained. The full-tree scripts above remain available for a local full run when asked for; with no platforms named `run_trials_all_platforms.sh` asks "Run the full set locally anyway? [y/N]" and refuses off a terminal unless `--full` is given.
 
 ## Reading a report
 

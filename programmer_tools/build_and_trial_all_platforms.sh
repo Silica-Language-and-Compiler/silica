@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Build Silica for every indicated platform, then run the full trial tree on each of them.
 #
+# Project rule (Lee 2026-12-18): a LOCAL FULL RUN is not the pre-push gate. Before pushing, run only the suites a
+# change adds or affects (that suite's Makefile, or --targets); the whole set is the CI Trials workflow
+# (gh workflow run trials.yml --ref <branch> -f target=all), and the PR is opened after that run is clean or
+# its failures are explained. Use this script for a full run only when asked to.
+#
 #   bash programmer_tools/build_and_trial_all_platforms.sh                 # every platform it knows
 #   bash programmer_tools/build_and_trial_all_platforms.sh --list          # the whole plan, then stop
 #   bash programmer_tools/build_and_trial_all_platforms.sh --targets "apple_silicon_mac linux_x86_64"
@@ -20,6 +25,8 @@
 #   committed. Remote machines are reached with public/private key ssh in batch mode, so set the key
 #   up first (ssh-keygen, then ssh-copy-id user@host).
 #   no flags            the file, if it exists; otherwise every supported platform, asking for each
+#   --full              pass --full to the trial step: a run with no --targets is a full local run, which asks first
+#                       on a terminal and is refused without one unless --full is given
 #   --check-ascomp      the trial runs also compare the generated assembly with the .ascomp goldens (off by default)
 #   --targets "<list>"  only those platforms, this run only; the file is read but not rewritten
 #   --set_targets "<l>" ask for that list and write (or replace) the file
@@ -83,6 +90,7 @@ while [ $# -gt 0 ]; do
         --board)       TRIAL_ARGS+=(--board) ;;
         --sync)        TRIAL_ARGS+=(--sync) ;;
         --check-ascomp) TRIAL_ARGS+=(--check-ascomp) ;;
+        --full)        TRIAL_ARGS+=(--full) ;;
         --skip-build)  DO_BUILD=0 ;;
         --skip-trials) DO_TRIALS=0 ;;
         --list)        LIST_ONLY=1 ;;

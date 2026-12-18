@@ -5,11 +5,16 @@
 #                    (https://github.com/Silica-Language-and-Compiler/silica-cli#install) and runs the
 #                    trials. It does not wait for, or use, a Compiler workflow build of this commit:
 #                    compiler changes are tested only once they are released.
-#   any other ref    the compilers committed in that branch's binaries/ (use_branch_compiler.sh), never a
-#                    release: the Mac link silica-compiler on macOS runners, the newest
-#                    silica-NNNNNN-<platform> file on Linux runners, and the committed macOS cross compilers
-#                    for the board shards on macOS, the newest silica-NNNNNN-<board>-<platform> on Linux
-#                    (the board shards run in QEMU on ubuntu-24.04-arm).
+#   any other ref    compilers from that branch, never a release (use_branch_compiler.sh): the Mac link
+#                    silica-compiler on macOS runners, the newest committed silica-NNNNNN-<platform> file on
+#                    Linux runners. The board shards (ESP32-S3_raw, STM32-L476RG_raw; they run in QEMU on
+#                    ubuntu-24.04-arm runners) use a cross compiler built in this run from the branch's own
+#                    source: one build_esp32 / build_stm32 job per board builds it once with the newest
+#                    committed silica-NNNNNN-linux-aarch64 host compiler (the recipe and the build cache of
+#                    compiler.yml) and uploads it; the board shards need that job, download the artifact and
+#                    use it. A failed build fails that job and the board's shards do not run. Without the
+#                    artifact (a test setup) use_branch_compiler.sh falls back to the newest committed
+#                    silica-NNNNNN-<board>-linux-aarch64.
 # A failed shard is the list `gh run view --log-failed` shows.
 #
 # Fifteen shards per target split the suites by source count. error_enforcement_addition
@@ -51,7 +56,7 @@
 # latest release first (released_compiler_exists.sh) and skips its install, run
 # and collect steps, with a notice; it passes without running trials. A release
 # that cannot be read fails the shard. On any other ref there is no release gate: the shard runs with the
-# cross compiler committed in the branch's binaries/ and fails if the branch has none.
+# cross compiler its build job built from the branch's source (see above).
 
 name: Trials
 
@@ -106,9 +111,269 @@ jobs:
             echo "${delimiter}"
           } >> "$GITHUB_OUTPUT"
 
+  build_esp32:
+    name: Build the ESP32-S3_raw cross compiler
+    # Branch dispatches only (main uses the release). Built once per run; the ESP32-S3_raw shards download it.
+    if: ${{ github.ref != 'refs/heads/main' && (inputs.target == 'all' || inputs.target == 'ESP32-S3_raw') }}
+    runs-on: ubuntu-24.04-arm
+    # A full rebuild (no usable build cache) takes about 3 hours on this runner; 360 is GitHub's limit.
+    timeout-minutes: 360
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Linux host tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential clang
+
+      - name: Leave memory for the compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo systemctl disable --now systemd-oomd.socket systemd-oomd.service 2>/dev/null || true
+          sudo systemctl mask systemd-oomd.socket systemd-oomd.service 2>/dev/null || true
+          have_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          if [ "${have_kb}" -lt $((4 * 1024 * 1024)) ]; then
+            avail_kb="$(df -Pk / | awk 'NR==2 { print $4 }')"
+            swap_kb="$((avail_kb - 4 * 1024 * 1024))"
+            if [ "${swap_kb}" -gt $((8 * 1024 * 1024)) ]; then
+              swap_kb="$((8 * 1024 * 1024))"
+            fi
+            if [ "${swap_kb}" -gt $((2 * 1024 * 1024)) ]; then
+              if sudo fallocate -l "${swap_kb}K" /swap-ci \
+                && sudo chmod 600 /swap-ci \
+                && sudo mkswap /swap-ci \
+                && sudo swapon /swap-ci; then
+                echo "added ${swap_kb}K of swap at /swap-ci"
+              else
+                sudo swapoff /swap-ci 2>/dev/null || true
+                sudo rm -f /swap-ci
+              fi
+            fi
+          fi
+          free -h
+
+      # Same as compiler.yml: the newest committed Linux AArch64 host compiler (lowest number) builds
+      # the cross compiler. Cross (silica-NNNNNN-<target>-<platform>) names never match.
+      - name: Choose the compiler that builds this one
+        id: host
+        shell: bash
+        run: |
+          set -euo pipefail
+          platform="$(make -s --no-print-directory -f project_makefiles/platform/platforms.mk host-platform)"
+          echo "runner platform: ${platform}"
+          compiler="$(find binaries -maxdepth 1 -type f \( \
+            -name "silica-[0-9][0-9][0-9][0-9][0-9][0-9]-${platform}" -o \
+            -name "silica-[0-9][0-9][0-9][0-9][0-9][0-9]-seed-${platform}" \
+          \) | sort | head -n 1 || true)"
+          if [ -z "${compiler}" ] || [ ! -e "${compiler}" ]; then
+            echo "no committed ${platform} host compiler in binaries/ to build ESP32-S3_raw with" >&2
+            exit 1
+          fi
+          chmod +x "${compiler}"
+          echo "building with: ${compiler}"
+          echo "compiler=${compiler}" >> "${GITHUB_OUTPUT}"
+          compiler_sha="$(sha256sum "${compiler}" | cut -d' ' -f1)"
+          echo "host compiler sha256: ${compiler_sha}"
+          echo "compiler_sha=${compiler_sha}" >> "${GITHUB_OUTPUT}"
+
+      # The same cache compiler.yml keeps (same key prefix), so a run restores what Compiler runs saved.
+      - name: Restore the build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/build/ESP32-S3_raw
+          key: compiler-build-v1-ESP32-S3_raw-${{ runner.os }}-${{ runner.arch }}-${{ steps.host.outputs.compiler_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            compiler-build-v1-ESP32-S3_raw-${{ runner.os }}-${{ runner.arch }}-${{ steps.host.outputs.compiler_sha }}-
+
+      - name: Build the compiler
+        env:
+          HOST_COMPILER: ${{ steps.host.outputs.compiler }}
+          SILICA_COMPILER_WBT_THROUGH: insert
+          SILICA_CARRIER_COUNT: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C compiler/src build \
+            TARGET="ESP32-S3_raw" \
+            SILICA_TARGET_PROMPT=0 \
+            SILICA_COMPILER_WBT_THROUGH=insert \
+            SILICA_COMPILER="${GITHUB_WORKSPACE}/${HOST_COMPILER}"
+
+      - name: Save the build cache
+        if: always() && steps.host.outputs.compiler_sha != ''
+        uses: actions/cache/save@v4
+        with:
+          path: compiler/build/ESP32-S3_raw
+          key: compiler-build-v1-ESP32-S3_raw-${{ runner.os }}-${{ runner.arch }}-${{ steps.host.outputs.compiler_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect the built compiler
+        id: published
+        shell: bash
+        run: |
+          set -euo pipefail
+          link="binaries/silica-compiler-ESP32-S3_raw"
+          if [ ! -L "${link}" ]; then
+            echo "build did not publish ${link}" >&2
+            exit 1
+          fi
+          name="$(readlink "${link}")"
+          case "${name}" in
+            /*|*/*) echo "published link points outside binaries/: ${name}" >&2; exit 1 ;;
+          esac
+          if [ ! -f "binaries/${name}" ]; then
+            echo "published compiler is missing: binaries/${name}" >&2
+            exit 1
+          fi
+          chmod +x "binaries/${name}"
+          mkdir -p "${RUNNER_TEMP}/ci-cross"
+          cp -p "binaries/${name}" "${RUNNER_TEMP}/ci-cross/${name}"
+          echo "published ${name}"
+
+      - name: Upload the cross compiler
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-cross-ESP32-S3_raw
+          path: ${{ runner.temp }}/ci-cross
+          retention-days: 1
+          if-no-files-found: error
+
+  build_stm32:
+    name: Build the STM32-L476RG_raw cross compiler
+    # Branch dispatches only (main uses the release). Built once per run; the STM32-L476RG_raw shards download it.
+    if: ${{ github.ref != 'refs/heads/main' && (inputs.target == 'all' || inputs.target == 'STM32-L476RG_raw') }}
+    runs-on: ubuntu-24.04-arm
+    # A full rebuild (no usable build cache) takes about 3 hours on this runner; 360 is GitHub's limit.
+    timeout-minutes: 360
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Linux host tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential clang
+
+      - name: Leave memory for the compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo systemctl disable --now systemd-oomd.socket systemd-oomd.service 2>/dev/null || true
+          sudo systemctl mask systemd-oomd.socket systemd-oomd.service 2>/dev/null || true
+          have_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          if [ "${have_kb}" -lt $((4 * 1024 * 1024)) ]; then
+            avail_kb="$(df -Pk / | awk 'NR==2 { print $4 }')"
+            swap_kb="$((avail_kb - 4 * 1024 * 1024))"
+            if [ "${swap_kb}" -gt $((8 * 1024 * 1024)) ]; then
+              swap_kb="$((8 * 1024 * 1024))"
+            fi
+            if [ "${swap_kb}" -gt $((2 * 1024 * 1024)) ]; then
+              if sudo fallocate -l "${swap_kb}K" /swap-ci \
+                && sudo chmod 600 /swap-ci \
+                && sudo mkswap /swap-ci \
+                && sudo swapon /swap-ci; then
+                echo "added ${swap_kb}K of swap at /swap-ci"
+              else
+                sudo swapoff /swap-ci 2>/dev/null || true
+                sudo rm -f /swap-ci
+              fi
+            fi
+          fi
+          free -h
+
+      # Same as compiler.yml: the newest committed Linux AArch64 host compiler (lowest number) builds
+      # the cross compiler. Cross (silica-NNNNNN-<target>-<platform>) names never match.
+      - name: Choose the compiler that builds this one
+        id: host
+        shell: bash
+        run: |
+          set -euo pipefail
+          platform="$(make -s --no-print-directory -f project_makefiles/platform/platforms.mk host-platform)"
+          echo "runner platform: ${platform}"
+          compiler="$(find binaries -maxdepth 1 -type f \( \
+            -name "silica-[0-9][0-9][0-9][0-9][0-9][0-9]-${platform}" -o \
+            -name "silica-[0-9][0-9][0-9][0-9][0-9][0-9]-seed-${platform}" \
+          \) | sort | head -n 1 || true)"
+          if [ -z "${compiler}" ] || [ ! -e "${compiler}" ]; then
+            echo "no committed ${platform} host compiler in binaries/ to build STM32-L476RG_raw with" >&2
+            exit 1
+          fi
+          chmod +x "${compiler}"
+          echo "building with: ${compiler}"
+          echo "compiler=${compiler}" >> "${GITHUB_OUTPUT}"
+          compiler_sha="$(sha256sum "${compiler}" | cut -d' ' -f1)"
+          echo "host compiler sha256: ${compiler_sha}"
+          echo "compiler_sha=${compiler_sha}" >> "${GITHUB_OUTPUT}"
+
+      # The same cache compiler.yml keeps (same key prefix), so a run restores what Compiler runs saved.
+      - name: Restore the build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/build/STM32-L476RG_raw
+          key: compiler-build-v1-STM32-L476RG_raw-${{ runner.os }}-${{ runner.arch }}-${{ steps.host.outputs.compiler_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            compiler-build-v1-STM32-L476RG_raw-${{ runner.os }}-${{ runner.arch }}-${{ steps.host.outputs.compiler_sha }}-
+
+      - name: Build the compiler
+        env:
+          HOST_COMPILER: ${{ steps.host.outputs.compiler }}
+          SILICA_COMPILER_WBT_THROUGH: insert
+          SILICA_CARRIER_COUNT: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C compiler/src build \
+            TARGET="STM32-L476RG_raw" \
+            SILICA_TARGET_PROMPT=0 \
+            SILICA_COMPILER_WBT_THROUGH=insert \
+            SILICA_COMPILER="${GITHUB_WORKSPACE}/${HOST_COMPILER}"
+
+      - name: Save the build cache
+        if: always() && steps.host.outputs.compiler_sha != ''
+        uses: actions/cache/save@v4
+        with:
+          path: compiler/build/STM32-L476RG_raw
+          key: compiler-build-v1-STM32-L476RG_raw-${{ runner.os }}-${{ runner.arch }}-${{ steps.host.outputs.compiler_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect the built compiler
+        id: published
+        shell: bash
+        run: |
+          set -euo pipefail
+          link="binaries/silica-compiler-STM32-L476RG_raw"
+          if [ ! -L "${link}" ]; then
+            echo "build did not publish ${link}" >&2
+            exit 1
+          fi
+          name="$(readlink "${link}")"
+          case "${name}" in
+            /*|*/*) echo "published link points outside binaries/: ${name}" >&2; exit 1 ;;
+          esac
+          if [ ! -f "binaries/${name}" ]; then
+            echo "published compiler is missing: binaries/${name}" >&2
+            exit 1
+          fi
+          chmod +x "binaries/${name}"
+          mkdir -p "${RUNNER_TEMP}/ci-cross"
+          cp -p "binaries/${name}" "${RUNNER_TEMP}/ci-cross/${name}"
+          echo "published ${name}"
+
+      - name: Upload the cross compiler
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-cross-STM32-L476RG_raw
+          path: ${{ runner.temp }}/ci-cross
+          retention-days: 1
+          if-no-files-found: error
+
   run:
     name: ${{ matrix.target }} ${{ matrix.shard }}
-    needs: plan
+    needs: [plan, build_esp32, build_stm32]
+    # The matrix context is not available in a job-level if, so this only keeps the job from being skipped
+    # when a build job is skipped (main, or another target). A failed board build is checked in the first
+    # step below, which fails that board's shards before they do anything else.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     strategy:
@@ -116,6 +381,24 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.plan.outputs.include) }}
     steps:
+      - name: Require the cross compiler build of this board
+        if: matrix.target == 'ESP32-S3_raw' || matrix.target == 'STM32-L476RG_raw'
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD_JOB: ${{ matrix.target == 'ESP32-S3_raw' && 'build_esp32' || 'build_stm32' }}
+          BUILD_RESULT: ${{ matrix.target == 'ESP32-S3_raw' && needs.build_esp32.result || needs.build_stm32.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${BUILD_JOB} result: ${BUILD_RESULT}"
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            exit 0   # main uses the release; the build job is skipped
+          fi
+          if [ "${BUILD_RESULT}" != "success" ]; then
+            echo "::error::${TARGET} cross compiler build did not succeed in job ${BUILD_JOB} (${BUILD_RESULT}); this shard did not run"
+            exit 1
+          fi
+
       - name: Check out the repository
         uses: actions/checkout@v4
         with:
@@ -155,7 +438,7 @@ jobs:
 
       # On main, rows with skip_without_release (trial_matrix.py) run only when the latest release has a
       # compiler for that emit target; every other row is always available. On any other ref the
-      # compilers come from the branch's binaries/, so every row is available (no release is read).
+      # compilers come from the branch (committed hosts, CI-built boards), so every row is available (no release is read).
       - name: Check for a released compiler
         id: release
         env:
@@ -202,8 +485,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/install_trial_compiler.sh "${{ matrix.target }}"
 
-      - name: Use the compilers committed in this branch
+      - name: Download the cross compiler built in this run
+        if: github.ref != 'refs/heads/main' && (matrix.target == 'ESP32-S3_raw' || matrix.target == 'STM32-L476RG_raw')
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-cross-${{ matrix.target }}
+          path: ${{ runner.temp }}/ci-cross
+
+      - name: Use the compilers of this branch
         if: github.ref != 'refs/heads/main'
+        env:
+          # A board shard uses the cross compiler built in this run (its build job); hosts use committed ones.
+          SILICA_CI_CROSS_DIR: ${{ runner.temp }}/ci-cross
+          SILICA_CI_BUILT_FROM: ${{ github.sha }}
         run: bash .github/scripts/use_branch_compiler.sh "${{ matrix.target }}"
 
       - name: Run this shard
