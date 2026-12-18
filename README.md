@@ -81,7 +81,7 @@ Tutorials (actors, regions, lists, blocks, and related topics) are in [tutorials
 
 These steps build the self-hosted toolchain ([roadmap](ROADMAP.md) Track 1). The same instructions, with more detail, are on the project site: [Build and test the compiler](https://yenrab.github.io/silica/build-and-test/).
 
-The compiler is written in Silica and builds itself. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` (an ordinary macOS build uses `binaries/silica-compiler`, Linux still uses the seed for now; a fixed-point run starts from `binaries/seed-compiler`) compiles the sources in [compiler/src/](compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte — the **fixed point**. Nothing in the build path is written in Rust and nothing needs `cargo`; the retired Rust bootstrap lives only in the repository's history.
+The compiler is written in Silica and builds itself. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` (an ordinary build uses the latest built compiler: `binaries/silica-compiler` on macOS, `binaries/silica-compiler-linux_<arch>` on Linux; a fixed-point run starts from `binaries/seed-compiler`) compiles the sources in [compiler/src/](compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte — the **fixed point**. Nothing in the build path is written in Rust and nothing needs `cargo`; the retired Rust bootstrap lives only in the repository's history.
 
 ### Platforms
 
