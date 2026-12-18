@@ -165,3 +165,9 @@ ln -sfn "$target" "$SCRIPT_DIR/$link"
 
 echo "✅ Installed $kind${emit_target:+ ($emit_target)} compiler: binaries/$target"
 echo "   binaries/$link -> $target"
+
+# Thin binaries/: drop older files of this kind+platform (keeps the newest SILICA_KEEP_COMPILERS,
+# default 2, this file and every link target). A pruning problem never fails the install.
+if [[ -x "$SCRIPT_DIR/prune_compilers.bash" ]]; then
+    "$SCRIPT_DIR/prune_compilers.bash" --only "${target#silica-??????-}" --keep-file "$target" || echo "install_compiler: pruning failed (ignored)" >&2
+fi
