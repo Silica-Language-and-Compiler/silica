@@ -59,19 +59,22 @@ export TRIAL_BUILD
 include $(THIS_DIR)emit_target.mk
 
 BINARIES_DIR := $(abspath $(THIS_DIR)../../binaries)
-# On a macOS host, ordinary builds for every target use the latest built compiler
-# (binaries/silica-compiler), not the fixed-point seed, which only moves on a fixed-point run and
+# Ordinary builds for every target (the host target and both board cross targets) use the latest
+# built compiler for this host, not the fixed-point seed, which only moves on a fixed-point run and
 # so lags the runtime and code generator. The explicit fixed-point targets (gen1, gen2, fixpoint)
-# pass the seed on their own. Linux hosts keep the earlier default for now (Linux follows later):
-# the board cross compilers (ESP32-S3_raw, STM32-L476RG_raw) use binaries/silica-compiler because
-# the seed is too old for the board packs' sum return types; every other target uses the seed.
+# pass the seed on their own. The latest built compiler is:
+#   macOS   binaries/silica-compiler
+#   Linux   binaries/silica-compiler-<host emit target>: silica-compiler-linux_x86_64 or
+#           silica-compiler-linux_aarch64 (SILICA_HOST_EMIT_TARGET, from the platform table).
+#           binaries/silica-compiler is the macOS link in a checkout, so Linux does not use it.
+#           install_compiler.bash and update_silica_compiler_link.bash move this link.
+# SILICA_COMPILER on the command line or in the environment overrides it.
 ifeq ($(HOST_UNAME_S),Darwin)
-SILICA_COMPILER ?= $(BINARIES_DIR)/silica-compiler
-else ifneq ($(filter ESP32-S3_raw STM32-L476RG_raw,$(TARGET)),)
-SILICA_COMPILER ?= $(BINARIES_DIR)/silica-compiler
+SILICA_LATEST_COMPILER := $(BINARIES_DIR)/silica-compiler
 else
-SILICA_COMPILER ?= $(BINARIES_DIR)/seed-compiler
+SILICA_LATEST_COMPILER := $(BINARIES_DIR)/silica-compiler-$(SILICA_HOST_EMIT_TARGET)
 endif
+SILICA_COMPILER ?= $(SILICA_LATEST_COMPILER)
 SILICA_LINK_SH := $(abspath $(THIS_DIR)../../trials/silica_link.sh)
 # assembly's per-unit compiler log is rewritten by this filter (terminal bar, or one
 # line per stage under CI). SILICA_PROGRESS=off on the make command line keeps the raw log.
@@ -238,8 +241,9 @@ all: clean build
 check-seed:
 	@if [ ! -x "$(SILICA_COMPILER)" ]; then \
 		echo "Missing compiler host: $(SILICA_COMPILER)"; \
-		echo "On macOS, ordinary builds use the latest built compiler (silica-compiler). Link it to the newest compiler (lowest NNNNNN):"; \
-		echo "  (cd $(BINARIES_DIR) && ln -sfn silica-<NNNNNN>-<platform> $$(basename $(SILICA_COMPILER)))"; \
+		echo "Ordinary builds use the latest built compiler for this host ($(SILICA_LATEST_COMPILER))."; \
+		echo "Link it to the newest compiler for this host (lowest NNNNNN):"; \
+		echo "  (cd $(BINARIES_DIR) && ln -sfn silica-<NNNNNN>-<platform> $$(basename $(SILICA_LATEST_COMPILER)))"; \
 		echo "Available compilers:"; \
 		ls "$(BINARIES_DIR)" | grep -E '^silica-[0-9]{6}-[a-z0-9-]+$$' | grep -v -- '-seed-' | sort | sed 's/^/  /' || true; \
 		exit 1; \
@@ -830,7 +834,7 @@ help:
 	@echo "  check-seed                ensure the build compiler ($(SILICA_COMPILER)) exists"
 	@echo ""
 	@echo "Paths"
-	@echo "  Build compiler: $(SILICA_COMPILER)  (macOS: latest built; Linux: seed; gen1/fixpoint use seed-compiler)"
+	@echo "  Build compiler: $(SILICA_COMPILER)  (the latest built compiler for this host; gen1/fixpoint use seed-compiler)"
 	@echo "  Emitter root:   $(EMITTER_ROOT)"
 	@echo "  This tree:      $(THIS_DIR)"
 	@echo "  Build dir:      $(BUILD_DIR)"

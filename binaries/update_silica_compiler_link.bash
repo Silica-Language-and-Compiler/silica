@@ -351,10 +351,19 @@ fi
 
 chmod +x "$latest_file"
 ln -sfn "$latest_file" silica-compiler
+# Linux builds use silica-compiler-<emit target> as the latest built compiler (compiler/src/Makefile).
+platform_link=""
+case "$selected_platform" in
+    linux-*)
+        platform_link="silica-compiler-${selected_platform//-/_}"
+        ln -sfn "$latest_file" "$platform_link"
+        ;;
+esac
 
 echo
 echo "Selected local platform: $selected_platform"
 echo "silica-compiler -> $latest_file"
+[[ -z "$platform_link" ]] || echo "$platform_link -> $latest_file"
 echo
 echo "silica-compiler is now the native compiler binary for this local host."
 echo "This selection is not a cross-compile target."

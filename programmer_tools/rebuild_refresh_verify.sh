@@ -310,7 +310,7 @@ do_remote() {
             echo "  $conn has no seed; sending $(basename "$seed")"
             ssh -o BatchMode=yes "$conn" "mkdir -p $rpath/binaries" 2>/dev/null
             if scp -q "$seed" "$conn:$rpath/binaries/$(basename "$seed")" 2>>"$LOG_DIR/$t-seed.log"; then
-                ssh -o BatchMode=yes "$conn" "cd $rpath/binaries && chmod +x $(basename "$seed") && ln -sfn $(basename "$seed") seed-compiler && ln -sfn $(basename "$seed") silica-compiler" \
+                ssh -o BatchMode=yes "$conn" "cd $rpath/binaries && chmod +x $(basename "$seed") && ln -sfn $(basename "$seed") seed-compiler && ln -sfn $(basename "$seed") silica-compiler && ln -sfn $(basename "$seed") silica-compiler-$t" \
                     >>"$LOG_DIR/$t-seed.log" 2>&1
             else
                 echo "  could not send a seed; the build will fail. See $LOG_DIR/$t-seed.log"

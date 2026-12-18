@@ -163,8 +163,18 @@ fi
 install -m 755 "$built" "$SCRIPT_DIR/$target"
 ln -sfn "$target" "$SCRIPT_DIR/$link"
 
+# On a Linux host, ordinary builds use binaries/silica-compiler-<emit target> (the committed,
+# per-platform link; binaries/silica-compiler is the macOS link in a checkout), so a selfhost
+# install keeps that link at the latest built compiler too.
+platform_link=""
+if [[ "$kind" == "selfhost" && "$platform" == linux-* ]]; then
+    platform_link="silica-compiler-${platform//-/_}"
+    ln -sfn "$target" "$SCRIPT_DIR/$platform_link"
+fi
+
 echo "✅ Installed $kind${emit_target:+ ($emit_target)} compiler: binaries/$target"
 echo "   binaries/$link -> $target"
+[[ -z "$platform_link" ]] || echo "   binaries/$platform_link -> $target"
 
 # Thin binaries/: drop older files of this kind+platform (keeps the newest SILICA_KEEP_COMPILERS,
 # default 2, this file and every link target). A pruning problem never fails the install.

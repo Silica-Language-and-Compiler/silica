@@ -340,9 +340,9 @@ mkdir -p "$LOG_DIR"
 
 # ---------------------------------------------------------------- local helpers
 
-# On macOS, compiler/src is built by the latest built compiler, binaries/silica-compiler, so that
-# is the link that must exist; binaries/seed-compiler is then only for fixed-point runs. Elsewhere
-# (Linux; follows later) compiler/src still compiles with binaries/seed-compiler.
+# compiler/src is built by the latest built compiler: binaries/silica-compiler on macOS,
+# binaries/silica-compiler-<emit target> on Linux (silica-compiler-linux_x86_64 / _aarch64), so that
+# is the link that must exist; binaries/seed-compiler is then only for fixed-point runs.
 compiler_here() {
     [ -x "$BIN/update_silica_compiler_link.bash" ] && \
         bash "$BIN/update_silica_compiler_link.bash" >"$LOG_DIR/seed-link.log" 2>&1
@@ -357,7 +357,9 @@ compiler_here() {
     if [ "$(uname -s)" = Darwin ]; then
         [ -e "$BIN/silica-compiler" ]
     else
-        [ -e "$BIN/seed-compiler" ]
+        local llink="$BIN/silica-compiler-$HOST_TARGET"
+        [ -e "$llink" ] || { [ -n "$native" ] && ln -sf "$(basename "$native")" "$llink"; }
+        [ -e "$llink" ] && [ -e "$BIN/seed-compiler" ]
     fi
 }
 
@@ -495,7 +497,7 @@ echo "== build compiler here"
 if [ "$BUILD_HERE" = 0 ]; then
     echo "  nothing is built here this run; skipping the compiler check"
 elif compiler_here; then
-    if [ "$(uname -s)" = Darwin ]; then bl=silica-compiler; else bl=seed-compiler; fi
+    if [ "$(uname -s)" = Darwin ]; then bl=silica-compiler; else bl=silica-compiler-$HOST_TARGET; fi
     echo "  compiler: $(basename "$(readlink "$BIN/$bl" 2>/dev/null || echo "$BIN/$bl")")"
 else
     cat >&2 <<EOF
