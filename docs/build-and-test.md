@@ -22,7 +22,7 @@ Everything between here and those two sections is for compiler work.
 
 ## The compiler builds itself
 
-Silica's compiler is written in Silica. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` compiles the sources in [compiler/src/](https://github.com/yenrab/silica/tree/main/compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte. That last step is the **fixed point**, and it is what a finished build means. The binary that starts the chain is reached through `binaries/seed-compiler`, and a finished build becomes the next one.
+Silica's compiler is written in Silica. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` compiles the sources in [compiler/src/](https://github.com/yenrab/silica/tree/main/compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte. That last step is the **fixed point**, and it is what a finished build means. On macOS an ordinary build uses the latest built compiler, `binaries/silica-compiler`; Linux hosts still use the seed for now. The fixed-point chain starts from the binary reached through `binaries/seed-compiler`, and a finished fixed-point build becomes the next one.
 
 Nothing in the build path is written in Rust, and nothing needs `cargo`. The retired Rust bootstrap lives only in the repository's history.
 
@@ -348,7 +348,7 @@ Nothing above is needed to compile Silica programs. A checkout already carries b
 | ---- | ----------------- |
 | `binaries/silica-compiler` | The newest compiler that runs on **this** machine and emits code for it. This is the one applications use. |
 | `binaries/silica-compiler-<emit target>` | The newest compiler that runs here and emits code for another target, for example `binaries/silica-compiler-ESP32-S3_raw`. |
-| `binaries/seed-compiler` | The compiler used to **build the compiler**. It advances only when a build reaches its fixed point. Nothing else uses it. |
+| `binaries/seed-compiler` | The compiler a **fixed-point run** starts from (`make gen1`, `make fixpoint`). It advances only when a build reaches its fixed point. Ordinary macOS builds do not use it; Linux builds still do. |
 
 A compiler binary is named `silica-<NNNNNN>-<platform>`, for example `silica-999970-macos-applesilicon`. `<platform>` is where the binary **runs**; a cross compiler carries the emit target as an extra token, `silica-<NNNNNN>-<emit_target>-<platform>`, and a compiler published for building the compiler carries `seed`, `silica-<NNNNNN>-seed-<platform>`. `<NNNNNN>` is a generation counter that counts **down**: the lowest number is the newest build. Each kind is numbered independently and their links never cross.
 
@@ -392,7 +392,7 @@ The scripts drive the Makefile in [compiler/src/](https://github.com/yenrab/sili
 
 | Command (run in `compiler/src/`) | What it does |
 | -------------------------------- | ------------ |
-| `make` / `make build` | Full build with `binaries/seed-compiler`: config → compile → objects → link → install. |
+| `make` / `make build` | Full build with `binaries/silica-compiler` (the latest built compiler; Linux hosts still use `binaries/seed-compiler`): config → compile → objects → link → install. |
 | `make gen1` | Build the compiler with `binaries/seed-compiler`, and keep the result as `binaries/silica-gen1`. |
 | `make gen2` | Build it again with `binaries/silica-gen1`, and keep the result as `binaries/silica-gen2`. Every unit is recompiled: the compiler binary is a staleness input, so there is no incremental path between generations. |
 | `make fixpoint` | Build gen3 with gen2 and pass only if gen3 is byte-identical to gen2 (see below). |

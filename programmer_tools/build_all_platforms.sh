@@ -340,9 +340,10 @@ mkdir -p "$LOG_DIR"
 
 # ---------------------------------------------------------------- local helpers
 
-# compiler/src compiles with binaries/seed-compiler, so that is the link that must exist.
-# binaries/silica-compiler is what applications and the trials use; keep it current too.
-seed_here() {
+# On macOS, compiler/src is built by the latest built compiler, binaries/silica-compiler, so that
+# is the link that must exist; binaries/seed-compiler is then only for fixed-point runs. Elsewhere
+# (Linux; follows later) compiler/src still compiles with binaries/seed-compiler.
+compiler_here() {
     [ -x "$BIN/update_silica_compiler_link.bash" ] && \
         bash "$BIN/update_silica_compiler_link.bash" >"$LOG_DIR/seed-link.log" 2>&1
     local native
@@ -353,7 +354,11 @@ seed_here() {
         [ -n "$seed" ] || seed="$native"
         [ -n "$seed" ] && ln -sf "$(basename "$seed")" "$BIN/seed-compiler"
     fi
-    [ -e "$BIN/seed-compiler" ]
+    if [ "$(uname -s)" = Darwin ]; then
+        [ -e "$BIN/silica-compiler" ]
+    else
+        [ -e "$BIN/seed-compiler" ]
+    fi
 }
 
 local_build() {  # $1 = emit target
@@ -482,18 +487,19 @@ remote_build_and_fixpoint() {  # $1 = target, $2 = user@host, $3 = remote repo p
 declare -a ok=() bad=()
 
 echo
-# A seed is only needed when something is compiled on this machine.
+# A compiler is only needed when something is compiled on this machine.
 BUILD_HERE=0
 { [ "$BUILD_NATIVE" = 1 ] || [ -n "$RAW_TARGETS" ]; } && BUILD_HERE=1
 
-echo "== seed compiler here"
+echo "== build compiler here"
 if [ "$BUILD_HERE" = 0 ]; then
-    echo "  nothing is built here this run; skipping the seed check"
-elif seed_here; then
-    echo "  seed: $(basename "$(readlink "$BIN/seed-compiler" 2>/dev/null || echo "$BIN/seed-compiler")")"
+    echo "  nothing is built here this run; skipping the compiler check"
+elif compiler_here; then
+    if [ "$(uname -s)" = Darwin ]; then bl=silica-compiler; else bl=seed-compiler; fi
+    echo "  compiler: $(basename "$(readlink "$BIN/$bl" 2>/dev/null || echo "$BIN/$bl")")"
 else
     cat >&2 <<EOF
-No seed compiler for $HOST_PLATFORM in binaries/, so this machine cannot start.
+No compiler for $HOST_PLATFORM in binaries/, so this machine cannot start.
 Run this script on a machine that has one and name this machine with
 --remote $HOST_TARGET=<user@host>: it will hand a first compiler over.
 EOF
