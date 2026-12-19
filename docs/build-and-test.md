@@ -485,7 +485,7 @@ Before pushing, run locally only the suites a change adds or affects, on the hos
 - **Trust the totals.** If the `fail:` count is higher than the number of listed lines, a suite failed as a whole (for example its batch compile aborted on one trial) and has no per-trial lines; open that suite's `.integrate_log` for the reason.
 - **`missing executable (assemble/link failed earlier)`** on hundreds of trials in one suite usually means a single `.sams` in that suite failed to assemble; the `assemble failed` line names it.
 - **Assembly drift** (`.sams differs from .ascomp`, reported only with `TRIAL_CHECK_ASCOMP=1`) with matching runtime output is expected after an emitter change; the report prints the first differing lines. Goldens are never regenerated automatically: copy a trial's `.sams` over its `.ascomp` only after confirming the runtime result, and use `make record-golden SUB_TRIALS=<leaf>` in `ordered_data_structures/` for those leaves.
-- `trials/count_trial_files.sh` prints how many golden files (`.ascomp`, `.scout`, `.golden_fail`) the tree holds.
+- `trials/count_trial_files.sh` prints how many golden files (`.scout`, `.golden_fail`) the tree holds.
 
 Other useful targets in `trials/`:
 
