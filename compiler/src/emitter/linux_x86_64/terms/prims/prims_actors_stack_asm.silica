@@ -120,6 +120,13 @@ silica_rt_max_map_count:
 	.zero	8
 	.data
 	.p2align	3
+# The stack size a :dangerous actor's thread is created with (pthread_attr_setstacksize in
+# silica_rt_actor_spawn and silica_rt_actor_spawn_linked): 128 KB for the thread itself plus what glibc
+# carves out of a thread's stack, the program's static TLS, the thread control block and the guard page.
+# Measured once by silica_rt_stack_runtime_init; 128 KB until then.
+	.globl	silica_rt_dangerous_thread_stack
+silica_rt_dangerous_thread_stack:
+	.quad	0x20000
 	.globl	silica_rt_reservation_exceeded_atom
 silica_rt_reservation_exceeded_atom:
 	.quad	";
@@ -163,6 +170,7 @@ silica_rt_stack_runtime_init:
 # count, the machine's core counts, the :release_when_idle period and the idle-stack budget (header).
 # _SC_PAGESIZE = 30, _SC_PHYS_PAGES = 85; struct sysinfo (112 B): totalswap @64, mem_unit (u32) @104.
 # Frame: [rbp - 8] = &silica_rt_stack_init_done (x19), [rbp - 16] = page (x20);
+# [rbp - 24] = the static TLS total silica_rt_tls_phdr_cb adds up;
 # [rsp + 32] = pages * page, [rsp + 48 .. 160) = struct sysinfo. The Apple module's x21 (the value
 # being parsed) is r10 here: each parse loop and what it stores run between calls, nothing crosses one.
 	push	rbp
@@ -394,10 +402,63 @@ Lsri_ffi_have:
 	neg	rcx
 	and	r10, rcx
 	mov	QWORD PTR [rip + silica_rt_ffi_stack_bytes], r10
+# The stack of a :dangerous actor's thread (silica_rt_dangerous_thread_stack). glibc places the static
+# TLS of every object loaded at start-up, its own surplus, the thread control block and the guard page
+# inside the stack a thread is created with, and refuses the thread (EINVAL) when they do not fit. So
+# the size is 128 KB plus the sum over the loaded objects of their PT_TLS p_memsz rounded up to p_align
+# (dl_iterate_phdr, silica_rt_tls_phdr_cb), plus 16 KB for the surplus and the control block, plus one
+# page for the guard, that addition rounded up to whole pages: the thread keeps its 128 KB whatever the
+# program's static TLS.
+	mov	QWORD PTR [rbp - 24], 0
+	lea	rdi, [rip + silica_rt_tls_phdr_cb]
+	lea	rsi, [rbp - 24]
+	call	silica_rt_nc_dl_iterate_phdr
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rax, QWORD PTR [rbp - 24]
+	lea	rax, [rax + rcx + 0x4000]
+	lea	rax, [rax + rcx - 1]
+	neg	rcx
+	and	rax, rcx
+	add	rax, 0x20000
+	mov	QWORD PTR [rip + silica_rt_dangerous_thread_stack], rax
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax], 1
 Lsri_done:
 	leave
+	ret
+	.globl	silica_rt_tls_phdr_cb
+	.p2align	2
+silica_rt_tls_phdr_cb:
+# The dl_iterate_phdr callback of silica_rt_stack_runtime_init, called by the C library once per loaded
+# object, so it follows the C convention and not the runtime's: rdi = struct dl_phdr_info * (dlpi_phdr
+# @16, dlpi_phnum (u16) @24), rsi = its size, rdx = the u64 total; eax = 0 goes on to the next object.
+# Every PT_TLS (p_type 7) program header's p_memsz, rounded up to its p_align (a power of two; 0 and 1
+# mean none), is added to the total. Elf64_Phdr (56 B): p_type (u32) @0, p_memsz @40, p_align @48.
+# Leaf: no frame, caller-saved registers only.
+	mov	rax, QWORD PTR [rdi + 16]
+	movzx	ecx, WORD PTR [rdi + 24]
+	test	rax, rax
+	jz	Ltpc_done
+Ltpc_next:
+	test	ecx, ecx
+	jz	Ltpc_done
+	cmp	DWORD PTR [rax], 7
+	jne	Ltpc_step
+	mov	r8, QWORD PTR [rax + 40]
+	mov	r9, QWORD PTR [rax + 48]
+	cmp	r9, 1
+	jbe	Ltpc_add
+	lea	r8, [r8 + r9 - 1]
+	neg	r9
+	and	r8, r9
+Ltpc_add:
+	add	QWORD PTR [rdx], r8
+Ltpc_step:
+	add	rax, 56
+	dec	ecx
+	jmp	Ltpc_next
+Ltpc_done:
+	xor	eax, eax
 	ret
 	.globl	silica_rt_stack_now_ns
 	.p2align	2
@@ -1641,6 +1702,16 @@ silica_rt_nc_dladdr:
 	call	dladdr
 	jmp	silica_rt_nc_out
 1:	jmp	dladdr
+	.globl	silica_rt_nc_dl_iterate_phdr
+	.p2align	4
+silica_rt_nc_dl_iterate_phdr:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	dl_iterate_phdr
+	jmp	silica_rt_nc_out
+1:	jmp	dl_iterate_phdr
 	.globl	silica_rt_nc_exit
 	.p2align	4
 silica_rt_nc_exit:
