@@ -1,0 +1,142 @@
+// Dangerous-actor thread vs static TLS (140,000 bytes of __thread data in the program's C unit).
+//
+// On Linux (glibc) a thread's static TLS block is carved out of the thread's own stack, and the
+// runtime gives every dangerous actor's thread a 128 KiB stack (pthread_attr_setstacksize 0x20000).
+// When the program's PT_TLS segment plus the guard page and a small minimum no longer fit in that
+// stack, pthread_create returns EINVAL without making a system call and the runtime ends the spawn
+// with (:explicit, :thread_limit). macOS keeps TLS apart from the thread stack. The stdlib's console
+// and sockets wrappers each carry a 64 KiB __thread buffer, so a program linking both is over the
+// line without any code of its own.
+//
+// The golden records the correct behaviour on every target: the dangerous actor starts, runs the C
+// function that touches the TLS, and its result 42 reaches the sink. A target that refuses the thread fails this trial.
+//
+// Shape: main starts a supervisor whose one :dangerous row child runs the C function.
+//
+// Expected: 42, done, then status 0.
+
+module dangerous_tls_large_supervised;
+
+use Supervisor;
+
+wrapper_meta "dangerous_exposure_source/other/silica_tls_n140000.meta";
+
+foreign c_wrapper "silica_tls_touch"
+fn touch_raw(x: int64) -> int64;
+
+impl DangerousTlsLargeSupervisedSup for Supervisor;
+
+fn result_sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        print_int64(msg);
+        println("");
+        println("done")
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// The dangerous child: runs the C function that touches the program's static TLS and sends the result
+// (silica_tls_touch(40) is 42 on a fresh thread) to the registered sink.
+fn tls_worker(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref) {
+    sequence proc[external_danger, concurrency]
+        v: int64 <- touch_raw(40);
+        _: boolean <- cast_registered(:tls_sink, v impl ActorMessage {})
+    produces
+        pure (:no_reply, reply_to)
+    end
+}
+
+fn init(_initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 60 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, reply_to: actor_ref) -> (:no_reply, actor_ref),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- [
+            {
+                id: :dangerous_tls_worker,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: tls_worker,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :dangerous, state_policy: state_policy(:keep_state_area)
+            }
+        ]
+    produces
+        pure (flags, children)
+    end
+}
+
+// main starts the supervisor, whose one :dangerous row child gets its thread here; a refused thread
+// ends the supervisor's start-up. Then one message to the child.
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        _: actor_ref <- spawn_registered(0, result_sink, :tls_sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: supervisor_ref <- spawn_registered_supervisor(DangerousTlsLargeSupervisedSup, 0, :dangerous_tls_large_supervised, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast_dangerous_registered(:dangerous_tls_worker, 0 impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4): registered before anything is started (E2236).
+// region_dump_limit is called once at registration; 0 disables region dumps.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// A registered reporter receives every report the runtime would otherwise write to stderr, so it
+// writes the report there itself and ends the program with status 70: a refused thread ends the trial
+// at once instead of leaving main waiting for a sink message that never comes.
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(70)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// Spawns the FailureReporter and registers it.
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure registered
+    end
+}
