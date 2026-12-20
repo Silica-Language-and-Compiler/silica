@@ -214,6 +214,15 @@ These are the places that today assume caller and callee frames are contiguous.
   otherwise `silica_rt_frame_clear_span(SP, X29)` clears `[SP, top of SP's chunk)`, every chunk between
   in full, and `[base + 64 of X29's chunk, X29)`, all with cache-allocating stores (the memory is reused at
   once).
+- A prepend's "is the list's chunk in the prepending frame" test (`L_list_prepend_bytes`, which decides
+  whether a pointer element may go into the chunk's free slot in place) is the same range. Added
+  2026-12-20: it was the address test `SP <= chunk < X29` alone, which a frame lying across two chunks
+  turns into "anything the host mapped between the two chunks" (the actor's state area, in the report:
+  the element's pointer went into the state's list chunk, which the evacuation rightly takes for old,
+  and was lost with the callee's frame). The address test now runs only when `SP <= X29` and both are
+  within the chunk the context names (the entry check's arithmetic); otherwise
+  `silica_rt_frame_holds(address)` walks the frame's parts as `silica_rt_frame_clear_span` does and
+  answers. Trial: `stack_chunks_addition/prepend_state_list_frame_across_chunks`.
 
 ## 7. The state area (D4, superseded 2026-12-04)
 

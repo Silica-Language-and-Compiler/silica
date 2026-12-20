@@ -628,7 +628,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
 //
 // A free slot in front of the old list is taken only when the old list owns that frontier (the claim
 // rule below) and, for an element that can be a pointer, only when the chunk is in the caller's own
-// frame ([SP, caller's X29)): a chunk in an older frame, the heap or a mailbox region must never point
+// frame (L_list_prepend_bytes decides): a chunk in an older frame, the heap or a mailbox region must never point
 // at a node of a younger frame, or an evacuation that leaves the old chunk where it is would lose it.
 // Such a prepend copies the old list's part of the chunk into the new frame chunk instead.
 // Chunk: [data: chunk_data_bytes][next chunk][claim]. The claim word is the lowest data offset
@@ -767,13 +767,26 @@ fn emit_list_prepend_helper() -> string {
 // X2 = the tail handle (0 = nil), X4 = CDATA, X14 = 1 when an element can be a pointer (else 0), SP and
 // X29 the prepending frame's. The element goes into the free slot in front of the tail's first element
 // when the tail has one, owns that frontier (claim == its cursor) and, for a pointer element, its
-// chunk lies in the prepending frame ([SP, X29)): then X16 = 32 (the handle) and X14 bit 1 is set.
-// Otherwise X16 = 32 + (CDATA + 16 rounded up to 16): the handle and a new or copied chunk. Leaf;
+// chunk lies in the prepending frame: then X16 = 32 (the handle) and X14 bit 1 is set.
+// Otherwise X16 = 32 + (CDATA + 16 rounded up to 16): the handle and a new or copied chunk.
 // X6, X7 and X9 change (the helper's temporaries).
+//
+// "In the prepending frame" is [SP, X29) only while the two are in one piece of stack. On stack chunks
+// (hosted_chained_stack_chunks.md) a frame that took its dynamic part or adopted a callee in a deeper
+// chunk has its X29 in one chunk and its SP in another, and between the two addresses lies whatever
+// the host mapped there: the actor's state area, a mailbox buffer, an older chunk of the same stack.
+// A chunk of a list there passed the address test (2026-12-20, trials/stack_chunks_addition/
+// prepend_state_list_frame_across_chunks) and took a pointer to a node of this frame, which the
+// evacuation at the frame's return (prims_memory L_ev_frame), right to take that chunk for an old one,
+// left behind. So the address test runs only when both ends are known to be in one chunk: SP <= X29,
+// and X29 and SP within the chunk the context names ([X28] its top, [X28, #8] its span, the entry
+// check's arithmetic; both words are ~0 in the context of a thread that is not on chunks, which no
+// address fails). Otherwise the runtime walks the frame chunk by chunk (silica_rt_frame_holds,
+// prims_actors_stack_asm: X16 = 1 when the chunk is the frame's).
 fn emit_list_prepend_bytes_helper() -> string {
     concat(
-    "L_list_prepend_bytes:\n    MOV X16, #32\n    CBZ X2, L_lpb_chunk\n    LDR X6, [X2, #16]\n    CBZ X6, L_lpb_chunk\n    LDR X7, [X2, #8]\n    TBZ X14, #0, L_lpb_claim\n    MOV X9, SP\n    CMP X7, X9\n    B.LO L_lpb_chunk\n    CMP X7, X29\n    B.HS L_lpb_chunk\n",
-    "L_lpb_claim:\n    ADD X9, X7, X4\n    LDR X9, [X9, #8]\n    CMP X9, X6\n    B.NE L_lpb_chunk\n    ORR X14, X14, #2\n    RET\nL_lpb_chunk:\n    ADD X9, X4, #31\n    AND X9, X9, #0xFFFFFFFFFFFFFFF0\n    ADD X16, X16, X9\n    RET\n"
+    "L_list_prepend_bytes:\n    CBZ X2, L_lpb_chunk\n    LDR X6, [X2, #16]\n    CBZ X6, L_lpb_chunk\n    LDR X7, [X2, #8]\n    TBZ X14, #0, L_lpb_claim\n    MOV X9, SP\n    CMP X29, X9\n    B.LO L_lpb_span\n    LDR X16, [X28]\n    CMP X29, X16\n    B.HI L_lpb_span\n    SUB X16, X16, X9\n    LDR X9, [X28, #8]\n    CMP X16, X9\n    B.HI L_lpb_span\n    MOV X9, SP\n    CMP X7, X9\n    B.LO L_lpb_chunk\n    CMP X7, X29\n    B.HS L_lpb_chunk\n",
+    "L_lpb_claim:\n    ADD X9, X7, X4\n    LDR X9, [X9, #8]\n    CMP X9, X6\n    B.NE L_lpb_chunk\n    ORR X14, X14, #2\n    MOV X16, #32\n    RET\nL_lpb_chunk:\n    ADD X9, X4, #31\n    AND X9, X9, #0xFFFFFFFFFFFFFFF0\n    ADD X16, X9, #32\n    RET\nL_lpb_span:\n    MOV X16, X7\n    STR X30, [SP, #-16]!\n    BL silica_rt_frame_holds\n    LDR X30, [SP], #16\n    CBNZ X16, L_lpb_claim\n    B L_lpb_chunk\n"
     )
 }
 
