@@ -626,7 +626,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
 // X0 = rdi = a frame block of the caller's with bit 0 set when the element can be a pointer (chunk 15
 // phase 2): the new handle is block + 0 and a new or copied chunk block + 32, so nothing is allocated
 // here. A free slot of an older chunk takes a pointer element only when that chunk lies in the
-// caller's own frame ([rsp, caller's rbp)); otherwise the prepend copies on write (see the AArch64 helper).
+// caller's own frame (L_list_prepend_bytes decides); otherwise the prepend copies on write (see the AArch64 helper).
 // Returns X0 = rdi = new list handle. Temps: X6 r14, X7 r15, X8 rbx, X9 r10, X10 r11, X11 r12,
 // X12 r13, X13 rax. The helper calls nothing (every block is the caller's frame block); its live values
 // sit in the 16-byte stack slots the AArch64 code already used.
@@ -640,11 +640,24 @@ fn emit_list_prepend_helper() -> string {
 // X2 = rdx the tail handle (0 = nil), X4 = r8 CDATA, rdi = 1 when an element can be a pointer (else 0),
 // rbp the prepending frame's (rsp is that frame's less the return address). The element goes into the
 // free slot in front of the tail's first element when the tail has one, owns that frontier (claim ==
-// its cursor) and, for a pointer element, its chunk lies in the prepending frame ([rsp, rbp)): then
+// its cursor) and, for a pointer element, its chunk lies in the prepending frame: then
 // rax = 32 (the handle) and rdi bit 1 is set. Otherwise rax = 32 + (CDATA + 16 rounded up to 16): the
-// handle and a new or copied chunk. Leaf; r14 and r15 change (the helper's temporaries).
+// handle and a new or copied chunk. r14 and r15 change (the helper's temporaries).
+//
+// "In the prepending frame" is [rsp, rbp) only while the two are in one piece of stack. On stack chunks
+// (hosted_chained_stack_chunks.md) a frame that took its dynamic part or adopted a callee in a deeper
+// chunk has its rbp in one chunk and its rsp in another, and between the two addresses lies whatever
+// the host mapped there: the actor's state area, a mailbox buffer, an older chunk of the same stack.
+// A chunk of a list there passed the address test (2026-12-20, trials/stack_chunks_addition/
+// prepend_state_list_frame_across_chunks) and took a pointer to a node of this frame, which the
+// evacuation at the frame's return (prims_memory L_ev_frame), right to take that chunk for an old one,
+// left behind. So the address test runs only when both ends are known to be in one chunk: rsp <= rbp,
+// and rbp and rsp within the chunk the thread's context names (silica_rt_stack_top and
+// silica_rt_stack_span, the entry check's arithmetic; both words are -1 on a thread that is not on
+// chunks, which no address fails). Otherwise the runtime walks the frame chunk by chunk
+// (silica_rt_frame_holds, prims_actors_stack_asm: ZF set when the chunk is the frame's).
 fn emit_list_prepend_bytes_helper() -> string {
-    "L_list_prepend_bytes:\n    mov eax, 32\n    test rdx, rdx\n    jz L_lpb_chunk\n    mov r14, QWORD PTR [rdx + 16]\n    test r14, r14\n    jz L_lpb_chunk\n    mov r15, QWORD PTR [rdx + 8]\n    test rdi, 1\n    jz L_lpb_claim\n    cmp r15, rsp\n    jb L_lpb_chunk\n    cmp r15, rbp\n    jae L_lpb_chunk\nL_lpb_claim:\n    cmp QWORD PTR [r15 + r8 + 8], r14\n    jne L_lpb_chunk\n    or rdi, 2\n    ret\nL_lpb_chunk:\n    lea rax, [r8 + 31]\n    and rax, -16\n    add rax, 32\n    ret\n"
+    "L_list_prepend_bytes:\n    test rdx, rdx\n    jz L_lpb_chunk\n    mov r14, QWORD PTR [rdx + 16]\n    test r14, r14\n    jz L_lpb_chunk\n    mov r15, QWORD PTR [rdx + 8]\n    test rdi, 1\n    jz L_lpb_claim\n    cmp rbp, rsp\n    jb L_lpb_span\n    mov rax, QWORD PTR fs:silica_rt_stack_top@tpoff\n    cmp rbp, rax\n    ja L_lpb_span\n    sub rax, rsp\n    cmp rax, QWORD PTR fs:silica_rt_stack_span@tpoff\n    ja L_lpb_span\n    cmp r15, rsp\n    jb L_lpb_chunk\n    cmp r15, rbp\n    jae L_lpb_chunk\nL_lpb_claim:\n    cmp QWORD PTR [r15 + r8 + 8], r14\n    jne L_lpb_chunk\n    or rdi, 2\n    mov eax, 32\n    ret\nL_lpb_chunk:\n    lea rax, [r8 + 31]\n    and rax, -16\n    add rax, 32\n    ret\nL_lpb_span:\n    mov rax, r15\n    call silica_rt_frame_holds\n    je L_lpb_claim\n    jmp L_lpb_chunk\n"
 }
 
 // Module-level helper: L_list_tail_helper (hand-written x86-64)
