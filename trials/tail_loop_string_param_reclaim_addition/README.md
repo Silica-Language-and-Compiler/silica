@@ -13,7 +13,24 @@ memory is bounded by a constant for a loop whose live data does not grow. String
 evacuated through one root block, so sharing between arguments is kept. The hosted targets are unchanged (no reclaim; their stack
 is large).
 
-Design: `/private/tmp/claude-501/s/494204194395/scratchpad/item20/fable_reclaim_notes.md` (section 2).
+Why it is safe and deterministic:
+
+- It is the existing frame evacuation (`silica_rt_ev_frame`, `compiler/design_documents/chunk15_stack_memory_design.md`) with
+  the loop in the role of the callee: the boundary is the loop floor (SP as the body was first entered); what lies under it is
+  new, everything else (the caller's nodes, state, mailbox buffers, literals) is old and never copied or moved. No new copier.
+- It is eligible only when every pointer-holding parameter has a type the copy descriptors follow (strings, lists, records,
+  tuples, distinguishable sums, refs, buffers). Type parameters, trait types, unbound `rec`, views and device windows keep
+  today's behaviour, as do mutual recursion and non-self tail calls.
+- All arguments are evacuated together through one root block pushed at the tail call, so two arguments that name one string,
+  or Lists that share a tail, are still one copy afterwards. A cell (ref, buffer) the caller also holds is old and stays put.
+- The threshold is a function of the program's own allocation history at a fixed point (the self tail call), with no timer or
+  collector thread, so the same program and input reclaim at the same points. Reclaiming at each doubling copies at most twice
+  the bytes the loop allocated, so a growing accumulator (trials 8 and 9) is not quadratic.
+- Where the in-place copy has no room (main's single 2 KiB chunk, or no fresh chunk for an actor), the reclaim changes nothing
+  and the loop goes on as before, trying again when its dynamic part has doubled. Chunk growth in actors is handled by taking a
+  fresh chunk after the deepest, copying, and returning the chunks in between.
+- The hosted targets are deliberately unchanged; turning it on there changes the memory and time profile of every compile and
+  needs its own measurement.
 
 Every trial runs on every target and expects the correct output. The small variant that tests the island construct itself, at 7
 and 20 turns, is `../native_emitter_islands_addition/string_rotate_tail_loop`. Each trial is one construct and prints one

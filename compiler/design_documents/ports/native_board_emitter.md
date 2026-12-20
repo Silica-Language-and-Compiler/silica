@@ -253,7 +253,7 @@ Covers: const, var, let; integer and bitwise arithmetic and comparisons on every
 **Slice 2: buffers, with bounds-check hoisting built in. Done 2026-12-12.**
 Covers: `read_buf`, `write_buf`, views, the byte-order word prims, `xor_buf`, `copy_buf`, shifts and rotates, prints, and a native `main` (section 3.7); the one-word index and shared abort stub; checks dropped only where they cannot fail. Loop hoisting is not done: see section 3.7 and open question 3. The fallback list is in section 3.7.
 
-Measured `.text` bytes (STM32-L476RG_raw, `item20/measure.sh`):
+Measured `.text` bytes (STM32-L476RG_raw; the `.text` bytes of each sample's compiled functions in the linked image, summed, e.g. with `arm-none-eabi-size` or `nm --size-sort` on the output):
 
 | Sample | Baseline | Slice 1 | Slice 2 |
 | --- | --- | --- | --- |
@@ -292,7 +292,7 @@ Per slice:
 
 1. **STM32 suites on the physical Nucleo.** The Nucleo trials run on the physical board (`TRIAL_TARGET=STM32-L476RG_raw`, `BOARD_PORT` set, `SILICA_BOARD_EMULATOR` unset), never in QEMU, with the native path on, and every golden output (`.scout`) must match. Trials are compared on output, not on assembly: the native emitter changes every `.ascomp` of a native function, which are refreshed under the usual golden rule once the `.sout` matches. Both paths mix in the same image, so suites must pass with the fallback list at its current size and with each slice's functions forced to the VR path (a switch) to isolate defects.
 2. **A new trial per construct** that the slice adds, each in its own directory if it is a compile-defect trial (a rejected unit aborts a suite's batch). Where a gap has no covering trial, one is written before the code.
-3. **Size against the baseline yardstick.** `item20/measure.sh` is run on the fixed samples (tag16, bulk_keccak_style_absorb, view_read_write, byte_order_read_values, train_int16_recur_0004) and compared with the table in section 1. Each slice reports the per-function change and the fallback count.
+3. **Size against the baseline yardstick.** The `.text` bytes of the fixed samples (tag16, bulk_keccak_style_absorb, view_read_write, byte_order_read_values, train_int16_recur_0004) are measured as in the slice 2 table (STM32-L476RG_raw, `.text` bytes of each sample's functions, via `size` or `nm --size-sort` on the linked image) and compared with the table in section 1. Each slice reports the per-function change and the fallback count.
 4. **Hosted trials** are unaffected (different emitters), but a slice that changes shared code (the colouring, the index range helper) runs the hosted suites too.
 5. **One run at a time.** All board runs are on the physical boards, one run at a time, announced first.
 
