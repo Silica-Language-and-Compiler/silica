@@ -1,6 +1,6 @@
 # native_emitter_supervisor_replies
 
-Trials of the native Thumb-2 emitter's slice 5d (PQC request item 20): `call_supervisor` reply records (`{ tag, child, status, children, count, child_info, error }`) bound, read and passed on in code the native emitter compiles.
+Trials of the native Thumb-2 emitter's slice 5d (native board emitter; design: compiler/design_documents/ports/native_board_emitter.md): `call_supervisor` reply records (`{ tag, child, status, children, count, child_info, error }`) bound, read and passed on in code the native emitter compiles.
 The suite runs on the STM32 Nucleo only (its `TRIAL_TARGETS`; `targets/ESP32-S3_raw.skip` skips it on the ESP32-S3 boards); outputs are compared with the `.scout` goldens through `compare_scout_normalized.sh`. There are no `.ascomp` goldens. Every trial also runs on the Mac host. Each `main` starts the failure reporter and a supervisor, does its calls, then `cast_exit(0)` and `wait_for_exit()` last.
 
 Run: `make -C native_emitter_supervisor_replies_addition integrate`, or `make integrate TRIAL_SUITES=native_emitter_supervisor_replies_addition TRIAL_TARGET=STM32-L476RG_raw` from `trials/`.

@@ -1,6 +1,6 @@
 # native_emitter_actors_addition
 
-Trials of the native Thumb-2 emitter's slice 4 (PQC request item 20): actor primitives (islands), behaviour results in the
+Trials of the native Thumb-2 emitter's slice 4 (native board emitter; design: compiler/design_documents/ports/native_board_emitter.md): actor primitives (islands), behaviour results in the
 reply buffer, handles, function-pointer constants, flat message blocks, the 4,096-byte slot-area cap and `==` / `!=` on sums.
 Design record: `compiler/design_documents/ports/native_board_emitter.md`, section 3.11. The suite runs on the STM32 Nucleo
 only (its `TRIAL_TARGETS`; `targets/ESP32-S3_raw.skip` skips it on the ESP32-S3 boards); outputs are compared with the

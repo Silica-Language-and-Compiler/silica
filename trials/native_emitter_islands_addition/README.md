@@ -1,6 +1,6 @@
 # native_emitter_islands_addition
 
-Trials of the native Thumb-2 emitter's slice 5a (PQC request item 20): runtime-call islands for strings and lists, 64-bit
+Trials of the native Thumb-2 emitter's slice 5a (native board emitter; design: compiler/design_documents/ports/native_board_emitter.md): runtime-call islands for strings and lists, 64-bit
 arithmetic and shifts, buffers with a run-time count, unit values (a case or call whose result nobody reads), handle words
 (`actor_ref_bits`, `atom_bits`) and the order in which the operands of a two-operand operation are evaluated.
 Design record: `compiler/design_documents/ports/native_board_emitter.md`. The suite runs on the STM32 Nucleo only (its

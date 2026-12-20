@@ -1,6 +1,6 @@
 # native_emitter_patterns_addition
 
-Trials of the native Thumb-2 emitter's pattern and sum code (PQC request item 20, slice 3b): `case` on tuple and
+Trials of the native Thumb-2 emitter's pattern and sum code (native board emitter, slice 3b; design: compiler/design_documents/ports/native_board_emitter.md): `case` on tuple and
 record scrutinees (nested sub-patterns, literal elements, bindings, wildcards, narrow integer reads, guards), sums
 with pointer variants (`:none | (:found, int64)`, `:none | { ... }`) as one-word parameters, bindings, arguments and
 results, atom-only sums as scalars, and unread pattern bindings. The suite runs on the STM32 Nucleo only (its

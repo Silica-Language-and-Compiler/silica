@@ -1,6 +1,6 @@
 # native_emitter_child_specs_addition
 
-Trials of the native Thumb-2 emitter's slice 5b (PQC request item 20): Supervisor child-spec record literals (`{ id, agent_type, initial_state, behavior, restart, shutdown, flavor, state_policy }`) built by init functions, by helper functions and by `main`.
+Trials of the native Thumb-2 emitter's slice 5b (native board emitter; design: compiler/design_documents/ports/native_board_emitter.md): Supervisor child-spec record literals (`{ id, agent_type, initial_state, behavior, restart, shutdown, flavor, state_policy }`) built by init functions, by helper functions and by `main`.
 Design record: `compiler/design_documents/ports/native_board_emitter.md`. The suite runs on the STM32 Nucleo only (its `TRIAL_TARGETS`; `targets/ESP32-S3_raw.skip` skips it on the ESP32-S3 boards); outputs are compared with the `.scout` goldens through `compare_scout_normalized.sh`. There are no `.ascomp` goldens. Every trial also runs on the Mac host. Each `main` starts the failure reporter and a supervisor, does its calls, then `cast_exit(0)` and `wait_for_exit()` last. `lib/CsNestedInnerSup.silica` is the inner supervisor of trial 5 (linked into every entry point, like `traits/` in supervisors_addition).
 
 Run: `make -C native_emitter_child_specs_addition integrate`, or `make integrate TRIAL_SUITES=native_emitter_child_specs_addition TRIAL_TARGET=STM32-L476RG_raw` from `trials/`.

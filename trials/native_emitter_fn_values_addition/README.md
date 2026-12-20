@@ -1,6 +1,6 @@
 # native_emitter_fn_values_addition
 
-Trials of the native Thumb-2 emitter's slice 5b (PQC request item 20): function values (`fn(..) -> R`) as parameters, bindings, results and record fields, calls through them, and behaviours passed as function-typed parameters.
+Trials of the native Thumb-2 emitter's slice 5b (native board emitter; design: compiler/design_documents/ports/native_board_emitter.md): function values (`fn(..) -> R`) as parameters, bindings, results and record fields, calls through them, and behaviours passed as function-typed parameters.
 Design record: `compiler/design_documents/ports/native_board_emitter.md`. The suite runs on the STM32 Nucleo only (its `TRIAL_TARGETS`; `targets/ESP32-S3_raw.skip` skips it on the ESP32-S3 boards); outputs are compared with the `.scout` goldens through `compare_scout_normalized.sh`. There are no `.ascomp` goldens. Every trial also runs on the Mac host, where the goldens are meant to hold too. A trial whose `main` returns normally ends its golden with the exit status, 0.
 
 Run: `make -C native_emitter_fn_values_addition integrate`, or `make integrate TRIAL_SUITES=native_emitter_fn_values_addition TRIAL_TARGET=STM32-L476RG_raw` from `trials/`.
