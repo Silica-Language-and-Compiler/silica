@@ -118,7 +118,7 @@ compiler/src/emitter/ESP32-S3_raw/board/tests/pins/hand/run_hand_app.sh device_t
 image with `board/tools/build_image.sh`, refuses to go on while another board run is active (the
 `trials/.integrate.lock.ESP32-S3_raw` lock, `trials/.board.lock`, processes of the board tools, the serial port in
 use), takes the target's trial lock, writes `RUN STARTING, jumper must be IN between <pins>` to the status file
-`/private/tmp/claude-501/-Volumes-2T-silica/e3b4f0ea-081d-496d-bfaa-fe5a90e42862/scratchpad/esp_status.txt`,
+`${TMPDIR:-/tmp}/silica_hand_status.txt` by default (set `HAND_STATUS_FILE` to use another file),
 waits 15 s (`--pause S`), checks again, loads the image (`stream_on_board.py`, which is `tools/run_on_board.py`
 with a live console), and streams the console. On `PULL THE JUMPER` (first line, and again at `10 s left`) and on
 `DONE` it plays `/System/Library/Sounds/Glass.aiff` and posts a macOS notification; at the end it writes
