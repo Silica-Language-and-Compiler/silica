@@ -3,12 +3,13 @@
 How many actors that do nothing can this machine hold? `main.silica` starts idle actors without end, in
 batches of 1,000, and prints the running total after each batch. The last total printed is the answer.
 
-**It is meant to exhaust the machine.** On the hosted targets every actor is still its own operating-system
-thread (until ROADMAP chunk 2's carrier threads), so the program uses threads, memory and address space
+**It is meant to exhaust the machine.** On the hosted targets actors run on carrier threads (one per logical
+core, many actors on each carrier), and an idle actor holds no stack memory, so the program uses memory
 until something gives out:
 
-- the operating system refuses another thread;
-- a stack reservation fails, and the spawner ends with `(:explicit, :stack_reserve_failed)`;
+- the host refuses a mapping for a stack chunk or a state segment, and the actor that needed it ends with
+  `(:explicit, :out_of_memory)`; on Linux the runtime then writes a line on standard error naming
+  `vm.max_map_count`, which a program with very many actors may need raised;
 - memory and swap run out, and the host's out-of-memory handling decides what to stop. That may be this
   program, or something else on the machine.
 
@@ -18,11 +19,14 @@ and Return. It is not a trial and is not run by any harness.
 ## The two knobs
 
 - `batch_size()`: how many actors each message starts (1,000).
-- `reserve_bytes()`: each idle actor's stack reservation (64 KB). With `0`, every actor reserves the
-  machine's memory plus swap of address space, so address space runs out first, after a few thousand
-  actors, and the number says little about memory. A small reserve measures what idle actors really cost.
+- `reserve_bytes()`: the first argument of `stack_policy`, an optional cap (64 KB here) on the bytes of the
+  actor's stack chunks and state segments (spec §15.1.2.2). `0` means no cap. Nothing is taken at spawn
+  either way, because stacks are chains of chunks that grow as used. An idle actor that passed a cap would end
+  with `(:explicit, :reservation_exceeded)`; these actors never do.
 
 ## Measured with `:release_when_idle` (2026-10-20, Apple Silicon)
+
+The figures in this section and the next were measured under the earlier reservation model, before the hosted chained stack chunks (spec §15.1.2.2, `hosted_chained_stack_chunks.md`). The example's behaviour now follows the chained-chunk model: the limit it reaches is the host's memory (or a refused mapping, `(:explicit, :out_of_memory)`), not address space or threads. The figures have not been re-measured, so read them as history.
 
 On a 16 GB, 10-core Mac, each actor sent one message right after spawn, reserve 65536, 1,000,000 idle actors:
 
@@ -105,7 +109,7 @@ terminal and type `exit`, or drive it with the harness: `python3 trials/carriers
 <dir>/ idle_actor_capacity out.txt "100000 idle actors" 1`, or `(sleep 20; echo exit) | ./idle_actor_capacity`.
 The last line of the output is the exit status, 0 after a clean stop.
 
-The compile, assemble and link steps were checked on 2026-10-08 with `silica-999955` (an 83 KB executable).
+The compile, assemble and link steps were checked on 2026-10-08 with the published compiler of that day (an 83 KB executable).
 Since 2026-10-11 `main` registers a FailureReporter before it starts the spawner (spec §15.4.13.4, error
 E2236 otherwise); the reporter writes each failure report to stderr, as the runtime did before. That version
 was compiled, assembled and linked again on 2026-10-16 with a private build of the current tree (a 106 KB

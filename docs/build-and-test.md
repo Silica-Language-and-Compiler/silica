@@ -8,7 +8,7 @@ permalink: /build-and-test/
 
 How to build Silica for every platform, for some of them, or for just the machine in front of you; how to run the trials on each platform; how to use the compiler that is already in the checkout without building anything; and where released compilers appear on GitHub.
 
-These steps build the self-hosted toolchain ([roadmap](https://github.com/yenrab/silica/blob/main/ROADMAP.md) Track 1). This page mirrors the [README](https://github.com/yenrab/silica#building-the-compiler); the repository copy is the one kept in step with the Makefiles.
+These steps build the self-hosted toolchain ([roadmap](https://github.com/Silica-Language-and-Compiler/silica/blob/main/ROADMAP.md) Track 1). This page mirrors the [README](https://github.com/Silica-Language-and-Compiler/silica#building-the-compiler); the repository copy is the one kept in step with the Makefiles.
 
 ## You probably do not need to build the compiler
 
@@ -22,13 +22,13 @@ Everything between here and those two sections is for compiler work.
 
 ## The compiler builds itself
 
-Silica's compiler is written in Silica. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` compiles the sources in [compiler/src/](https://github.com/yenrab/silica/tree/main/compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte. That last step is the **fixed point**, and it is what a finished build means. An ordinary build uses the latest built compiler for the host: `binaries/silica-compiler` on macOS, `binaries/silica-compiler-linux_x86_64` or `binaries/silica-compiler-linux_aarch64` on Linux. The fixed-point chain starts from the binary reached through `binaries/seed-compiler`, and a finished fixed-point build becomes the next one.
+Silica's compiler is written in Silica. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` compiles the sources in [compiler/src/](https://github.com/Silica-Language-and-Compiler/silica/tree/main/compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte. That last step is the **fixed point**, and it is what a finished build means. An ordinary build uses the latest built compiler for the host: `binaries/silica-compiler` on macOS, `binaries/silica-compiler-linux_x86_64` or `binaries/silica-compiler-linux_aarch64` on Linux. The fixed-point chain starts from the binary reached through `binaries/seed-compiler`, and a finished fixed-point build becomes the next one.
 
 Nothing in the build path is written in Rust, and nothing needs `cargo`. The retired Rust bootstrap lives only in the repository's history.
 
 ## Platforms
 
-A platform is an **emit target**: the directory under [compiler/src/emitter/](https://github.com/yenrab/silica/tree/main/compiler/src/emitter/) whose backend a compiler bakes in. The table of record is [project_makefiles/platform/platforms.mk](https://github.com/yenrab/silica/blob/main/project_makefiles/platform/platforms.mk).
+A platform is an **emit target**: the directory under [compiler/src/emitter/](https://github.com/Silica-Language-and-Compiler/silica/tree/main/compiler/src/emitter/) whose backend a compiler bakes in. The table of record is [project_makefiles/platform/platforms.mk](https://github.com/Silica-Language-and-Compiler/silica/blob/main/project_makefiles/platform/platforms.mk).
 
 | Emit target | Runs on | How it is built |
 | ----------- | ------- | --------------- |
@@ -40,20 +40,20 @@ A platform is an **emit target**: the directory under [compiler/src/emitter/](ht
 
 An **OS-hosted** platform can run a compiler, so it builds its own and reaches its own fixed point on its own machine. A **raw** platform cannot run a compiler at all, so the compiler that emits its code is built elsewhere and published as `binaries/silica-compiler-<emit target>`.
 
-Today each emit target is a complete copy of an emitter. The planned layout splits every target into two layers, an **ISA layer** shared by every target on one instruction set and a **platform pack** for its OS or board, so that a new chip or board needs only a pack. The design, including how new targets are created by AI agents, is [target_platform_packs_design.md](https://github.com/yenrab/silica/blob/main/compiler/design_documents/target_platform_packs_design.md); it is not implemented yet.
+Today each emit target is a complete copy of an emitter. The planned layout splits every target into two layers, an **ISA layer** shared by every target on one instruction set and a **platform pack** for its OS or board, so that a new chip or board needs only a pack. The design, including how new targets are created by AI agents, is [target_platform_packs_design.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/target_platform_packs_design.md); it is not implemented yet.
 
 ## The scripts
 
-> **Every tool in `programmer_tools/` is described in its own reference: [programmer_tools/README.md](https://github.com/yenrab/silica/blob/main/programmer_tools/README.md).** It covers what each script is for, the machine file they share, the key-based ssh they require, and the two scripts this page does not cover, the golden refresher and the rebuild-and-verify run.
+> **Every tool in `programmer_tools/` is described in its own reference: [programmer_tools/README.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/programmer_tools/README.md).** It covers what each script is for, the machine file they share, the key-based ssh they require, and the two scripts this page does not cover, the golden refresher and the rebuild-and-verify run.
 
 
 | Script | What it does |
 | ------ | ------------ |
-| [`programmer_tools/build_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_all_platforms.sh) | Builds Silica for every platform you name, from whatever machine you start on. |
-| [`programmer_tools/run_trials_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. Asks for confirmation (or `--full` off a terminal) when no platforms are named. Not the pre-push gate: before pushing run only the suites a change adds or affects, and let the CI workflow run the whole set (see "Which runs, and when"). |
-| [`programmer_tools/build_and_trial_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one (a local full run, for when one is asked for; not part of the pre-push flow). |
-| [`programmer_tools/rebuild_refresh_verify.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/rebuild_refresh_verify.sh) | Per platform: rebuild, run the whole tree, re-record the assembly goldens of trials whose output already matched, run the tree again. Steps 5 and 6 of [A change, end to end](#a-change-end-to-end). |
-| [`programmer_tools/sync_to_hosts.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/sync_to_hosts.sh) | Pushes this checkout to the remote build machines, deleting what the checkout no longer has and pulling each platform's goldens back first. A dry run unless you pass `--apply`. The other scripts call it for you (`--sync`). |
+| [`programmer_tools/build_all_platforms.sh`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/programmer_tools/build_all_platforms.sh) | Builds Silica for every platform you name, from whatever machine you start on. |
+| [`programmer_tools/run_trials_all_platforms.sh`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/programmer_tools/run_trials_all_platforms.sh) | Runs the full trial tree on each platform with that platform's own compiler. It never builds a compiler. Asks for confirmation (or `--full` off a terminal) when no platforms are named. Not the pre-push gate: before pushing run only the suites a change adds or affects, and let the CI workflow run the whole set (see "Which runs, and when"). |
+| [`programmer_tools/build_and_trial_all_platforms.sh`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/programmer_tools/build_and_trial_all_platforms.sh) | Both, in one command: build every indicated platform, then run the full trial tree on each one (a local full run, for when one is asked for; not part of the pre-push flow). |
+| [`programmer_tools/rebuild_refresh_verify.sh`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/programmer_tools/rebuild_refresh_verify.sh) | Per platform: rebuild, run the whole tree, re-record the assembly goldens of trials whose output already matched, run the tree again. Steps 5 and 6 of [A change, end to end](#a-change-end-to-end). |
+| [`programmer_tools/sync_to_hosts.sh`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/programmer_tools/sync_to_hosts.sh) | Pushes this checkout to the remote build machines, deleting what the checkout no longer has and pulling each platform's goldens back first. A dry run unless you pass `--apply`. The other scripts call it for you (`--sync`). |
 
 Each script prints its own manual with `-h` or `--help`. The build and trial scripts also list what a run would do, without doing it, with `--list`; `sync_to_hosts.sh` is a dry run until you pass `--apply`.
 
@@ -119,7 +119,7 @@ Each step below says why it exists and what its output means.
 
 ### 1. Make your code modifications
 
-Compiler sources are in [`compiler/src/`](https://github.com/yenrab/silica/tree/main/compiler/src/).
+Compiler sources are in [`compiler/src/`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/compiler/src/).
 Two rules save the most time:
 
 - **Reproduce before you edit.** Put a `silica.config` in a scratch directory with the one program
@@ -343,7 +343,7 @@ The trials do not run if the builds fail: a trial result only means something wh
 
 ## Use the compiler that is already here
 
-Nothing above is needed to compile Silica programs. A checkout already carries built compilers in [`binaries/`](https://github.com/yenrab/silica/tree/main/binaries/), and applications and the trial tree reach them through stable links:
+Nothing above is needed to compile Silica programs. A checkout already carries built compilers in [`binaries/`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/binaries/), and applications and the trial tree reach them through stable links:
 
 | Link | What it points at |
 | ---- | ----------------- |
@@ -351,7 +351,7 @@ Nothing above is needed to compile Silica programs. A checkout already carries b
 | `binaries/silica-compiler-<emit target>` | The newest compiler that runs here and emits code for another target, for example `binaries/silica-compiler-ESP32-S3_raw`. |
 | `binaries/seed-compiler` | The compiler a **fixed-point run** starts from (`make gen1`, `make fixpoint`). It advances only when a build reaches its fixed point. Ordinary builds do not use it. |
 
-A compiler binary is named `silica-<NNNNNN>-<platform>`, for example `silica-999970-macos-applesilicon`. `<platform>` is where the binary **runs**; a cross compiler carries the emit target as an extra token, `silica-<NNNNNN>-<emit_target>-<platform>`, and a compiler published for building the compiler carries `seed`, `silica-<NNNNNN>-seed-<platform>`. `<NNNNNN>` is a generation counter that counts **down**: the lowest number is the newest build. Each kind is numbered independently and their links never cross.
+A compiler binary is named `silica-<NNNNNN>-<platform>`, for example `silica-<NNNNNN>-macos-applesilicon` with the generation counter filled in. `<platform>` is where the binary **runs**; a cross compiler carries the emit target as an extra token, `silica-<NNNNNN>-<emit_target>-<platform>`, and a compiler published for building the compiler carries `seed`, `silica-<NNNNNN>-seed-<platform>`. `<NNNNNN>` is a generation counter that counts **down**: the lowest number is the newest build. Each kind is numbered independently and their links never cross.
 
 The compiler takes no `--version` flag, and the strings inside the binary do not identify it. A build is identified by its **file name**, so ask the link what it resolves to:
 
@@ -362,13 +362,22 @@ readlink binaries/silica-compiler
 
 Two scripts maintain those links:
 
-- **[`binaries/install_compiler.bash`](https://github.com/yenrab/silica/blob/main/binaries/install_compiler.bash)** installs a freshly built binary into `binaries/` and repoints its stable link at it. It takes the kind, then the path to the binary: `install_compiler.bash selfhost <binary>` publishes a compiler for this host and moves `binaries/silica-compiler` to it; `install_compiler.bash target <emit-target> <binary>` publishes a cross compiler and moves `binaries/silica-compiler-<emit-target>`; `install_compiler.bash seed <binary>` publishes the compiler that builds the compiler and moves `binaries/seed-compiler`. It works out the next number itself (one below the lowest existing number for that kind). After linking it runs `prune_compilers.bash`, which deletes older numbered files of the same kind and platform so `binaries/` does not grow with every publish (it keeps the newest two, set `SILICA_KEEP_COMPILERS` to change that, plus the file just installed and every file a link points at). The build scripts call it for you.
+- **[`binaries/install_compiler.bash`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/binaries/install_compiler.bash)** installs a freshly built binary into `binaries/` and repoints its stable link at it. It takes the kind, then the path to the binary: `install_compiler.bash selfhost <binary>` publishes a compiler for this host and moves `binaries/silica-compiler` to it; `install_compiler.bash target <emit-target> <binary>` publishes a cross compiler and moves `binaries/silica-compiler-<emit-target>`; `install_compiler.bash seed <binary>` publishes the compiler that builds the compiler and moves `binaries/seed-compiler`. It works out the next number itself (one below the lowest existing number for that kind). After linking it runs `prune_compilers.bash`, which deletes older numbered files of the same kind and platform so `binaries/` does not grow with every publish (it keeps the newest two, set `SILICA_KEEP_COMPILERS` to change that, plus the file just installed and every file a link points at). The build scripts call it for you.
 - **`binaries/prune_compilers.bash [--dry-run] [--only <kind-platform>]`** does that pruning on its own, for example for Linux compilers copied in from another machine. It never touches link targets, `silica-gen1`/`silica-gen2` or non-compiler files, and uses `git rm` for tracked files.
-- **[`binaries/update_silica_compiler_link.bash`](https://github.com/yenrab/silica/blob/main/binaries/update_silica_compiler_link.bash)** is the repair path for a missing or stale `silica-compiler` link. It scans `binaries/` for versioned binaries, detects your host platform, picks the newest one built for it, makes it executable and points `binaries/silica-compiler` at it. Run it with no arguments; if it cannot tell which platform you want, it lists the platforms it found and asks. It only ever selects a compiler that runs on this host and emits for it: never a cross compiler, and never a `-seed-` build, because compiling applications with the wrong one is exactly the mistake the separate links exist to prevent.
+- **[`binaries/update_silica_compiler_link.bash`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/binaries/update_silica_compiler_link.bash)** is the repair path for a missing or stale `silica-compiler` link. It scans `binaries/` for versioned binaries, detects your host platform, picks the newest one built for it, makes it executable and points `binaries/silica-compiler` at it. Run it with no arguments; if it cannot tell which platform you want, it lists the platforms it found and asks. It only ever selects a compiler that runs on this host and emits for it: never a cross compiler, and never a `-seed-` build, because compiling applications with the wrong one is exactly the mistake the separate links exist to prevent.
 
 ## Get a released compiler from GitHub
 
-The repository is [github.com/yenrab/silica](https://github.com/yenrab/silica) and its releases are at [github.com/yenrab/silica/releases](https://github.com/yenrab/silica/releases). That page is where published compilers appear. If it is empty, no release has been published yet; build from source with the scripts above, or use the binaries already in the checkout.
+The repository is [github.com/Silica-Language-and-Compiler/silica](https://github.com/Silica-Language-and-Compiler/silica) and its releases are at [github.com/Silica-Language-and-Compiler/silica/releases](https://github.com/Silica-Language-and-Compiler/silica/releases).
+
+Releases are made automatically. The Compiler workflow ([`.github/workflows/compiler.yml`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/.github/workflows/compiler.yml)) builds all five targets from source on every push to `main` that changes a file under `compiler/`, `trials/` or `binaries/`, and publishes a semantic-version release, `vX.Y.Z`, with the patch number raised each time. A release carries:
+
+- the Mac and Linux host compilers;
+- the ESP32-S3 and STM32 cross compilers, one for each of the macOS, linux-aarch64 and linux-x86_64 hosts;
+- `SHA256SUMS`, the bill of materials and the cryptography bill of materials (CBOM) files;
+- the language specification and the design documents it links to.
+
+The workflow builds a release's compilers itself, so their generation numbers are not the ones of the compilers committed in `binaries/`. Treat a download as a separate compiler, not as an update to a checked-in one, and check it against `SHA256SUMS` from the same release before you use it, for example with `shasum -a 256 -c SHA256SUMS --ignore-missing` (`sha256sum -c SHA256SUMS --ignore-missing` on Linux) in the directory that holds the download.
 
 A release asset is a compiler binary under the same naming rule as the ones in `binaries/`, so pick the one whose `<platform>` matches the machine you will run it on — `macos-applesilicon`, `linux-aarch64` or `linux-x86_64` — and, for a cross compiler, whose emit-target token matches the device you are building for. `binaries/update_silica_compiler_link.bash` will tell you what this machine's platform id is.
 
@@ -390,7 +399,7 @@ Use a relative name, not a path: the link lives in `binaries/` and must resolve 
 
 ## The make targets behind the scripts
 
-The scripts drive the Makefile in [compiler/src/](https://github.com/yenrab/silica/tree/main/compiler/src/). You need these directly only when working on the compiler itself.
+The scripts drive the Makefile in [compiler/src/](https://github.com/Silica-Language-and-Compiler/silica/tree/main/compiler/src/). You need these directly only when working on the compiler itself.
 
 | Command (run in `compiler/src/`) | What it does |
 | -------------------------------- | ------------ |
@@ -438,11 +447,11 @@ The complete list, with versions, install commands and the ESP32-S3 board tools,
 
 ## Runtime (Track 2): no single documented build yet
 
-[Track 2](https://github.com/yenrab/silica/blob/main/ROADMAP.md) is foreign interoperability and, later, brokered IPC. Exact build and link steps for that path are still to be defined. Until then, the self-hosted compiler build above is the supported path.
+[Track 2](https://github.com/Silica-Language-and-Compiler/silica/blob/main/ROADMAP.md) is foreign interoperability and, later, brokered IPC. Exact build and link steps for that path are still to be defined. Until then, the self-hosted compiler build above is the supported path.
 
 ## The trial tree
 
-CI trials live under [trials/](https://github.com/yenrab/silica/tree/main/trials/). Each suite directory (for example `atoms_addition`, `case_addition`, `error_enforcement_addition`, `ordered_data_structures`) holds Silica sources and golden files: `.ascomp` (expected assembly), `.scout` (expected stdout followed by the exit code), and `.golden_fail` (expected compiler diagnostics for programs that must not compile). The [trials Makefile](https://github.com/yenrab/silica/blob/main/trials/Makefile) compiles every trial with the chosen compiler, assembles and links, runs the binary, and compares its output to `.scout` (or the diagnostics to `.golden_fail`). The comparison of the generated assembly with `.ascomp` runs only when asked (`make integrate TRIAL_CHECK_ASCOMP=1`). A hosted target skips the trials listed in `trials/targets/<platform>.skip`. Suites run in parallel; a counter line at the bottom of the terminal shows passes and failures as they happen.
+CI trials live under [trials/](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/). Each suite directory (for example `atoms_addition`, `case_addition`, `error_enforcement_addition`, `ordered_data_structures`) holds Silica sources and golden files: `.ascomp` (expected assembly), `.scout` (expected stdout followed by the exit code), and `.golden_fail` (expected compiler diagnostics for programs that must not compile). The [trials Makefile](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/Makefile) compiles every trial with the chosen compiler, assembles and links, runs the binary, and compares its output to `.scout` (or the diagnostics to `.golden_fail`). The comparison of the generated assembly with `.ascomp` runs only when asked (`make integrate TRIAL_CHECK_ASCOMP=1`). A hosted target skips the trials listed in `trials/targets/<platform>.skip`. Suites run in parallel; a counter line at the bottom of the terminal shows passes and failures as they happen.
 
 ## Run the tree or one suite with any compiler
 
@@ -468,11 +477,11 @@ make -C case_addition integrate TRIAL_TARGET=ESP32-S3_raw   # one suite on the b
 
 A board target uses every attached board of that target: each board takes whole suites from a shared queue, so two ESP32-S3 boards work in parallel and a suite is never split; `BOARD_PORT` selects one board alone, and the report says which board ran each suite. Without a board, `SILICA_BOARD_EMULATOR=qemu` runs the same trials in an emulator (Espressif QEMU for `ESP32-S3_raw`, `qemu-system-arm` for `STM32-L476RG_raw`).
 
-Only one trial run PER TARGET can be in progress (`trials/.integrate.lock.<target>`); a second run of the same target stops and names the holder, and runs of different targets (this machine, the board, the remote Linux machines) overlap. The board run writes its report to `trials/.integrate_report.ESP32-S3_raw` and leaves the host's results untouched. How it works, what it skips and its settings: [trials/targets/README.md](https://github.com/yenrab/silica/blob/main/trials/targets/README.md). What it needs installed: [Required software]({{ '/required-software/' | relative_url }}).
+Only one trial run PER TARGET can be in progress (`trials/.integrate.lock.<target>`); a second run of the same target stops and names the holder, and runs of different targets (this machine, the board, the remote Linux machines) overlap. The board run writes its report to `trials/.integrate_report.ESP32-S3_raw` and leaves the host's results untouched. How it works, what it skips and its settings: [trials/targets/README.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/targets/README.md). What it needs installed: [Required software]({{ '/required-software/' | relative_url }}).
 
 ## The Trials workflow (CI)
 
-The GitHub Actions workflow [`trials.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/trials.yml) runs the trial tree on macOS, Linux x86-64 and Linux AArch64 runners, and the NUCLEO-L476RG trials in QEMU on Linux AArch64 runners. CI builds the ESP32-S3_raw cross compiler but does not run its trials, because Espressif QEMU lacks a CPU behaviour the runtime uses; ESP32 trials run locally on the real boards. Started on `main` it installs the latest released compilers; started on any other branch it uses the committed host compilers in that branch's `binaries/`, and for the NUCLEO-L476RG shards a cross compiler that the run itself builds from the branch's source (the `build_stm32` job, on `ubuntu-24.04-arm`, using the newest committed `silica-NNNNNN-linux-aarch64` host compiler; the shards wait for it and do not run if it fails; a `build_esp32` job builds the ESP32-S3_raw compiler the same way, so a broken cross build fails CI), so a branch run checks the branch's compiler changes. It checks run output, exit statuses and compile-failure goldens, and never compares assembly with the `.ascomp` goldens. Releases carry each board's cross compiler for all three hosts (`macos-applesilicon`, `linux-aarch64`, `linux-x86_64`), built by [`compiler.yml`](https://github.com/yenrab/silica/blob/main/.github/workflows/compiler.yml).
+The GitHub Actions workflow [`trials.yml`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/.github/workflows/trials.yml) runs the trial tree on macOS, Linux x86-64 and Linux AArch64 runners, and the NUCLEO-L476RG trials in QEMU on Linux AArch64 runners. CI builds the ESP32-S3_raw cross compiler but does not run its trials, because Espressif QEMU lacks a CPU behaviour the runtime uses; ESP32 trials run locally on the real boards. Started on `main` it installs the latest released compilers; started on any other branch it uses the committed host compilers in that branch's `binaries/`, and for the NUCLEO-L476RG shards a cross compiler that the run itself builds from the branch's source (the `build_stm32` job, on `ubuntu-24.04-arm`, using the newest committed `silica-NNNNNN-linux-aarch64` host compiler; the shards wait for it and do not run if it fails; a `build_esp32` job builds the ESP32-S3_raw compiler the same way, so a broken cross build fails CI), so a branch run checks the branch's compiler changes. It checks run output, exit statuses and compile-failure goldens, and never compares assembly with the `.ascomp` goldens. Releases carry each board's cross compiler for all three hosts (`macos-applesilicon`, `linux-aarch64`, `linux-x86_64`), built by [`compiler.yml`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/.github/workflows/compiler.yml).
 
 ### Which runs, and when (project rule)
 

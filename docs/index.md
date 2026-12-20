@@ -9,7 +9,7 @@ layout: default
   <a class="card" href="{{ '/learn-programming/' | relative_url }}"><b>Learn to Program</b><span>An introduction to programming for readers who have never written a program.</span></a>
   <a class="card" href="{{ '/learn-silica/' | relative_url }}"><b>Silica for Programmers</b><span>A short introduction to Silica if you already write software.</span></a>
   <a class="card" href="{{ '/design-principles/' | relative_url }}"><b>Design Principles</b><span>The choices the language is built around, stated for readers.</span></a>
-  <a class="card" href="https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md"><b>Language Specification</b><span>The normative source: effects, regions, actors, and the FFI contract.</span></a>
+  <a class="card" href="https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md"><b>Language Specification</b><span>The normative source: effects, regions, actors, and the FFI contract.</span></a>
   <a class="card" href="{{ '/build-and-test/' | relative_url }}"><b>Build and Test</b><span>Build the compiler for every platform, some of them, or just this machine, and run the trials.</span></a>
   <a class="card" href="{{ '/required-software/' | relative_url }}"><b>Required Software</b><span>What to install to build the compiler and run the trials, on a host machine and on an ESP32-S3 board.</span></a>
   <a class="card" href="{{ '/participate/' | relative_url }}"><b>Participate</b><span>In-flight work on parallel language and runtime tracks.</span></a>
@@ -45,7 +45,7 @@ Silica does not hide language boundary crossings behind anonymous imports or rev
 
 That turns security audits, dependency reviews, release gates, and hand-offs between creators and maintainers into grep-friendly, architectural signals: external calls stay bracketed by `dangerous_*` modules, `external_danger` effect typing, and wrapper-first boundaries the compiler highlights risk, instead of burying it in tribal knowledge.
 
-See the [FFI wrapper specification](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica_ffi_wrapper_specification.md), the [dangerous FFI security model](https://github.com/yenrab/silica/blob/main/compiler/design_documents/dangerous_ffi_security_model.md), and the tutorial on [designing apps with foreign functions](https://github.com/yenrab/silica/blob/main/compiler/tutorials_and_howtos/designing_apps_with_foreign_functions.md).
+See the [FFI wrapper specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica_ffi_wrapper_specification.md), the [dangerous FFI security model](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/dangerous_ffi_security_model.md), and the tutorial on [designing apps with foreign functions](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/tutorials_and_howtos/designing_apps_with_foreign_functions.md).
 
 <div class="motto"><img src="./silica_icon_emoji.png" alt=""><p>Motto: Secure by default at compile time — fail soft, never fail silent</p></div>
 
@@ -56,7 +56,7 @@ Two books on this site:
 - [Learn to Program]({{ '/learn-programming/' | relative_url }}) — an introduction to programming for readers who have never written a program. Uses Silica as the teaching language.
 - [Silica for Programmers]({{ '/learn-silica/' | relative_url }}) — a short introduction to Silica if you already write software.
 
-[Silica's Design Principles]({{ '/design-principles/' | relative_url }}) states the choices the language is built around. The [language specification](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md) and [tutorials](https://github.com/yenrab/silica/tree/main/compiler/tutorials_and_howtos) are the next step after either book.
+[Silica's Design Principles]({{ '/design-principles/' | relative_url }}) states the choices the language is built around. The [language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md) and [tutorials](https://github.com/Silica-Language-and-Compiler/silica/tree/main/compiler/tutorials_and_howtos) are the next step after either book.
 
 ## Why Silica is worth your attention
 
@@ -66,7 +66,7 @@ Two books on this site:
 
 Side effects are tracked in types; memory is organized through regions and references with static lifetime reasoning—so many whole classes of bugs never become runnable code. A reference is never separated from the region that holds its memory. Allocating or growing that storage is a `mem(…)` effect, not a silent heap.
 
-See the [language specification](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md) (memory model, effects, actors). Related design docs: [actor capabilities and message ordering](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica_actor_capabilities_specification.md) (draft extension) and [memory effects on AArch64 / OS-free targets](https://github.com/yenrab/silica/blob/main/compiler/design_documents/memory-effects-aarch64-implementation-plan.md) (implementation plan).
+See the [language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md) (memory model, effects, actors). Related design docs: [actor capabilities and message ordering](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica_actor_capabilities_specification.md) (draft extension) and [memory effects on AArch64 / OS-free targets](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/memory-effects-aarch64-implementation-plan.md) (implementation plan).
 
 #### Memory is allocated in actor stacks, not heaps
 
@@ -76,27 +76,27 @@ Lifetimes follow calls and frames, which keeps memory easy to reason about and w
 
 Sharing stays message-shaped and execution stays predictable.
 
-An actor's stack is reserved at spawn, committed only as it is used, and released after each message under one of five named policies the program picks per actor, from giving everything back after every message to keeping its high-water mark for life. An idle actor holds no stack memory at all.
+An actor takes no stack memory at spawn. Its stack is a chain of chunks that grows as the actor uses it, and each message's chunks are released under one of five named policies the program picks per actor, from giving everything back after every message to keeping its high-water mark for life. An idle actor holds no stack memory at all. On a hosted target actors run on carrier threads, one per logical core with many actors on each; only `dangerous_` actors get an operating-system thread of their own.
 
-See [§15.1.2.2 — Actor stack architecture](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md#spec-actor-stack-architecture) (stack allocation, growable stacks, handler-local memory); [§12.1.5 — Region handles and actor spawn](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md#spec-region-handles-actor-spawn) (regions move in at `spawn`); and [§12.1.6 — Region handles in actor messages](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md#spec-region-handles-actor-messages) (regions and related payloads move in `call` and `cast`, including reply ownership on `call`).
+See [§15.1.2.2 — Actor stack architecture](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md#spec-actor-stack-architecture) (stack allocation, growable stacks, handler-local memory); [§12.1.5 — Region handles and actor spawn](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md#spec-region-handles-actor-spawn) (regions move in at `spawn`); and [§12.1.6 — Region handles in actor messages](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md#spec-region-handles-actor-messages) (regions and related payloads move in `call` and `cast`, including reply ownership on `call`).
 
 #### The compiler rejects “almost right” code
 
 Patterns that optimizers usually patch up—dead bindings, duplicate work, redundant arithmetic, loop-invariant mistakes—are compile-time errors so behavior stays intentional and predictable.
 
-See [additional compiler rules](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification-additional.md).
+See [additional compiler rules](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification-additional.md).
 
 #### Cryptography gets language-level compiler guardrails
 
 Proposed: secret vs. public labels, constant-time comparisons, no secret-driven control flow, and protected buffers—shifting many crypto mistakes from “hope someone catches it” to “the compiler says no.”
 
-See [crypto proposal](https://github.com/yenrab/silica/blob/main/compiler/design_documents/crypto-proposal-introduction.md).
+See [crypto proposal](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/crypto-proposal-introduction.md).
 
 #### Formal methods meet engineering
 
 The type system is aligned with a proof-oriented view of programs (Curry–Howard), with a path to richer verification as the toolchain matures.
 
-See [formal verification specification](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-formal-verification-specification.md).
+See [formal verification specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-formal-verification-specification.md).
 
 ### A runtime built for isolation and recovery
 
@@ -106,13 +106,13 @@ Proposed as a choice instead of FFI. When you must touch C or other unsafe libra
 
 When you choose to use the brokered IPC no dangerous indicators are needed in your code.
 
-See [brokered IPC architecture](https://github.com/yenrab/silica/blob/main/compiler/design_documents/brokered_ipc_isolation_architecture.md).
+See [brokered IPC architecture](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/brokered_ipc_isolation_architecture.md).
 
 #### BEAM-inspired fault containment, native speed
 
 The runtime direction is lightweight actors running concurrently with independent stacks and no heap, message passing, and “let it crash” semantics at the process level—paired with hardware-assisted safety (e.g. MTE on AArch64) so faults become controlled events, not silent corruption.
 
-See [crash containment design](https://github.com/yenrab/silica/blob/main/compiler/design_documents/runtime_failure_reporting.md).
+See [crash containment design](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/runtime_failure_reporting.md).
 
 ### Still easy to read, write, and tool
 
@@ -122,7 +122,7 @@ Explicit types and syntax reduce ambiguity for humans and for tools—including 
 
 The language is intentionally readable and LLM-friendly without sacrificing rigor: clear bindings, pattern matching, and module boundaries.
 
-See [Silica's Design Principles]({{ '/design-principles/' | relative_url }}) (principle 8) and §1.3 of the [language specification](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md).
+See [Silica's Design Principles]({{ '/design-principles/' | relative_url }}) (principle 8) and §1.3 of the [language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md).
 
 #### No generics maze
 
@@ -140,22 +140,22 @@ Contributing here means influencing:
 
 If you care about secure-by-construction systems, native performance, and clarity of intent, Silica is built to reward that investment.
 
-[Where the project is headed]({{ '/participate/' | relative_url }}) organizes in-flight work into parallel language and runtime tracks. The [code organization](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-compiler-code-organization.md) document helps you navigate the tree. How to open issues and PRs is in [CONTRIBUTING.md](https://github.com/yenrab/silica/blob/main/CONTRIBUTING.md).
+[Where the project is headed]({{ '/participate/' | relative_url }}) organizes in-flight work into parallel language and runtime tracks. The [code organization](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-compiler-code-organization.md) document helps you navigate the tree. How to open issues and PRs is in [CONTRIBUTING.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/CONTRIBUTING.md).
 
 ## Get the source
 
-The compiler, specification, tutorials, and build instructions live in the [GitHub repository](https://github.com/yenrab/silica).
+The compiler, specification, tutorials, and build instructions live in the [GitHub repository](https://github.com/Silica-Language-and-Compiler/silica).
 
-- [Build and test the compiler]({{ '/build-and-test/' | relative_url }}) (also in the [README](https://github.com/yenrab/silica#building-the-compiler))
-- [Releases](https://github.com/yenrab/silica/releases): where published compiler binaries appear
+- [Build and test the compiler]({{ '/build-and-test/' | relative_url }}) (also in the [README](https://github.com/Silica-Language-and-Compiler/silica#building-the-compiler))
+- [Releases](https://github.com/Silica-Language-and-Compiler/silica/releases): where published compiler binaries appear
 - [Silica's Design Principles]({{ '/design-principles/' | relative_url }})
-- [Language specification](https://github.com/yenrab/silica/blob/main/compiler/design_documents/silica-specification.md)
+- [Language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md)
 - [Learn to Program]({{ '/learn-programming/' | relative_url }})
 - [Silica for Programmers]({{ '/learn-silica/' | relative_url }})
-- [Tutorials](https://github.com/yenrab/silica/tree/main/compiler/tutorials_and_howtos)
-- [Roadmap](https://github.com/yenrab/silica/blob/main/ROADMAP.md)
+- [Tutorials](https://github.com/Silica-Language-and-Compiler/silica/tree/main/compiler/tutorials_and_howtos)
+- [Roadmap](https://github.com/Silica-Language-and-Compiler/silica/blob/main/ROADMAP.md)
 - [Participate]({{ '/participate/' | relative_url }})
-- [Contributing](https://github.com/yenrab/silica/blob/main/CONTRIBUTING.md)
-- [Apache License 2.0](https://github.com/yenrab/silica/blob/main/LICENSE)
+- [Contributing](https://github.com/Silica-Language-and-Compiler/silica/blob/main/CONTRIBUTING.md)
+- [Apache License 2.0](https://github.com/Silica-Language-and-Compiler/silica/blob/main/LICENSE)
 
 *Silica: systems programming where security and clarity are part of the language—not an afterthought.*

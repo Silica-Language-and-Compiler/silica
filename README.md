@@ -8,7 +8,7 @@ Silica is a memory-safe, functional systems language. The compiler rejects unsaf
 
 Silica is designed for bare metal systems development, but also supports applications hosted by operating systems. The toolchain builds and reproduces itself today on macOS (Apple Silicon), Linux on AArch64 and Linux on x86-64, and cross-compiles for the OS-free ESP32-S3.
 
-[Why Silica](https://yenrab.github.io/silica/) — language goals and how to get involved.
+[Why Silica](https://silica-language-and-compiler.github.io/silica/) — language goals and how to get involved.
 
 ```silica
 module main;
@@ -77,9 +77,9 @@ Tutorials (actors, regions, lists, blocks, and related topics) are in [tutorials
 
 ## Building the compiler
 
-**You probably do not need to build the compiler.** Building is for people who change the compiler's own code in [compiler/src/](compiler/src/), or who port it to a new platform. To write Silica programs, use the compiler already in [binaries/](binaries/) or download a released one; see [Use the compiler that is already here](https://yenrab.github.io/silica/build-and-test/#use-the-compiler-that-is-already-here) and [Get a released compiler from GitHub](https://yenrab.github.io/silica/build-and-test/#get-a-released-compiler-from-github).
+**You probably do not need to build the compiler.** Building is for people who change the compiler's own code in [compiler/src/](compiler/src/), or who port it to a new platform. To write Silica programs, use the compiler already in [binaries/](binaries/) or download a released one; see [Use the compiler that is already here](https://silica-language-and-compiler.github.io/silica/build-and-test/#use-the-compiler-that-is-already-here) and [Get a released compiler from GitHub](https://silica-language-and-compiler.github.io/silica/build-and-test/#get-a-released-compiler-from-github).
 
-These steps build the self-hosted toolchain ([roadmap](ROADMAP.md) Track 1). The same instructions, with more detail, are on the project site: [Build and test the compiler](https://yenrab.github.io/silica/build-and-test/).
+These steps build the self-hosted toolchain ([roadmap](ROADMAP.md) Track 1). The same instructions, with more detail, are on the project site: [Build and test the compiler](https://silica-language-and-compiler.github.io/silica/build-and-test/).
 
 The compiler is written in Silica and builds itself. There is no bootstrap compiler to build and no separate seed source tree: a compiler binary already in `binaries/` (an ordinary build uses the latest built compiler: `binaries/silica-compiler` on macOS, `binaries/silica-compiler-linux_<arch>` on Linux; a fixed-point run starts from `binaries/seed-compiler`) compiles the sources in [compiler/src/](compiler/src/), and the compiler that comes out compiles them again until the two agree byte for byte — the **fixed point**. Nothing in the build path is written in Rust and nothing needs `cargo`; the retired Rust bootstrap lives only in the repository's history.
 
@@ -99,7 +99,7 @@ An OS-hosted platform can run a compiler, so it builds its own and reaches its o
 ### Changing the compiler
 
 The order to work in, from your first edit to a new fixed point, is in
-[A change, end to end](https://yenrab.github.io/silica/build-and-test/#a-change-end-to-end).
+[A change, end to end](https://silica-language-and-compiler.github.io/silica/build-and-test/#a-change-end-to-end).
 
 ### The scripts
 
@@ -133,7 +133,7 @@ The machine you start from always builds its own native compiler first, whatever
 
 **Per machine** the work is: build, gen1, gen2, the fixed-point check, and publish. `--no-fixpoint` stops after the build. `--trials` also runs the trial tree, `--jobs N` sets the parallelism, and `--log-dir DIR` sets where the logs go (default `../silica_builds/<timestamp>` beside the repository). One compiler build runs at a time per machine; the heaviest unit needs 6–8 GB of RAM.
 
-The Makefile targets the scripts drive (`make gen1`, `make gen2`, `make fixpoint`, `make TARGET=…` and the rest, in `compiler/src/`) are documented on the site page: [Build and test the compiler](https://yenrab.github.io/silica/build-and-test/).
+The Makefile targets the scripts drive (`make gen1`, `make gen2`, `make fixpoint`, `make TARGET=…` and the rest, in `compiler/src/`) are documented on the site page: [Build and test the compiler](https://silica-language-and-compiler.github.io/silica/build-and-test/).
 
 ### Use the compiler that is already here
 
@@ -148,7 +148,7 @@ The compiler takes no `--version` flag, and the strings inside the binary do not
 
 ### Get a released compiler from GitHub
 
-Published compilers appear on the repository's releases page: [github.com/yenrab/silica/releases](https://github.com/yenrab/silica/releases). If that page is empty, no release has been published yet; build from source with the scripts above, or use the binaries already in the checkout.
+Published compilers appear on the repository's releases page: [github.com/Silica-Language-and-Compiler/silica/releases](https://github.com/Silica-Language-and-Compiler/silica/releases). The Compiler workflow builds all five targets from source on every push to `main` that changes `compiler/`, `trials/` or `binaries/`, and publishes a `vX.Y.Z` release with the compilers, `SHA256SUMS`, the bill of materials and CBOM files, and the specification. A release's compilers are built by that workflow, so their numbers are not those of the compilers committed in `binaries/`; check a download against `SHA256SUMS` before you use it.
 
 A release asset is a compiler binary under the same naming rule as the ones in `binaries/`, so pick the one whose `<platform>` matches the machine you will run it on — `macos-applesilicon`, `linux-aarch64` or `linux-x86_64` — and, for a cross compiler, whose emit-target token matches the device you are building for. Download it into `binaries/`, make it executable, and point the link at it:
 
