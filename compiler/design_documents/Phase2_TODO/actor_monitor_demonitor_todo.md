@@ -1,6 +1,6 @@
 # Actor Monitor / Demonitor TODO
 
-**Status**: Phase 2 TODO  
+**Status**: Phase 2 TODO. **Status 2026-12-20: done.** `monitor` and `demonitor` (and `link`, `unlink`, `set_actor_watch_limit`) work on all five targets (`c9a93afb91`, 2026-11-28; `5571ff5564`, 2026-11-29; PR #93, 2026-12-02); each actor keeps its monitor and link records in its own memory, and every cross-actor change is a runtime message handled at the other actor's dispatch boundary. Trials: `trials/monitors_addition`, `links_addition`, `monitor_values_addition`, `watch_limit_addition`. Every Completion Criteria item below is met.  
 **Scope**: actor runtime monitoring primitives
 
 > **Note (BEES).** BEES, a library for compiling BEAM languages to Silica, needs the runtime `link` only. It does not
