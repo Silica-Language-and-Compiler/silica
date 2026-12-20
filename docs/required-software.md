@@ -51,8 +51,8 @@ for the trial harness. GNU `as` and `ld` serve where clang's integrated assemble
 
 | Host | Verified with |
 | ---- | ------------- |
-| Linux on x86-64 (`linux-x86_64`) | Ubuntu 24.04.3, clang 18.1.3, GNU as/ld 2.42, GNU Make 4.3 ([trials/platform/linux_x86_64.mk](https://github.com/yenrab/silica/blob/main/trials/platform/linux_x86_64.mk)) |
-| Linux on AArch64 (`linux-aarch64`) | 64-bit Raspberry Pi OS / Debian-family AArch64; `uname -m` must print `aarch64` ([linux_aarch64_port_checklist.md](https://github.com/yenrab/silica/blob/main/compiler/design_documents/completed_plans/linux_aarch64_port_checklist.md)) |
+| Linux on x86-64 (`linux-x86_64`) | Ubuntu 24.04.3, clang 18.1.3, GNU as/ld 2.42, GNU Make 4.3 ([trials/platform/linux_x86_64.mk](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/platform/linux_x86_64.mk)) |
+| Linux on AArch64 (`linux-aarch64`) | 64-bit Raspberry Pi OS / Debian-family AArch64; `uname -m` must print `aarch64` ([linux_aarch64_port_checklist.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/completed_plans/linux_aarch64_port_checklist.md)) |
 
 On a Debian-family host:
 
@@ -63,7 +63,7 @@ sudo apt install build-essential clang
 ## Building across machines
 
 An OS-hosted platform builds its own compiler on its own machine, so
-[`programmer_tools/build_all_platforms.sh`](https://github.com/yenrab/silica/blob/main/programmer_tools/build_all_platforms.sh)
+[`programmer_tools/build_all_platforms.sh`](https://github.com/Silica-Language-and-Compiler/silica/blob/main/programmer_tools/build_all_platforms.sh)
 and its siblings reach other machines over ssh. That needs **`rsync`** and **public/private key
 ssh**: the scripts run `ssh` in batch mode and never type a password.
 
@@ -123,7 +123,7 @@ It is installed as `binaries/silica-NNNNNN-ESP32_S3_raw-<platform>`, with its ow
 
 - An ESP32-S3 board whose UART0 (GPIO43/44) is wired to a USB serial bridge. The port was brought
   up and is tested on the board described in
-  [PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md](https://github.com/yenrab/silica/blob/main/compiler/src/emitter/ESP32-S3_raw/board/PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md)
+  [PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/src/emitter/ESP32-S3_raw/board/PORT_TEST_BOARD_byu_idaho_v4.0_feb26.md)
   (BYU-I eBadge v4.0, ESP32-S3-MINI-1-N4R2, CP2102N bridge).
 - A USB **data** cable (charge-only cables enumerate nothing). macOS's built-in driver serves the
   CP2102N; the board appears as `/dev/cu.usbserial-*`. If the board has a power switch, it must be on.
@@ -167,5 +167,5 @@ plain message when no board is connected.
 ## See also
 
 - [Build and test the compiler]({{ '/build-and-test/' | relative_url }}): building the compiler and running the trials.
-- [trials/README.md](https://github.com/yenrab/silica/blob/main/trials/README.md) and [trials/targets/README.md](https://github.com/yenrab/silica/blob/main/trials/targets/README.md): the trial tree, and running it on a board.
-- [board/README.md](https://github.com/yenrab/silica/blob/main/compiler/src/emitter/ESP32-S3_raw/board/README.md): the ESP32-S3 board support files, and how to run the Silica sample apps on the board with `tools/run_app.sh`.
+- [trials/README.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/README.md) and [trials/targets/README.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/targets/README.md): the trial tree, and running it on a board.
+- [board/README.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/src/emitter/ESP32-S3_raw/board/README.md): the ESP32-S3 board support files, and how to run the Silica sample apps on the board with `tools/run_app.sh`.

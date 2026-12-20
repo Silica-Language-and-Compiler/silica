@@ -42,7 +42,7 @@ header for that file type (see the appendix in `LICENSE`).
 ## Development workflow (summary)
 
 The full sequence for a compiler change, from your first edit to a new fixed point, is
-[A change, end to end](https://yenrab.github.io/silica/build-and-test/#a-change-end-to-end).
+[A change, end to end](https://silica-language-and-compiler.github.io/silica/build-and-test/#a-change-end-to-end).
 
 - **The compiler (Silica):** [`compiler/src/`](compiler/src/). Silica is
   self-hosted: the compiler is written in Silica and is built by an earlier

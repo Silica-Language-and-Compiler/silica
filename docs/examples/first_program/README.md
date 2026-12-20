@@ -39,7 +39,7 @@ the entry point with `argc` on top of the stack and no return address, so `main`
 System V stack alignment and fault in the first libc routine that needs it (`docs/examples/idle_actor_capacity/README.md`
 has the details), and its `ret` would have nowhere to go.
 
-The published `binaries/silica-compiler` (`silica-999949-macos-applesilicon` on 2026-10-16) compiles it and prints `5`. `main` registers the reporter before any start (error E2236 otherwise) and the reporter calls `cast_exit`, so a compiler older than those rules does not compile it.
+The published compiler, `binaries/silica-compiler`, compiles it and prints `5`. `main` registers the reporter before any start (error E2236 otherwise) and the reporter calls `cast_exit`, so a compiler older than those rules does not compile it.
 
 ## Expected output
 
@@ -51,6 +51,6 @@ After printing `5` the program waits. Type `exit` and press Enter and it ends wi
 
 ## Verified
 
-Compiled and run with `binaries/silica-compiler` on 2026-09-18 (macOS, Apple silicon) through the trial `integrate` flow with a `.scout` golden of `5` followed by the exit code `0`. Compiled and run again on 2026-09-19 with `binaries/silica-compiler` (`silica-999972`): prints `5`, exits `0` after `exit`.
+Compiled and run with `binaries/silica-compiler` on 2026-09-18 (macOS, Apple silicon) through the trial `integrate` flow with a `.scout` golden of `5` followed by the exit code `0`. Compiled and run again on 2026-09-19 with `binaries/silica-compiler`: prints `5`, exits `0` after `exit`.
 
 Since 2026-10-11 `main` registers a FailureReporter first. That version was compiled and run with the E2236 test compiler: prints `5`, exits `0` after `exit`. Re-verified on 2026-10-16 with a private build of the current tree: the steps above print `5`, and `exit` sent two seconds after the start ends it with exit code `0`; with its input closed (`< /dev/null`) it prints `5` and keeps waiting.
