@@ -1,6 +1,6 @@
 # native_emitter_aggregates_addition
 
-Trials of the native Thumb-2 emitter's tuple and record code (PQC request item 20, slice 3): tuples and records as
+Trials of the native Thumb-2 emitter's tuple and record code (native board emitter, slice 3; design: compiler/design_documents/ports/native_board_emitter.md): tuples and records as
 parameters, bindings, arguments and results, and the layouts they take. The suite runs on the STM32 Nucleo only
 (its `TRIAL_TARGETS`); outputs are compared against the `.scout` goldens.
 

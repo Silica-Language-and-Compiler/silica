@@ -1,4 +1,4 @@
-# Native Thumb-2 board emitter (PQC request item 20, stage (d))
+# Native Thumb-2 board emitter (stage (d))
 
 **Status:** Design, 2026-12-11. Slices 1 and 2 are built (2026-12-12) and slice 4 (actor primitives, behaviour results, sum compare) is built and run on the physical Nucleo (2026-12-14); section 3.7 records what slice 2 does, section 3.11 what slice 4 adds, and section 4 the measured sizes. This is a design record for one piece of work, not a specification; where it disagrees with [silica-specification.md](../silica-specification.md), the specification wins.
 
@@ -20,15 +20,14 @@
 | [target_platform_packs_design.md](../target_platform_packs_design.md) | The ISA layer and platform pack split this design plugs into |
 | [esp32s3_xtensa_port.md](esp32s3_xtensa_port.md) | The Xtensa port; the second user of the shared part |
 | `emitter/STM32-L476RG_raw/board/README.md` | Today's VR model, frame and runtime |
-| PQC `docs/needed-silica-changes.md`, items 12 and 20 | The request and PQC's measurements |
 
 ---
 
 ## 1. Purpose and measured problem
 
-PQC's AES-256-GCM module is about 101 KB of Cortex-M4 code. AES-256-GCM is usually a few KB. The cause is general: every module is several times larger than it needs to be.
+An AES-256-GCM module written in Silica is about 101 KB of Cortex-M4 code. AES-256-GCM is usually a few KB. The cause is general: every module is several times larger than it needs to be.
 
-PQC's measurements (2026-12-09 to 2026-12-11):
+Measurements (2026-12-09 to 2026-12-11):
 
 - A function whose body is one call costs about 870 bytes.
 - One `read_buf` / `write_buf` pair is 300 to 600 bytes.
@@ -55,7 +54,7 @@ Baseline from the yardstick script (`.text` bytes per function, STM32-L476RG_raw
 
 `steps` is 144 instruction lines today. A hand-written Thumb-2 version is about 12.
 
-What PQC asks for (item 20): real register allocation for the 32-bit target, 32-bit index arithmetic on it, and hoisted bounds checks (item 12). The run-time check stays wherever the compiler cannot prove the index in range.
+What the design aims for: real register allocation for the 32-bit target, 32-bit index arithmetic on it, and hoisted bounds checks. The run-time check stays wherever the compiler cannot prove the index in range.
 
 ## 2. Today's model and why it is large
 
@@ -80,7 +79,7 @@ The board emitters are the ESP32-S3 emitter with its Xtensa helper layer replace
 
 ### 2.3 What is not the cause
 
-PQC read "a tail-recursive body is emitted twice" from `nm` and objdump. It is not. `tco_body_label` puts the label `L_tcob_<fn>:` between the prologue and the one body. `tco_restart_stub` puts the stub `L_tco_<fn>:` after the epilogue (reset SP and floor, move the parameters to their homes, `b L_tcob_<fn>`). The body text is concatenated once. The two labels are not `.L` locals, so they are ordinary ELF symbols, and the function symbol has no `.size`. Tools therefore show one function as two or three symbols, with most bytes under `L_tcob_<fn>`. The baseline measurement confirms that calls in a tail-recursive function appear once. Nothing is removed from `.text`, and no change is made. (Making the labels `.L` locals and adding `.size` would change about 12,000 `st_nucleo` goldens for no size gain.)
+A reading of `nm` and objdump output suggests "a tail-recursive body is emitted twice". It is not. `tco_body_label` puts the label `L_tcob_<fn>:` between the prologue and the one body. `tco_restart_stub` puts the stub `L_tco_<fn>:` after the epilogue (reset SP and floor, move the parameters to their homes, `b L_tcob_<fn>`). The body text is concatenated once. The two labels are not `.L` locals, so they are ordinary ELF symbols, and the function symbol has no `.size`. Tools therefore show one function as two or three symbols, with most bytes under `L_tcob_<fn>`. The baseline measurement confirms that calls in a tail-recursive function appear once. Nothing is removed from `.text`, and no change is made. (Making the labels `.L` locals and adding `.size` would change about 12,000 `st_nucleo` goldens for no size gain.)
 
 ### 2.4 Why a smaller fix does not work
 
@@ -149,7 +148,7 @@ The auxiliary stack is then touched only by frame allocations, adoption and evac
 
 Step 2 is not started while any function can still fall back, because a VR function cannot honour the new convention.
 
-### 3.7 Buffers and bounds checks (item 12 built in)
+### 3.7 Buffers and bounds checks (bounds-check hoisting built in)
 
 Today's VR path (`terms/prims/prims_memory.silica`) evaluates the index as a 64-bit pair into X2, the buffer into X1, loads the length word into X17 (a frame slot) or uses a view's literal length, runs `xt_cmp_flag HS` on 64-bit pairs into r10, then `cmp r10,#0; beq.w; bl silica_rt_buf_bounds_failed`, then `[X1, X2, LSL #s]`.
 
@@ -168,7 +167,7 @@ Today's VR path (`terms/prims/prims_memory.silica`) evaluates the index as a 64-
 
 A buffer parameter whose type has a literal N is not a proof. The type checker accepts `b: buf(L, normal, uint8, 16) <- alloc_buf(r, n)` with a run-time `n` (E2313 fires only when both numbers are literals and differ), so the N in a type does not bound the run-time length.
 
-**Loop hoisting was not done.** Hoisting needs a range fact inside the function that holds the loop. A Silica loop is a self tail call whose index is a function parameter, so nothing about the index is provable inside one function: the entry value is unknown and a negative start cannot be excluded. The check that remains is the high-word test and one unsigned compare, which is already the whole check. Hoisting depends on an open question (section 7, item 3): a literal-N buffer type becoming a proof. A range fact carried across calls (for example PQC's `set_tag16(r, b, i, ..)` called from a loop) would need inlining (item 2) or a fact in the callee's signature. That is not proposed here.
+**Loop hoisting was not done.** Hoisting needs a range fact inside the function that holds the loop. A Silica loop is a self tail call whose index is a function parameter, so nothing about the index is provable inside one function: the entry value is unknown and a negative start cannot be excluded. The check that remains is the high-word test and one unsigned compare, which is already the whole check. Hoisting depends on an open question (section 7, item 3): a literal-N buffer type becoming a proof. A range fact carried across calls (for example `set_tag16(r, b, i, ..)` called from a loop) would need inlining (item 2) or a fact in the callee's signature. That is not proposed here.
 
 **Other forms in slice 2.** Shifts and rotates (`shl`, `shr`, `sar`, `rotl`, `rotr`, on one-word values with a literal or run-time amount, and on pairs with a literal amount), `bnot`, negation, the 64-bit multiply of a pair, width conversions, `byte_at`, and the integer, string and boolean prints (a string constant is a label and a byte length). A native `main` calls the three registry init functions first. A frame that allocates (`alloc_buf`) saves the pre-call SP at `[SFP+8]`, restores it after each call, and arms `dyn_release_asm` before a call listed in `dr_call_nodes`.
 
@@ -251,10 +250,10 @@ Each slice is merged only when its gates pass. A function that uses anything fro
 **Slice 1: scalars, let, case, calls, tail calls.**
 Covers: const, var, let; integer and bitwise arithmetic and comparisons on every width (including P class); case on scalars and atoms; direct calls under the step 1 convention; self tail calls (the `L_tcob_` / `L_tco_` shape stays); the machine layer for Thumb-2; the colouring wired to codegen. Estimate: 6,000 to 8,000 lines including the machine layer. First measurable result: `train_int16_recur_0004_steps` (568 B) and the `tag16` functions that have no buffer access.
 
-**Slice 2: buffers, with item 12 built in. Done 2026-12-12.**
+**Slice 2: buffers, with bounds-check hoisting built in. Done 2026-12-12.**
 Covers: `read_buf`, `write_buf`, views, the byte-order word prims, `xor_buf`, `copy_buf`, shifts and rotates, prints, and a native `main` (section 3.7); the one-word index and shared abort stub; checks dropped only where they cannot fail. Loop hoisting is not done: see section 3.7 and open question 3. The fallback list is in section 3.7.
 
-Measured `.text` bytes (STM32-L476RG_raw, `item20/measure.sh`):
+Measured `.text` bytes (STM32-L476RG_raw; the `.text` bytes of each sample's compiled functions in the linked image, summed, e.g. with `arm-none-eabi-size` or `nm --size-sort` on the output):
 
 | Sample | Baseline | Slice 1 | Slice 2 |
 | --- | --- | --- | --- |
@@ -278,12 +277,12 @@ Board results on the physical Nucleo (all pass, none fail): s4A 79 / 0 (the nati
 
 What still falls back after slice 4 (counts are functions in the probe's 107 trials, from the first build, before the pair-operand change): `println_stderr` 47 and `print_atom` 14 (prints beyond slice 2); `string_contains` and other string calls about 45; child-spec records with a `behavior: fn(..)` field about 30; supervisor reply records with `List` fields about 10; `list_nil` 6; pair `/` and `%` 6; `alloc_buf` with a run-time count 4; `actor_ref_bits` 3; behaviour-shaped functions with a bare tuple literal outside result position or a non-result call of that shape about 5; behaviours whose body is a call; floats; closures with captures; constant `actor_ref`s 8; frames over 4,096 bytes of slots (7 with a 1,024-byte cap, fewer now); and functions that need more than four temporaries (11 before the scratch-pair operand, not recounted).
 
-Not done in slice 4: the PQC `kem_actor_kat` and `session_actor_kat` images, and the ESP32-S3 (it has no native machine layer, so it is unaffected).
+Not done in slice 4: the ESP32-S3 (it has no native machine layer, so it is unaffected).
 
 **After slice 4: the rest, until nothing falls back.**
-Strings and lists (string calls, `list_nil`, `println_stderr`, `print_atom`), child-spec records, closures with captures and higher-order calls, float32 (F class) and float64 (D class, soft float). Order by how often each appears in PQC's modules and the trials.
+Strings and lists (string calls, `list_nil`, `println_stderr`, `print_atom`), child-spec records, closures with captures and higher-order calls, float32 (F class) and float64 (D class, soft float). Order by how often each appears in the trials.
 
-**Step 2** (section 3.6) starts only when the fallback count is zero over all trials and PQC's modules.
+**Step 2** (section 3.6) starts only when the fallback count is zero over all trials.
 
 Estimates: the machine layer 1.5K lines; the full term set 10 to 14K lines. These are estimates from line counts of the current emitters, not measured.
 
@@ -293,16 +292,15 @@ Per slice:
 
 1. **STM32 suites on the physical Nucleo.** The Nucleo trials run on the physical board (`TRIAL_TARGET=STM32-L476RG_raw`, `BOARD_PORT` set, `SILICA_BOARD_EMULATOR` unset), never in QEMU, with the native path on, and every golden output (`.scout`) must match. Trials are compared on output, not on assembly: the native emitter changes every `.ascomp` of a native function, which are refreshed under the usual golden rule once the `.sout` matches. Both paths mix in the same image, so suites must pass with the fallback list at its current size and with each slice's functions forced to the VR path (a switch) to isolate defects.
 2. **A new trial per construct** that the slice adds, each in its own directory if it is a compile-defect trial (a rejected unit aborts a suite's batch). Where a gap has no covering trial, one is written before the code.
-3. **Size against the baseline yardstick.** `item20/measure.sh` is run on the fixed samples (tag16, bulk_keccak_style_absorb, view_read_write, byte_order_read_values, train_int16_recur_0004) and compared with the table in section 1. Each slice reports the per-function change and the fallback count.
+3. **Size against the baseline yardstick.** The `.text` bytes of the fixed samples (tag16, bulk_keccak_style_absorb, view_read_write, byte_order_read_values, train_int16_recur_0004) are measured as in the slice 2 table (STM32-L476RG_raw, `.text` bytes of each sample's functions, via `size` or `nm --size-sort` on the linked image) and compared with the table in section 1. Each slice reports the per-function change and the fallback count.
 4. **Hosted trials** are unaffected (different emitters), but a slice that changes shared code (the colouring, the index range helper) runs the hosted suites too.
-5. **PQC modules.** At the end of slice 2, and again after each later slice, the modules in PQC's `kem_actor_kat` and `session_actor_kat` images are built and their known-answer tests run on the physical Nucleo. The measure is the link map size, against 970,507 bytes (`kem_actor_kat`) and 1,250,849 bytes (`session_actor_kat`).
-6. **One run at a time.** All board runs are on the physical boards, one run at a time, announced first.
+5. **One run at a time.** All board runs are on the physical boards, one run at a time, announced first.
 
 **Sizing trials for the Nucleo.** Self tail-call loops run in constant stack and should run in constant memory; `tail_loop_tuple_param` covers a known Nucleo defect where a self tail-call loop rebuilding a tuple parameter runs out of memory after about 120 iterations (to be fixed). Mutual recursion grows the stack by one frame pair per call, so trials that use it are sized for the Nucleo's main stack: `tail_loop_tuple_result` runs 25 iterations of the `run`/`run_next` pair, since 30 fit and 100 do not.
 
 **Merge gate.** Before a PR to main, the full STM32 trial set passes on the physical Nucleo against every non-assembly golden (`.scout`, `.golden_fail`, `.golden_warn` and the like). `.sams` and `.ascomp` comparisons are exempt. Per-slice runs cover the affected suites; the full run is at the end.
 
-Expected results (estimates, not measurements): 15 to 25% of today's bytes for scalar and buffer code (the `steps` example is 12 instructions for 144; `fill_tag16` about 150 to 250 B for 1.5 KB), less gain where a function is mostly runtime calls. For PQC's session image (1,170 KB of extension and runtime today) about 250 to 350 KB.
+Expected results (estimates, not measurements): 15 to 25% of today's bytes for scalar and buffer code (the `steps` example is 12 instructions for 144; `fill_tag16` about 150 to 250 B for 1.5 KB), less gain where a function is mostly runtime calls.
 
 ## 5. What the ESP32-S3 shares
 
@@ -317,7 +315,7 @@ Expected results (estimates, not measurements): 15 to 25% of today's bytes for s
 - **The existing colouring was never wired into codegen.** It may have gaps. Mitigation: slice 1 tests it on the trials first, and a mismatch is a defect in the analysis, fixed in both trees.
 - **Memory layout drift.** Any difference in the high word of a stored W value breaks the copier and generic comparisons. Mitigation: open question 1, pinned before slice 1 stores a value.
 - **Size of the work.** 10 to 14K lines of new term emitter plus the machine layer is large (estimate). The first gains arrive after slice 1 and 2, which is why they are ordered first.
-- **The fallback never reaches zero.** A rare primitive may stay on the VR path for a long time, which blocks step 2. Mitigation: the fallback report names each reason and its count; a primitive that appears in any PQC module is slice work, not a leftover.
+- **The fallback never reaches zero.** A rare primitive may stay on the VR path for a long time, which blocks step 2. Mitigation: the fallback report names each reason and its count; a primitive that appears in any trial is slice work, not a leftover.
 - **Two trees to keep in step.** The Apple Silicon-derived trees differ by tens to a few hundred lines per file. The shared module removes this for the new code only; the VR emitters stay as they are until they are deleted.
 - **Hoisting soundness.** A wrong range fact removes a check that was needed. Mitigation: facts are derived from SIR forms that are listed here and nothing else; each has a trial that must still abort when the index is out of range.
 - **Frame-slot cost across calls.** Step 1 forces values live across a call into frame slots, so call-heavy code gains less. Step 2 fixes this.
@@ -328,4 +326,4 @@ Expected results (estimates, not measurements): 15 to 25% of today's bytes for s
 2. **Whether call-protocol step 2 is wanted on the ESP32-S3.** Its windowed ABI already gives callee-kept registers, so the gain may be small and the change to the Xtensa runtime entries is cost. Open. It does not affect the Cortex-M4 work.
 
 Settled, not open (from the notes): the `.rodata.silica_fnames` record and the `FRAME_ENTER` stack check are kept (section 3.5).
-3. **Whether a literal N in a buffer type is a proof of the run-time length.** Today `b: buf(L, normal, uint8, 16) <- alloc_buf(r, n)` with a run-time `n` is accepted, so the type's N proves nothing. If that becomes an error (or a `buf_length_check`), every literal-N buffer type is a proof and bounds-check hoisting (an index known to lie below N) has something to stand on. Open for Lee. Until then slice 2 drops a check only for a literal index on a view or on a buffer allocated in the same function with a literal count.
+3. **Whether a literal N in a buffer type is a proof of the run-time length.** Today `b: buf(L, normal, uint8, 16) <- alloc_buf(r, n)` with a run-time `n` is accepted, so the type's N proves nothing. If that becomes an error (or a `buf_length_check`), every literal-N buffer type is a proof and bounds-check hoisting (an index known to lie below N) has something to stand on. Answered by #122: `alloc_buf_checked` and E2327 make a run-time count that differs from the type's N a checked allocation, so a literal N in a buffer type can serve as a proof. Until that is used, slice 2 drops a check only for a literal index on a view or on a buffer allocated in the same function with a literal count.

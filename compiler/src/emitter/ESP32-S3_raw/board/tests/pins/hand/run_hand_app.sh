@@ -38,7 +38,7 @@
 #   -h, --help        this text
 #
 # Environment: BOARD_PYTHON (Python with esptool + pyserial), BOARD_PORT, SILICA_COMPILER / BOARD_SILICA_COMPILER,
-# HAND_STATUS_FILE (default: the scratchpad esp_status.txt below).
+# HAND_STATUS_FILE (default: ${TMPDIR:-/tmp}/silica_hand_status.txt).
 #
 # Exit status: 0 the run printed DONE with no FAIL step; 1 a FAIL step; 2 usage or a precondition failed;
 # 3 the program did not finish; 4 the board is unavailable; 5 compile failure; 6 image build failure; 7 the
@@ -52,7 +52,7 @@ REPO=$(cd "$COMPILER_ROOT/.." && pwd)
 TRIALS="$REPO/trials"
 TARGET=ESP32-S3_raw
 TOOLS="$BOARD/tools"
-STATUS=${HAND_STATUS_FILE:-/private/tmp/claude-501/-Volumes-2T-silica/e3b4f0ea-081d-496d-bfaa-fe5a90e42862/scratchpad/esp_status.txt}
+STATUS=${HAND_STATUS_FILE:-${TMPDIR:-/tmp}/silica_hand_status.txt}
 
 die() { echo "run_hand_app: $1" >&2; exit "${2:-2}"; }
 st() { local m="$*"; echo "$(date '+%H:%M:%S') $m" >> "$STATUS"; echo "[status] $m" >&2; }

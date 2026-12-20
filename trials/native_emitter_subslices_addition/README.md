@@ -1,6 +1,6 @@
 # native_emitter_subslices_addition
 
-Trials of the native Thumb-2 emitter's slice 5h (PQC request item 20): the sub-slices that were still falling back
+Trials of the native Thumb-2 emitter's slice 5h (native board emitter; design: compiler/design_documents/ports/native_board_emitter.md): the sub-slices that were still falling back
 to the VR path after slice 5g. Each trial holds functions that fell back before 5h and should now be emitted
 natively on the Nucleo:
 

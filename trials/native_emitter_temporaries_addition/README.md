@@ -1,6 +1,6 @@
 # native_emitter_temporaries_addition
 
-Trials of the native Thumb-2 emitter's slice 5g (PQC request item 20): a let whose bound value has another register class
+Trials of the native Thumb-2 emitter's slice 5g (native board emitter; design: compiler/design_documents/ports/native_board_emitter.md): a let whose bound value has another register class
 than the let's own destination. The walker computes such a right side in registers of its own class; before slice 5g it
 looked for them only among the free temporaries, not among the registers of the let's destination (which the let's body
 writes, so they are free while the right side runs). With four temporaries (r0-r3) and the result pair r0:r1 taken, a

@@ -147,7 +147,7 @@ Today one pipeline actor holds the whole unit (lex, parse, check, SIR, emit) in 
 
 Goal: peak physical footprint over time for the self-build, one process per unit, with the published 999939 and with stage 1. Footprint, not just resident. No change to compiler source. Run the builds one at a time, 999939 first, in clean copies of the compiler tree so every unit recompiles.
 
-Lock: `/private/tmp/claude-501/-Volumes-2T-silica/e3b4f0ea-081d-496d-bfaa-fe5a90e42862/scratchpad/build_slot/lock` (wait for the stage-2 build to finish and take the lock the usual way).
+Lock: `build_slot/lock` in the running session's scratchpad, taken with mkdir and removed afterwards (wait for the stage-2 build to finish and take the lock the usual way).
 
 1. Write a sampling wrapper `$SCR/footprint_wrap.sh` (SCR = the scratchpad). It runs the real compiler in the background, samples the footprint of its pid every 1 s until it exits, records the exit code, and exits with it (75 and 76 must pass through):
 ```

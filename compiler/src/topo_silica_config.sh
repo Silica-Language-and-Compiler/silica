@@ -79,7 +79,7 @@ list_units() {
     find ./emitter/"$TARGET" \( -path "./emitter/$TARGET/board" -o -path "./emitter/$TARGET/ladder" \) -prune \
       -o -type f -name '*.silica' -print 2>/dev/null || true
     # emitter_shared/ holds emitter code written once for several targets (the ISA-independent native
-    # emitter, PQC item 20 stage d). A target takes it by having a machine layer for it, the directory
+    # emitter for the board targets, see compiler/design_documents/ports/native_board_emitter.md). A target takes it by having a machine layer for it, the directory
     # emitter/<TARGET>/native/; every other target's unit list is unchanged.
     if [[ -d "./emitter/$TARGET/native" ]]; then
       find ./emitter_shared -type f -name '*.silica' -print 2>/dev/null || true
