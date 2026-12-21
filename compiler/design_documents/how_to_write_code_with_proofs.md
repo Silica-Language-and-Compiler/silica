@@ -2,6 +2,8 @@
 
 This guide shows how to write Silica with proof metadata: the inference rules that say what a function or an actor must do. In Silica you write the rules first and the code second. The compiler then proves that the code meets the rules, on every compile.
 
+Every Silica compiler does this: the Mac (Apple Silicon), Linux x86-64 and Linux AArch64 compilers, and the ESP32-S3 and NUCLEO-L476RG board compilers. A rule proved for one target is proved for all of them, because the proof is made before any code is generated.
+
 The notation is still a draft. The exact symbol set and where a rule sits relative to its code are open design decisions, so the examples show the intended shape, not final syntax.
 
 ## Who writes what

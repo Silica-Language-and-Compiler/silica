@@ -1,23 +1,29 @@
 # Formal verification addition: implementation and schedule (draft)
 
-Goal: the compiler itself enforces every rule of silica-formal-verification-specification.md and proves the propositions programmers write. No separate proof checker, no external solver, no proof files. Always on: every compile checks every rule and every proposition. Front-end work only (no emitter or runtime change), so all five targets get it at once.
+Goal: the compiler itself enforces every rule of silica-formal-verification-specification.md and proves the propositions programmers write. No separate proof checker, no external solver, no proof files. Always on: every compile checks every rule and every proposition. Every compiler gets it: the Mac (Apple Silicon), Linux x86-64 and Linux AArch64 host compilers, and the ESP32-S3 and NUCLEO-L476RG board compilers (the macOS-hosted and Linux-hosted cross compilers alike). It is front-end work only (no emitter or runtime change), so a program is proved the same way whichever target it is compiled for.
 
 Intent: specification first. An engineer, working with their LLM, writes the verification (the inference rules) before the code; the LLM then uses those rules to generate the code, and the compiler proves that the code meets them. The rules are the contract between the engineer's intent and the generated code, so the notation has to be precise for an LLM to read and generate, and every compile error about a rule has to tell the LLM which premise or conclusion failed and why.
 
-## Part A: the existing rules
+Progress is tracked by trials. Every stage adds its own trials and is finished only when they pass on all five targets (Mac, Linux x86-64, Linux AArch64, ESP32-S3, NUCLEO-L476RG). Each stage is a PLAN_TRACKER row whose note gives its trial count and how many pass, so the state of the work can be read from the trial results at any time.
+
+## Part A: the existing rules (suite `formal_verification_rules_addition`)
 
 ### Stage 1: audit (formalverif/section6-audit), about 2 sessions
 - Map every rule of spec sections 4-6 and §15.1.1.2 to the checker code that enforces it and to a trial; output a rule table and a gap list.
+- Trials: for every rule already enforced, a program that satisfies it and one that breaks it (error golden), where no trial exists yet. A rule the audit finds not enforced gets its trial now, written to fail as expected until Stage 2 or 3 fixes it.
 
 ### Stage 2: close the region-lifetime gaps, about 3-4 sessions (Fable)
 - Finish chunk15-p6/e2302 (E2242) and its E2302 error trial first.
 - Restate section 6 in terms of the region checker and E2311 (2026-11-18 decision); drop the superseded Phase B/C rules.
+- Trials: the region-lifetime trials from Stage 1 pass; one error trial per newly enforced rule.
 
 ### Stage 3: one named check per rule, about 4-5 sessions (Fable)
 - Product intro/elim, rec substitution, occurs-check fold, well-foundedness, region add/use/exit; each diagnostic names the rule and spec section.
 - Because it is always on, compile time and memory are measured on the compiler's own build; no noticeable growth allowed.
+- Trials: every Part A trial passes, with the error goldens naming the rule; a compile-time and memory check on the compiler's own build is recorded.
+- Part A is done when the whole suite passes on all five targets.
 
-## Part B: user-written propositions
+## Part B: user-written propositions (suite `formal_verification_propositions_addition`)
 
 ### Stage 4: design document, about 3 sessions (Sonnet writes, the owner decides)
 - Surface: proof metadata follows the inference-rule notation of the formal-verification specification (premises above a rule line, a judgment below, e.g. `Γ ⊢ e : T`), written as a declaration next to the function, actor behaviour or message it is about; not function-like clauses or calls.
@@ -25,24 +31,29 @@ Intent: specification first. An engineer, working with their LLM, writes the ver
 - Logic: what the compiler can decide on its own: linear integer arithmetic over int/uint widths, equality on atoms and records, list length, booleans; anything else is rejected as not provable.
 - Unproved proposition: a compile error (always on); no run-time fallback check unless the owner decides otherwise.
 - Owner decisions, one at a time: the exact symbol set and where the rule sits relative to its function, the decidable fragment, how actor invariants interact with state release and restarts, and whether call sites across modules see a function's proved conclusion through the .iface.
-
 - Examples of the notation and of the workflow are in [how_to_write_code_with_proofs.md](how_to_write_code_with_proofs.md).
+- Trials: the guide's examples, plus a breaking version of each, written as trials with their expected output and error goldens. They fail as expected until Stage 5 builds what each needs; the stages below turn them green one group at a time.
 
-### Stage 5: the prover in the type checker, about 8-10 sessions (Fable)
-- Lexer and parser for the rule declarations (new keyword(s) added to §2.2.1); propositions travel in the .iface so other modules can use them.
-- A verification-condition generator over the SIR, and an in-compiler decision procedure for the chosen fragment.
-- Actor invariants checked at spawn and at the end of every behaviour; message preconditions at every cast/call/send_after site.
+### Stage 5: the prover in the type checker, about 9-11 sessions (Fable), in steps that each turn a group of trials green
+- 5a. Lexer and parser for the rule declarations (new keyword(s) added to §2.2.1). Trials: rules parse; malformed rules give parser errors.
+- 5b. Function rules: a verification-condition generator over the SIR and the in-compiler decision procedure for the chosen fragment. Trials: the `clamp` example and its breaking calls; one trial per symbol group of the guide.
+- 5c. Actor behaviours and messages: invariants checked at spawn and at the end of every behaviour; message preconditions at every cast/call/send_after site. Trials: the counter and bank-account examples.
+- 5d. Supervisors and traits: child specs checked against their children's rules; rules on required and provided trait methods. Trials: the supervisor and `Shape` examples.
+- 5e. Across modules: propositions travel in the .iface so other modules can use them. Trials: a rule proved in one module and relied on in another.
+- Part B is done when the whole suite passes on all five targets.
 
-## Part C: trials, spec and rollout
+## Part C: spec and rollout
 
-### Stage 6: trials and spec, about 3-4 sessions (Sonnet)
-- Suite `formal_verification_addition`: for each rule and each proposition form, a program that satisfies it and one that breaks it (error golden).
+### Stage 6: spec and documents, about 2 sessions (Sonnet)
 - Spec chapter for propositions; error_codes.md; docs and a learn-silica section.
+- Trials: every example in the spec chapter and the docs is a trial (or names one) that passes.
 
 ### Stage 7: rollout, about 2 sessions
-- Mac first, then Linux in lock-step; affected suites on hosts and boards; compilers published; CI full run. Fixed point only on request.
+- Mac first, then Linux x86-64 and Linux AArch64 in lock-step, then the ESP32-S3 and NUCLEO-L476RG cross compilers (macOS-hosted and Linux-hosted).
+- Both formal-verification suites and the other affected suites run on all three hosts and on both boards; the compile-failure trials give the same errors on every target.
+- Compilers published for all five targets; CI full run. Fixed point only on request.
 
 ## Schedule
-- Roadmap chunk 8 has no date; these stages become PLAN_TRACKER rows in Orders 1 → 4.
-- Part A and the Stage 4 design can run in parallel; Stage 5 waits on both; 6 and 7 follow.
-- About 25-30 working sessions in all.
+- Roadmap chunk 8 has no date; these stages become PLAN_TRACKER rows in Orders 1 → 4, each with its trial count.
+- Part A and the Stage 4 design can run in parallel; Stage 5 waits on both, and its steps 5a to 5e run in order; 6 and 7 follow.
+- About 26-31 working sessions in all.
