@@ -4,9 +4,9 @@ Goal: the compiler itself enforces every rule of silica-formal-verification-spec
 
 Intent: specification first. An engineer, working with their LLM, writes the verification (the inference rules) before the code; the LLM then uses those rules to generate the code, and the compiler proves that the code meets them. The rules are the contract between the engineer's intent and the generated code, so the notation has to be precise for an LLM to read and generate, and every compile error about a rule has to tell the LLM which premise or conclusion failed and why.
 
-Progress is tracked by trials. Every stage adds its own trials and is finished only when they pass on all five targets (Mac, Linux x86-64, Linux AArch64, ESP32-S3, NUCLEO-L476RG). Each stage is a PLAN_TRACKER row whose note gives its trial count and how many pass, so the state of the work can be read from the trial results at any time.
+Progress is tracked by trials. Every stage adds its own trials and is finished only when they pass on all five targets (Mac, Linux x86-64, Linux AArch64, ESP32-S3, NUCLEO-L476RG). The trials are spread over several `formal_verification_*_addition` suites, grouped by rule area, with compile-failure trials in their own directories. Each stage is a PLAN_TRACKER row whose note gives its trial count and how many pass, so the state of the work can be read from the trial results at any time.
 
-## Part A: the existing rules (suite `formal_verification_rules_addition`)
+## Part A: the existing rules (suites `formal_verification_*_addition`, one per rule area)
 
 ### Stage 1: audit (formalverif/section6-audit), about 2 sessions
 - Map every rule of spec sections 4-6 and §15.1.1.2 to the checker code that enforces it and to a trial; output a rule table and a gap list.
@@ -21,9 +21,9 @@ Progress is tracked by trials. Every stage adds its own trials and is finished o
 - Product intro/elim, rec substitution, occurs-check fold, well-foundedness, region add/use/exit; each diagnostic names the rule and spec section.
 - Because it is always on, compile time and memory are measured on the compiler's own build; no noticeable growth allowed.
 - Trials: every Part A trial passes, with the error goldens naming the rule; a compile-time and memory check on the compiler's own build is recorded.
-- Part A is done when the whole suite passes on all five targets.
+- Part A is done when all its suites pass on all five targets.
 
-## Part B: user-written propositions (suite `formal_verification_propositions_addition`)
+## Part B: user-written propositions (suites `formal_verification_*_addition`, one per proposition area)
 
 ### Stage 4: design document, about 3 sessions (Sonnet writes, the owner decides)
 - Surface: proof metadata follows the inference-rule notation of the formal-verification specification (premises above a rule line, a judgment below, e.g. `Γ ⊢ e : T`), written as a declaration next to the function, actor behaviour or message it is about; not function-like clauses or calls.
@@ -40,7 +40,7 @@ Progress is tracked by trials. Every stage adds its own trials and is finished o
 - 5c. Actor behaviours and messages: invariants checked at spawn and at the end of every behaviour; message preconditions at every cast/call/send_after site. Trials: the counter and bank-account examples.
 - 5d. Supervisors and traits: child specs checked against their children's rules; rules on required and provided trait methods. Trials: the supervisor and `Shape` examples.
 - 5e. Across modules: propositions travel in the .iface so other modules can use them. Trials: a rule proved in one module and relied on in another.
-- Part B is done when the whole suite passes on all five targets.
+- Part B is done when all its suites pass on all five targets.
 
 ## Part C: spec and rollout
 
@@ -50,7 +50,7 @@ Progress is tracked by trials. Every stage adds its own trials and is finished o
 
 ### Stage 7: rollout, about 2 sessions
 - Mac first, then Linux x86-64 and Linux AArch64 in lock-step, then the ESP32-S3 and NUCLEO-L476RG cross compilers (macOS-hosted and Linux-hosted).
-- Both formal-verification suites and the other affected suites run on all three hosts and on both boards; the compile-failure trials give the same errors on every target.
+- All formal-verification suites and the other affected suites run on all three hosts and on both boards; the compile-failure trials give the same errors on every target.
 - Compilers published for all five targets; CI full run. Fixed point only on request.
 
 ## Schedule
