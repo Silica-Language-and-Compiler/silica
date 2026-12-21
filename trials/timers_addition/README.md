@@ -14,6 +14,7 @@ compared as multisets (`.scout.multiset`).
 | Trial | What it shows |
 | --- | --- |
 | `monotonic_never_decreases` | 2000 consecutive readings in main and 20 readings across an actor's dispatches never decrease (§22.14.1). |
+| `monotonic_time_uint64_basic` | the `uint64` clock never decreases over 2000 readings, and a 50 ms `send_after` is delivered no earlier than 50 ms on that clock (§22.14.1). |
 | `current_time_plausible` | the wall clock is between 2026-01-01 and 2100-01-01 (ms since the epoch); a later monotonic reading is not below an earlier one. |
 | `send_after_fires_once_not_early` | a 50 ms timer to self delivers once and no earlier than 50 ms on the monotonic clock. |
 | `send_after_zero_enqueues_now` | `send_after(0, peer, 1)` followed by `cast(peer, 2)`: the peer sees 1 then 2; cancelling the delay-0 timer afterwards is `:not_found`. |

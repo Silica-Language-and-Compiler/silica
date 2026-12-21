@@ -1,0 +1,80 @@
+// Spec §22.14.1: monotonic_time_uint64 is the monotonic clock typed uint64. main reads it 2000 times
+// in a row, and an actor arms a 50 ms send_after and compares the readings it takes at arming and at
+// delivery. Only like types are compared (there is no conversion between int64 and uint64). No time is
+// printed (times are not reproducible); only the comparisons are.
+// Expected (by hand):
+//   uint64 monotonic non-decreasing over 2000 reads: true
+//   tick elapsed >= 50ms on the uint64 clock: true
+// exit status 0
+fn reads_non_decreasing(prev: uint64, left: int64) -> boolean {
+    case left == 0 of {
+        true -> true;
+        false -> {
+            sequence proc[concurrency]
+                now: uint64 <- monotonic_time_uint64();
+                ok: boolean <- case now >= prev of {
+                    true -> reads_non_decreasing(now, left - 1);
+                    false -> false
+                }
+            produces pure ok end
+        }
+    }
+}
+
+fn waiter(msg: atom, state: { armed_at: uint64 }) -> (:no_reply, { armed_at: uint64 }) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                t0: uint64 <- monotonic_time_uint64();
+                _: timer_ref <- send_after(50, self(), :tick impl ActorMessage {})
+            produces pure (:no_reply, { armed_at: t0 }) end
+        };
+        _: atom -> {
+            sequence proc[concurrency, device_io]
+                now: uint64 <- monotonic_time_uint64();
+                print("tick elapsed >= 50ms on the uint64 clock: ");
+                print_boolean(now - state.armed_at >= 50000000);
+                println("");
+                _: boolean <- cast_exit(0)
+            produces pure (:no_reply, state) end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        first: uint64 <- monotonic_time_uint64();
+        print("uint64 monotonic non-decreasing over 2000 reads: ");
+        print_boolean(reads_non_decreasing(first, 2000));
+        println("");
+        a: actor_ref <- spawn({ armed_at: 0 }, waiter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(a, :start impl ActorMessage {});
+        _: int64 <- wait_for_exit()
+    produces pure 0 end
+}
+
+// FailureReporter (spec §15.4.13.4), registered before anything is spawned. Every report goes to
+// standard error; an abnormal one (reason_tag other than 0) ends the program with status 70, so a
+// failure can never pass as a timing miss. A normal end (reason_tag 0: an actor that stopped itself)
+// is only written.
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case contains(report, "reason_tag:      0") of {
+            true -> true;
+            false -> cast_exit(70)
+        }
+    produces pure (:no_reply, state) end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        registered: atom <- register_failure_reporter(reporter_ref)
+    produces pure registered end
+}
