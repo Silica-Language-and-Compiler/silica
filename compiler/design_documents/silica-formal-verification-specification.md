@@ -2,7 +2,7 @@
 
 **Status:** Initial document. Extends to cover recursive tuple types. Implementation status below.
 
-**Related:** [recursive_tuple_specification.md](recursive_tuple_specification.md)
+**Related:** [recursive_tuple_specification.md](recursive_tuple_specification.md); plan for the formal verification addition: [formal_verification_plan.md](formal_verification_plan.md); guide to writing code with proofs: [how_to_write_code_with_proofs.md](how_to_write_code_with_proofs.md)
 
 ---
 
