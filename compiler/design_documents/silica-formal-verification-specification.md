@@ -20,6 +20,8 @@ This document states proof-side rules; the compiler contains no mechanized proof
 
 This document specifies the formal verification framework for Silica, including type-theoretic foundations and proof terms. The value calculus (Layer 1) handles product types and is extended to support recursive product types.
 
+The rules hold for every target: every Silica compiler enforces them, the Apple Silicon, Linux x86-64 and Linux AArch64 host compilers and the ESP32-S3 and NUCLEO-L476RG board compilers. They are checked in the front end, before any target's code is generated, so a program is accepted or rejected the same way on every target. The planned addition of programmer-written propositions ([formal_verification_plan.md](formal_verification_plan.md)) covers the same five targets.
+
 ---
 
 ## 2. Language Semantics (Relevant to Verification)
