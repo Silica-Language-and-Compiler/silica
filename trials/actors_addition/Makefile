@@ -31,7 +31,7 @@ LDFLAGS_clang := -Wl,-e,main -Wl,-macos_version_min,$(MACOS_MIN_VERSION)
 .PHONY: all clean assembly objects executables integrate help silica.config
 
 silica.config:
-	@cd "$(THIS_DIR)" && find "$$PWD" -type f -name '*.silica' | sed "s|^$$PWD/||" | LC_ALL=C sort > silica.config && $(TRIAL_SUPPORT_CONFIG)
+	@cd "$(THIS_DIR)" && find "$$PWD" -type f -name '*.silica' -not -path '*/.skipped_trials/*' | sed "s|^$$PWD/||" | LC_ALL=C sort > silica.config && $(TRIAL_SUPPORT_CONFIG)
 
 all: executables
 

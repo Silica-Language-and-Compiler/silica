@@ -1,0 +1,300 @@
+// Slot 12 gate of a platform pack (compiler/design_documents/target_platform_packs_design.md, Appendix A): the
+// devices of a PC, found at start by the pack (x86_64-pc_uefi/board/runtime/rt_uefi_device.S) and reached
+// from Silica with map_device, peek and computed bases only. A device worker reads the descriptor page at
+// 0x7000, finds the modern virtio-net function (vendor 0x1AF4, device 0x1041) in its rows, compares the
+// row with the function's own PCIe configuration space (ECAM base + bdf << 12), and reads the first word
+// of the device's BAR 4 (QEMU's modern virtio BAR). It casts one code per check to a printer, which prints
+// the lines and ends the wait after the last one.
+//
+// The printer is supervised (:add_child). The device worker is started with spawn_device: the stdlib
+// Supervisor has no device-worker child yet (silica_device_actor_specification.md §8 allows one; finding
+// reported).
+//
+// Run with QEMU_NET=user (device_pci_discovery.qemu_net).
+// Expected:
+//   descriptor: ok
+//   ecam: found
+//   virtio-net: found
+//   config space: matches the descriptor
+//   virtio BAR: mapped and read
+// exit status 0
+use DeviceDescription;
+use Supervisor;
+impl DiscoverySup for Supervisor;
+
+impl fn registers(device: (:pc_descriptor)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :magic, offset: 0x0, width: 32, access: :read_only },
+        { name: :version, offset: 0x4, width: 32, access: :read_only },
+        { name: :ecam_lo, offset: 0x8, width: 32, access: :read_only },
+        { name: :ecam_hi, offset: 0xC, width: 32, access: :read_only },
+        { name: :first_bus, offset: 0x10, width: 32, access: :read_only },
+        { name: :last_bus, offset: 0x14, width: 32, access: :read_only },
+        { name: :functions, offset: 0x18, width: 32, access: :read_only }
+    ]
+}
+
+impl fn registers(device: (:pc_function)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :bdf, offset: 0x0, width: 32, access: :read_only },
+        { name: :ids, offset: 0x4, width: 32, access: :read_only },
+        { name: :class, offset: 0x8, width: 32, access: :read_only },
+        { name: :header, offset: 0xC, width: 32, access: :read_only },
+        { name: :bar4_lo, offset: 0x30, width: 32, access: :read_only },
+        { name: :bar4_hi, offset: 0x34, width: 32, access: :read_only }
+    ]
+}
+
+impl fn registers(device: (:pci_config)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :ids, offset: 0x0, width: 32, access: :read_only },
+        { name: :command_status, offset: 0x4, width: 32, access: :read_write }
+    ]
+}
+
+impl fn registers(device: (:virtio_bar)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :first_word, offset: 0x0, width: 32, access: :read_only }
+    ]
+}
+
+// The descriptor row of function i: 0x7000 + 64 + 64 * i.
+fn row_base(i: uint64) -> uint64 {
+    28736 + i * 64
+}
+
+fn find_virtio(i: uint64, n: uint64) -> uint64 {
+    sequence proc[register_rwr]
+        found: uint64 <- case i >= n of {
+            true -> n;
+            false -> {
+                row: device_window(L, (:pc_function)) <- map_device((:pc_function), row_base(i));
+                ids: uint32 <- peek(row, :ids) impl Register32 {};
+                case ids == 0x10411AF4 of {
+                    true -> i;
+                    false -> find_virtio(i + 1, n)
+                }
+            }
+        }
+    produces
+        pure found
+    end
+}
+
+fn check_virtio(i: uint64, ecam: uint64, to: actor_ref) -> int64 {
+    sequence proc[register_rwr, concurrency]
+        row: device_window(L, (:pc_function)) <- map_device((:pc_function), row_base(i));
+        bdf64: uint64 <- peek(row, :bdf) impl Register32 {};
+        ids: uint32 <- peek(row, :ids) impl Register32 {};
+        lo64: uint64 <- peek(row, :bar4_lo) impl Register32 {};
+        hi64: uint64 <- peek(row, :bar4_hi) impl Register32 {};
+        cfg: device_window(L, (:pci_config)) <- map_device((:pci_config), ecam + (bdf64 shl 12));
+        cfg_ids: uint32 <- peek(cfg, :ids) impl Register32 {};
+        same: int64 <- case cfg_ids == ids of {
+            true -> 41;
+            false -> 40
+        };
+        _: boolean <- cast(to, same impl ActorMessage {});
+        bar: device_window(L, (:virtio_bar)) <- map_device((:virtio_bar), (hi64 shl 32) bor lo64);
+        _: uint32 <- peek(bar, :first_word) impl Register32 {};
+        _: boolean <- cast(to, 51 impl ActorMessage {})
+    produces
+        pure 0
+    end
+}
+
+fn worker(msg: actor_ref, state: int64) -> (:no_reply, int64) {
+    sequence proc[register_rwr, concurrency]
+        d: device_window(L, (:pc_descriptor)) <- map_device((:pc_descriptor), 0x7000);
+        magic: uint32 <- peek(d, :magic) impl Register32 {};
+        lo64: uint64 <- peek(d, :ecam_lo) impl Register32 {};
+        hi64: uint64 <- peek(d, :ecam_hi) impl Register32 {};
+        count: uint64 <- peek(d, :functions) impl Register32 {};
+        ecam: uint64 <- (hi64 shl 32) bor lo64;
+        m: int64 <- case magic == 0x56454453 of {
+            true -> 11;
+            false -> 10
+        };
+        _: boolean <- cast(msg, m impl ActorMessage {});
+        e: int64 <- case ecam == 0 of {
+            true -> 20;
+            false -> 21
+        };
+        _: boolean <- cast(msg, e impl ActorMessage {});
+        i: uint64 <- find_virtio(0, count);
+        v: int64 <- case i >= count of {
+            true -> 30;
+            false -> 31
+        };
+        _: boolean <- cast(msg, v impl ActorMessage {});
+        _: int64 <- case i >= count or ecam == 0 of {
+            true -> 0;
+            false -> check_virtio(i, ecam, msg)
+        };
+        _: boolean <- cast(msg, 99 impl ActorMessage {})
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+
+fn printer(code: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        line: string <- case code of {
+            11 -> "descriptor: ok";
+            10 -> "descriptor: bad magic";
+            21 -> "ecam: found";
+            20 -> "ecam: none";
+            31 -> "virtio-net: found";
+            30 -> "virtio-net: not found";
+            41 -> "config space: matches the descriptor";
+            40 -> "config space: differs from the descriptor";
+            51 -> "virtio BAR: mapped and read";
+            _: int64 -> ""
+        };
+        _: atom <- case code == 99 of {
+            true -> :ok;
+            false -> println(line)
+        };
+        _: boolean <- case code == 99 of {
+            true -> cast_exit(0);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+
+fn add_printer(sup: supervisor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :discovery_printer,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: printer,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(DiscoverySup, 0, :discovery_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        p: actor_ref <- add_printer(sup);
+        d: device_actor_ref <- spawn_device(0, worker, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast_device(d, p impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[{
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            }, mem(normal)]()
+    produces
+        pure (flags, children)
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), as in actor_ping: every report goes to standard error; only the root
+// supervisor's own report ends the program (status 70).
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure :ok
+    end
+}

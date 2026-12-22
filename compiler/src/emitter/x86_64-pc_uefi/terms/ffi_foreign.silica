@@ -1,0 +1,880 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// Phase 8: lower foreign c_wrapper calls to direct AAPCS64 BL symbols; string in/out marshaling.
+
+use var;
+use emitter_effects;
+use reg_conventions;
+use atom_table;
+use ffi_foreign_runtime_asm;
+use x86_isa;
+use x86_mem;
+
+export encode_bindings_for_outer/1;
+export lookup_from_outer/2;
+export emit_extern_directives/1;
+export module_uses_foreign_calls/1;
+export emit_foreign_runtime_helpers/0;
+export emit_foreign_user_call/3;
+export foreign_call_sret_bytes/1;
+export emit_foreign_sret_setup/1;
+export emit_foreign_scratch_setup_string_in_only/0;
+export foreign_call_uses_heap_scratch/3;
+export needs_string_in_marshal/2;
+export emit_foreign_tail_call/4;
+export encoded_binding_has_pair/2;
+
+
+// Local SIRTerm arena helpers (sir_ast node accessors are not exported).
+fn sir_term_nodes_len(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> int64 {
+    sequence proc[mem(normal)]
+        result: int64 <- length[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)](nodes)
+    produces
+        pure result
+    end
+}
+
+fn sir_term_node_at_from_head(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case nodes.is_nil of {
+        true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+        false -> case idx <= 0 of {
+            true -> nodes.head;
+            false -> sir_term_node_at_from_head(nodes.tail, idx - 1)
+        }
+    }
+}
+
+
+fn sir_term_node_at(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case idx < 0 of {
+        true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+        false -> {
+            n: int64 <- sir_term_nodes_len(nodes);
+            case idx >= n of {
+                true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+                false -> {
+                    e: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- list_nth(nodes, n - 1 - idx);
+                    { kind: e.kind, type_name: e.type_name, value: e.value, name: e.name, inner: e.inner, right_expr: e.right_expr }
+                }
+            }
+        }
+    }
+}
+
+
+fn sir_term_root_node(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case term.root < 0 of {
+        true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+        false -> sir_term_node_at(term.nodes, term.root)
+    }
+}
+
+fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    { nodes: term.nodes, root: idx }
+}
+
+fn binding_field_sep() -> string {
+    "~"
+}
+
+fn binding_entry_sep() -> string {
+    ";"
+}
+
+fn param_type_sep() -> string {
+    ","
+}
+
+// SIR stores param_types as "int64|int64", but outer_reg bindings use "|" as field delimiters.
+fn replace_pipe_with_comma_loop(s: string, i: int64, acc: string) -> string {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> {
+            ch: string <- substring(s, i, i + 1);
+            next: string <- case ch == "|" of {
+                true -> ",";
+                false -> ch
+            };
+            replace_pipe_with_comma_loop(s, i + 1, concat(acc, next))
+        }
+    }
+}
+
+fn param_types_for_outer_encoding(param_types: string) -> string {
+    replace_pipe_with_comma_loop(param_types, 0, "")
+}
+
+// Entry: local~c_symbol~param_types~return_type. The declared return type travels with the binding
+// (as on the Mac since 2026-11-05) so a struct result of a scalar-argument wrapper (a tagged result)
+// gets its sret buffer and a declared scalar result (int*, uint*, float*, boolean) takes none; before,
+// this target carried only a "word" / "rec" return class and inferred a "rec" result's type from the
+// parameters, so only a pointer-plus-length pair was taken to return a struct.
+fn encode_one_binding(b: { local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }) -> string {
+    pt_enc: string <- param_types_for_outer_encoding(b.param_types);
+    rt_enc: string <- param_types_for_outer_encoding(b.return_type);
+    concat(
+        concat(
+            concat(
+                concat(
+                    concat(b.local_name, binding_field_sep()),
+                    b.c_symbol
+                ),
+                binding_field_sep()
+            ),
+            pt_enc
+        ),
+        concat(binding_field_sep(), rt_enc)
+    )
+}
+
+fn encode_bindings_loop(bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], acc: string) -> string {
+    case bindings.is_nil of {
+        true -> acc;
+        false -> case length_bytes(acc) == 0 of {
+            true -> encode_bindings_loop(bindings.tail, encode_one_binding(bindings.head));
+            false -> encode_bindings_loop(bindings.tail, concat(concat(acc, binding_entry_sep()), encode_one_binding(bindings.head)))
+        }
+    }
+}
+
+fn encode_bindings_for_outer(bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)]) -> string {
+    encode_bindings_loop(bindings, "")
+}
+
+fn find_field_sep(s: string, sep: string, start: int64) -> int64 {
+    case start >= length_bytes(s) of {
+        true -> -1;
+        false -> case length_bytes(sep) == 0 of {
+            true -> -1;
+            false -> case length_bytes(s) - start < length_bytes(sep) of {
+                true -> find_field_sep(s, sep, start + 1);
+                false -> case substring(s, start, start + length_bytes(sep)) == sep of {
+                    true -> start;
+                    false -> find_field_sep(s, sep, start + 1)
+                }
+            }
+        }
+    }
+}
+
+fn substring_to_end(s: string, start: int64) -> string {
+    case start >= length_bytes(s) of {
+        true -> "";
+        false -> substring(s, start, length_bytes(s))
+    }
+}
+
+fn parse_binding_entry(entry: string) -> (string, string, string, string) {
+    s1: int64 <- find_field_sep(entry, binding_field_sep(), 0);
+    case s1 < 0 of {
+        true -> ("", "", "", "");
+        false -> {
+            local: string <- substring(entry, 0, s1);
+            rest1: string <- substring_to_end(entry, s1 + length_bytes(binding_field_sep()));
+            s2: int64 <- find_field_sep(rest1, binding_field_sep(), 0);
+            case s2 < 0 of {
+                true -> ("", "", "", "");
+                false -> {
+                    c_sym: string <- substring(rest1, 0, s2);
+                    rest2: string <- substring_to_end(rest1, s2 + length_bytes(binding_field_sep()));
+                    s3: int64 <- find_field_sep(rest2, binding_field_sep(), 0);
+                    pt: string <- case s3 < 0 of {
+                        true -> rest2;
+                        false -> substring(rest2, 0, s3)
+                    };
+                    declared: string <- case s3 < 0 of {
+                        true -> "";
+                        false -> substring_to_end(rest2, s3 + length_bytes(binding_field_sep()))
+                    };
+                    rt: string <- case length_bytes(declared) > 0 of {
+                        true -> declared;
+                        false -> inferred_return_type_from_param_types(pt)
+                    };
+                    (local, c_sym, pt, rt)
+                }
+            }
+        }
+    }
+}
+
+fn lookup_in_encoded(encoded: string, local_name: string) -> (boolean, string, string, string) {
+    case length_bytes(encoded) == 0 of {
+        true -> (false, "", "", "");
+        false -> {
+            sep_at: int64 <- find_field_sep(encoded, binding_entry_sep(), 0);
+            case sep_at < 0 of {
+                true -> {
+                    (ln: string, cs: string, pt: string, rt: string) <- parse_binding_entry(encoded);
+                    case ln == local_name of {
+                        true -> (true, cs, pt, rt);
+                        false -> (false, "", "", "")
+                    }
+                };
+                false -> {
+                    head: string <- substring(encoded, 0, sep_at);
+                    tail: string <- substring_to_end(encoded, sep_at + length_bytes(binding_entry_sep()));
+                    (ln: string, cs: string, pt: string, rt: string) <- parse_binding_entry(head);
+                    case ln == local_name of {
+                        true -> (true, cs, pt, rt);
+                        false -> lookup_in_encoded(tail, local_name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lookup_from_outer(outer_reg: string, local_name: string) -> (boolean, string, string, string) {
+    enc: string <- var@find_sp_binding(outer_reg, "_ffi");
+    lookup_in_encoded(enc, local_name)
+}
+
+fn mach_o_c_symbol(c_symbol: string) -> string {
+    c_symbol
+}
+
+fn emit_one_extern(c_symbol: string) -> string {
+    concat(concat(".extern ", mach_o_c_symbol(c_symbol)), "\n")
+}
+
+fn emit_extern_loop(bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], acc: string) -> string {
+    case bindings.is_nil of {
+        true -> acc;
+        false -> emit_extern_loop(bindings.tail, concat(acc, emit_one_extern(bindings.head.c_symbol)))
+    }
+}
+
+fn emit_extern_directives(bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)]) -> string {
+    guarded: string <- ".extern silica_rt_ffi_guarded_enter\n.extern silica_rt_ffi_guarded_exit\n.extern silica_rt_ffi_guarded_setjmp\n.extern silica_rt_ffi_guarded_fault_finish\n.extern silica_rt_ffi_call\n";
+    concat(guarded, emit_extern_loop(bindings, ""))
+}
+
+fn module_uses_foreign_calls(bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)]) -> boolean {
+    case bindings.is_nil of {
+        true -> false;
+        false -> true
+    }
+}
+
+fn emit_foreign_runtime_helpers() -> string {
+    ffi_foreign_runtime_asm@emit_ffi_foreign_runtime_helpers()
+}
+
+fn param_types_are_ptr_len_pair(param_types: string) -> boolean {
+    sep: int64 <- find_field_sep(param_types, param_type_sep(), 0);
+    case sep < 0 of {
+        true -> false;
+        false -> {
+            p1: string <- substring(param_types, 0, sep);
+            p2: string <- substring_to_end(param_types, sep + length_bytes(param_type_sep()));
+            case find_field_sep(p2, param_type_sep(), 0) >= 0 of {
+                true -> false;
+                false -> p1 == "uint8" and p2 == "uint64"
+            }
+        }
+    }
+}
+
+fn type_text_contains_at(s: string, needle: string, i: int64, n: int64, m: int64) -> boolean {
+    case i + m > n of {
+        true -> false;
+        false -> case substring(s, i, i + m) == needle of {
+            true -> true;
+            false -> type_text_contains_at(s, needle, i + 1, n, m)
+        }
+    }
+}
+
+fn type_text_contains(s: string, needle: string) -> boolean {
+    m: int64 <- length_bytes(needle);
+    n: int64 <- length_bytes(s);
+    case m == 0 of {
+        true -> true;
+        false -> type_text_contains_at(s, needle, 0, n, m)
+    }
+}
+
+// The fallback when a binding carries no declared return type: a pointer-plus-length parameter pair
+// is taken to return the ptr/len/tag result record, in memory (sret), anything else a word. A declared
+// scalar result (e.g. silica_call_only_sum's int64 over a buf pointer and length) comes back in rax and
+// takes no hidden sret pointer: System V passes that pointer in rdi, so a wrong sret moves every
+// argument up one register (the C callee then read the buffer pointer as its length and faulted).
+// AArch64's X8 is beside the arguments, so the Mac never saw it.
+fn inferred_return_type_from_param_types(param_types: string) -> string {
+    case param_types_are_ptr_len_pair(param_types) of {
+        true -> "ptr_len_struct";
+        false -> "int64"
+    }
+}
+
+fn return_type_has_ptr_len_out_fields(return_type: string) -> boolean {
+    case return_type == "ptr_len_struct" of {
+        true -> true;
+        false -> case type_text_contains(return_type, "text_ptr") of {
+            true -> type_text_contains(return_type, "text_len");
+            false -> case type_text_contains(return_type, "_ptr") of {
+                true -> type_text_contains(return_type, "_len");
+                false -> false
+            }
+        }
+    }
+}
+
+fn foreign_return_uses_sret(return_type: string) -> boolean {
+    reg_conventions@is_aggregate_struct_or_tuple_return_type(return_type)
+}
+
+fn needs_string_in_marshal(param_types: string, arg1_type: string) -> boolean {
+    param_types_are_ptr_len_pair(param_types) and arg1_type == "string"
+}
+
+// A buf(L, Space, uint8, N) argument for a pointer-plus-length pair (wrapper spec §6.1, §6.2). The buffer
+// crosses into C only as pointer and length, for the call (Lee 2026-11-01; the Mac emitter's phase 7 form).
+fn needs_buf_in_marshal(param_types: string, arg1_type: string) -> boolean {
+    param_types_are_ptr_len_pair(param_types) and is_uint8_buf_type(arg1_type)
+}
+
+fn is_uint8_buf_type(t: string) -> boolean {
+    case length_bytes(t) >= 4 of {
+        true -> substring(t, 0, 4) == "buf(" and type_text_contains(t, "uint8");
+        false -> false
+    }
+}
+
+fn needs_string_out_unmarshal(return_type: string, expected_type: string) -> boolean {
+    expected_type == "string" and return_type_has_ptr_len_out_fields(return_type)
+}
+
+fn foreign_call_expects_string(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, return_type: string, outer_reg: string) -> boolean {
+    fn_ret: string <- var@find_sp_binding(outer_reg, "_fnret");
+    case needs_string_out_unmarshal(return_type, sir_term_root_node(term).type_name) of {
+        true -> true;
+        false -> needs_string_out_unmarshal(return_type, fn_ret)
+    }
+}
+
+// A parameter type field that is a float (float64 / float32 / float16): it travels in a D register.
+fn param_field_is_float(field: string) -> boolean {
+    length_bytes(field) >= 5 and substring(field, 0, 5) == "float"
+}
+
+// Counts the fields of a param_types text from `start`: every field into `all`, the float ones into
+// `floats`. Returns the pair as { all, floats }.
+fn count_param_fields_from(param_types: string, start: int64, all: int64, floats: int64) -> { all: int64, floats: int64 } {
+    n: int64 <- length_bytes(param_types);
+    case start >= n of {
+        true -> { all: all, floats: floats };
+        false -> {
+            sep: int64 <- find_field_sep(param_types, param_type_sep(), start);
+            stop: int64 <- case sep < 0 of { true -> n; false -> sep };
+            field: string <- substring(param_types, start, stop);
+            floats2: int64 <- case param_field_is_float(field) of { true -> floats + 1; false -> floats };
+            case sep < 0 of {
+                true -> { all: all + 1, floats: floats2 };
+                false -> count_param_fields_from(param_types, sep + length_bytes(param_type_sep()), all + 1, floats2)
+            }
+        }
+    }
+}
+
+// Number of float arguments of the C call (al for a variadic callee).
+fn c_call_float_args(param_types: string) -> int64 {
+    counts: { all: int64, floats: int64 } <- count_param_fields_from(param_types, 0, 0, 0);
+    counts.floats
+}
+
+// Number of integer arguments of the C call (the fields that are not floats).
+fn c_call_int_args(param_types: string) -> int64 {
+    counts: { all: int64, floats: int64 } <- count_param_fields_from(param_types, 0, 0, 0);
+    counts.all - counts.floats
+}
+
+// Number of integer arguments beyond the six register homes (they sit in X6 / X7 and are pushed by
+// x86_call_c), at most 2. `hidden` is 1 when a MEMORY-class result pointer takes the first
+// integer register (see emit_sret_hidden_arg_shift), 0 otherwise.
+fn c_call_stack_args(param_types: string, hidden: int64) -> int64 {
+    ints: int64 <- c_call_int_args(param_types) + hidden;
+    case ints > 8 of {
+        true -> 2;
+        false -> case ints > 6 of {
+            true -> ints - 6;
+            false -> 0
+        }
+    }
+}
+
+// The VR home of the C call's integer argument `i`: X0-X5 are rdi rsi rdx rcx r8 r9, X6 / X7 the
+// 7th / 8th arguments x86_call_c pushes.
+fn int_arg_vr(i: int64) -> string {
+    case i of {
+        0 -> "X0";
+        1 -> "X1";
+        2 -> "X2";
+        3 -> "X3";
+        4 -> "X4";
+        5 -> "X5";
+        6 -> "X6";
+        _: int64 -> "X7"
+    }
+}
+
+// Moves integer argument i - 1 into argument i, for i from `i` down to 1.
+fn shift_int_args_from(i: int64, acc: string) -> string {
+    case i <= 0 of {
+        true -> acc;
+        false -> shift_int_args_from(i - 1, concat(acc, x86_isa@x86_mov(int_arg_vr(i), int_arg_vr(i - 1))))
+    }
+}
+
+// A foreign result record (sret_bytes > 0: the 32-byte ptr/len/tag records) is returned in memory.
+// AArch64 passes the buffer in X8 beside the arguments; System V AMD64 passes it as a hidden FIRST
+// integer argument (rdi), so every integer argument moves up one home and the buffer (X8, the
+// scratch frame's [rsp+32] since chunk 15 phase 7) goes into X0. The callee returns the same pointer
+// in rax; a string result is read from [rsp+32] as on AArch64. Float arguments do not move.
+fn emit_sret_hidden_arg_shift(param_types: string, sret_bytes: int64) -> string {
+    case sret_bytes > 0 of {
+        true -> {
+            ints: int64 <- c_call_int_args(param_types);
+            n: int64 <- case ints > 7 of { true -> 7; false -> ints };
+            concat(shift_int_args_from(n, ""), x86_isa@x86_mov("X0", "X8"))
+        };
+        false -> ""
+    }
+}
+
+// The C call itself: the arguments are already in the X0.. homes; the C result is moved into X0.
+fn emit_foreign_bl_line(c_symbol: string, nfp: int64, nstack: int64) -> string {
+    x86_isa@x86_call_c(mach_o_c_symbol(c_symbol), nfp, nstack)
+}
+
+fn emit_guarded_preserver_save() -> string {
+    concat(concat(x86_isa@x86_sub("SP", "SP", "#80"), concat(x86_mem@x86_stp("X0", "X1", "[SP, #0]"), x86_mem@x86_stp("X2", "X3", "[SP, #16]"))), concat(concat(x86_mem@x86_stp("X4", "X5", "[SP, #32]"), x86_mem@x86_stp("X6", "X7", "[SP, #48]")), x86_mem@x86_str("X8", "[SP, #64]")))
+}
+
+fn emit_guarded_preserver_restore_args() -> string {
+    concat(concat(x86_mem@x86_ldr("X8", "[SP, #64]"), concat(x86_mem@x86_ldp("X6", "X7", "[SP, #48]"), x86_mem@x86_ldp("X4", "X5", "[SP, #32]"))), concat(x86_mem@x86_ldp("X2", "X3", "[SP, #16]"), x86_mem@x86_ldp("X0", "X1", "[SP, #0]")))
+}
+
+// The save area is released here, so it is zeroed first (spec 12.4.4: zero on release): the argument
+// words it held would otherwise stay in the caller's frame below SP until the frame or the chunk is
+// cleared. The result is already in X0.
+fn emit_guarded_preserver_restore_result() -> string {
+    z1: string <- concat(concat(x86_mem@x86_str("XZR", "[SP, #0]"), x86_mem@x86_str("XZR", "[SP, #8]")), concat(x86_mem@x86_str("XZR", "[SP, #16]"), x86_mem@x86_str("XZR", "[SP, #24]")));
+    z2: string <- concat(concat(x86_mem@x86_str("XZR", "[SP, #32]"), x86_mem@x86_str("XZR", "[SP, #40]")), concat(x86_mem@x86_str("XZR", "[SP, #48]"), x86_mem@x86_str("XZR", "[SP, #56]")));
+    z3: string <- concat(x86_mem@x86_str("XZR", "[SP, #64]"), x86_mem@x86_str("XZR", "[SP, #72]"));
+    concat(concat(x86_mem@x86_ldr("X0", "[SP, #0]"), concat(z1, concat(z2, z3))), x86_isa@x86_add("SP", "SP", "#80"))
+}
+
+fn emit_guarded_foreign_call_lines(c_symbol: string, nfp: int64, nstack: int64, arg_shift: string) -> string {
+    save: string <- emit_guarded_preserver_save();
+    enter_line: string <- x86_isa@x86_call("silica_rt_ffi_guarded_enter");
+    setjmp_line: string <- concat(x86_isa@x86_call("silica_rt_ffi_guarded_setjmp"), x86_isa@x86_cbnz("X0", "1f"));
+    restore_args: string <- concat(emit_guarded_preserver_restore_args(), arg_shift);
+    call_line: string <- emit_foreign_bl_line(c_symbol, nfp, nstack);
+    stash_result: string <- x86_mem@x86_str("X0", "[SP, #0]");
+    exit_line: string <- x86_isa@x86_call("silica_rt_ffi_guarded_exit");
+    restore_result: string <- emit_guarded_preserver_restore_result();
+    skip_fault: string <- x86_isa@x86_b("2f");
+    fault_line: string <- concat("1:\n", concat(x86_isa@x86_call("silica_rt_ffi_guarded_fault_finish"), "2:\n"));
+    part1: string <- concat(save, enter_line);
+    part2: string <- concat(setjmp_line, restore_args);
+    part3: string <- concat(call_line, stash_result);
+    part4: string <- concat(exit_line, restore_result);
+    part5: string <- concat(concat(part4, skip_fault), fault_line);
+    concat(concat(part1, part2), concat(part3, part5))
+}
+
+// Same rule as call@float_result_word_mov, for a foreign call's result.
+// A float result headed for a general register other than X0 (a spawn state word, an actor message
+// word in X9-X11, any other word slot): the result is in D0/S0/H0, so its bits are copied from
+// there. The plain move read X0, which a float-returning callee does not set: `spawn(f(p), ..)`
+// and `call(w, f(p))` passed whatever X0 held. All 64 bits of a float64, the zero-extended low word
+// of a float32 or float16, as the constant and variable paths leave them. "" when the rule does not
+// apply (the caller then emits the ordinary move).
+fn float_result_word_mov(dest: string, type_name: string) -> string {
+    case length_bytes(dest) < 2 or dest == "X0" or dest == "W0" or dest == "XZR" or dest == "WZR" of {
+        true -> "";
+        false -> case substring(dest, 0, 1) == "X" or substring(dest, 0, 1) == "W" of {
+            false -> "";
+            true -> case reg_conventions@is_float64_type(type_name) of {
+                true -> concat("\n", x86_isa@x86_mov(concat("X", substring(dest, 1, length_bytes(dest))), "D0"));
+                false -> case reg_conventions@is_float32_type(type_name) of {
+                    true -> concat("\n", x86_isa@x86_mov(concat("W", substring(dest, 1, length_bytes(dest))), "S0"));
+                    false -> case reg_conventions@is_float16_type(type_name) of {
+                        true -> concat("\n", x86_isa@x86_mov(concat("W", substring(dest, 1, length_bytes(dest))), "H0"));
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_result_mov(dest: string) -> string {
+    case dest == "X0" or dest == "W0" or dest == "D0" or dest == "S0" or dest == "H0" of {
+        true -> "";
+        false -> case length_bytes(dest) > 0 of {
+            true -> {
+                prefix: string <- substring(dest, 0, 1);
+                src: string <- case prefix == "D" or prefix == "S" or prefix == "H" of {
+                    true -> concat(prefix, "0");
+                    false -> case prefix == "W" of {
+                        true -> "W0";
+                        false -> "X0"
+                    }
+                };
+                // MOV and FMOV are the same bit copy between VR homes on this target.
+                concat("\n", x86_isa@x86_mov(dest, src))
+            };
+            false -> ""
+        }
+    }
+}
+
+fn emit_string_in_marshal() -> string {
+    // Per-call scratch is held in the caller's frame (chunk 15 phase 7, the FFI arena's removal; the Mac
+    // emitter's form): a block of len + 1 bytes rounded to 16 is taken from the frame's dynamic part
+    // (L_dyn_alloc, rax = bytes -> rax = block, moves the transient area, so the scratch frame's
+    // rsp-relative words move with it; every VR home is kept), and the helper copies the string's bytes
+    // and a NUL into it (X0 = rdi the string, X3 = rcx the block -> X0 = ptr, X1 = len, X2 = 0). The
+    // block pops with the frame, after the call returned.
+    concat("    mov eax, 16\n    test rdi, rdi\n    jz 3f\n    mov rax, QWORD PTR [rdi + 16]\n    add rax, 16\n    and rax, -16\n3:\n    call L_dyn_alloc\n    mov rcx, rax\n", x86_isa@x86_call("silica_rt_ffi_string_in"))
+}
+
+// X0 = rdi = the buffer value, which points at the data with the count word just below it
+// (prims_memory emit_alloc_buf). The data pointer stays in X0 (the uint8 slot) and the count, the byte
+// length for uint8 elements, goes to X1 = rsi (the uint64 slot); a hidden sret pointer shifts both up
+// one home afterwards (emit_sret_hidden_arg_shift), as for a marshalled string. No scratch, no copy,
+// no runtime call.
+fn emit_buf_in_marshal() -> string {
+    "    mov rsi, QWORD PTR [rdi - 8]\n"
+}
+
+// --- pointer-plus-length pairs among other parameters (wrapper spec §6.1, §6.2) ----------------------
+//
+// A raw binding's `name_ptr: uint8, name_len: uint64` pair is supplied by ONE Silica argument, a string
+// or a buf(L, Space, uint8, N), wherever the pair sits and however many pairs there are. The call site
+// evaluates one VR home per Silica argument (X0.. for the integer class, D0.. for floats), so the C
+// argument list, which has one more integer register per pair, is made here:
+//   1. every integer argument moves from its Silica register to its C register, the last one first
+//      (a C register is never below the Silica one, so no move overwrites a value still to move);
+//   2. each string is copied into a block of this frame (emit_string_in_marshal) and its pointer and
+//      byte count take the pair's two homes. The copy calls a helper, so X0-X7 wait in a 64-byte
+//      save area on SP meanwhile, laid out by C argument; the area is zeroed when it is released;
+//   3. each buf's count word, just below its data, is loaded into the register after its pointer.
+// A binding whose whole parameter list is one pair keeps the direct forms above (needs_string_in_marshal,
+// needs_buf_in_marshal); this is every other binding, and emits nothing for one without a pair. X6 and
+// X7 are the 7th and 8th integer arguments, which x86_call_c pushes; a hidden result pointer shifts
+// every home up one afterwards (emit_sret_hidden_arg_shift), as for the direct forms.
+
+// (the first field of a param_types text, the fields after it).
+fn first_param_field(param_types: string) -> (string, string) {
+    sep: int64 <- find_field_sep(param_types, param_type_sep(), 0);
+    case sep < 0 of {
+        true -> (param_types, "");
+        false -> (substring(param_types, 0, sep), substring_to_end(param_types, sep + length_bytes(param_type_sep())))
+    }
+}
+
+// The type of the call's Silica argument k (0-based), "" when the call has no such argument: the
+// first argument is the call's inner child, the others hang off its right child as a chain of
+// user_call_rest nodes that ends in the last argument itself.
+fn call_arg_type_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: int64) -> string {
+    case k <= 0 of {
+        true -> sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name;
+        false -> rest_arg_type_at(sir_term_at(term, sir_term_root_node(term).right_expr), k - 1)
+    }
+}
+
+fn rest_arg_type_at(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: int64) -> string {
+    case sir_term_root_node(rest).kind < 0 of {
+        true -> "";
+        false -> case sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case k <= 0 of {
+                true -> sir_term_root_node(sir_term_at(rest, sir_term_root_node(rest).inner)).type_name;
+                false -> rest_arg_type_at(sir_term_at(rest, sir_term_root_node(rest).right_expr), k - 1)
+            };
+            false -> case k <= 0 of {
+                true -> sir_term_root_node(rest).type_name;
+                false -> ""
+            }
+        }
+    }
+}
+
+fn int_arg_reg(i: int64) -> string {
+    concat("X", atom_table@int64_to_decimal_string(i))
+}
+
+fn save_slot(c: int64) -> string {
+    concat("[SP, #", concat(atom_table@int64_to_decimal_string(c * 8), "]"))
+}
+
+// One string of a pair at C register c: the handle from its save slot, the copy, then the pointer
+// and the byte count into the pair's two slots.
+fn string_pair_step(c: int64) -> string {
+    load: string <- x86_mem@x86_ldr("X0", save_slot(c));
+    store: string <- concat(x86_mem@x86_str("X0", save_slot(c)), x86_mem@x86_str("X1", save_slot(c + 1)));
+    concat(load, concat(emit_string_in_marshal(), store))
+}
+
+// Walks the C parameters from `param_types` on: k is the Silica argument in hand, g the integer
+// register the call site left it in, c the integer register C reads it from. Answers (the register
+// moves, last argument first; the buf count loads; the string steps; the integer registers C reads).
+fn pair_plan(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_types: string, k: int64, g: int64, c: int64) -> (string, string, string, int64) {
+    case length_bytes(param_types) == 0 of {
+        true -> ("", "", "", c);
+        false -> {
+            (head: string, rest: string) <- first_param_field(param_types);
+            (second: string, rest_after_pair: string) <- first_param_field(rest);
+            arg_type: string <- call_arg_type_at(term, k);
+            case param_field_is_float(head) of {
+                true -> pair_plan(term, rest, k + 1, g, c);
+                false -> {
+                    move: string <- case c == g of {
+                        true -> "";
+                        false -> x86_isa@x86_mov(int_arg_reg(c), int_arg_reg(g))
+                    };
+                    case head == "uint8" and second == "uint64" and (arg_type == "string" or is_uint8_buf_type(arg_type)) of {
+                        true -> {
+                            (moves_after: string, bufs_after: string, strings_after: string, used: int64) <- pair_plan(term, rest_after_pair, k + 1, g + 1, c + 2);
+                            buf_load: string <- case arg_type == "string" of {
+                                true -> "";
+                                false -> x86_mem@x86_ldr(int_arg_reg(c + 1), concat("[", concat(int_arg_reg(c), ", #-8]")))
+                            };
+                            string_step: string <- case arg_type == "string" of {
+                                true -> string_pair_step(c);
+                                false -> ""
+                            };
+                            (concat(moves_after, move), concat(buf_load, bufs_after), concat(string_step, strings_after), used)
+                        };
+                        false -> {
+                            (moves_after: string, bufs_after: string, strings_after: string, used: int64) <- pair_plan(term, rest, k + 1, g + 1, c + 1);
+                            (concat(moves_after, move), bufs_after, strings_after, used)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// True when `local_name` is a foreign binding (in the encoded list of encode_bindings_for_outer) with a
+// pointer-plus-length pair among its parameters. A call of such a binding marshals its string or buf
+// argument in the calling frame and needs that frame until the C function has returned, so it is never
+// lowered as a tail call: emit_foreign_tail_call marshals nothing (emitter_core kind5_frame_blocks_tail).
+fn encoded_binding_has_pair(encoded: string, local_name: string) -> boolean {
+    (found: boolean, _: string, param_types: string, _: string) <- lookup_in_encoded(encoded, local_name);
+    found and param_fields_have_pair(param_types)
+}
+
+fn param_fields_have_pair(param_types: string) -> boolean {
+    case length_bytes(param_types) == 0 of {
+        true -> false;
+        false -> {
+            (head: string, rest: string) <- first_param_field(param_types);
+            (second: string, _: string) <- first_param_field(rest);
+            case head == "uint8" and second == "uint64" of {
+                true -> true;
+                false -> param_fields_have_pair(rest)
+            }
+        }
+    }
+}
+
+fn emit_pair_arguments(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_types: string) -> string {
+    (moves: string, bufs: string, strings: string, used: int64) <- pair_plan(term, param_types, 0, 0, 0);
+    has_pair: boolean <- length_bytes(bufs) > 0 or length_bytes(strings) > 0;
+    save: string <- concat(x86_isa@x86_sub("SP", "SP", "#64"), concat(concat(x86_mem@x86_stp("X0", "X1", "[SP, #0]"), x86_mem@x86_stp("X2", "X3", "[SP, #16]")), concat(x86_mem@x86_stp("X4", "X5", "[SP, #32]"), x86_mem@x86_stp("X6", "X7", "[SP, #48]"))));
+    reload: string <- concat(concat(x86_mem@x86_ldp("X0", "X1", "[SP, #0]"), x86_mem@x86_ldp("X2", "X3", "[SP, #16]")), concat(x86_mem@x86_ldp("X4", "X5", "[SP, #32]"), x86_mem@x86_ldp("X6", "X7", "[SP, #48]")));
+    zero: string <- concat(concat(x86_mem@x86_stp("XZR", "XZR", "[SP, #0]"), x86_mem@x86_stp("XZR", "XZR", "[SP, #16]")), concat(x86_mem@x86_stp("XZR", "XZR", "[SP, #32]"), x86_mem@x86_stp("XZR", "XZR", "[SP, #48]")));
+    restore: string <- concat(reload, concat(zero, x86_isa@x86_add("SP", "SP", "#64")));
+    case has_pair and used > 8 of {
+        true -> ".error \"a foreign call with a pointer-length pair and more than eight integer arguments is not supported on this target\"\n";
+        false -> case length_bytes(strings) == 0 of {
+            true -> concat(moves, bufs);
+            false -> concat(moves, concat(save, concat(strings, concat(restore, bufs))))
+        }
+    }
+}
+
+fn emit_string_in_cleanup() -> string {
+    ""
+}
+
+fn emit_string_out_unmarshal_heap() -> string {
+    // The sret struct lives in the scratch frame at [rsp+32, rsp+64) (the caller's frame; chunk 15
+    // phase 7): +0 the wrapper's error word, +8 the span, +16 its byte count. The string is built in a
+    // block of this frame, as a concat result is: count + 40 rounded down to 16 (24-byte header, the
+    // bytes, a NUL) from L_dyn_alloc (rax = bytes -> rax = block; the scratch keeps its rsp-relative
+    // offsets), no block (rax = 0) for an error, a null span or no bytes. The helper (rdi = the struct,
+    // rsi = the block) copies the C bytes into it and releases the C wrapper's malloc'd span, cleared
+    // first; the sret storage pops with the scratch frame.
+    block: string <- "    xor eax, eax\n    cmp QWORD PTR [rsp + 32], 0\n    jne 4f\n    cmp QWORD PTR [rsp + 40], 0\n    je 4f\n    mov rax, QWORD PTR [rsp + 48]\n    test rax, rax\n    jz 4f\n    add rax, 40\n    and rax, -16\n    call L_dyn_alloc\n4:\n    mov rsi, rax\n    lea rdi, [rsp + 32]\n";
+    concat(concat(block, x86_isa@x86_call("silica_rt_ffi_string_out_and_free")), x86_mem@x86_str("X0", "[SP, #16]"))
+}
+
+// Returns true when this FFI call needs the 32-byte scratch frame (string and/or sret).
+fn foreign_call_uses_heap_scratch(param_types: string, return_type: string, arg1_type: string) -> boolean {
+    needs_string_in_marshal(param_types, arg1_type) or (foreign_call_sret_bytes(return_type) > 0)
+}
+
+// r10 (X9) = a record shape word (atom_table shape_index_base + position, so usually above 65535);
+// `mov r64, imm64` takes any value.
+fn shape_const_lines(n: int64) -> string {
+    case n < 0 of {
+        true -> "    mov r10, 0\n";
+        false -> concat("    mov r10, ", concat(atom_table@int64_to_decimal_string(n), "\n"))
+    }
+}
+
+fn emit_foreign_user_call(
+    term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 },
+    dest: string,
+    ctx: { call_effects: string, c_symbol: string, param_types: string, return_type: string, arg1_type: string, sret_setup: string, sret_bytes: int64, sret_shape: int64, outer_reg: string }
+) -> string {
+    pre_barrier: string <- emitter_effects@barrier_before_call(ctx.call_effects);
+    post_barrier: string <- emitter_effects@barrier_after_call(ctx.call_effects);
+    eff_comment: string <- emitter_effects@effect_annotation(ctx.call_effects);
+    expects_string_out: boolean <- foreign_call_expects_string(term, ctx.return_type, ctx.outer_reg);
+    uses_heap: boolean <- foreign_call_uses_heap_scratch(ctx.param_types, ctx.return_type, ctx.arg1_type);
+    string_in: string <- case needs_string_in_marshal(ctx.param_types, ctx.arg1_type) of {
+        true -> emit_string_in_marshal();
+        false -> case needs_buf_in_marshal(ctx.param_types, ctx.arg1_type) of {
+            true -> emit_buf_in_marshal();
+            false -> emit_pair_arguments(term, ctx.param_types)
+        }
+    };
+    // After string_in (which calls a runtime helper), X8 = rbx may have been clobbered: the sret struct
+    // is at [rsp+32] of the scratch frame (rsp-relative, so a frame block taken meanwhile moved it with rsp).
+    reload_x8: string <- case ctx.sret_bytes > 0 of {
+        true -> "    lea rbx, [rsp + 32]\n";
+        false -> ""
+    };
+    hidden_ret: int64 <- case ctx.sret_bytes > 0 of { true -> 1; false -> 0 };
+    arg_shift: string <- emit_sret_hidden_arg_shift(ctx.param_types, ctx.sret_bytes);
+    bl: string <- emit_guarded_foreign_call_lines(ctx.c_symbol, c_call_float_args(ctx.param_types), c_call_stack_args(ctx.param_types, hidden_ret), arg_shift);
+    string_out: string <- case expects_string_out and ctx.sret_bytes > 0 of {
+        true -> emit_string_out_unmarshal_heap();
+        false -> ""
+    };
+    // A struct result that is not a string (a tagged result or any inline record, wrapper spec §8.2)
+    // came back in the sret scratch at [rsp+32, rsp+64), which pops with the scratch frame: copy it
+    // into a 48-byte block of this frame (L_dyn_alloc moves the scratch with rsp, so it keeps its
+    // rsp-relative offsets) and answer that block, as a record value is its address. The C callee
+    // returned the scratch address in rax, which x86_call_c moved into rdi; it is never read for it
+    // (the Mac emitter's 2026-11-05 fix: the socket wrappers' tagged results).
+    struct_out: string <- case expects_string_out == false and ctx.sret_bytes > 0 of {
+        true -> concat("    mov eax, 48\n    call L_dyn_alloc\n", concat(shape_const_lines(ctx.sret_shape), "    mov QWORD PTR [rax], r10\n    mov r10, QWORD PTR [rsp + 32]\n    mov QWORD PTR [rax + 8], r10\n    mov r10, QWORD PTR [rsp + 40]\n    mov QWORD PTR [rax + 16], r10\n    mov r10, QWORD PTR [rsp + 48]\n    mov QWORD PTR [rax + 24], r10\n    mov r10, QWORD PTR [rsp + 56]\n    mov QWORD PTR [rax + 32], r10\n    mov rdi, rax\n"));
+        false -> ""
+    };
+    // Load result (string handle) back into X0 before the destination move. For scalar returns the
+    // C call leaves the result in X0 already.
+    load_result: string <- case expects_string_out of {
+        true -> x86_mem@x86_ldr("X0", "[SP, #16]");
+        false -> struct_out
+    };
+    // The scratch frame is released here, so it is zeroed first (spec 12.4.4: zero on release): its
+    // words (the string handle, the returned struct) would otherwise stay in the caller's frame below SP.
+    scratch_zero_lo: string <- concat(concat(x86_mem@x86_str("XZR", "[SP, #0]"), x86_mem@x86_str("XZR", "[SP, #8]")), concat(x86_mem@x86_str("XZR", "[SP, #16]"), x86_mem@x86_str("XZR", "[SP, #24]")));
+    scratch_zero_hi: string <- concat(concat(x86_mem@x86_str("XZR", "[SP, #32]"), x86_mem@x86_str("XZR", "[SP, #40]")), concat(x86_mem@x86_str("XZR", "[SP, #48]"), x86_mem@x86_str("XZR", "[SP, #56]")));
+    sret_cleanup: string <- case uses_heap of {
+        true -> case ctx.sret_bytes > 0 of {
+            true -> concat(concat(scratch_zero_lo, scratch_zero_hi), x86_isa@x86_add("SP", "SP", "#64"));
+            false -> concat(scratch_zero_lo, x86_isa@x86_add("SP", "SP", "#32"))
+        };
+        false -> ""
+    };
+    float_word_mov: string <- float_result_word_mov(dest, sir_term_root_node(term).type_name);
+    result_mov: string <- case length_bytes(float_word_mov) > 0 of {
+        true -> float_word_mov;
+        false -> emit_result_mov(dest)
+    };
+    with_comment: string <- case length_bytes(eff_comment) > 0 of {
+        true -> concat(eff_comment, "\n");
+        false -> ""
+    };
+    with_pre: string <- case length_bytes(pre_barrier) > 0 of {
+        true -> concat(with_comment, concat(pre_barrier, "\n"));
+        false -> with_comment
+    };
+    // sret_setup was emitted by the caller (emit_generic_user_call_asm_inner) before args_asm,
+    // matching the non-FFI path; do not re-emit here.
+    _: string <- ctx.sret_setup;
+    body: string <- concat(concat(concat(concat(concat(string_in, reload_x8), bl), string_out), load_result), concat(sret_cleanup, result_mov));
+    concat(concat(with_pre, body), concat("\n", post_barrier))
+}
+
+fn foreign_call_sret_bytes(return_type: string) -> int64 {
+    case return_type == "ptr_len_struct" of {
+        true -> 32;
+        false -> case return_type_has_ptr_len_out_fields(return_type) of {
+            true -> 32;
+            false -> case foreign_return_uses_sret(return_type) of {
+                true -> 32;
+                false -> 0
+            }
+        }
+    }
+}
+
+// Pre-call setup: reserves the scratch frame in the caller's frame (chunk 15 phase 7: the FFI arena is
+// gone from compiled code; per-call scratch lives where the call does; the Mac emitter's form). With
+// sret_bytes > 0 it is 64 bytes and holds the 32-byte sret struct itself. Scratch layout:
+//   [SP+0]  = reserved (0)
+//   [SP+8]  = reserved
+//   [SP+16] = result Silica string handle (filled in by string-out helper)
+//   [SP+24] = padding (reserved for keeping 16-byte alignment)
+//   [SP+32, SP+64) = the sret struct (sret calls only); X8 = rbx points at it, and
+//   emit_sret_hidden_arg_shift passes it to the C callee as the hidden first argument (rdi)
+fn emit_foreign_sret_setup(sret_bytes: int64) -> string {
+    case sret_bytes > 0 of {
+        true -> {
+            reserve: string <- concat(x86_isa@x86_sub("SP", "SP", "#64"), concat(x86_mem@x86_str("XZR", "[SP, #0]"), concat(x86_mem@x86_str("XZR", "[SP, #8]"), concat(x86_mem@x86_str("XZR", "[SP, #16]"), x86_mem@x86_str("XZR", "[SP, #24]")))));
+            sret_zero: string <- "    mov QWORD PTR [rsp + 32], 0\n    mov QWORD PTR [rsp + 40], 0\n    mov QWORD PTR [rsp + 48], 0\n    mov QWORD PTR [rsp + 56], 0\n    lea rbx, [rsp + 32]\n";
+            concat(reserve, sret_zero)
+        };
+        false -> ""
+    }
+}
+
+// Variant for the string-in/scalar-out case (no sret): reserves the scratch frame.
+fn emit_foreign_scratch_setup_string_in_only() -> string {
+    concat(concat(x86_isa@x86_sub("SP", "SP", "#32"), concat(x86_mem@x86_str("XZR", "[SP, #0]"), x86_mem@x86_str("XZR", "[SP, #8]"))), concat(x86_mem@x86_str("XZR", "[SP, #16]"), x86_mem@x86_str("XZR", "[SP, #24]")))
+}
+
+fn emit_foreign_tail_call(c_symbol: string, call_effects: string, fn_effects: string, frame_release: string) -> string {
+    pre_barrier: string <- emitter_effects@barrier_before_call(call_effects);
+    eff_comment: string <- emitter_effects@effect_annotation(call_effects);
+    // The parameter types are not known on this path: no float / stack argument counts.
+    bl: string <- emit_guarded_foreign_call_lines(c_symbol, 0, 0, "");
+    // The C call returns here; unlike a Silica tail transfer we must RET to our caller (kind-5 epilogue is omitted).
+    // The frame is released AFTER the guarded call, not before as on AArch64: after `leave` rsp holds
+    // only the return address (8 mod 16), so the guarded runtime and the C callee ran on a misaligned
+    // stack (glibc's aligned SSE spills faulted with addr 0); the X0 result survives `leave`.
+    ret_line: string <- concat(frame_release, x86_isa@x86_ret());
+    with_comment: string <- case length_bytes(eff_comment) > 0 of {
+        true -> concat(eff_comment, "\n");
+        false -> ""
+    };
+    with_pre: string <- case length_bytes(pre_barrier) > 0 of {
+        true -> concat(with_comment, concat(pre_barrier, "\n"));
+        false -> with_comment
+    };
+    concat(concat(with_pre, bl), ret_line)
+}

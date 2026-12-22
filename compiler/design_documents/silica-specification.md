@@ -223,7 +223,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2110 to E2114 | Foreign declaration types and adapters | §26.3.6 |
 | E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
 | E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
-| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for device prims on a target without devices and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
+| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
 | E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
@@ -5269,7 +5269,7 @@ poke(window: device_window(R, D), register: atom, value: T) -> atom proc[registe
 
 - **Where they may appear:** only in a `register_rwr` sequence of a device-worker behavior installed by `spawn_device` / `spawn_device_registered`, in a `device_*` module.
 - **Names:** `map_device`, `peek`, and `poke` are not reserved words, but they are builtins, so the builtin-name rule of §19.3.3 applies: an unqualified call is always the prim (and is rejected where it is not allowed, as above), and a module's own function with one of these names is called only module-qualified (`m@peek(...)`), never unqualified.
-- **Targets:** every port checks these rules the same way. A target that reaches no device rejects each call with **E2220** at compile time, naming the module, function, and prim: `the prim 'peek' cannot be compiled for linux_aarch64: ...`. The rule is that `map_device`, `peek` and `poke` compile only for a board target. The pin built-ins have the same rule (§9.2.2.5).
+- **Targets:** every port checks these rules the same way. A hosted target, which reaches no device, rejects each device construct with **E2220** from the emitter at compile time, naming the module, function and construct: `the prim 'peek' cannot be compiled for linux_aarch64: ...`. The rule is that `map_device`, `peek`, `poke`, `spawn_device`, `cast_device` (and their `_registered` forms), `:device` child specs, `register_rwr`, `device_window`, `device_actor_ref` and device descriptions compile only for a raw target (silica_device_actor_specification.md §10). The pin built-ins have the same rule (§9.2.2.5).
 
 Full rules (markers, device descriptions, access modes, handle movement, enforcement): [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7–§4.9, §10, §11.
 
@@ -10202,6 +10202,53 @@ child_spec ::= {
 The same policy applies when the supervisor itself ends: it shuts down every live child before it ends (§15.4.8.4, §15.4.12.2).
 
 **Child specification errors.** `agent_type` is `:worker` or `:supervisor` (**E2093** for another value). A child with flavor `:dangerous` has an id that begins with `:dangerous_` (**E2094**) and a cast-type behavior that returns `(:no_reply, State)` (**E2095**). A `child_spec` carries a `state_policy` field after `flavor`, and the `init` return type lists `supervisor_flags` and every `child_spec` field: a missing one is **E2092**. A `child_spec` names its initial state and its behavior as the fields `initial_state` and `behavior`, wherever it is written (the `init` list, or the value given as `add_child`'s `child`, whatever expression produces it: a literal, a name, a function result); a record with the other `child_spec` fields that lacks either of them, for example one with a `start: (state, behavior)` field in their place, is **E2092**, and the message names the missing fields.
+
+**Device children.** A child with flavor `:device` is a device worker, as `spawn_device` starts one (silica_device_actor_specification.md). It is accepted on raw targets only; on every hosted target a child spec with flavor `:device` is **E2220** from the emitter (silica_device_actor_specification.md §10): its behavior may use `register_rwr` and the device prims. Its id begins with `:device_` (**E2233**) and is registered in the device registry, where `cast_device_registered` reaches it. Its behavior is cast-type, returning `(:no_reply, State)` (**E2095**), and its message type includes the atom `:recover` (**E2094**). Every start of the child, the first and every restart, delivers `:recover` as its first message, before its id resolves for clients: the behavior resets its hardware there, since a restart does not reset the device and a crash may leave it in any state (silica_device_actor_specification.md §8). When a device worker ends, the runtime releases the device windows it mapped, so its replacement maps them again (§5.1 there). An `init` whose children include a `:device` child spells `flavor: :plain | :dangerous | :device` in its return type. `:device` children are the intended way to write a driver in Silica, as an alternative to a `:dangerous` (FFI) child; this is guidance, not a rule the compiler checks.
+
+A `:device` child added at run time (`call_supervisor` with `op: :add_child`); the same record is an element of an `init` child list:
+
+```silica
+added: {
+    tag: :child_started | :ok | :children | :count | :child_info | :error,
+    child: actor_ref,
+    status: atom,
+    children: List[{ id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient }, mem(normal)],
+    count: int64,
+    child_info: { id: atom, agent_type: :worker | :supervisor, child: actor_ref, restart: :permanent | :temporary | :transient },
+    error: atom
+} <- call_supervisor(sup, {
+    op: :add_child,
+    child: {
+        id: :device_virtio_net,                 // :device_ prefix (E2233): its name in the device registry
+        agent_type: :worker,
+        initial_state: device_virtio_net@idle(),
+        behavior: device_virtio_net@worker,     // cast-only (E2095); its messages include :recover (E2094)
+        restart: :permanent,
+        shutdown: 0,
+        flavor: :device, state_policy: state_policy(:keep_state_area)
+    }
+} impl SupervisorMessage {});
+```
+
+with a behavior whose first message, on every start, is `:recover`:
+
+```silica
+fn worker(msg: :recover | :irq | (:send, string), st: S) -> (:no_reply, S) {
+    sequence proc[register_rwr, concurrency]
+        next: S <- case msg of {
+            :recover -> bring_up();                 // reset the device and set it up from nothing
+            :irq -> service(st);                    // an interrupt of a device this actor owns (device spec §9)
+            (:send, frame: string) -> transmit(st, frame)
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+```
+
+(`S` stands for the worker's state type, written out in full in a program: Silica has no type aliases. The example is a virtio-net driver module, `device_virtio_net`.)
+
+**Implementation status (2026-12-15).** `:device` children are implemented in the `x86_64-pc_uefi` emitter (the `:recover` message and the device registry) and in the shared checks; window release is in the `x86_64-pc_uefi` pack. Every hosted emitter (apple_silicon_mac, linux_aarch64, linux_x86_64) rejects a `:device` child spec with E2220, and the hosted runtimes carry no device registry. The other raw emitters (ESP32-S3_raw, STM32-L476RG_raw) accept the construct but have not ported the `:device` runtime; they treat a `:device` row as `:plain` until they are. Where it is built: the type checker's `device_child_spec_check` (`type_checker_supervisor.silica`) applies E2233, E2095 and E2094 to a child spec in an `init` list or in a `call_supervisor` `:add_child` message (`check_call_supervisor_builtin`); the runtime's `silica_rt_supervisor_spawn_child_row_by_flavor` (`prims_actors_child_table_asm.silica`), run for every start and restart of a child, enqueues `:recover` and registers the child in the device registry for a `:device` row; and `silica_rt_actor_final_release` calls the pack's `silica_plat_actor_ended` (`x86_64-pc_uefi/board/runtime/rt_uefi_device.S`), which releases the ending actor's device windows.
 
 ##### 15.4.13.3 Internal child table: heap layout, declarative and dynamic children
 

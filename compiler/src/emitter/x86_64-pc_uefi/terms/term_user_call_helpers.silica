@@ -1,0 +1,349 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// User-call staging predicates and helpers (non-recursive with the term dispatcher).
+
+use atom_table;
+use var;
+use term_sir_helpers;
+use term_user_call_abi;
+use reg_conventions;
+use x86_mem;
+
+export term_subterm_has_user_call/1;
+export term_subterm_may_clobber_arg_regs/1;
+export call_arg2_tree_for_gpr_reorder_scan/1;
+export simple_gpr_call_arg_can_stage/2;
+export simple_gpr_rest_can_stage/2;
+export simple_gpr_arg_tree_can_stage/2;
+export simple_gpr_rest_tree_can_stage/2;
+export simple_gpr_call_arg_count/1;
+export emit_stage_loads/3;
+
+fn term_subterm_has_user_call(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> case term_sir_helpers@sir_term_root_node(t).kind of {
+            4 -> true;
+            5 -> true;
+            2 -> case term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+                true -> true;
+                false -> term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+            };
+            3 -> case term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+                true -> true;
+                false -> term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+            };
+            5 -> case term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+                true -> true;
+                false -> term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+            };
+            // list_cons lowers to BL L_list_prepend_helper and clobbers X0 just like a user call.
+            // append(combined, prepend(node, empty)) must reorder/stage around it (make_expr).
+            6 -> case term_sir_helpers@sir_term_root_node(t).name == "list_cons" of {
+                true -> true;
+                false -> case term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+                    true -> true;
+                    false -> term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+                }
+            };
+            7 -> case term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+                true -> true;
+                false -> term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+            };
+            8 -> case term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+                true -> true;
+                false -> term_subterm_has_user_call(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+            };
+            _: int64 -> false
+        }
+    }
+}
+
+// Whether emitting this subterm can overwrite an argument register (X0-X7, D0-D7) that already holds
+// an earlier argument of the call being emitted (trials/compile_defects_nested_call_in_tuple_arg_addition).
+// term_subterm_has_user_call answers only for user calls (kind 4/5) and list_cons, so a prim that
+// calls a helper through the argument registers went unseen: `show(n, (:tag, concat("a", "b")))`
+// left n in X0, then string_concat loaded "a" into X0 for L_concat_helper and show printed the
+// string's address. A call or such a prim anywhere in the subterm counts, at any depth, through
+// tuple and record literals, lets and case arms. A prim counts unless it is known to work in the
+// scratch registers only (prim_keeps_arg_regs); an unknown prim is assumed to clobber, so the
+// guard (a save and restore of the staged arguments) is the default.
+// A let counts whatever it binds: the let emitter evaluates a bound value in a register of its own
+// choosing (let_dispatcher@compute_rhs_reg_in_let: X0, X1, X2 ... by the enclosing binding), which need
+// not be the destination. A let chain as an argument is what an inline_fn call expands to
+// (sir_inline): `show("twice", twice(x, 42), ...)` evaluated the inner expansion in X0, over the
+// label string, and show faulted reading address 42.
+fn term_subterm_may_clobber_arg_regs(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+            case n.kind of {
+                0 -> false;
+                1 -> false;
+                2 -> true;
+                4 -> true;
+                5 -> true;
+                6 -> case prim_keeps_arg_regs(t) of {
+                    false -> true;
+                    true -> children_may_clobber_arg_regs(t)
+                };
+                _: int64 -> children_may_clobber_arg_regs(t)
+            }
+        }
+    }
+}
+
+fn children_may_clobber_arg_regs(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case term_subterm_may_clobber_arg_regs(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+        true -> true;
+        false -> term_subterm_may_clobber_arg_regs(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+    }
+}
+
+// The prims whose emission stays in the scratch registers (X9-X12, X16) and the stack: integer and
+// boolean arithmetic, bit operations, scalar compares, projections, the flat tuple literal and a
+// record literal with no aggregate literal inside it (a nested one is heap-promoted through
+// _silica_rt_region_alloc). A compare of strings or aggregates calls L_string_cmp_helper, which
+// changes X1 and X2, so only a compare of scalar operands is kept.
+fn prim_keeps_arg_regs(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case n.name of {
+        "add" -> true;
+        "sub" -> true;
+        "mul" -> true;
+        "div" -> true;
+        "rem" -> true;
+        "and" -> true;
+        "or" -> true;
+        "band" -> true;
+        "bxor" -> true;
+        "bor" -> true;
+        "shl" -> true;
+        "shr" -> true;
+        "sar" -> true;
+        "rotl" -> true;
+        "rotr" -> true;
+        "con_time_eq" -> true;
+        "con_time_lt" -> true;
+        "bnot" -> true;
+        "neg" -> true;
+        "is_nan" -> true;
+        "is_inf" -> true;
+        "is_finite" -> true;
+        "move" -> true;
+        "tuple_make" -> true;
+        "tuple_proj" -> true;
+        "record_proj" -> true;
+        "record_make" -> record_fields_have_aggregate_make(t) == false;
+        "eq" -> compare_operand_is_scalar(t);
+        "nq" -> compare_operand_is_scalar(t);
+        "lt" -> compare_operand_is_scalar(t);
+        "gt" -> compare_operand_is_scalar(t);
+        "le" -> compare_operand_is_scalar(t);
+        "ge" -> compare_operand_is_scalar(t);
+        _: string -> false
+    }
+}
+
+fn compare_operand_is_scalar(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)).type_name of {
+        "int64" -> true;
+        "int32" -> true;
+        "int16" -> true;
+        "int8" -> true;
+        "uint64" -> true;
+        "uint32" -> true;
+        "uint16" -> true;
+        "uint8" -> true;
+        "float64" -> true;
+        "float32" -> true;
+        "float16" -> true;
+        "bool" -> true;
+        "boolean" -> true;
+        "atom" -> true;
+        "char" -> true;
+        _: string -> false
+    }
+}
+
+// A record literal is the chain record_make(f0, v0, record_make(f1, v1, ...)) (struct_terms): the
+// chain's own layers are not nested literals, a tuple or record literal inside a field value is.
+fn record_fields_have_aggregate_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+            case n.kind == 6 and n.name == "record_make" of {
+                true -> case subterm_has_aggregate_make(term_sir_helpers@sir_term_at(t, n.inner)) of {
+                    true -> true;
+                    false -> record_fields_have_aggregate_make(term_sir_helpers@sir_term_at(t, n.right_expr))
+                };
+                false -> false
+            }
+        }
+    }
+}
+
+fn children_have_aggregate_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case subterm_has_aggregate_make(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner)) of {
+        true -> true;
+        false -> subterm_has_aggregate_make(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr))
+    }
+}
+
+fn subterm_has_aggregate_make(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
+    case t.root < 0 of {
+        true -> false;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+            case n.kind == 6 and (n.name == "tuple_make" or n.name == "record_make") of {
+                true -> true;
+                false -> children_have_aggregate_make(t)
+            }
+        }
+    }
+}
+
+fn call_arg2_tree_for_gpr_reorder_scan(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    case term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr)).name == "user_call_rest" of {
+        true -> term_sir_helpers@sir_term_at(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr), term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr)).inner);
+        false -> term_sir_helpers@sir_term_at(term, term_sir_helpers@sir_term_root_node(term).right_expr)
+    }
+}
+
+fn simple_gpr_call_arg_can_stage(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string) -> boolean {
+    case term_sir_helpers@sir_term_root_node(term).kind == 0 of {
+        true -> true;
+        false -> case term_sir_helpers@sir_term_root_node(term).kind == 1 of {
+            false -> false;
+            true -> {
+                binding: string <- var@find_sp_binding_bare_or_percent_param(outer_reg, term_sir_helpers@sir_term_root_node(term).name);
+                // Register or spilled stack slot: both stage via X16 (D16/S16/H16 for a float).
+                // Refusing memory_ref forced sequential emit; nested list_cons then clobbered a
+                // spilled X0 arg (parser_ast@make_expr: append(combined, prepend(...)) -> dummy body -> #0).
+                case length_bytes(binding) > 0 of {
+                    true -> true;
+                    false -> var@type_name_is_function(term_sir_helpers@sir_term_root_node(term).type_name)
+                }
+            }
+        }
+    }
+}
+
+fn simple_gpr_rest_can_stage(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string) -> boolean {
+    case rest.root < 0 of {
+        true -> true;
+        false -> case term_sir_helpers@sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case simple_gpr_call_arg_can_stage(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).inner), outer_reg) of {
+                false -> false;
+                true -> simple_gpr_rest_can_stage(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).right_expr), outer_reg)
+            };
+            false -> simple_gpr_call_arg_can_stage(rest, outer_reg)
+        }
+    }
+}
+
+// A computed argument (nested call, prim) may be staged too, which is what keeps a
+// nested call from destroying arguments already sitting in caller-saved X0-X7.
+// Staging pushes a 16-byte STR slot per argument. record_make/tuple_make SUB SP for their
+// payload; emit_simple_gpr_stage_chain heap-promotes and reclaims that slab before the STR
+// so slots stay contiguous and release (count*16) is sound. Only a TUPLE
+// return needs a caller sret buffer that the staging release would pop, so just those stay on the
+// sequential path; see sret_alloc_bytes in emit_generic_user_call_asm_inner. A record return
+// heap-promotes in the callee and allocates nothing here, so it must be staged like any other
+// call -- rejecting it left the args in X0-X7 while the nested call overwrote them.
+fn simple_gpr_arg_tree_can_stage(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string) -> boolean {
+    case t.root < 0 of {
+        true -> true;
+        false -> case reg_conventions@is_tuple_type(term_sir_helpers@sir_term_root_node(t).type_name) of {
+            true -> false;
+            false -> case term_sir_helpers@sir_term_root_node(t).kind <= 1 of {
+                true -> simple_gpr_call_arg_can_stage(t, outer_reg);
+                false -> case simple_gpr_arg_tree_can_stage(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).inner), outer_reg) of {
+                    false -> false;
+                    true -> simple_gpr_arg_tree_can_stage(term_sir_helpers@sir_term_at(t, term_sir_helpers@sir_term_root_node(t).right_expr), outer_reg)
+                }
+            }
+        }
+    }
+}
+
+fn simple_gpr_rest_tree_can_stage(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string) -> boolean {
+    case rest.root < 0 of {
+        true -> true;
+        false -> case term_sir_helpers@sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> case simple_gpr_arg_tree_can_stage(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).inner), outer_reg) of {
+                false -> false;
+                true -> simple_gpr_rest_tree_can_stage(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).right_expr), outer_reg)
+            };
+            false -> simple_gpr_arg_tree_can_stage(rest, outer_reg)
+        }
+    }
+}
+
+fn simple_gpr_call_arg_count(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    case rest.root < 0 of {
+        true -> 0;
+        false -> case term_sir_helpers@sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> 1 + simple_gpr_call_arg_count(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).right_expr));
+            false -> 1
+        }
+    }
+}
+
+// The load of one staged argument from its slot: the X register of its general slot, or the D/S/H
+// view of its float slot. The two register classes are counted separately (AAPCS64), so the slot
+// numbers come from the argument types in order, not from the argument's position.
+fn stage_load_one(type_name: string, gpr_slot: int64, fp_slot: int64, offset: int64) -> string {
+    reg: string <- case term_user_call_abi@user_call_arg_consumes_fp(type_name) of {
+        true -> term_user_call_abi@user_call_arg_reg_for_type(type_name, gpr_slot, fp_slot);
+        false -> concat("X", term_user_call_abi@user_call_abi_reg_digit(gpr_slot))
+    };
+    x86_mem@x86_ldr(reg, concat("[SP, #", concat(atom_table@int64_to_decimal_string(offset), "]")))
+}
+
+// `remaining` staged arguments are left, the last one at [SP, #0].
+fn emit_stage_loads_rest(rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, remaining: int64, gpr_slot: int64, fp_slot: int64) -> string {
+    case rest.root < 0 or remaining <= 0 of {
+        true -> "";
+        false -> case term_sir_helpers@sir_term_root_node(rest).name == "user_call_rest" of {
+            true -> {
+                ty: string <- term_sir_helpers@sir_term_root_node(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).inner)).type_name;
+                concat(stage_load_one(ty, gpr_slot, fp_slot, (remaining - 1) * 16), emit_stage_loads_rest(term_sir_helpers@sir_term_at(rest, term_sir_helpers@sir_term_root_node(rest).right_expr), remaining - 1, term_user_call_abi@user_call_next_gpr_slot(ty, gpr_slot), term_user_call_abi@user_call_next_fp_slot(ty, fp_slot)))
+            };
+            false -> stage_load_one(term_sir_helpers@sir_term_root_node(rest).type_name, gpr_slot, fp_slot, (remaining - 1) * 16)
+        }
+    }
+}
+
+// The loads of a staged call: `count` slots under SP in argument order (the first argument deepest).
+// A call with no argument stages one dummy general slot.
+fn emit_stage_loads(first: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, count: int64) -> string {
+    first_ty: string <- case first.root < 0 of {
+        true -> "int64";
+        false -> term_sir_helpers@sir_term_root_node(first).type_name
+    };
+    concat(stage_load_one(first_ty, 0, 0, (count - 1) * 16), emit_stage_loads_rest(rest, count - 1, term_user_call_abi@user_call_next_gpr_slot(first_ty, 0), term_user_call_abi@user_call_next_fp_slot(first_ty, 0)))
+}
+
+// A call whose arguments are register-resident scalar/function values is a
+// parallel move, not a sequence of destructive MOVs. Stage every source before
+// loading any ABI destination so cycles and fan-out (X0->X2 while X0 is also a
+// destination) are correct for any argument count supported by X0-X7.
+

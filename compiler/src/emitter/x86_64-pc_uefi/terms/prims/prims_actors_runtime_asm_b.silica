@@ -1,0 +1,2841 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// Compiler-bundled actor runtime, part B: x86-64 (Intel syntax, GNU/ELF) translations of the
+// linux_aarch64 prims_actors_runtime_asm chunks 9-13. prims_actors_runtime_asm@emit_actor_runtime_helpers
+// concatenates these in the same order as the AArch64 original; every chunk starts at a section
+// boundary (chunk 9 .rodata, 10 .bss, 11 .text, 12 .rodata, 13 .text), so no routine straddles into
+// or out of this module. All data layouts, control-block offsets and constants are those documented
+// in prims_actors_runtime_asm.silica (ACB 528 B, items I and N, 152 B message nodes, mailbox pairs at #128/#136 and
+// #232/#240 with the u32 depth at #248; the implicit heap's words #160..#176 are unused since chunk 15
+// stage 4e, #160 / #168 now being the kept gap of a :keep_state_area compaction, prims_actors_state_asm.silica;
+// #184 is the supervisor whose restart token the actor holds, silica_rt_sup_restart_try).
+//
+// Register model (shared by the linux_x86_64 runtime modules): X0..X7 -> rdi rsi rdx rcx r8 r9 r14 r15,
+// X9/X10 -> r10/r11, X8 and the X13..X17 scratch registers -> rax (or rdx/rcx once the argument is
+// consumed) because every such temporary here dies before the next call; X19..X28 -> frame slots
+// [rbp-8]..[rbp-80] (never registers: calls into Silica code preserve only rbp/rsp). Prologue
+// `push rbp; mov rbp, rsp; sub rsp, N` with N = 80 (the ten slots) + the routine's own [sp, #k]
+// locals (now [rsp + k]) rounded to 16, epilogue `leave; ret`. Routines called from Silica or from
+// other runtime routines return X0 in rdi; C library results arrive in rax and are moved to rdi.
+// The Darwin-era shim names (silica_rt_lock_lock/unlock, silica_rt_sysctlbyname,
+// silica_rt_pthread_mach_thread_np, silica_rt_thread_policy_set) keep their argument order and are
+// expected to return X0/W0 in rdi/edi like every other runtime routine.
+//
+// Cross-routine register contracts kept from the AArch64 text:
+//   silica_rt_tls_actor_set_from_x19: on x86-64 the ACB arrives in rdi (X0); callers load their X19
+//     value into rdi before the call (the caller's [rbp-8] slot is not read: C-called routines may
+//     have pushed registers there). Since item N it is silica_rt_tls_actor_set (prims_actors_carrier_asm):
+//     the pthread key names a two-word thread record, the current actor and the carrier, not the ACB.
+//   L_bc_push (private to silica_rt_apple_build_cache_levels) takes its array slot in rdi instead
+//     of reading the caller's X22, the destination pair in r14 (X6), and keeps its line/assoc/shared
+//     arguments in frame slots across silica_rt_dest_take.
+//   silica_rt_dest_take (chunk 15 stage 4e) is a leaf that changes only rsi, r10, r11 and the flags
+//     besides its answer in rdi, so a builder may keep nothing else live across it in r10/r11.
+// silica_rt_sysctl_u64 keeps the original's order of `str w0, [sp, #8]` then `stp xzr, xzr, [sp]`
+// (the length word is zeroed after being set, as in the Darwin and Linux AArch64 sources).
+
+use build_flavor;
+
+export actor_rt_asm_chunk_9/0;
+export actor_rt_asm_chunk_10/0;
+export actor_rt_asm_chunk_11/0;
+export actor_rt_asm_chunk_12/0;
+export actor_rt_asm_chunk_13/0;
+
+fn actor_rt_asm_chunk_9() -> string {
+    "	.section .rodata
+L_hw_perf0_str:
+	.asciz	\"hw.perflevel0.physicalcpu\"
+L_hw_perf1_str:
+	.asciz	\"hw.perflevel1.physicalcpu\"
+L_hw_memsize_str:
+	.asciz	\"hw.memsize\"
+L_hw_cachelinesize_str:
+	.asciz	\"hw.cachelinesize\"
+L_hw_nperflevels_str:
+	.asciz	\"hw.nperflevels\"
+L_hw_l3cachesize_str:
+	.asciz	\"hw.l3cachesize\"
+L_hw_l1dcachesize_str:
+	.asciz	\"hw.l1dcachesize\"
+L_hw_l2cachesize_str:
+	.asciz	\"hw.l2cachesize\"
+L_hw_pl0_l1d_str:
+	.asciz	\"hw.perflevel0.l1dcachesize\"
+L_hw_pl0_l2_str:
+	.asciz	\"hw.perflevel0.l2cachesize\"
+L_hw_pl1_l1d_str:
+	.asciz	\"hw.perflevel1.l1dcachesize\"
+L_hw_pl1_l2_str:
+	.asciz	\"hw.perflevel1.l2cachesize\"
+L_sc_opt_neon:
+	.asciz	\"hw.optional.neon\"
+L_tok_opt_neon:
+	.asciz	\"optional.neon\"
+L_sc_opt_armv8crc:
+	.asciz	\"hw.optional.armv8_crc32\"
+L_tok_opt_armv8crc:
+	.asciz	\"optional.armv8_crc32\"
+L_sc_opt_arm64:
+	.asciz	\"hw.optional.arm64\"
+L_tok_opt_arm64:
+	.asciz	\"optional.arm64\"
+L_sc_opt_lse:
+	.asciz	\"hw.optional.arm.FEAT_LSE\"
+L_tok_opt_lse:
+	.asciz	\"optional.arm.FEAT_LSE\"
+L_sc_opt_sha512:
+	.asciz	\"hw.optional.arm.FEAT_SHA512\"
+L_tok_opt_sha512:
+	.asciz	\"optional.arm.FEAT_SHA512\"
+L_sc_opt_sha256:
+	.asciz	\"hw.optional.arm.FEAT_SHA256\"
+L_tok_opt_sha256:
+	.asciz	\"optional.arm.FEAT_SHA256\"
+L_sc_opt_aes:
+	.asciz	\"hw.optional.arm.FEAT_AES\"
+L_tok_opt_aes:
+	.asciz	\"optional.arm.FEAT_AES\"
+L_sc_opt_advsimd:
+	.asciz	\"hw.optional.AdvSIMD\"
+L_tok_opt_advsimd:
+	.asciz	\"optional.AdvSIMD\"
+	.text
+# silica_rt_dest_take(rdi = a destination pair: [0] the next free address (the area grows DOWN from it),
+# [8] the area's floor; rsi = bytes) -> rdi = a zeroed, 8-byte aligned block of that many bytes (rounded
+# up to 8) taken from the top of what is free. Chunk 15 stage 4e (design §9.1): the runtime's list,
+# string and record builders write into a destination area their caller reserved in the dynamic part of
+# its own frame (get_cpu_topology, get_efficiency_cores, get_performance_cores, get_core_capabilities,
+# which_children, get_child_info) and that caller returns with rsp at the area's bottom, so the emitted
+# call site adopts the value into the calling frame (prims_actors@runtime_call_asm, prims_memory
+# L_adopt); nothing comes from a heap. A request past the floor is a sizing bug of the caller and aborts
+# the process (status 71) rather than overrun a frame. Leaf: rsi, r10, r11 and the flags only.
+	.globl	silica_rt_dest_take
+	.p2align	2
+silica_rt_dest_take:
+	add	rsi, 7
+	and	rsi, -8
+	mov	r10, QWORD PTR [rdi]
+	sub	r10, rsi
+	cmp	r10, QWORD PTR [rdi + 8]
+	jb	Ldtk_overrun
+	mov	QWORD PTR [rdi], r10
+	mov	r11, r10
+Ldtk_zero:
+	cmp	rsi, 64
+	jb	Ldtk_tail
+	mov	QWORD PTR [r11], 0
+	mov	QWORD PTR [r11 + 8], 0
+	mov	QWORD PTR [r11 + 16], 0
+	mov	QWORD PTR [r11 + 24], 0
+	mov	QWORD PTR [r11 + 32], 0
+	mov	QWORD PTR [r11 + 40], 0
+	mov	QWORD PTR [r11 + 48], 0
+	mov	QWORD PTR [r11 + 56], 0
+	add	r11, 64
+	sub	rsi, 64
+	jmp	Ldtk_zero
+Ldtk_tail:
+	test	rsi, rsi
+	jz	Ldtk_done
+	mov	QWORD PTR [r11], 0
+	add	r11, 8
+	sub	rsi, 8
+	jmp	Ldtk_tail
+Ldtk_done:
+	mov	rdi, r10
+	ret
+Ldtk_overrun:
+	jmp	silica_rt_abort_dest_take
+	.p2align	2
+# -- Begin function silica_rt_build_int_range_list
+silica_rt_build_int_range_list:
+# rdi = start, rsi = count, rdx = the destination pair (silica_rt_dest_take) -> rdi = the
+# List[int64, mem(normal)] [start .. start + count - 1], or 0 (nil) when count <= 0. The layout is the
+# one the compiled list prims read (prims_list.silica): a 24-byte handle {length, first chunk, cursor}
+# over 32-byte chunks {two int64 slots filled back to front, next chunk at +16, claim at +24}. The
+# elements go in from the last to the first, so every chunk after the first is full (cursor 0) as
+# L_list_tail_helper expects when it steps to a successor, and the first chunk's claim equals its
+# cursor so a later prepend takes its free slot in place. Chunk 15 stage 4e: the handle and the chunks
+# come from the caller's destination area (24 + 32 * ((count + 1) / 2) bytes), never from a heap.
+# Earlier this built 16-byte cons cells {value, next}: read as a handle, the first value was the
+# length and the next cell the chunk, which is what cpu_topology_runtime_queries faulted on.
+# frame: [rbp-8] start (X19), [rbp-16] remaining (X20), [rbp-24] chunk (X21), [rbp-32] cursor (X22),
+#        [rbp-40] value (X23), [rbp-48] count (X24), [rbp-56] the destination pair (X25)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 48], rsi
+	mov	QWORD PTR [rbp - 56], rdx
+	mov	QWORD PTR [rbp - 24], 0
+	mov	QWORD PTR [rbp - 32], 0
+	test	rsi, rsi
+	jle	LBBrl_nil
+	lea	rax, [rdi + rsi]
+	mov	QWORD PTR [rbp - 40], rax
+LBBrl_loop:
+	cmp	QWORD PTR [rbp - 16], 0
+	je	LBBrl_handle
+	sub	QWORD PTR [rbp - 40], 1
+	cmp	QWORD PTR [rbp - 32], 0
+	jne	LBBrl_store
+	mov	rdi, QWORD PTR [rbp - 56]
+	mov	esi, 32
+	call	silica_rt_dest_take
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rdi + 16], rax
+	mov	QWORD PTR [rdi + 24], 0
+	mov	QWORD PTR [rbp - 24], rdi
+	mov	QWORD PTR [rbp - 32], 16
+LBBrl_store:
+	mov	rcx, QWORD PTR [rbp - 32]
+	sub	rcx, 8
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	rdx, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax + rcx], rdx
+	sub	QWORD PTR [rbp - 16], 1
+	jmp	LBBrl_loop
+LBBrl_handle:
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rax + 24], rcx
+	mov	rdi, QWORD PTR [rbp - 56]
+	mov	esi, 24
+	call	silica_rt_dest_take
+	mov	rax, QWORD PTR [rbp - 48]
+	mov	QWORD PTR [rdi], rax
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rdi + 8], rax
+	mov	rax, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rdi + 16], rax
+	leave
+	ret
+LBBrl_nil:
+	xor	edi, edi
+	leave
+	ret
+# -- End function
+	.p2align	2
+# -- Begin function silica_rt_build_list_from_words
+silica_rt_build_list_from_words:
+# rdi = array of one-word elements (element i at [rdi + 8 i]), rsi = count, rdx = the destination
+# pair -> rdi = the List[T, mem(normal)] holding those words in array order, or 0 (nil) when count <= 0.
+# The handle and chunk layout and the back-to-front fill are those of silica_rt_build_int_range_list
+# above (24 + 32 * ((count + 1) / 2) bytes of the destination); the word is what the element type keeps
+# in a chunk slot (prims_list chunk_elem_slot_bytes): a pointer to a boxed record for every record the
+# runtime does not splice inline, a string header pointer, an int64. get_cpu_topology builds cores,
+# numa_nodes, memory_ranges and cache_hierarchy.levels through it, and
+# silica_rt_apple_hw_optional_caps_list the capabilities strings.
+# frame: [rbp-8] array (X19), [rbp-16] remaining (X20), [rbp-24] chunk (X21), [rbp-32] cursor (X22),
+#        [rbp-40] value (X23), [rbp-48] count (X24), [rbp-56] the destination pair (X25)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 48], rsi
+	mov	QWORD PTR [rbp - 56], rdx
+	mov	QWORD PTR [rbp - 24], 0
+	mov	QWORD PTR [rbp - 32], 0
+	test	rsi, rsi
+	jle	LBBlw_nil
+LBBlw_loop:
+	mov	rcx, QWORD PTR [rbp - 16]
+	test	rcx, rcx
+	jz	LBBlw_handle
+	sub	rcx, 1
+	mov	QWORD PTR [rbp - 16], rcx
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rax, QWORD PTR [rax + rcx*8]
+	mov	QWORD PTR [rbp - 40], rax
+	cmp	QWORD PTR [rbp - 32], 0
+	jne	LBBlw_store
+	mov	rdi, QWORD PTR [rbp - 56]
+	mov	esi, 32
+	call	silica_rt_dest_take
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rdi + 16], rax
+	mov	QWORD PTR [rdi + 24], 0
+	mov	QWORD PTR [rbp - 24], rdi
+	mov	QWORD PTR [rbp - 32], 16
+LBBlw_store:
+	mov	rcx, QWORD PTR [rbp - 32]
+	sub	rcx, 8
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	rdx, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax + rcx], rdx
+	jmp	LBBlw_loop
+LBBlw_handle:
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rax + 24], rcx
+	mov	rdi, QWORD PTR [rbp - 56]
+	mov	esi, 24
+	call	silica_rt_dest_take
+	mov	rax, QWORD PTR [rbp - 48]
+	mov	QWORD PTR [rdi], rax
+	mov	rax, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rdi + 8], rax
+	mov	rax, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rdi + 16], rax
+	leave
+	ret
+LBBlw_nil:
+	xor	edi, edi
+	leave
+	ret
+# -- End function
+# rdi = sysctl name cstring. Returns edi = int32 value, or -1 on failure.
+	.p2align	2
+silica_rt_sysctl_i32:
+# frame: [rbp-8] name (X19); [rsp] value, [rsp+8] length (the AArch64 [sp], [sp, #8])
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 96
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	DWORD PTR [rsp + 8], 4
+	mov	DWORD PTR [rsp], 0
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, rsp
+	lea	rdx, [rsp + 8]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	call	silica_rt_sysctlbyname
+	test	edi, edi
+	jnz	L_si32_fail
+	mov	edi, DWORD PTR [rsp]
+	leave
+	ret
+L_si32_fail:
+	mov	edi, -1
+	leave
+	ret
+# rdi = C string pointer, rsi = the destination pair -> rdi = a Silica string over those bytes: the
+# 24-byte header {-1, bytes, byte length} every emitted string literal and string helper reads
+# (string_literal_pool emits `.quad -1`, the data label, the length), taken from the caller's
+# destination area (chunk 15 stage 4e; silica_rt_dest_take). The bytes stay where they are (rodata
+# here). Replaces silica_rt_cons_cstr_list, which consed bare C-string pointers into 16-byte cells that
+# no compiled list or string code could read.
+	.p2align	2
+silica_rt_cstr_to_string:
+# frame: [rbp-8] cstring (X19), [rbp-16] length (X20), [rbp-24] the destination pair (X21)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 24], rsi
+	xor	eax, eax
+L_c2s_len:
+	cmp	BYTE PTR [rdi + rax], 0
+	je	L_c2s_alloc
+	add	rax, 1
+	jmp	L_c2s_len
+L_c2s_alloc:
+	mov	QWORD PTR [rbp - 16], rax
+	mov	rdi, QWORD PTR [rbp - 24]
+	mov	esi, 24
+	call	silica_rt_dest_take
+	mov	QWORD PTR [rdi], -1
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rdi + 8], rax
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	QWORD PTR [rdi + 16], rax
+	leave
+	ret
+# program_args() -> List[string, mem(normal)] (spec §5.4.1): argv[1 .. argc - 1], the arguments after the
+# program's name, in order, from silica_rt_argc / silica_rt_argv (stored by main's prologue,
+# emitter_core program_args_capture_asm). Each element is a string header {-1, bytes, strlen} over the
+# argument's bytes where the host put them: argv's strings live, unchanged, for the whole process, as a
+# literal's rodata does (silica_rt_cstr_to_string); no UTF-8 check. The headers, an n-word element array
+# and the list are taken from a destination area reserved in this frame (8 n + 24 n + 24 + 32 * ((n + 1)
+# / 2) bytes and slack, its pair at [rbp-32] / [rbp-24]); the leave lowers rsp onto it and goes through
+# rbp, and the emitted call site adopts it into main's frame (chunk 15 stage 4e, as
+# silica_rt_get_efficiency_cores). No arguments answer 0 (the empty list) with rsp as it was. Nothing is
+# kept in a machine register across a call (regs/README.md: X19..X28 are frame slots on this target).
+# frame: [rbp-40] n (X19), [rbp-48] argv (X20), [rbp-56] the element array (X21), [rbp-64] i (X22)
+	.globl	silica_rt_program_args
+	.p2align	2
+silica_rt_program_args:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	rax, QWORD PTR [rip + silica_rt_argc]
+	mov	rcx, QWORD PTR [rip + silica_rt_argv]
+	sub	rax, 1
+	jle	LBBpa_nil
+	test	rcx, rcx
+	jz	LBBpa_nil
+	mov	QWORD PTR [rbp - 40], rax
+	mov	QWORD PTR [rbp - 48], rcx
+	lea	rdx, [rax + 1]
+	shr	rdx, 1
+	shl	rdx, 5
+	mov	r10, rax
+	shl	r10, 5
+	add	rdx, r10
+	add	rdx, 72
+	and	rdx, -16
+	mov	r10, rsp
+	sub	rsp, rdx
+	mov	QWORD PTR [rbp - 32], r10
+	mov	QWORD PTR [rbp - 24], rsp
+	lea	rdi, [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	shl	rsi, 3
+	call	silica_rt_dest_take
+	mov	QWORD PTR [rbp - 56], rdi
+	mov	QWORD PTR [rbp - 64], 0
+LBBpa_loop:
+	mov	rax, QWORD PTR [rbp - 64]
+	cmp	rax, QWORD PTR [rbp - 40]
+	jae	LBBpa_build
+	mov	rcx, QWORD PTR [rbp - 48]
+	mov	rdi, QWORD PTR [rcx + rax*8 + 8]
+	lea	rsi, [rbp - 32]
+	call	silica_rt_cstr_to_string
+	mov	rax, QWORD PTR [rbp - 64]
+	mov	rcx, QWORD PTR [rbp - 56]
+	mov	QWORD PTR [rcx + rax*8], rdi
+	add	rax, 1
+	mov	QWORD PTR [rbp - 64], rax
+	jmp	LBBpa_loop
+LBBpa_build:
+	mov	rdi, QWORD PTR [rbp - 56]
+	mov	rsi, QWORD PTR [rbp - 40]
+	lea	rdx, [rbp - 32]
+	call	silica_rt_build_list_from_words
+	mov	rax, QWORD PTR [rbp - 32]
+	and	rax, -16
+	mov	rsp, rax
+	mov	rax, QWORD PTR [rbp + 8]
+	mov	rbp, QWORD PTR [rbp]
+	jmp	rax
+LBBpa_nil:
+	xor	edi, edi
+	leave
+	ret
+# Machine-wide sysctl hw.optional.* flags -> List[string, mem(normal)] of their names (see
+# cpu_topology_implementation_plan): each present flag's name becomes a string header
+# (silica_rt_cstr_to_string) in the 8-word frame array at [rbp-144 .. rbp-80) (the AArch64
+# [x29, #64]), and the list is built over the array in detection order. Shared by every core_info.
+# rdi = the destination pair the strings and the list are taken from (chunk 15 stage 4e; 344 bytes at
+# most).
+	.globl	silica_rt_apple_hw_optional_caps_list
+	.p2align	2
+silica_rt_apple_hw_optional_caps_list:
+# frame: [rbp-8] entry count (X19), [rbp-16] the destination pair (X20); [rbp-144 + 8 i] entry i
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 160
+	mov	QWORD PTR [rbp - 8], 0
+	mov	QWORD PTR [rbp - 16], rdi
+	lea	rdi, [rip + L_sc_opt_neon]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_1
+	lea	rdi, [rip + L_tok_opt_neon]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_1
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_1:
+	lea	rdi, [rip + L_sc_opt_armv8crc]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_2
+	lea	rdi, [rip + L_tok_opt_armv8crc]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_2
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_2:
+	lea	rdi, [rip + L_sc_opt_arm64]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_3
+	lea	rdi, [rip + L_tok_opt_arm64]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_3
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_3:
+	lea	rdi, [rip + L_sc_opt_lse]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_4
+	lea	rdi, [rip + L_tok_opt_lse]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_4
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_4:
+	lea	rdi, [rip + L_sc_opt_sha512]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_5
+	lea	rdi, [rip + L_tok_opt_sha512]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_5
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_5:
+	lea	rdi, [rip + L_sc_opt_sha256]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_6
+	lea	rdi, [rip + L_tok_opt_sha256]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_6
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_6:
+	lea	rdi, [rip + L_sc_opt_aes]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_7
+	lea	rdi, [rip + L_tok_opt_aes]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_7
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_7:
+	lea	rdi, [rip + L_sc_opt_advsimd]
+	call	silica_rt_sysctl_i32
+	cmp	edi, 1
+	jne	L_iho_done
+	lea	rdi, [rip + L_tok_opt_advsimd]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_cstr_to_string
+	test	rdi, rdi
+	jz	L_iho_done
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rbp + rax*8 - 144], rdi
+	add	QWORD PTR [rbp - 8], 1
+L_iho_done:
+	lea	rdi, [rbp - 144]
+	mov	rsi, QWORD PTR [rbp - 8]
+	mov	rdx, QWORD PTR [rbp - 16]
+	call	silica_rt_build_list_from_words
+	leave
+	ret
+# rdi = sysctl name cstring. Returns rdi = uint64 (0 on failure).
+	.p2align	2
+silica_rt_sysctl_u64:
+# frame: [rbp-8] name (X19); [rsp] value, [rsp+8] length (the AArch64 [sp], [sp, #8])
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 96
+	mov	QWORD PTR [rbp - 8], rdi
+# The value and length words are zeroed first and the length (8) stored after them: before
+# 2026-10-19 the zeroing followed the length store and wiped it, so the query saw a length of 0
+# and every caller got 0 (hw.memsize for get_cpu_topology among them). Same fix as apple_silicon_mac.
+	mov	QWORD PTR [rsp], 0
+	mov	QWORD PTR [rsp + 8], 0
+	mov	DWORD PTR [rsp + 8], 8
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, rsp
+	lea	rdx, [rsp + 8]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	call	silica_rt_sysctlbyname
+	test	edi, edi
+	jnz	L_s64_fail
+	mov	rdi, QWORD PTR [rsp]
+	leave
+	ret
+L_s64_fail:
+	xor	edi, edi
+	leave
+	ret
+# Apple Silicon cache_info.levels: sysctl exposes per-cluster L1D/L2 (hw.perflevel0/1.*), aggregate hw.l1d/l2/l3,
+# hw.cachelinesize, hw.nperflevels. Not exposed in sysctl: SLC/unified last-level cache as a stable L3; associativity
+# (we store 0). rdi=P, rsi=E, rdx=total, rcx=all-core-ids list, r8 = the destination pair (kept at
+# [rbp-88]; chunk 15 stage 4e: every list and record here is taken from it). Returns rdi = the boxed
+# cache_info record { levels: List[cache level] } (levels nil when none is known).
+	.globl	silica_rt_apple_build_cache_levels
+	.p2align	2
+silica_rt_apple_build_cache_levels:
+# frame: [rbp-8] P (X19), [rbp-16] E (X20), [rbp-24] total (X21), [rbp-32] entry count (X22), [rbp-40] line (X23),
+# [rbp-48] P ids (X24), [rbp-56] E ids (X25), [rbp-64] all ids (X26), [rbp-72] nperflevels (X27),
+# [rbp-80] all-core-ids arg (X28), [rbp-88] the destination pair; [rbp-160 .. rbp-96) the 8-word entry
+# array (the AArch64 [x29, #96]),
+# filled from the top by L_bc_push: entry c goes to [rbp - 104 - 8 c]; [rsp] sysctl value, [rsp+8] sysctl length
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 176
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 80], rcx
+	mov	QWORD PTR [rbp - 88], r8
+	mov	QWORD PTR [rbp - 32], 0
+	lea	rdi, [rip + L_hw_cachelinesize_str]
+	call	silica_rt_sysctl_u64
+	mov	QWORD PTR [rbp - 40], rdi
+	xor	edi, edi
+	mov	esi, DWORD PTR [rbp - 8]
+	mov	rdx, QWORD PTR [rbp - 88]
+	call	silica_rt_build_int_range_list
+	mov	QWORD PTR [rbp - 48], rdi
+	cmp	DWORD PTR [rbp - 16], 0
+	je	L_bc_no_epl
+	mov	edi, DWORD PTR [rbp - 8]
+	mov	esi, DWORD PTR [rbp - 16]
+	mov	rdx, QWORD PTR [rbp - 88]
+	call	silica_rt_build_int_range_list
+	mov	QWORD PTR [rbp - 56], rdi
+	jmp	L_bc_have_epl
+L_bc_no_epl:
+	mov	QWORD PTR [rbp - 56], 0
+L_bc_have_epl:
+	xor	edi, edi
+	mov	esi, DWORD PTR [rbp - 24]
+	mov	rdx, QWORD PTR [rbp - 88]
+	call	silica_rt_build_int_range_list
+	mov	QWORD PTR [rbp - 64], rdi
+	mov	DWORD PTR [rsp + 8], 4
+	mov	DWORD PTR [rsp], 0
+	lea	rdi, [rip + L_hw_nperflevels_str]
+	mov	rsi, rsp
+	lea	rdx, [rsp + 8]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	call	silica_rt_sysctlbyname
+	test	edi, edi
+	jnz	L_bc_nperf_fail
+	mov	eax, DWORD PTR [rsp]
+	mov	QWORD PTR [rbp - 72], rax
+	cmp	eax, 2
+	jae	L_bc_dual
+	jmp	L_bc_agg
+L_bc_nperf_fail:
+L_bc_agg:
+	lea	rdi, [rip + L_hw_l3cachesize_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_a_skip_l3
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_a_skip_l3
+	mov	esi, 3
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+L_bc_a_skip_l3:
+	lea	rdi, [rip + L_hw_l2cachesize_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_a_skip_l2
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_a_skip_l2
+	mov	esi, 2
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+L_bc_a_skip_l2:
+	lea	rdi, [rip + L_hw_l1dcachesize_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_done
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_done
+	mov	esi, 1
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+	jmp	L_bc_done
+L_bc_dual:
+	lea	rdi, [rip + L_hw_l3cachesize_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_d_skip_l3
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_d_skip_l3
+	mov	esi, 3
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 64]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+L_bc_d_skip_l3:
+	cmp	DWORD PTR [rbp - 16], 0
+	je	L_bc_d_skip_el2
+	lea	rdi, [rip + L_hw_pl1_l2_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_d_skip_el2
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_d_skip_el2
+	mov	esi, 2
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 56]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+L_bc_d_skip_el2:
+	cmp	DWORD PTR [rbp - 8], 0
+	je	L_bc_d_skip_pl2
+	lea	rdi, [rip + L_hw_pl0_l2_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_d_skip_pl2
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_d_skip_pl2
+	mov	esi, 2
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 48]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+L_bc_d_skip_pl2:
+	cmp	DWORD PTR [rbp - 16], 0
+	je	L_bc_d_skip_el1
+	lea	rdi, [rip + L_hw_pl1_l1d_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_d_skip_el1
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_d_skip_el1
+	mov	esi, 1
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 56]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+L_bc_d_skip_el1:
+	cmp	DWORD PTR [rbp - 8], 0
+	je	L_bc_done
+	lea	rdi, [rip + L_hw_pl0_l1d_str]
+	call	silica_rt_sysctl_u64
+	test	rdi, rdi
+	jz	L_bc_done
+	mov	rdx, rdi
+	shr	rdx, 10
+	test	rdx, rdx
+	jz	L_bc_done
+	mov	esi, 1
+	mov	rcx, QWORD PTR [rbp - 40]
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 48]
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 104]
+	mov	r14, QWORD PTR [rbp - 88]
+	call	L_bc_push
+	add	QWORD PTR [rbp - 32], rdi
+L_bc_done:
+# levels: the [rbp-32] entries sit at the top of the entry array (L_bc_push fills it from the
+# top), so the list over [rbp - 96 - 8 count, count) runs L1 .. L3 as the cons spine this replaced
+# did; [rbp-32] becomes the list handle (0 when there are no levels).
+	mov	rax, QWORD PTR [rbp - 32]
+	neg	rax
+	lea	rdi, [rbp + rax*8 - 96]
+	mov	rsi, QWORD PTR [rbp - 32]
+	mov	rdx, QWORD PTR [rbp - 88]
+	call	silica_rt_build_list_from_words
+	mov	QWORD PTR [rbp - 32], rdi
+	mov	rdi, QWORD PTR [rbp - 88]
+	mov	esi, 16
+	call	silica_rt_dest_take
+	mov	rax, rdi
+	mov	rdi, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rax], 65541
+	mov	QWORD PTR [rax + 8], rdi
+	mov	rdi, rax
+	leave
+	ret
+# rdi = the caller's array slot for this entry, rsi=level rdx=size_kb rcx=line r8=assoc r9=shared,
+# r14 (X6) = the destination pair -> rdi = 1: the boxed cache-level record (48 bytes: shape word + 5
+# fields) is built in the destination (chunk 15 stage 4e) and its pointer stored in the slot (the caller
+# adds rdi to its entry count).
+L_bc_push:
+# frame: [rbp-8] slot (X19), [rbp-16] level (X20), [rbp-24] size_kb (X21), [rbp-32] line, [rbp-40] assoc,
+# [rbp-48] shared
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	QWORD PTR [rbp - 40], r8
+	mov	QWORD PTR [rbp - 48], r9
+	mov	rdi, r14
+	mov	esi, 48
+	call	silica_rt_dest_take
+	mov	rax, rdi
+	mov	QWORD PTR [rax], 65542
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	QWORD PTR [rax + 8], rcx
+	mov	rcx, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 16], rcx
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rax + 24], rcx
+	mov	rcx, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax + 32], rcx
+	mov	rcx, QWORD PTR [rbp - 48]
+	mov	QWORD PTR [rax + 40], rcx
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rcx], rax
+	mov	edi, 1
+	leave
+	ret
+"
+}
+
+fn actor_rt_asm_chunk_10() -> string {
+    "	.bss
+	.p2align	3
+silica_actor_pthread_key:
+	.zero	8
+silica_actor_tls_init_lock:
+	.zero	4
+silica_actor_tls_key_ready:
+	.zero	1
+"
+}
+
+fn actor_rt_asm_chunk_11() -> string {
+    "	.text
+	.globl	silica_rt_ensure_actor_tls_key
+	.p2align	2
+silica_rt_ensure_actor_tls_key:
+# frame: [rbp-16] address of silica_actor_tls_key_ready (X20)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	lea	rax, [rip + silica_actor_tls_key_ready]
+	mov	QWORD PTR [rbp - 16], rax
+	movzx	eax, BYTE PTR [rax]
+	test	eax, eax
+	jnz	L_tlse_done
+	lea	rdi, [rip + silica_actor_tls_init_lock]
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 16]
+	movzx	eax, BYTE PTR [rax]
+	test	eax, eax
+	jnz	L_tlse_unlock
+	lea	rdi, [rip + silica_actor_pthread_key]
+	xor	esi, esi
+	call	pthread_key_create
+	test	eax, eax
+	jnz	L_tlse_unlock
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	BYTE PTR [rax], 1
+L_tlse_unlock:
+	lea	rdi, [rip + silica_actor_tls_init_lock]
+	call	silica_rt_lock_unlock
+L_tlse_done:
+	leave
+	ret
+	.globl	silica_rt_tls_current_actor_get
+	.p2align	2
+silica_rt_tls_current_actor_get:
+# -> rdi = this thread's current actor: the first word of the thread's record (the pthread key names
+# it; silica_rt_tls_record_set), 0 on a thread with no record (main before any drain) or whose
+# record holds none (a carrier between actors).
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	call	silica_rt_ensure_actor_tls_key
+	lea	rax, [rip + silica_actor_pthread_key]
+	mov	rdi, QWORD PTR [rax]
+	call	pthread_getspecific
+	xor	edi, edi
+	test	rax, rax
+	jz	L_tcag_ret
+	mov	rdi, QWORD PTR [rax]
+L_tcag_ret:
+	leave
+	ret
+	.globl	silica_rt_tls_actor_set_from_x19
+	.p2align	2
+silica_rt_tls_actor_set_from_x19:
+# rdi = the ACB to install as this thread's current actor (the caller's X19 value, moved into rdi
+# by the caller). The record's first word (prims_actors_carrier_asm.silica).
+	jmp	silica_rt_tls_actor_set
+"
+}
+
+fn actor_rt_asm_chunk_12() -> string {
+    "	.section .rodata
+	.p2align	2
+L_silica_root_actor_exit:
+	.asciz	\"[silica] root actor exited (no supervisor)\\n\"
+	.p2align	2
+L_silica_exit_oom_msg:
+	.asciz	\"[silica] unwind report: malloc failed\\n\"
+	.text
+# What an ending actor owes standard error: its failure report when no FailureReporter takes it,
+# the line that stands for a report that could not be allocated, and a root actor's exit note. All
+# of it is written under silica_rt_root_note_lock; the exit drain
+# (silica_rt_report_drain_at_exit) takes that lock last and keeps it, so the process never ends
+# while a line is half written (a torn \"[s\" glued to the next output through a PTY).
+# An ending actor never waits for that lock or for standard error: it still holds its stack and its
+# thread, and standard error can be slow. It records what it owes (a note or a lost report is
+# counted; a report's text block is linked at silica_rt_exit_text_owed) and tries the lock once (0
+# to 1, the uncontended form of silica_rt_lock_lock); the thread that holds the lock writes
+# everything owed (silica_rt_root_note_flush) and looks again after it has let go, so nothing
+# recorded while the lock was held is left behind. An actor that finds the lock free writes its own
+# report itself, after what was owed before it. An actor's report is always written before its own
+# note: the report is recorded first, and the flush takes the note count before it takes the
+# reports.
+	.globl	silica_rt_root_note_write
+	.p2align	2
+silica_rt_root_note_write:
+	lock inc	QWORD PTR [rip + silica_rt_root_note_pending]
+	jmp	silica_rt_exit_out_drive
+# The line for a failure report whose text could not be allocated: counted and written as a note is.
+	.globl	silica_rt_exit_oom_write
+	.p2align	2
+silica_rt_exit_oom_write:
+	lock inc	QWORD PTR [rip + silica_rt_exit_oom_owed]
+	jmp	silica_rt_exit_out_drive
+# While anything is owed: takes the lock if it is free, writes what is owed, lets go, looks again.
+# Returns at once when the lock is held: its holder looks again after it lets go.
+	.globl	silica_rt_exit_out_drive
+	.p2align	2
+silica_rt_exit_out_drive:
+	push	rbp
+	mov	rbp, rsp
+Leod_check:
+	mov	rax, QWORD PTR [rip + silica_rt_root_note_pending]
+	or	rax, QWORD PTR [rip + silica_rt_exit_text_owed]
+	or	rax, QWORD PTR [rip + silica_rt_exit_oom_owed]
+	jz	Leod_ret
+	xor	eax, eax
+	mov	r10d, 1
+	lock cmpxchg	DWORD PTR [rip + silica_rt_root_note_lock], r10d
+	jne	Leod_ret
+	call	silica_rt_root_note_flush
+	lea	rdi, [rip + silica_rt_root_note_lock]
+	call	silica_rt_lock_unlock
+	jmp	Leod_check
+Leod_ret:
+	pop	rbp
+	ret
+# rdi = a failure report's text block for standard error, from malloc: +0 a link word, +8 the
+# text's byte count, +16 the text. The block is taken: written and freed here when the lock is free,
+# otherwise cut down to its text and linked for the lock's holder to write and free.
+	.globl	silica_rt_exit_text_write
+	.p2align	2
+silica_rt_exit_text_write:
+	push	rbp
+	mov	rbp, rsp
+	push	rbx
+	sub	rsp, 8
+	mov	rbx, rdi
+	xor	eax, eax
+	mov	r10d, 1
+	lock cmpxchg	DWORD PTR [rip + silica_rt_root_note_lock], r10d
+	jne	Letw_owe
+	call	silica_rt_root_note_flush
+	mov	edi, 2
+	lea	rsi, [rbx + 16]
+	mov	rdx, QWORD PTR [rbx + 8]
+	call	silica_rt_nc_write
+	mov	rdi, rbx
+	call	silica_rt_free_clear
+	lea	rdi, [rip + silica_rt_root_note_lock]
+	call	silica_rt_lock_unlock
+	jmp	Letw_drive
+Letw_owe:
+	mov	rdi, rbx
+	mov	rsi, QWORD PTR [rbx + 8]
+	add	rsi, 16
+	call	silica_rt_realloc_clear
+	test	rax, rax
+	jz	Letw_link
+	mov	rbx, rax
+Letw_link:
+	mov	rax, QWORD PTR [rip + silica_rt_exit_text_owed]
+Letw_link_cas:
+	mov	QWORD PTR [rbx], rax
+	lock cmpxchg	QWORD PTR [rip + silica_rt_exit_text_owed], rbx
+	jne	Letw_link_cas
+Letw_drive:
+	add	rsp, 8
+	pop	rbx
+	pop	rbp
+	jmp	silica_rt_exit_out_drive
+# The caller holds silica_rt_root_note_lock: takes what is owed (the note count first, then the
+# reports, then the lost-report count) and writes it (the reports oldest first, then the
+# lost-report lines, then the notes), until nothing is owed.
+	.globl	silica_rt_root_note_flush
+	.p2align	2
+silica_rt_root_note_flush:
+	push	rbp
+	mov	rbp, rsp
+	push	rbx
+	push	r12
+	push	r13
+	push	r14
+Lrnf_take:
+	xor	r12d, r12d
+	xchg	QWORD PTR [rip + silica_rt_root_note_pending], r12
+	xor	r13d, r13d
+	xchg	QWORD PTR [rip + silica_rt_exit_text_owed], r13
+	xor	r14d, r14d
+	xchg	QWORD PTR [rip + silica_rt_exit_oom_owed], r14
+	mov	rax, r12
+	or	rax, r13
+	or	rax, r14
+	jz	Lrnf_ret
+# The reports were linked newest first: turned round, then written and freed oldest first.
+	xor	ebx, ebx
+Lrnf_turn:
+	test	r13, r13
+	jz	Lrnf_texts
+	mov	rax, QWORD PTR [r13]
+	mov	QWORD PTR [r13], rbx
+	mov	rbx, r13
+	mov	r13, rax
+	jmp	Lrnf_turn
+Lrnf_texts:
+	test	rbx, rbx
+	jz	Lrnf_ooms
+	mov	edi, 2
+	lea	rsi, [rbx + 16]
+	mov	rdx, QWORD PTR [rbx + 8]
+	call	silica_rt_nc_write
+	mov	rdi, rbx
+	mov	rbx, QWORD PTR [rbx]
+	call	silica_rt_free_clear
+	jmp	Lrnf_texts
+Lrnf_ooms:
+	test	r14, r14
+	jz	Lrnf_notes
+	mov	edi, 2
+	lea	rsi, [rip + L_silica_exit_oom_msg]
+	mov	edx, 38
+	call	silica_rt_nc_write
+	dec	r14
+	jmp	Lrnf_ooms
+Lrnf_notes:
+	test	r12, r12
+	jz	Lrnf_take
+	mov	edi, 2
+	lea	rsi, [rip + L_silica_root_actor_exit]
+	mov	edx, 43
+	call	silica_rt_nc_write
+	dec	r12
+	jmp	Lrnf_notes
+Lrnf_ret:
+	pop	r14
+	pop	r13
+	pop	r12
+	pop	rbx
+	pop	rbp
+	ret
+# X0 (rdi) out: 1 when a FailureReporter is registered and the note has been written now, 0 when
+# the caller writes it after the report as before. With a reporter the report is printed on the
+# reporter's thread, which may call cast_exit on it, so the note must be out before the report is
+# queued; without one the report is written synchronously and the note follows it.
+	.globl	silica_rt_root_note_early
+	.p2align	2
+silica_rt_root_note_early:
+	push	rbp
+	mov	rbp, rsp
+	xor	edi, edi
+	cmp	QWORD PTR [rip + silica_rt_root_failure_reporter], 0
+	je	Lrne_ret
+	call	silica_rt_root_note_write
+	mov	edi, 1
+Lrne_ret:
+	pop	rbp
+	ret
+# X0 (rdi) = a root actor's (or root supervisor's) control block: its failure report and the root
+# note, in the order silica_rt_root_note_early gives.
+	.globl	silica_rt_root_report_and_note
+	.p2align	2
+silica_rt_root_report_and_note:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
+	lock inc	QWORD PTR [rip + silica_rt_report_inflight]
+	call	silica_rt_root_note_early
+	mov	QWORD PTR [rbp - 16], rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_actor_deliver_unwind_report
+	cmp	QWORD PTR [rbp - 16], 0
+	jne	Lrrn_ret
+	call	silica_rt_root_note_write
+Lrrn_ret:
+	leave
+	ret
+	.bss
+	.p2align	2
+.globl	silica_rt_root_note_lock
+.comm	silica_rt_root_note_lock,4,4
+# Root-exit notes owed and not yet written (silica_rt_root_note_write).
+.globl	silica_rt_root_note_pending
+.comm	silica_rt_root_note_pending,8,8
+# Failure reports owed to standard error and not yet written, newest first (silica_rt_exit_text_write).
+.globl	silica_rt_exit_text_owed
+.comm	silica_rt_exit_text_owed,8,8
+# Lines owed for failure reports that could not be allocated (silica_rt_exit_oom_write).
+.globl	silica_rt_exit_oom_owed
+.comm	silica_rt_exit_oom_owed,8,8
+# §5.4.1 program_args: argc and argv as the host passed them to main (crt1's _start calls main as a C
+# function, so they are edi and rsi at its entry). The emitted main of a program that calls
+# program_args stores them here before anything else runs (emitter_core program_args_capture_asm; argc
+# as its 32-bit int into the zeroed word); silica_rt_program_args reads them. Only main reads them, so no
+# ordering is needed. 0 (no arguments) in a program that never calls it.
+.globl	silica_rt_argc
+.comm	silica_rt_argc,8,8
+.globl	silica_rt_argv
+.comm	silica_rt_argv,8,8
+	.text
+	.globl	silica_rt_migrate_actor
+	.p2align	2
+# -- Begin function silica_rt_migrate_actor
+silica_rt_migrate_actor:
+# rdi = reference: resolved and held for the body below (silica_rt_ref_call).
+	lea	r10, [rip + silica_rt_migrate_actor_acb]
+	jmp	silica_rt_ref_call
+	.p2align	2
+silica_rt_migrate_actor_acb:
+# rdi = ACB (held) or 0, rsi = target core -> rdi = 0 (:ok: the move is requested, and done at the
+# actor's next dispatch boundary, at once when it is idle), 1 (:invalid_target: no logical core of
+# that id on this machine, silica_rt_logical_cpu_count, the count get_cpu_topology reports),
+# 2 (:actor_not_found: a null reference, or an actor that has ended); the emitter maps the code to
+# the program's atom (prims_actors emit_prim_op_with_atoms). 3 (:migration_blocked) only when the
+# target carrier has no thread yet and the host refuses one (dangerous actors may hold every
+# thread it allows; item N #5): nothing else blocks a move. A carrier actor (#144 = 0, item N stage 3) is
+# moved to the carrier of the core, `core mod N` as at spawn (silica_rt_carrier_migrate, which
+# says what happens per status). A dangerous actor (a thread of its own, #144) gets the thread's
+# affinity hint, as every actor did before carriers; the OS may still share or move the thread
+# (spec §22.10), so the hint's own result is not reported.
+	test	rdi, rdi
+	jz	Lmig_not_found
+	cmp	DWORD PTR [rdi + 152], 0
+	je	Lmig_not_found
+	cmp	rsi, QWORD PTR [rip + silica_rt_logical_cpu_count]
+	jae	Lmig_invalid
+	cmp	QWORD PTR [rdi + 144], 0
+	je	Lmig_carrier
+# frame: [rbp-8] target core (X19), [rbp-16] thread (X20); [rsp] the 4-byte policy tag
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 96
+	mov	QWORD PTR [rbp - 8], rsi
+	mov	rdi, QWORD PTR [rdi + 144]
+	call	silica_rt_pthread_mach_thread_np
+	mov	QWORD PTR [rbp - 16], rdi
+	mov	eax, DWORD PTR [rbp - 8]
+	mov	DWORD PTR [rsp], eax
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	esi, 4
+	mov	rdx, rsp
+	mov	ecx, 1
+	call	silica_rt_thread_policy_set
+	xor	edi, edi
+	leave
+	ret
+Lmig_carrier:
+# frame: [rbp-8] ACB (X19)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	rdi, rsi
+	call	silica_rt_carrier_for_core
+	mov	rsi, rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_carrier_migrate
+	leave
+	ret
+Lmig_invalid:
+	mov	edi, 1
+	ret
+Lmig_not_found:
+	mov	edi, 2
+	ret
+# -- End function
+"
+}
+
+// actor_rt_asm_chunk_13 = actor_rt_asm_chunk_13_a, the trial-only ingress hook (empty in a normal build), actor_rt_asm_chunk_13_b,
+// then the monitors and links (actor_rt_asm_watch_chunk_a, _b, _c).
+fn actor_rt_asm_chunk_13() -> string {
+    concat(concat(concat(actor_rt_asm_chunk_13_a(), actor_rt_asm_trial_ingress_hook()), actor_rt_asm_chunk_13_b()), concat(actor_rt_asm_watch_chunk_a(), concat(actor_rt_asm_watch_chunk_b(), actor_rt_asm_watch_chunk_c())))
+}
+
+fn actor_rt_asm_chunk_13_a() -> string {
+    "	.text
+# get_actor_memory_usage lives in prims_actors_stack_asm.silica (four-field record).
+# The implicit heap (silica_rt_region_alloc, silica_rt_region_alloc_in, silica_rt_actor_init_region,
+# silica_rt_actor_dealloc_region, silica_rt_region_destroy, the mark/release_to pair, ACB #160..#184 and
+# silica_rt_heap_in_use) lived here until chunk 15 stage 4e (design §9.1).
+# --- Chunk 15 phases 3-6, the Linux x86-64 port (2026-11-02): the state policy, compact_state, retire and
+# the dispatch end (chunk15_stack_memory_design.md §2.2, §4.2, §4.6, §4.7; the Mac reference is
+# apple_silicon_mac prims_actors_state_asm / prims_actors_runtime_asm). ACB words: #528 the state edge,
+# #536/#544/#552 the release log base, count and capacity, #560 release enabled (the behaviour
+# prefix's proof bit, silica_rt_beh_proven_store), #568 state bytes live, #576 the state policy
+# (silica_rt_actor_stack_reserve), #584 compaction requested. The state area itself, retire, the
+# release log and the dispatch end are in prims_actors_state_asm.silica (the 2026-11-03 port).
+	.globl	silica_rt_state_area_bytes
+	.p2align	4
+silica_rt_state_area_bytes:
+# state_area_bytes() -> rdi = ACB #568, the bytes of live nodes in the calling actor's state area;
+# 0 outside an actor (main).
+	push	rbp
+	mov	rbp, rsp
+	call	silica_rt_tls_current_actor_get
+	test	rdi, rdi
+	jz	Lsab_done
+	mov	rdi, QWORD PTR [rdi + 568]
+Lsab_done:
+	pop	rbp
+	ret
+	.globl	silica_rt_compact_state
+	.p2align	4
+silica_rt_compact_state:
+# compact_state() (decision 40, P15; design §4.7): under :compact_on_request (ACB #576 = 2) it sets the
+# compaction request (#584 = 1), which the dispatch end reads and clears; under :keep_state_area and
+# :shrink_after_compaction, and outside an actor (main), it does nothing. -> rdi = 0 (unit).
+	push	rbp
+	mov	rbp, rsp
+	call	silica_rt_tls_current_actor_get
+	test	rdi, rdi
+	jz	Lcst_done
+	cmp	QWORD PTR [rdi + 576], 2
+	jne	Lcst_done
+	mov	QWORD PTR [rdi + 584], 1
+Lcst_done:
+	xor	edi, edi
+	pop	rbp
+	ret
+	.globl	silica_rt_raw_alloc
+silica_rt_raw_alloc:
+# rdi=size. malloc with a [next][size] header, NOT linked into the global region
+# list. Region memory must be freeable by its owner; anything on that list can
+# only be freed by unwinding to a mark, which is scope-shaped and unsound here.
+# frame: [rbp-8] size (X19)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	add	rdi, 16
+	call	silica_rt_nc_malloc
+	test	rax, rax
+	jz	LBBrw_oom
+	mov	QWORD PTR [rax], 0
+	mov	rcx, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rax + 8], rcx
+	add	rax, 16
+LBBrw_oom:
+	mov	rdi, rax
+	leave
+	ret
+# -- End function
+"
+}
+
+// The trial-only supervision_ingress_enqueue entry point, split out of actor_rt_asm_chunk_13 at its function
+// boundaries: a trial build (build_flavor@trial_hooks_enabled()) emits it, a normal build's runtime does
+// not contain it. Its local labels (Lsie_*) and its ACB body are used by nothing else.
+fn actor_rt_asm_trial_ingress_hook_text() -> string {
+    "	.globl	silica_rt_actor_supervision_ingress_enqueue
+	.p2align	2
+# Phase B: synthetic exit / trial hook; bounded queue
+silica_rt_actor_supervision_ingress_enqueue:
+# rdi = reference: resolved and held for the body below (silica_rt_ref_call).
+	lea	r10, [rip + silica_rt_actor_supervision_ingress_enqueue_acb]
+	jmp	silica_rt_ref_call
+	.p2align	2
+silica_rt_actor_supervision_ingress_enqueue_acb:
+# rdi=target actor_ref, rsi=int64 payload -> rdi=:ok (0). Cast-shaped 152 B node; +8 = inline int64; +24 = 1 (trial; not heap payload).
+# frame: [rbp-8] actor (X19), [rbp-16] node (X20), [rbp-24] payload (X21)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 24], rsi
+	test	rdi, rdi
+	jz	Lsie_fail_nolock
+	add	rdi, 16
+	call	silica_rt_lock_lock
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_sb_require
+	mov	r10d, DWORD PTR [rdi + 16]
+	cmp	r10d, 1024
+	jae	Lsie_full
+	mov	edi, 1
+	mov	esi, 152
+	call	silica_rt_nc_calloc
+	test	rax, rax
+	jz	Lsie_unlock_fail
+	mov	QWORD PTR [rbp - 16], rax
+	mov	rcx, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 8], rcx
+	mov	DWORD PTR [rax + 16], 0
+	mov	DWORD PTR [rax + 24], 1
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rdi + 216]
+	mov	rsi, rax
+	call	silica_rt_q_enqueue_locked
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rax + 216]
+	mov	r10d, DWORD PTR [rcx + 16]
+	add	r10d, 1
+	mov	DWORD PTR [rcx + 16], r10d
+	mov	rdi, rax
+	call	silica_rt_actor_mail_signal
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+	xor	edi, edi
+	leave
+	ret
+Lsie_unlock_fail:
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+Lsie_fail_nolock:
+	xor	edi, edi
+	leave
+	ret
+# A full ingress ends its owner as silica_rt_sup_enqueue_exit does (Lsee_full): (:explicit,
+# :ingress_full) when it has a supervisor, the whole program (status 71) when it has none. The
+# message is not queued.
+Lsie_full:
+	mov	r10, QWORD PTR [rbp - 8]
+	cmp	QWORD PTR [r10 + 192], 0
+	je	Lsie_abort
+	lea	rdi, [r10 + 16]
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	mov	rdx, QWORD PTR [rip + silica_rt_ingress_full_atom]
+	call	silica_rt_actor_stop
+	jmp	Lsie_fail_nolock
+Lsie_abort:
+	call	silica_rt_abort_ingress_full
+# -- End function
+"
+}
+
+fn actor_rt_asm_trial_ingress_hook() -> string {
+    case build_flavor@trial_hooks_enabled() of {
+        true -> actor_rt_asm_trial_ingress_hook_text();
+        false -> ""
+    }
+}
+
+fn actor_rt_asm_chunk_13_b() -> string {
+    "	.globl	silica_rt_sb_require
+	.p2align	2
+silica_rt_sb_require:
+# rdi = ACB -> rdi = its supervision block (SB, 144 B: +0/+8 ingress front/rear, +16 depth u32,
+# +24 child-table head, +32 len, +40 sync_failure_reported, +48 start trampoline, +56 strategy,
+# +64 allowed restarts, +72 time frame, +80 restart count, +88 window start, +96/+104 unused,
+# +112 references: sb_unref, +120 the holder of the restart token (0 free; the protocol in
+# prims_actors_child_table_asm.silica's header), +128 the carrier actors parked for the token,
+# +136 unused), made now when the
+# actor had none: by spawn for an actor with a trampoline, by the ingress enqueue for any other
+# actor that receives an exit notice (an add_child parent; the caller holds the target's lock),
+# by the child-table paths for the running actor. Freed by its last reference (sb_unref).
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	rdi, QWORD PTR [rdi + 216]
+	test	rdi, rdi
+	jnz	Lsbr_have
+	mov	edi, 1
+	mov	esi, 144
+	call	silica_rt_nc_calloc
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rdi + 216], rax
+	mov	rdi, rax
+	mov	QWORD PTR [rdi + 112], 1
+Lsbr_have:
+	leave
+	ret
+	.globl	silica_rt_actor_recv
+	.p2align	2
+# Phase B/C/G: ingress then standard; spec 15.4.8.6 DOWN only on standard
+silica_rt_actor_recv:
+# TLS current actor: dequeue next message (supervision ingress first, then standard mailbox). Return rdi = message node or 0.
+# frame: [rbp-8] actor (X19), [rbp-16] node (X20)
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	call	silica_rt_tls_current_actor_get
+	mov	QWORD PTR [rbp - 8], rdi
+	test	rdi, rdi
+	jz	Lrecv_done_null
+	add	rdi, 16
+	call	silica_rt_lock_lock
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rdi, QWORD PTR [rdi + 216]
+	mov	QWORD PTR [rbp - 16], 0
+	test	rdi, rdi
+	jz	Lrecv_try_std
+	call	silica_rt_q_dequeue_locked
+	mov	QWORD PTR [rbp - 16], rdi
+	test	rdi, rdi
+	jz	Lrecv_try_std
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rax, QWORD PTR [rax + 216]
+	mov	r10d, DWORD PTR [rax + 16]
+	sub	r10d, 1
+	mov	DWORD PTR [rax + 16], r10d
+# An exit notice handed to the program keeps no hold on the ended actor.
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+	mov	rax, QWORD PTR [rbp - 16]
+	cmp	DWORD PTR [rax + 24], 0
+	jne	Lrecv_ret_node
+	mov	rax, QWORD PTR [rax + 8]
+	test	rax, rax
+	jz	Lrecv_ret_node
+	mov	rdi, QWORD PTR [rax]
+	call	silica_rt_acb_release
+	jmp	Lrecv_ret_node
+Lrecv_try_std:
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 128
+	call	silica_rt_q_dequeue_locked
+	mov	QWORD PTR [rbp - 16], rdi
+# A runtime node of the monitors and links (+32 = 3) is the dispatch loop's: it goes back to the head
+# of the mailbox and recv answers no message.
+	test	rdi, rdi
+	jz	Lrecv_unlock_node
+	cmp	DWORD PTR [rdi + 32], 3
+	jne	Lrecv_unlock_node
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rax + 128]
+	mov	QWORD PTR [rdi], rcx
+	mov	QWORD PTR [rax + 128], rdi
+	mov	QWORD PTR [rbp - 16], 0
+Lrecv_unlock_node:
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+Lrecv_ret_node:
+	mov	rdi, QWORD PTR [rbp - 16]
+	leave
+	ret
+Lrecv_done_null:
+	xor	edi, edi
+	leave
+	ret
+# -- End function
+	.globl	silica_rt_actor_add_child
+	.p2align	2
+# Explicit supervisor child registration
+silica_rt_actor_add_child:
+# rdi = parent reference, rsi = child reference: both held for the body.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 32
+	mov	QWORD PTR [rbp - 24], rsi
+	call	silica_rt_ref_hold
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	silica_rt_ref_hold
+	mov	QWORD PTR [rbp - 16], rdi
+	mov	rsi, rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_actor_add_child_acb
+	mov	QWORD PTR [rbp - 32], rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_acb_release
+	mov	rdi, QWORD PTR [rbp - 16]
+	call	silica_rt_acb_release
+	mov	rdi, QWORD PTR [rbp - 32]
+	leave
+	test	rdi, rdi
+	jnz	Ladd_child_refused_fail
+	ret
+Ladd_child_refused_fail:
+	jmp	silica_rt_language_error_current
+	.p2align	2
+silica_rt_actor_add_child_acb:
+# rdi = parent ACB, rsi = child ACB (both held by the caller, either 0 when its actor has ended) ->
+# rdi = 0 done (or nothing to do: an ended actor), 1 refused (the caller then fails with
+# :language_error). Records the explicit parent/child relationship used by supervisor ingress teardown.
+# Who may ask: the parent itself, or main. What may be added: an actor with no supervisor yet (or
+# this parent already), never the parent itself and never a runtime registry. A supervised child is
+# never moved to another parent: its supervisor's row would keep naming it and its exit would go
+# elsewhere.
+# frame: [rbp-8] parent (X19), [rbp-16] child (X20)
+	test	rdi, rdi
+	jz	Ladd_child_done
+	test	rsi, rsi
+	jz	Ladd_child_done
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 80
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	cmp	rdi, rsi
+	je	Ladd_child_refused
+	mov	rdi, rsi
+	call	silica_rt_is_registry_acb
+	test	rax, rax
+	jnz	Ladd_child_refused
+	call	silica_rt_tls_current_actor_get
+	test	rdi, rdi
+	jz	Ladd_child_asker_ok
+	cmp	rdi, QWORD PTR [rbp - 8]
+	jne	Ladd_child_refused
+Ladd_child_asker_ok:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 16]
+	mov	rax, QWORD PTR [rsi + 192]
+	cmp	rax, rdi
+	je	Ladd_child_held
+	test	rax, rax
+	jnz	Ladd_child_refused
+# The child holds its supervisor until its exit path is done with it (silica_rt_actor_final_release).
+# The supervisor word is set only while it is still 0.
+	lock add	QWORD PTR [rdi + 392], 1
+	xor	eax, eax
+	lock cmpxchg	QWORD PTR [rsi + 192], rdi
+	je	Ladd_child_held
+	call	silica_rt_acb_release
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 16]
+	cmp	QWORD PTR [rsi + 192], rdi
+	jne	Ladd_child_refused
+Ladd_child_held:
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rbp - 16]
+	lea	rdi, [rax + 16]
+	call	silica_rt_lock_unlock
+	leave
+Ladd_child_done:
+	xor	edi, edi
+	ret
+Ladd_child_refused:
+	mov	edi, 1
+	leave
+	ret
+# -- End function
+# silica_rt_failure_reason_key(rdi = a failure_reason word) -> rdi = its key: an atom's index as it is, the
+# address of an (:explicit, atom) pair (65536 or above) as 65536 + the pair's atom. Equal reasons have equal
+# keys: == and != on failure_reason values compare them (spec §15.4.11.2). Leaf.
+	.globl	silica_rt_failure_reason_key
+	.p2align	4
+silica_rt_failure_reason_key:
+	cmp	rdi, 65536
+	jb	Lfrk_ret
+	mov	rdi, QWORD PTR [rdi + 8]
+	add	rdi, 65536
+Lfrk_ret:
+	ret
+"
+}
+
+// Monitors and links (spec §15.4.8.5, §15.4.8.6), three chunks appended to actor_rt_asm_chunk_13: the
+// description, the reference counter, the DOWN, the runtime-node sends, the half-list and mailbox helpers
+// (a); the dispatch side (b); the end of an actor and the four entries the emitter calls (c). Written from
+// the linux_aarch64 text routine by routine; each routine keeps its values in frame slots of its own (the
+// slots are named in its comment) and every call is taken to change every register but rbp and rsp.
+fn actor_rt_asm_watch_chunk_a() -> string {
+    "# ---- Monitors and links (spec §15.4.8.5, §15.4.8.6): each actor owns its halves ----
+# A monitor of B by A with reference R is two HALVES: A holds (1, B, R), I watch B, and B holds (2, A, R),
+# watched by A. A link between A and P is two halves: A holds (3, P) and P holds (3, A). A half is one
+# 32-byte node of its owner's state area (silica_rt_state_alloc / silica_rt_state_free,
+# prims_actors_state_asm.silica), on the one list whose head is the owner's ACB +616:
+#   +0 next   +8 kind (1, 2, 3)   +16 the other actor's identity   +24 the monitor reference (0 for a link)
+# Only the owner reads or writes its list, on its own thread: there is no lock and no shared record.
+# The list is a second root of the state area: every rebuild of the area carries it
+# (silica_rt_state_copy_all). Every exit path reads the halves before it unmaps the reservation.
+# This code allocates nothing from the general heap for its own bookkeeping: a half is state-area
+# memory, and everything in flight is a mailbox node (calloc, 152 bytes, as every message's node is).
+# Every change of an actor's halves that cannot be made where it is asked travels as a RUNTIME NODE in
+# that actor's mailbox: an ordinary 152-byte mailbox node with +32 = 3, which the dispatch loop hands
+# to silica_rt_watch_node at LBB1_process and the behaviour never sees:
+#   +8 op   +104 an identity (the sender's; for ops 6 and 7 the other actor's)   +112 the monitor
+#   reference   +120 / +128 the exit reason tag and atom
+#   op 1 WATCH(A, R):   the receiver adds half (2, A, R).
+#   op 2 UNWATCH(A, R): the receiver drops half (2, A, R) when it has it.
+#   op 3 LINK(A):       the receiver adds half (3, A) unless it has one.
+#   op 4 UNLINK(A):     the receiver drops half (3, A) when it has it.
+#   op 5 EXIT(A, tag, atom): inserted at the HEAD of the mailbox, so it is the next node the receiver
+#        takes. The receiver was linked to A when it holds half (3, A), or a LINK(A) or its own
+#        SELF_LINK(A) still waits in its mailbox (the EXIT overtook it); the half and every waiting
+#        LINK(A) / UNLINK(A) / SELF_LINK(A) go, and when it was linked, the tag is not 0 and it is
+#        neither a supervisor (+216) nor a runtime registry, it ends with (tag, atom) at this boundary
+#        (silica_rt_actor_stop on itself: the exit path runs at its next dispatch, before any message
+#        still queued). Not linked: the node is dropped.
+#   op 6 SELF_WATCH(B, R): sent by an actor to ITSELF (silica_rt_watch_self): it adds half (1, B, R).
+#   op 7 SELF_LINK(B):     sent by an actor to itself: it adds half (3, B) unless it has one.
+# The DOWN is a user message (silica_rt_monitor_send_down: an owned record, node +32 = 2) whose node
+# carries +64 = 1: when the watcher's dispatch takes it, the watcher's half (1, R) goes first when it is
+# still there (silica_rt_watch_fired, LBB1_owned_record) and the message is dispatched in every case.
+# The caller's own side, inside its behaviour. The behaviour runs with rsp at the state edge, so the
+# edge cannot be moved; memory above the edge can be used:
+#   - a half is REMOVED at the call (the node goes back to its free list, silica_rt_state_free);
+#   - a half is ADDED at the call when the state area has room above the edge (an exact-size hole or
+#     the kept gap: silica_rt_state_alloc_above_edge); when it has none, the actor sends itself
+#     SELF_WATCH / SELF_LINK, a runtime node at the rear of its own mailbox, BEFORE it sends WATCH / LINK
+#     to the other actor, and adds the half when its dispatch takes that node (the edge can move then).
+#     The pending information lives nowhere else: there is no pending list (ACB +624 is unused).
+# monitor(B): the caller's half (or SELF_WATCH), then WATCH to B (resolution, alive test and enqueue
+#     under B's lock); not enqueued: the half or the SELF_WATCH is taken back and the DOWN with :noproc
+#     is cast to the caller at once. Because the SELF_WATCH is in the caller's mailbox before B can know
+#     of the watch, it is ahead of any DOWN for it.
+# demonitor(R): the caller's half (1, R), or its waiting SELF_WATCH(R), is removed and UNWATCH is sent
+#     to its target at once. Nothing found: nothing happens.
+# link(B): the caller's half (or SELF_LINK) unless it has the half, then LINK to B; not enqueued: what
+#     was added is taken back and the caller ends with (:explicit, :noproc).
+# unlink(B): the caller's half (3, B) and every LINK(B) / SELF_LINK(B) waiting in its own mailbox are
+#     removed, then UNLINK goes to B; an EXIT from B that arrives later finds neither and is dropped.
+# Called from main (no actor) nothing is recorded or sent.
+# The WATCH LIMIT (spec §15.4.8.7; set_actor_watch_limit(target, limit)): how many halves other actors
+# may place on an actor. There is none until the builtin is called. It is one more 32-byte node on the
+# actor's own list, kind 4, +16 the limit, +24 zero; every walker of the list takes only the kinds it
+# names, so the node is carried by a rebuild and ignored everywhere else. The builtin sends
+#   op 8 SET_LIMIT(limit) (the limit in the node's reference word): the receiver stores the limit in its
+#        kind-4 node, adding the node the first time; a negative limit removes the node.
+# A WATCH or a LINK that reaches an actor whose halves of kind 2 and 3 already number the limit or
+# more is refused and costs the actor nothing: no half is added. The watcher gets its DOWN at once with
+# the reason :limit_reached (silica_rt_monitor_send_down, tag 7), and takes its own half back when its
+# dispatch takes that DOWN, as for every DOWN. The actor that asked for the link gets UNLINK (it drops
+# the half it added for itself) and then the message (:link_refused, actor_ref, :limit_reached)
+# (silica_rt_monitor_send_down, tag 8), and goes on running. Lowering the limit removes nothing. An
+# actor's own link() is never refused by its own limit (SELF_LINK and the half added at the call).
+# The END of an actor. Every exit path clears the alive flag under the actor's lock (so nothing more can
+# be enqueued), has +232 / +384 / +408 final, and calls silica_rt_actor_signal_pending_call_deaths once,
+# whose mailbox drain hands every runtime node to silica_rt_watch_end, which answers the nodes and the
+# halves in two passes, every DOWN and UNWATCH before the first EXIT or UNLINK:
+#   nodes:  WATCH(A, R): the DOWN (R, this actor, its reason) to A.   SELF_WATCH(B, R): UNWATCH to B.
+#           LINK(A) and SELF_LINK(B): EXIT(this actor, reason) when the tag is not 0, else UNLINK.
+#           The others are dropped.
+#   halves: (2, A, R) the DOWN to A; (1, B, R) UNWATCH to B; (3, P) EXIT when the tag is not 0, else UNLINK.
+# The halves go with the reservation, so they are read while it is still mapped: every exit path calls
+# the drain before it unmaps, except silica_rt_actor_fail_current for an actor without a supervision
+# block, which unmaps first and therefore clears alive and calls silica_rt_watch_end(actor, 0) for the
+# halves BEFORE the unmap (the nodes are answered by the drain afterwards).
+# A node that cannot be allocated in an exit path is dropped. No memory for a half, or for a SELF node,
+# ends the owner through silica_rt_state_fail_actor (the state area's own reason). The one global is
+# the reference counter, an atomic add.
+	.data
+	.p2align	3
+	.globl	silica_rt_monitor_next
+silica_rt_monitor_next:
+	.quad	0
+	.text
+# silica_rt_monitor_send_down(rdi = the watcher's identity, rsi = the monitor reference, rdx = the
+# target's identity, rcx = the exit reason tag (+232's: 0 :normal, 2 :language_error, 3 :memory_fault,
+# 4 (:explicit, atom), 5 :foreign_fault; 6 = :noproc; anything else :unknown), r8 = the reason atom
+# of tag 4): builds (:down, monitor_ref, actor_ref, failure_reason), four words, in one 64-byte
+# block with the pair (:explicit, atom) at +48 (the layout silica_rt_owned_record_release frees:
+# node +32 = 2), and casts it to the watcher's ordinary mailbox. A watcher that has ended gets
+# nothing and the block goes back here; a call-only watcher takes it as a call from the runtime
+# whose reply is discarded (owned flag 2 + bit 8, silica_rt_actor_cast_flagged, which also marks the
+# node +64 = 1: a DOWN).
+# [rbp-8] watcher, [rbp-16] reference, [rbp-24] target, [rbp-32] tag, [rbp-40] atom, [rbp-56] block.
+	.globl	silica_rt_monitor_send_down
+	.p2align	4
+silica_rt_monitor_send_down:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 64
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	QWORD PTR [rbp - 40], r8
+	mov	edi, 64
+	call	silica_rt_nc_malloc
+	test	rax, rax
+	jz	Lmsd_done
+	mov	QWORD PTR [rbp - 56], rax
+	lea	r11, [rip + silica_rt_exit_report_words]
+	mov	rcx, QWORD PTR [rbp - 32]
+	test	rcx, rcx
+	jz	Lmsd_normal
+	cmp	rcx, 2
+	je	Lmsd_language_error
+	cmp	rcx, 3
+	je	Lmsd_memory_fault
+	cmp	rcx, 5
+	je	Lmsd_foreign_fault
+	cmp	rcx, 4
+	je	Lmsd_explicit
+	cmp	rcx, 6
+	je	Lmsd_noproc
+	cmp	rcx, 7
+	je	Lmsd_limit_reached
+	cmp	rcx, 8
+	je	Lmsd_limit_reached
+	mov	r9, QWORD PTR [r11 + 40]
+	jmp	Lmsd_reason_done
+Lmsd_limit_reached:
+	mov	r9, QWORD PTR [rip + silica_rt_monitor_limit_reached_atom]
+	jmp	Lmsd_reason_done
+Lmsd_normal:
+	mov	r9, QWORD PTR [r11 + 8]
+	jmp	Lmsd_reason_done
+Lmsd_language_error:
+	mov	r9, QWORD PTR [r11 + 16]
+	jmp	Lmsd_reason_done
+Lmsd_memory_fault:
+	mov	r9, QWORD PTR [r11 + 24]
+	jmp	Lmsd_reason_done
+Lmsd_foreign_fault:
+	mov	r9, QWORD PTR [r11 + 48]
+	jmp	Lmsd_reason_done
+Lmsd_noproc:
+	mov	r9, QWORD PTR [rip + silica_rt_monitor_noproc_atom]
+	jmp	Lmsd_reason_done
+Lmsd_explicit:
+	mov	r9, QWORD PTR [r11 + 32]
+	mov	QWORD PTR [rax + 48], r9
+	mov	r10, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax + 56], r10
+	lea	r9, [rax + 48]
+Lmsd_reason_done:
+	cmp	QWORD PTR [rbp - 32], 8
+	je	Lmsd_link_refused
+	mov	r8, QWORD PTR [rip + silica_rt_monitor_down_atom]
+	mov	QWORD PTR [rax], r8
+	mov	r8, QWORD PTR [rbp - 16]
+	mov	QWORD PTR [rax + 8], r8
+	mov	r8, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 16], r8
+	mov	QWORD PTR [rax + 24], r9
+	mov	edx, 258
+	jmp	Lmsd_cast
+Lmsd_link_refused:
+# Tag 8: (:link_refused, actor_ref, :limit_reached), three words in the same block. It is cast as the
+# DOWN is (a call-only actor takes it as a call from the runtime: bit 8) but is not a DOWN (bit 9: the
+# node's +64 stays 0, so its second word is never read as a monitor reference).
+	mov	r8, QWORD PTR [rip + silica_rt_link_refused_atom]
+	mov	QWORD PTR [rax], r8
+	mov	r8, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 8], r8
+	mov	QWORD PTR [rax + 16], r9
+	mov	QWORD PTR [rax + 24], 0
+	mov	edx, 770
+Lmsd_cast:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, rax
+	lea	r10, [rip + silica_rt_actor_cast_flagged]
+	call	silica_rt_ref_call
+	cmp	rdi, 1
+	je	Lmsd_done
+	mov	rdi, QWORD PTR [rbp - 56]
+	call	silica_rt_free_clear
+Lmsd_done:
+	leave
+	ret
+# silica_rt_watch_send(rdi = the receiver's identity, rsi = op (1 WATCH, 2 UNWATCH, 3 LINK, 4 UNLINK,
+# 5 EXIT), rdx = the monitor reference, rcx = the exit reason tag, r8 = the reason atom, r9 = the sender's
+# identity) -> rdi = 1 when the runtime node was enqueued, 0 when it was not (no such actor, an actor that
+# has ended, no memory for the node: nothing is kept). The receiver is resolved by identity and held; the
+# alive test and the enqueue are one critical section under its lock, as for every cast. An EXIT goes
+# to the head of the front list (the next node the receiver takes), every other op to the rear.
+# [rbp-8] the identity, then the receiver, [rbp-16] the node, [rbp-24] the op, [rbp-32] the reference,
+# [rbp-40] the tag, [rbp-48] the atom, [rbp-56] the sender.
+	.globl	silica_rt_watch_send
+	.p2align	4
+silica_rt_watch_send:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 64
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 24], rsi
+	mov	QWORD PTR [rbp - 32], rdx
+	mov	QWORD PTR [rbp - 40], rcx
+	mov	QWORD PTR [rbp - 48], r8
+	mov	QWORD PTR [rbp - 56], r9
+	mov	edi, 1
+	mov	esi, 152
+	call	silica_rt_nc_calloc
+	mov	QWORD PTR [rbp - 16], rax
+	test	rax, rax
+	jz	Lwsn_none
+	mov	rcx, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 8], rcx
+	mov	DWORD PTR [rax + 24], 1
+	mov	DWORD PTR [rax + 32], 3
+	mov	rcx, QWORD PTR [rbp - 56]
+	mov	QWORD PTR [rax + 104], rcx
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rax + 112], rcx
+	mov	rcx, QWORD PTR [rbp - 40]
+	mov	QWORD PTR [rax + 120], rcx
+	mov	rcx, QWORD PTR [rbp - 48]
+	mov	QWORD PTR [rax + 128], rcx
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_ref_hold
+	mov	QWORD PTR [rbp - 8], rdi
+	test	rdi, rdi
+	jz	Lwsn_drop
+	add	rdi, 16
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 8]
+	cmp	DWORD PTR [rax + 152], 0
+	je	Lwsn_dead
+	cmp	QWORD PTR [rbp - 24], 5
+	je	Lwsn_head
+	lea	rdi, [rax + 128]
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_q_enqueue_locked
+	jmp	Lwsn_queued
+Lwsn_head:
+	mov	rsi, QWORD PTR [rbp - 16]
+	mov	rcx, QWORD PTR [rax + 128]
+	mov	QWORD PTR [rsi], rcx
+	mov	QWORD PTR [rax + 128], rsi
+Lwsn_queued:
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_actor_mail_signal
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_acb_release
+	mov	edi, 1
+	jmp	Lwsn_ret
+Lwsn_dead:
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	silica_rt_acb_release
+Lwsn_drop:
+	mov	rdi, QWORD PTR [rbp - 16]
+	call	silica_rt_free_clear
+Lwsn_none:
+	xor	edi, edi
+Lwsn_ret:
+	leave
+	ret
+# silica_rt_set_actor_watch_limit(rdi = the target's reference, rsi = the limit) -> rdi = 0 (:ok):
+# SET_LIMIT to the target. An actor that has ended gets nothing; the answer is the same. Who may ask,
+# decided here before anything is sent (as add_child decides): the target itself; the actor the target's
+# supervisor word (+192) names; main (no current actor), only for a target whose supervisor word is 0.
+# Anyone else fails with :language_error at the call (main: the message and exit 1) and the target is
+# sent nothing. The target is held for the comparison.
+# [rbp-8] the reference, [rbp-16] the limit, [rbp-24] the target.
+	.globl	silica_rt_set_actor_watch_limit
+	.p2align	4
+silica_rt_set_actor_watch_limit:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 32
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	call	silica_rt_ref_hold
+	mov	QWORD PTR [rbp - 24], rdi
+	test	rdi, rdi
+	jz	Lsawl_ok
+	cmp	DWORD PTR [rdi + 152], 0
+	je	Lsawl_ended
+	call	silica_rt_tls_current_actor_get
+	mov	rax, QWORD PTR [rbp - 24]
+	cmp	rdi, rax
+	je	Lsawl_send
+	mov	rcx, QWORD PTR [rax + 192]
+	test	rdi, rdi
+	jz	Lsawl_main
+	cmp	rcx, rdi
+	je	Lsawl_send
+	jmp	Lsawl_refused
+Lsawl_main:
+	test	rcx, rcx
+	jnz	Lsawl_refused
+Lsawl_send:
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	silica_rt_acb_release
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 8
+	mov	rdx, QWORD PTR [rbp - 16]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	xor	r9d, r9d
+	call	silica_rt_watch_send
+Lsawl_ok:
+	xor	edi, edi
+	leave
+	ret
+Lsawl_ended:
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	silica_rt_acb_release
+	jmp	Lsawl_ok
+Lsawl_refused:
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	silica_rt_acb_release
+	leave
+	jmp	silica_rt_language_error_current
+# Lwh_at_limit(rdi = ACB) -> rdi = 1 when the actor has a watch limit (a kind-4 node) and its halves of
+# kind 2 (watched by) and 3 (link) number that limit or more; else 0. Leaf: rax, rcx, rdx, r10, r11.
+Lwh_at_limit:
+	lea	r10, [rdi + 616]
+	xor	ecx, ecx
+	mov	rdx, -1
+Lwh_at_limit_loop:
+	mov	rax, QWORD PTR [r10]
+	test	rax, rax
+	jz	Lwh_at_limit_done
+	mov	r11, QWORD PTR [rax + 8]
+	and	r11, 255
+	cmp	r11, 4
+	jne	Lwh_at_limit_count
+	mov	rdx, QWORD PTR [rax + 16]
+	jmp	Lwh_at_limit_next
+Lwh_at_limit_count:
+	sub	r11, 2
+	cmp	r11, 1
+	ja	Lwh_at_limit_next
+	inc	rcx
+Lwh_at_limit_next:
+	mov	r10, rax
+	jmp	Lwh_at_limit_loop
+Lwh_at_limit_done:
+	xor	edi, edi
+	test	rdx, rdx
+	js	Lwh_at_limit_ret
+	cmp	rcx, rdx
+	jl	Lwh_at_limit_ret
+	mov	edi, 1
+Lwh_at_limit_ret:
+	ret
+# Lwh_find(rdi = ACB, rsi = kind (1, 2 or 3; 4 the watch limit's node), rdx = the other actor's identity (-1: any), rcx = the
+# reference) -> rdi = the half or 0, rsi = the word that links it (the head word or the previous half).
+# Leaf: rax, r10, r11; rdx and rcx are kept.
+Lwh_find:
+	lea	r10, [rdi + 616]
+Lwh_find_loop:
+	mov	rax, QWORD PTR [r10]
+	test	rax, rax
+	jz	Lwh_find_ret
+	mov	r11, QWORD PTR [rax + 8]
+	and	r11, 255
+	cmp	r11, rsi
+	jne	Lwh_find_next
+	cmp	QWORD PTR [rax + 24], rcx
+	jne	Lwh_find_next
+	cmp	rdx, -1
+	je	Lwh_find_ret
+	cmp	QWORD PTR [rax + 16], rdx
+	je	Lwh_find_ret
+Lwh_find_next:
+	mov	r10, rax
+	jmp	Lwh_find_loop
+Lwh_find_ret:
+	mov	rdi, rax
+	mov	rsi, r10
+	ret
+# Lwh_drop(rdi = ACB, rsi = kind, rdx = identity (-1: any), rcx = reference) -> rdi = 1 when the half was
+# there, rsi = its identity word; 0, 0 when it was not. The half is unlinked and its node given back to
+# the state area's free list (silica_rt_state_free: it writes above the edge only, so it is also called
+# inside a behaviour).
+# [rbp-8] the ACB, [rbp-16] the half's identity.
+Lwh_drop:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
+	call	Lwh_find
+	test	rdi, rdi
+	jz	Lwh_drop_none
+	mov	rax, QWORD PTR [rdi]
+	mov	QWORD PTR [rsi], rax
+	mov	rax, QWORD PTR [rdi + 16]
+	mov	QWORD PTR [rbp - 16], rax
+	mov	rsi, rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	edx, 32
+	call	silica_rt_state_free
+	mov	edi, 1
+	mov	rsi, QWORD PTR [rbp - 16]
+	jmp	Lwh_drop_ret
+Lwh_drop_none:
+	xor	edi, edi
+	xor	esi, esi
+Lwh_drop_ret:
+	leave
+	ret
+# Lwh_add(rdi = ACB, rsi = kind, rdx = identity, rcx = reference) -> rdi = 1, or 0 when the state area
+# cannot hold another 32-byte node (or there is no reservation). The new half is the list's head.
+# Only at a dispatch boundary, on the runtime's stack: the edge may move (silica_rt_state_alloc).
+# Lwh_add_now: the same inside a behaviour: the node comes from above the edge only
+# (silica_rt_state_alloc_above_edge: an exact-size hole or the kept gap), 0 when there is none.
+# r8 = 1 for Lwh_add_now. [rbp-8] the ACB, [rbp-16] the kind, [rbp-24] the identity, [rbp-32] the
+# reference.
+Lwh_add_now:
+	mov	r8d, 1
+	jmp	Lwh_add_common
+Lwh_add:
+	xor	r8d, r8d
+Lwh_add_common:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 32
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	cmp	QWORD PTR [rdi + 272], 0
+	je	Lwh_add_none
+	mov	esi, 32
+	test	r8, r8
+	jnz	Lwh_add_above
+	call	silica_rt_state_alloc
+	jmp	Lwh_add_have
+Lwh_add_above:
+	call	silica_rt_state_alloc_above_edge
+Lwh_add_have:
+	test	rdi, rdi
+	jz	Lwh_add_ret
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rax + 616]
+	mov	QWORD PTR [rdi], rcx
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	QWORD PTR [rdi + 8], rcx
+	mov	rcx, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rdi + 16], rcx
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rdi + 24], rcx
+	mov	QWORD PTR [rax + 616], rdi
+	mov	edi, 1
+	jmp	Lwh_add_ret
+Lwh_add_none:
+	xor	edi, edi
+Lwh_add_ret:
+	leave
+	ret
+# silica_rt_watch_self(rdi = the running actor's ACB, rsi = op (6 SELF_WATCH, 7 SELF_LINK), rdx = the other
+# actor's identity, rcx = the monitor reference) -> rdi = 1, or 0 when the node could not be allocated. A
+# runtime node to the actor ITSELF, at the rear of its own mailbox under its own lock: the actor is
+# running, so nothing is signalled; its dispatch boundary sees the mailbox is not empty.
+# [rbp-8] the ACB, [rbp-16] the op, then the node, [rbp-24] the identity, [rbp-32] the reference.
+	.globl	silica_rt_watch_self
+	.p2align	4
+silica_rt_watch_self:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 32
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	edi, 1
+	mov	esi, 152
+	call	silica_rt_nc_calloc
+	test	rax, rax
+	jz	Lwsf_none
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	QWORD PTR [rax + 8], rcx
+	mov	DWORD PTR [rax + 24], 1
+	mov	DWORD PTR [rax + 32], 3
+	mov	rcx, QWORD PTR [rbp - 24]
+	mov	QWORD PTR [rax + 104], rcx
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	QWORD PTR [rax + 112], rcx
+	mov	QWORD PTR [rbp - 16], rax
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_lock
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 128
+	mov	rsi, QWORD PTR [rbp - 16]
+	call	silica_rt_q_enqueue_locked
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+	mov	edi, 1
+	jmp	Lwsf_ret
+Lwsf_none:
+	xor	edi, edi
+Lwsf_ret:
+	leave
+	ret
+# Lwq_purge(rdi = ACB (the running actor's own), rsi = another actor's identity, rdx = mode: 0 the link
+# requests, 1 the UNLINK nodes as well, 2 one SELF_WATCH whose reference is rcx) -> rdi = the nodes taken
+# that were link requests (mode 0, 1), or 1 when the SELF_WATCH was found (mode 2), rsi = that
+# SELF_WATCH's identity word. Modes 0 and 1: every LINK from that actor and every SELF_LINK for it (and
+# in mode 1 every UNLINK from it) still waiting in the actor's own mailbox, both lists, under its lock,
+# is unlinked and freed. Mode 2: the same walk for the one SELF_WATCH with that reference.
+# [rbp-8] the ACB, [rbp-16] the identity, [rbp-24] the mode, [rbp-32] the count, [rbp-40] the link
+# word, [rbp-48] the reference, [rbp-56] the found identity.
+Lwq_purge:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 64
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	QWORD PTR [rbp - 24], rdx
+	mov	QWORD PTR [rbp - 48], rcx
+	mov	QWORD PTR [rbp - 32], 0
+	mov	QWORD PTR [rbp - 56], 0
+	add	rdi, 16
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 8]
+	add	rax, 128
+	mov	QWORD PTR [rbp - 40], rax
+	call	Lwq_purge_list
+	mov	rax, QWORD PTR [rbp - 8]
+	add	rax, 136
+	mov	QWORD PTR [rbp - 40], rax
+	call	Lwq_purge_list
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 56]
+	leave
+	ret
+# Lwq_purge_list: one list of the mailbox, on Lwq_purge's frame (rbp is the caller's); rsp is
+# lowered by 8 so that it is a multiple of 16 at the calls below.
+Lwq_purge_list:
+	sub	rsp, 8
+Lwq_pl_loop:
+	mov	rax, QWORD PTR [rbp - 40]
+	mov	rdi, QWORD PTR [rax]
+	test	rdi, rdi
+	jz	Lwq_pl_done
+	cmp	DWORD PTR [rdi + 32], 3
+	jne	Lwq_pl_next
+	mov	rcx, QWORD PTR [rdi + 8]
+	cmp	QWORD PTR [rbp - 24], 2
+	je	Lwq_pl_watch
+	mov	rdx, QWORD PTR [rdi + 104]
+	cmp	rdx, QWORD PTR [rbp - 16]
+	jne	Lwq_pl_next
+	cmp	rcx, 3
+	je	Lwq_pl_link
+	cmp	rcx, 7
+	je	Lwq_pl_link
+	cmp	rcx, 4
+	jne	Lwq_pl_next
+	cmp	QWORD PTR [rbp - 24], 0
+	je	Lwq_pl_next
+	jmp	Lwq_pl_take
+Lwq_pl_watch:
+	cmp	rcx, 6
+	jne	Lwq_pl_next
+	mov	rdx, QWORD PTR [rdi + 112]
+	cmp	rdx, QWORD PTR [rbp - 48]
+	jne	Lwq_pl_next
+	mov	rdx, QWORD PTR [rdi + 104]
+	mov	QWORD PTR [rbp - 56], rdx
+Lwq_pl_link:
+	add	QWORD PTR [rbp - 32], 1
+Lwq_pl_take:
+	mov	rcx, QWORD PTR [rdi]
+	mov	QWORD PTR [rax], rcx
+	call	silica_rt_free_clear
+	jmp	Lwq_pl_loop
+Lwq_pl_next:
+	mov	QWORD PTR [rbp - 40], rdi
+	jmp	Lwq_pl_loop
+Lwq_pl_done:
+	add	rsp, 8
+	ret
+"
+}
+
+fn actor_rt_asm_watch_chunk_b() -> string {
+    "# silica_rt_watch_node(rdi = the running actor's ACB, rsi = a runtime node its dispatch took from its
+# standard mailbox, +32 = 3): the op is applied to the actor's halves (the block comment above) and
+# the node freed. Called at LBB1_process, a dispatch boundary on the runtime's stack, with no lock held
+# and no node at ACB +240. A WATCH, LINK, SELF_WATCH or SELF_LINK whose half cannot be allocated goes
+# back to the head of the mailbox (the exit path answers it) and the actor ends through
+# silica_rt_state_fail_actor: no return.
+# [rbp-8] the actor, [rbp-16] the node, [rbp-24] the op, [rbp-32] the node's identity, [rbp-40] the
+# reference, [rbp-48] linked.
+	.globl	silica_rt_watch_node
+	.p2align	4
+silica_rt_watch_node:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 48
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 16], rsi
+	mov	rcx, QWORD PTR [rsi + 104]
+	mov	QWORD PTR [rbp - 32], rcx
+	mov	rcx, QWORD PTR [rsi + 112]
+	mov	QWORD PTR [rbp - 40], rcx
+	mov	rax, QWORD PTR [rsi + 8]
+	mov	QWORD PTR [rbp - 24], rax
+	cmp	rax, 1
+	je	Lwn_watch
+	cmp	rax, 2
+	je	Lwn_unwatch
+	cmp	rax, 3
+	je	Lwn_link
+	cmp	rax, 4
+	je	Lwn_unlink
+	cmp	rax, 5
+	je	Lwn_exit
+	cmp	rax, 6
+	je	Lwn_self_watch
+	cmp	rax, 7
+	je	Lwn_link
+	cmp	rax, 8
+	je	Lwn_set_limit
+	jmp	Lwn_free
+Lwn_watch:
+# At the limit: no half; the watcher has its DOWN with :limit_reached at once.
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	Lwh_at_limit
+	test	rdi, rdi
+	jz	Lwn_watch_add
+	mov	rdi, QWORD PTR [rbp - 32]
+	mov	rsi, QWORD PTR [rbp - 40]
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdx, QWORD PTR [rax + 408]
+	mov	ecx, 7
+	xor	r8d, r8d
+	call	silica_rt_monitor_send_down
+	jmp	Lwn_free
+Lwn_watch_add:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 2
+	mov	rdx, QWORD PTR [rbp - 32]
+	mov	rcx, QWORD PTR [rbp - 40]
+	call	Lwh_add
+	test	rdi, rdi
+	jz	Lwn_no_memory
+	jmp	Lwn_free
+Lwn_self_watch:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 1
+	mov	rdx, QWORD PTR [rbp - 32]
+	mov	rcx, QWORD PTR [rbp - 40]
+	call	Lwh_add
+	test	rdi, rdi
+	jz	Lwn_no_memory
+	jmp	Lwn_free
+Lwn_unwatch:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 2
+	mov	rdx, QWORD PTR [rbp - 32]
+	mov	rcx, QWORD PTR [rbp - 40]
+	call	Lwh_drop
+	jmp	Lwn_free
+Lwn_link:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 3
+	mov	rdx, QWORD PTR [rbp - 32]
+	xor	ecx, ecx
+	call	Lwh_find
+	test	rdi, rdi
+	jnz	Lwn_free
+# A LINK from another actor (op 3; not this actor's own SELF_LINK) at the limit: no half; the other
+# actor drops its own (UNLINK) and is told (:link_refused, this actor, :limit_reached).
+	cmp	QWORD PTR [rbp - 24], 3
+	jne	Lwn_link_add
+	mov	rdi, QWORD PTR [rbp - 8]
+	call	Lwh_at_limit
+	test	rdi, rdi
+	jz	Lwn_link_add
+	mov	rdi, QWORD PTR [rbp - 32]
+	mov	esi, 4
+	xor	edx, edx
+	xor	ecx, ecx
+	xor	r8d, r8d
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	r9, QWORD PTR [rax + 408]
+	call	silica_rt_watch_send
+	mov	rdi, QWORD PTR [rbp - 32]
+	xor	esi, esi
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rdx, QWORD PTR [rax + 408]
+	mov	ecx, 8
+	xor	r8d, r8d
+	call	silica_rt_monitor_send_down
+	jmp	Lwn_free
+Lwn_link_add:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 3
+	mov	rdx, QWORD PTR [rbp - 32]
+	xor	ecx, ecx
+	call	Lwh_add
+	test	rdi, rdi
+	jz	Lwn_no_memory
+	jmp	Lwn_free
+Lwn_set_limit:
+# SET_LIMIT: [rbp-40] = the limit. The kind-4 node is updated, added the first time, or removed for a
+# negative limit.
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	mov	rdx, -1
+	xor	ecx, ecx
+	call	Lwh_find
+	mov	rax, QWORD PTR [rbp - 40]
+	test	rax, rax
+	js	Lwn_limit_remove
+	test	rdi, rdi
+	jz	Lwn_limit_add
+	mov	QWORD PTR [rdi + 16], rax
+	jmp	Lwn_free
+Lwn_limit_add:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	mov	rdx, QWORD PTR [rbp - 40]
+	xor	ecx, ecx
+	call	Lwh_add
+	test	rdi, rdi
+	jz	Lwn_no_memory
+	jmp	Lwn_free
+Lwn_limit_remove:
+	test	rdi, rdi
+	jz	Lwn_free
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	mov	rdx, -1
+	xor	ecx, ecx
+	call	Lwh_drop
+	jmp	Lwn_free
+Lwn_unlink:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 3
+	mov	rdx, QWORD PTR [rbp - 32]
+	xor	ecx, ecx
+	call	Lwh_drop
+	jmp	Lwn_free
+Lwn_exit:
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 3
+	mov	rdx, QWORD PTR [rbp - 32]
+	xor	ecx, ecx
+	call	Lwh_drop
+	mov	QWORD PTR [rbp - 48], rdi
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 32]
+	mov	edx, 1
+	xor	ecx, ecx
+	call	Lwq_purge
+	or	rdi, QWORD PTR [rbp - 48]
+	jz	Lwn_free
+	mov	rax, QWORD PTR [rbp - 16]
+	cmp	QWORD PTR [rax + 120], 0
+	je	Lwn_free
+	mov	rdi, QWORD PTR [rbp - 8]
+	cmp	QWORD PTR [rdi + 216], 0
+	jne	Lwn_free
+	call	silica_rt_is_registry_acb
+	test	rax, rax
+	jnz	Lwn_free
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	rsi, QWORD PTR [rax + 120]
+	mov	rdx, QWORD PTR [rax + 128]
+	call	silica_rt_actor_stop
+Lwn_free:
+	mov	rdi, QWORD PTR [rbp - 16]
+	call	silica_rt_free_clear
+	leave
+	ret
+Lwn_no_memory:
+	mov	rdi, QWORD PTR [rbp - 8]
+	add	rdi, 16
+	call	silica_rt_lock_lock
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rsi, QWORD PTR [rbp - 16]
+	mov	rcx, QWORD PTR [rax + 128]
+	mov	QWORD PTR [rsi], rcx
+	mov	QWORD PTR [rax + 128], rsi
+	lea	rdi, [rax + 16]
+	call	silica_rt_lock_unlock
+	mov	rdi, QWORD PTR [rbp - 8]
+	jmp	silica_rt_state_fail_actor
+# silica_rt_watch_fired(rdi = the running actor's ACB, rsi = the reference of the DOWN its dispatch has
+# taken): its half (1, that reference), when it still has it, is given back. LBB1_owned_record.
+	.globl	silica_rt_watch_fired
+	.p2align	4
+silica_rt_watch_fired:
+	mov	rcx, rsi
+	mov	esi, 1
+	mov	rdx, -1
+	jmp	Lwh_drop
+"
+}
+
+fn actor_rt_asm_watch_chunk_c() -> string {
+    "# silica_rt_watch_end(rdi = an ended actor's ACB, rsi = the runtime nodes the drain of its mailbox took,
+# linked through +0, or 0): the end of an actor for its monitors and links (the block comment above),
+# with no lock held and the reservation still mapped. Two passes over the nodes and then the halves:
+# pass 0 the monitors (every DOWN and UNWATCH), pass 1 the links (every EXIT or UNLINK), so that each
+# watcher's DOWN for this actor is in its mailbox before any linked actor is told to end. Pass 1 frees
+# every node; +616 is left 0 (the halves go with the reservation), so a later call answers only the
+# nodes it is given. Called by silica_rt_actor_signal_pending_call_deaths after the drain, and, with
+# no nodes, by silica_rt_actor_fail_current before it unmaps the reservation.
+# [rbp-8] the actor, [rbp-16] the rest of the list, [rbp-24] the node or half, [rbp-32] / [rbp-40] its
+# reason tag and atom, [rbp-48] its identity, [rbp-56] the pass, [rbp-64] the runtime nodes.
+	.globl	silica_rt_watch_end
+	.p2align	4
+silica_rt_watch_end:
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 64
+	mov	QWORD PTR [rbp - 8], rdi
+	mov	QWORD PTR [rbp - 64], rsi
+	mov	rax, QWORD PTR [rdi + 232]
+	mov	QWORD PTR [rbp - 32], rax
+	mov	rax, QWORD PTR [rdi + 384]
+	mov	QWORD PTR [rbp - 40], rax
+	mov	rax, QWORD PTR [rdi + 408]
+	mov	QWORD PTR [rbp - 48], rax
+	mov	QWORD PTR [rbp - 56], 0
+Lwe_pass:
+	mov	rax, QWORD PTR [rbp - 64]
+	mov	QWORD PTR [rbp - 16], rax
+Lwe_node:
+	mov	rax, QWORD PTR [rbp - 16]
+	test	rax, rax
+	jz	Lwe_halves
+	mov	QWORD PTR [rbp - 24], rax
+	mov	rcx, QWORD PTR [rax]
+	mov	QWORD PTR [rbp - 16], rcx
+	mov	rcx, QWORD PTR [rax + 8]
+	cmp	QWORD PTR [rbp - 56], 0
+	jne	Lwe_node_links
+	cmp	rcx, 6
+	je	Lwe_node_self_watch
+	cmp	rcx, 1
+	jne	Lwe_node
+	mov	rdi, QWORD PTR [rax + 104]
+	mov	rsi, QWORD PTR [rax + 112]
+	mov	rdx, QWORD PTR [rbp - 48]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	r8, QWORD PTR [rbp - 40]
+	call	silica_rt_monitor_send_down
+	jmp	Lwe_node
+Lwe_node_self_watch:
+	mov	rdi, QWORD PTR [rax + 104]
+	mov	esi, 2
+	mov	rdx, QWORD PTR [rax + 112]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 48]
+	call	silica_rt_watch_send
+	jmp	Lwe_node
+Lwe_node_links:
+	cmp	rcx, 3
+	je	Lwe_node_link
+	cmp	rcx, 7
+	jne	Lwe_node_free
+Lwe_node_link:
+	mov	rdi, QWORD PTR [rax + 104]
+	call	Lwe_exit_to
+Lwe_node_free:
+	mov	rdi, QWORD PTR [rbp - 24]
+	call	silica_rt_free_clear
+	jmp	Lwe_node
+Lwe_halves:
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	rax, QWORD PTR [rax + 616]
+	mov	QWORD PTR [rbp - 16], rax
+Lwe_half:
+	mov	rax, QWORD PTR [rbp - 16]
+	test	rax, rax
+	jz	Lwe_pass_done
+	mov	QWORD PTR [rbp - 24], rax
+	mov	rcx, QWORD PTR [rax]
+	mov	QWORD PTR [rbp - 16], rcx
+	mov	rcx, QWORD PTR [rax + 8]
+	cmp	QWORD PTR [rbp - 56], 0
+	jne	Lwe_half_links
+	cmp	rcx, 2
+	je	Lwe_half_watched
+	cmp	rcx, 1
+	jne	Lwe_half
+	mov	rdi, QWORD PTR [rax + 16]
+	mov	esi, 2
+	mov	rdx, QWORD PTR [rax + 24]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	mov	r9, QWORD PTR [rbp - 48]
+	call	silica_rt_watch_send
+	jmp	Lwe_half
+Lwe_half_watched:
+	mov	rdi, QWORD PTR [rax + 16]
+	mov	rsi, QWORD PTR [rax + 24]
+	mov	rdx, QWORD PTR [rbp - 48]
+	mov	rcx, QWORD PTR [rbp - 32]
+	mov	r8, QWORD PTR [rbp - 40]
+	call	silica_rt_monitor_send_down
+	jmp	Lwe_half
+Lwe_half_links:
+	cmp	rcx, 3
+	jne	Lwe_half
+	mov	rdi, QWORD PTR [rax + 16]
+	call	Lwe_exit_to
+	jmp	Lwe_half
+Lwe_pass_done:
+	cmp	QWORD PTR [rbp - 56], 0
+	jne	Lwe_done
+	mov	QWORD PTR [rbp - 56], 1
+	jmp	Lwe_pass
+Lwe_done:
+	mov	rax, QWORD PTR [rbp - 8]
+	mov	QWORD PTR [rax + 616], 0
+	leave
+	ret
+# Lwe_exit_to(rdi = the identity of an actor linked to the ended one), on silica_rt_watch_end's frame
+# (rbp is the caller's: [rbp-32] / [rbp-40] / [rbp-48] as above; rsp is lowered by 8 so that it is a
+# multiple of 16 at the call): EXIT with the ended actor's reason when its tag is not 0 (:normal ends
+# nobody), else UNLINK, so that the other actor drops its half.
+Lwe_exit_to:
+	sub	rsp, 8
+	xor	edx, edx
+	mov	r9, QWORD PTR [rbp - 48]
+	mov	rcx, QWORD PTR [rbp - 32]
+	test	rcx, rcx
+	jz	Lwe_exit_normal
+	mov	esi, 5
+	mov	r8, QWORD PTR [rbp - 40]
+	jmp	Lwe_exit_send
+Lwe_exit_normal:
+	mov	esi, 4
+	xor	ecx, ecx
+	xor	r8d, r8d
+Lwe_exit_send:
+	call	silica_rt_watch_send
+	add	rsp, 8
+	ret
+	.globl	silica_rt_actor_monitor
+	.p2align	4
+silica_rt_actor_monitor:
+# rdi = the target's reference -> rdi = a new monitor reference (a process-wide count, never reused,
+# never 0). The calling actor is the watcher. Its own half (1, target, R) is added now when the state
+# area has room above the edge; else it sends itself SELF_WATCH. Then WATCH goes to the target; not
+# enqueued (the target has ended, or no actor has the identity), the half or the SELF_WATCH is taken
+# back and the DOWN with :noproc is cast to the caller at once, and the caller goes on. Called from
+# main (no actor, no mailbox) it answers a reference and keeps nothing. No memory for the SELF_WATCH
+# node ends the caller (silica_rt_state_fail_actor).
+# [rbp-8] the target's identity, [rbp-16] the caller, [rbp-24] the reference, [rbp-32] = 1 when the
+# half was added now.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 32
+	mov	QWORD PTR [rbp - 8], rdi
+	call	silica_rt_tls_current_actor_get
+	mov	QWORD PTR [rbp - 16], rdi
+	mov	eax, 1
+	lock xadd	QWORD PTR [rip + silica_rt_monitor_next], rax
+	add	rax, 1
+	mov	QWORD PTR [rbp - 24], rax
+	cmp	QWORD PTR [rbp - 16], 0
+	je	Lmon_ret
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	esi, 1
+	mov	rdx, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rbp - 24]
+	call	Lwh_add_now
+	mov	QWORD PTR [rbp - 32], rdi
+	test	rdi, rdi
+	jnz	Lmon_send
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	esi, 6
+	mov	rdx, QWORD PTR [rbp - 8]
+	mov	rcx, QWORD PTR [rbp - 24]
+	call	silica_rt_watch_self
+	test	rdi, rdi
+	jz	Lmon_no_memory
+Lmon_send:
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	r9, QWORD PTR [rax + 408]
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 1
+	mov	rdx, QWORD PTR [rbp - 24]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	call	silica_rt_watch_send
+	test	rdi, rdi
+	jnz	Lmon_ret
+	cmp	QWORD PTR [rbp - 32], 0
+	je	Lmon_noproc_node
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	esi, 1
+	mov	rdx, -1
+	mov	rcx, QWORD PTR [rbp - 24]
+	call	Lwh_drop
+	jmp	Lmon_noproc
+Lmon_noproc_node:
+	mov	rdi, QWORD PTR [rbp - 16]
+	xor	esi, esi
+	mov	edx, 2
+	mov	rcx, QWORD PTR [rbp - 24]
+	call	Lwq_purge
+Lmon_noproc:
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	rdi, QWORD PTR [rax + 408]
+	mov	rsi, QWORD PTR [rbp - 24]
+	mov	rdx, QWORD PTR [rbp - 8]
+	mov	ecx, 6
+	xor	r8d, r8d
+	call	silica_rt_monitor_send_down
+Lmon_ret:
+	mov	rdi, QWORD PTR [rbp - 24]
+	leave
+	ret
+Lmon_no_memory:
+	mov	rdi, QWORD PTR [rbp - 16]
+	jmp	silica_rt_state_fail_actor
+	.globl	silica_rt_actor_demonitor
+	.p2align	4
+silica_rt_actor_demonitor:
+# rdi = a monitor reference -> rdi = 0 (the emitter answers :ok). The caller's watch with that reference
+# is removed now: its half (1, R), or its SELF_WATCH(R) still waiting in its own mailbox; then
+# UNWATCH(self, R) is sent to the watch's target at once, so the target handles it in the order of the
+# caller's calls. A reference with no watch (it has fired, was demonitored already, or was made by
+# another actor: §15.4.8.6, a reference is valid only in the actor that created it) does nothing. A
+# DOWN already in the caller's mailbox, or sent by a target that ended before it handled the UNWATCH,
+# is still delivered.
+# [rbp-8] the reference, [rbp-16] the caller.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
+	call	silica_rt_tls_current_actor_get
+	mov	QWORD PTR [rbp - 16], rdi
+	test	rdi, rdi
+	jz	Ldmon_ret
+	cmp	QWORD PTR [rbp - 8], 0
+	je	Ldmon_ret
+	mov	esi, 1
+	mov	rdx, -1
+	mov	rcx, QWORD PTR [rbp - 8]
+	call	Lwh_drop
+	test	rdi, rdi
+	jnz	Ldmon_send
+	mov	rdi, QWORD PTR [rbp - 16]
+	xor	esi, esi
+	mov	edx, 2
+	mov	rcx, QWORD PTR [rbp - 8]
+	call	Lwq_purge
+	test	rdi, rdi
+	jz	Ldmon_ret
+Ldmon_send:
+	mov	rdi, rsi
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	r9, QWORD PTR [rax + 408]
+	mov	esi, 2
+	mov	rdx, QWORD PTR [rbp - 8]
+	xor	ecx, ecx
+	xor	r8d, r8d
+	call	silica_rt_watch_send
+Ldmon_ret:
+	xor	edi, edi
+	leave
+	ret
+	.globl	silica_rt_actor_link
+	.p2align	4
+silica_rt_actor_link:
+# rdi = the target's reference -> rdi = 0 (the emitter answers :ok). Unless the caller already has its
+# half (3, target), the half is added now when the state area has room above the edge, else the caller
+# sends itself SELF_LINK; then LINK goes to the target. A pair already linked gains nothing on either
+# side. Called from main (no actor) or naming the caller itself it does nothing. A target the LINK
+# cannot be enqueued for (it has ended, or no actor has the identity) ends the caller at once with
+# (:explicit, :noproc) (silica_rt_actor_fail_current; never returns), what this call added taken
+# back first. No memory for the SELF_LINK node ends the caller (silica_rt_state_fail_actor).
+# [rbp-8] the target's identity, [rbp-16] the caller, [rbp-32] what this call added: 0 a SELF_LINK node,
+# 1 the half, 2 nothing (the half was there).
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 32
+	mov	QWORD PTR [rbp - 8], rdi
+	call	silica_rt_tls_current_actor_get
+	mov	QWORD PTR [rbp - 16], rdi
+	test	rdi, rdi
+	jz	Llnk_ret
+	mov	rdx, QWORD PTR [rbp - 8]
+	cmp	QWORD PTR [rdi + 408], rdx
+	je	Llnk_ret
+	mov	QWORD PTR [rbp - 32], 2
+	mov	esi, 3
+	xor	ecx, ecx
+	call	Lwh_find
+	test	rdi, rdi
+	jnz	Llnk_send
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	esi, 3
+	mov	rdx, QWORD PTR [rbp - 8]
+	xor	ecx, ecx
+	call	Lwh_add_now
+	mov	QWORD PTR [rbp - 32], rdi
+	test	rdi, rdi
+	jnz	Llnk_send
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	esi, 7
+	mov	rdx, QWORD PTR [rbp - 8]
+	xor	ecx, ecx
+	call	silica_rt_watch_self
+	test	rdi, rdi
+	jz	Llnk_no_memory
+Llnk_send:
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	r9, QWORD PTR [rax + 408]
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 3
+	xor	edx, edx
+	xor	ecx, ecx
+	xor	r8d, r8d
+	call	silica_rt_watch_send
+	test	rdi, rdi
+	jz	Llnk_dead
+Llnk_ret:
+	xor	edi, edi
+	leave
+	ret
+Llnk_dead:
+	cmp	QWORD PTR [rbp - 32], 2
+	je	Llnk_fail
+	cmp	QWORD PTR [rbp - 32], 0
+	je	Llnk_dead_node
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	esi, 3
+	mov	rdx, QWORD PTR [rbp - 8]
+	xor	ecx, ecx
+	call	Lwh_drop
+	jmp	Llnk_fail
+Llnk_dead_node:
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	rsi, QWORD PTR [rbp - 8]
+	xor	edx, edx
+	xor	ecx, ecx
+	call	Lwq_purge
+Llnk_fail:
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	rsi, QWORD PTR [rip + silica_rt_monitor_noproc_atom]
+	leave
+	jmp	silica_rt_actor_fail_current
+Llnk_no_memory:
+	mov	rdi, QWORD PTR [rbp - 16]
+	jmp	silica_rt_state_fail_actor
+	.globl	silica_rt_actor_unlink
+	.p2align	4
+silica_rt_actor_unlink:
+# rdi = an actor's reference -> rdi = 0 (the emitter answers :ok). Now: the caller's half for that
+# actor goes, whichever of the two asked for the link; every LINK from that actor and every SELF_LINK
+# for it still waiting in the caller's own mailbox goes; UNLINK is sent so that the other actor drops
+# its own half. An EXIT from that actor that arrives after this call returns finds no half and no
+# waiting request, and is dropped. No link (never linked, already unlinked, the other has ended,
+# called from main) is no error.
+# [rbp-8] the reference, [rbp-16] the caller.
+	push	rbp
+	mov	rbp, rsp
+	sub	rsp, 16
+	mov	QWORD PTR [rbp - 8], rdi
+	call	silica_rt_tls_current_actor_get
+	mov	QWORD PTR [rbp - 16], rdi
+	test	rdi, rdi
+	jz	Lulk_ret
+	mov	esi, 3
+	mov	rdx, QWORD PTR [rbp - 8]
+	xor	ecx, ecx
+	call	Lwh_drop
+	mov	rdi, QWORD PTR [rbp - 16]
+	mov	rsi, QWORD PTR [rbp - 8]
+	xor	edx, edx
+	xor	ecx, ecx
+	call	Lwq_purge
+	mov	rax, QWORD PTR [rbp - 16]
+	mov	r9, QWORD PTR [rax + 408]
+	mov	rdi, QWORD PTR [rbp - 8]
+	mov	esi, 4
+	xor	edx, edx
+	xor	ecx, ecx
+	xor	r8d, r8d
+	call	silica_rt_watch_send
+Lulk_ret:
+	xor	edi, edi
+	leave
+	ret
+"
+}

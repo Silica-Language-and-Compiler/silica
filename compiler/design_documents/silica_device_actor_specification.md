@@ -5,12 +5,12 @@
 **Implementation status (2026-10-16).** Detailed record: [ports/esp32s3_peek_poke_implementation_plan.md](ports/esp32s3_peek_poke_implementation_plan.md) (status table at its top).
 
 - *Shared compiler (all ports):* the `register_rwr` effect; `spawn_device`, `spawn_device_registered`, `cast_device`, `cast_device_registered`, `device_actor_ref`, `device_window`; the built-in `DeviceDescription` and `Register8` to `Register64` traits (`compiler/stdlib/`); description validation and the `peek`/`poke` checks (`type_checker/device/type_checker_device_descriptions.silica`, `type_checker/expressions/type_checker_expressions_device.silica`); module rules (`module_checker/module_checker_device.silica`); SIR lowering (`sir_generator/terms/sir_device_calls.silica`). Codes: E2201 to E2217, E2219, E2220, E2223 to E2225, E2230 to E2233 and the warning W2201 (write-one-to-clear read-modify-write), assigned in `silica-specification.md` §1.6. A `peek` of a `:write_only` register reports E2215, the same code as a `poke` to a `:read_only` one.
-- *Hosted targets (§10):* the pre-emit pass is `sir_generator/sir_target_verify.silica`, which reports E2220 naming the module, function and prim; the device-worker intrinsics are carried by the hosted runtimes with a third registry.
+- *Hosted targets (§10):* the pre-emit pass is `sir_generator/sir_target_verify.silica`, which reports E2220 naming the module, function and construct, for every device construct (§10). The hosted runtimes carry no device support: no device registry and no device-worker intrinsics.
 - *ESP32-S3_raw (OS-free):* `emitter/ESP32-S3_raw/terms/prims/prims_device.silica` and the run-time twin `board/runtime/rt_device.S`. A constant base is checked against the board window table at compile time, a computed base at run time (abort `illegal device map`, status 71). Only 32-bit accesses are accepted on this board: `Register8`, `Register16` and `Register64` are refused in the emitter with an `.error` line naming the width. Trials: `trials/error_enforcement_addition/device_*`, `trials/warning_enforcement_addition/device_w1c_read_modify_write`, board-only `trials/device_actor_addition`.
 - *STM32-L476RG_raw (OS-free, 2026-11-10):* the same emitter prims (`emitter/STM32-L476RG_raw/terms/prims/prims_device.silica`, `dmb sy` around each access) and run-time twin (`board/runtime/rt_support.S` `silica_rt_map_device_check`, 14 windows incl. GPIOD 0x48000C00 and GPIOH 0x48001C00); hand-written board-pack descriptions from ST RM0351 (`board/pack/device_stm32l4_<usart2, rcc, gpioa..d, gpioh>_registers`, listed in its `pack_descriptions.silica`); board-only trials `trials/device_actor_stm32_addition`. The board pin builtins (`pin_mode`, `pin_pull`, `pin_write`, `pin_read`) are device prims on both boards: [board_pin_builtins_design.md](board_pin_builtins_design.md) §10.
 - *Board-pack descriptions:* on the ESP32-S3 the on-board devices are described by generated `device_esp32s3_<peripheral>_registers` modules (`emitter/ESP32-S3_raw/board/pack/`), written in the same `impl fn registers(device: (:tag))` form as a programmer description, with access modes; a tag the pack describes may be described only by the pack's own module for it, any other `impl fn registers` for it is E2239 (§4.9 rule 5; the tag-to-module table is `emitter/<TARGET>/pack_descriptions.silica`, empty on hosted targets; the pack windows without a generated description, rtc_cntl, timg0, timg1, systimer and usb_serial_jtag, are not listed yet; **status 2026-11-18:** usb_serial_jtag, uart1 and i2c0 now have generated descriptions listed in `pack_descriptions.silica`, so rtc_cntl, timg0, timg1 and systimer remain). `emitter/ESP32-S3_raw/board_pack.silica` holds the windows (12 on 2026-10-16, 14 on 2026-11-18), `window_containing`, `window_allows_width` and runtime-use rows, not access modes.
-- *Not enforced (no code or trial found):* the move-only use rule for `device_window` (§5.1; recorded as open in the peek/poke plan; the exclusive-overlap rule for live maps is not verified); `spawn_device` inside a `register_rwr` sequence; the restart-time hardware `init` rule of §8; the IRQ-enqueue contract of §9 (the ESP32-S3 runtime never enables interrupts: INTENABLE is 0 in `rt_vectors.S`); DMA buffer move laws (§5.3) for device-transfer message types.
-- *Not implemented:* programmer-described devices on a hosted target (device prims are rejected there by design); a generator from vendor SVD files (§3.3).
+- *Not enforced (no code or trial found):* the move-only use rule for `device_window` (§5.1; recorded as open in the peek/poke plan; the exclusive-overlap rule for live maps is not verified); `spawn_device` inside a `register_rwr` sequence; the restart-time hardware `init` rule of §8; the IRQ-enqueue contract of §9 on the boards (the ESP32-S3 runtime never enables interrupts: INTENABLE is 0 in `rt_vectors.S`; x86_64-pc_uefi delivers `:irq`, §9); DMA buffer move laws (§5.3) for device-transfer message types.
+- *Not implemented:* device support on a hosted target (every device construct is rejected there by design, §10); a generator from vendor SVD files (§3.3).
 
 This specification is the device-register counterpart to [silica_ffi_wrapper_specification.md](silica_ffi_wrapper_specification.md). Ordinary actors never poke MMIO. Dedicated **device worker actors** own mapped windows and execute `register_rwr` sequences. Application actors request work by `cast`.
 
@@ -166,7 +166,7 @@ produces
 end
 ```
 
-**Hosted targets** reject the poke prims in their emitters (§10).
+**Hosted targets** reject the poke prims, and every other device construct, in their emitters (§10).
 
 ### 4.8 Register markers
 
@@ -330,7 +330,11 @@ After the actor runtime is up, **application** console print on OS-free targets 
 
 ## 8. Supervision
 
-A supervisor may restart a device worker. Restart does **not** reset the peripheral. The replacement behavior’s first work (or `Supervisor` init for a device supervisor, if added later) must run a documented **hardware `init` / `recover`**. Otherwise MMIO after crash is undefined.
+A supervisor may restart a device worker. Restart does **not** reset the peripheral. The replacement behavior’s first work must run a documented **hardware `init` / `recover`**. Otherwise MMIO after crash is undefined.
+
+A supervisor starts a device worker as a child with flavor `:device` (`silica-specification.md` §15.4.13.2). Its id begins with `:device_` and lives in the device registry, so clients reach it with `cast_device_registered`; its behavior is cast-only; and its message type includes `:recover`. The runtime delivers `:recover` as the first message of every start of the child, the first one and every restart, before any client can reach it: the behavior resets and re-initializes its device there. When the worker ends, for any reason, the runtime releases the windows it mapped (§5.1), so the replacement maps them again.
+
+`:device` children are the intended way to write drivers: an alternative to `:dangerous` (FFI) children, keeping the driver in Silica, under the effect and window rules of this document. This is guidance, not a rule the compiler checks.
 
 `link` / `monitor` on `device_actor_ref` follow ordinary actor rules once the type is accepted by those intrinsics; until specified, monitor a wrapper ordinary actor, not the device ref.
 
@@ -347,16 +351,23 @@ The IRQ handler is not a Silica behavior. It may only:
 
 The board pack names IRQ → worker. Two workers must not share one IRQ.
 
+**Implementation status (2026-12-16), x86_64-pc_uefi.** Built. A PCI function's driver programs an MSI-X table entry with the pack's MSI address and the function's vector, both published in the device descriptor (version 3). The handler for that vector only acknowledges the interrupt and marks the function pending; it runs no runtime code, since the interrupted thread may hold any lock. A delivery thread of the pack then casts the atom `:irq` to the actor that owns the function's configuration-space window, which is the driver that mapped it first: that ownership is how the board pack names IRQ → worker here. One `:irq` may stand for several interrupts. A program whose atoms do not include `:irq` gets nothing delivered. The owner is read and held (one more holder of its control block) under a lock that the actor-end hook also takes, so a worker that ends meanwhile is never cast to after its control block is freed. Used by a virtio-net driver module (`device_virtio_net`), in place of polling. The ESP32-S3 and STM32 packs still deliver no interrupts.
+
 ---
 
 ## 10. Hosted targets
 
 The rules in §3–§6 and §11 are checked by the shared compiler, so a program is accepted or rejected for the same language reasons on every port. Whether a target can actually reach a device is decided by that port's emitter:
 
-- An OS-hosted emitter (Apple Silicon, Linux AArch64, and later hosted ports) rejects every `map_device`, `peek`, and `poke` with a compile-time error naming the module, the enclosing function, and the prim. The error goes through the compiler's diagnostics like any other compile error; it is not an assembler `.error` line, and the emitter must not fall through to a catch-all that emits nothing for the prim.
-- The rejection applies wherever a poke prim appears, including in a function nothing calls. A program that runs on both kinds of target keeps its device code in `device_*` modules that the hosted build does not depend on.
-- `spawn_device`, `cast_device`, and the other device-worker intrinsics are not rejected. Without `map_device` a device worker on a hosted target has no window to reach.
+- Hosted or raw decides. On every OS-hosted target (Apple Silicon macOS, Linux AArch64, Linux x86-64, and later hosted ports) every device construct is an emitter error, **E2220**, reported by the pre-emit pass (`sir_generator/sir_target_verify.silica`, which asks each hosted `emitter_core`). The constructs are: the prims `map_device`, `peek`, `poke`, `spawn_device`, `spawn_device_registered`, `cast_device` and `cast_device_registered`; a child specification with `flavor: :device` (in an `init` child list, an `add_child` message, or a specification built by a helper function); the `register_rwr` effect; the types `device_window(...)` and `device_actor_ref` in a signature; and a device description (`impl fn registers`).
+- The error names the module, the enclosing function, the construct and the target, and points here: `module 'M', function 'F': <construct> cannot be compiled for <target>: device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)`. It goes through the compiler's diagnostics like any other compile error; it is not an assembler `.error` line, and the emitter must not fall through to a catch-all that emits nothing.
+- The rejection applies wherever a construct appears, including in a function nothing calls. A program that runs on both kinds of target keeps its device code in `device_*` modules that the hosted build does not depend on.
+- The hosted runtimes carry no device support: no device registry and no device-worker intrinsics. The `:device` child flavor's runtime (`:recover` before registration on every start and restart, window release at the end) exists only on raw targets (x86_64-pc_uefi today).
+- `:irq` is an ordinary atom on every target and is not refused. It is delivered only on raw targets that implement §9 (x86_64-pc_uefi); with device workers refused, nothing on a hosted target can receive it.
+- The target-independent checks of `:device` children (**E2233** id prefix `:device_`, **E2095** cast-only behavior, **E2094** message type includes `:recover`) are made by the type checker for every target; on a hosted target the emitter then reports E2220 for the same child.
 - `malloc` is not a device window. A hosted port that maps a real device through its OS (for example `/dev/mem` or UIO on Linux) may later implement the prims in its own emitter, with no change to the shared compiler.
+
+**x86-64: raw and hosted.** x86_64-pc_uefi is a raw target: a UEFI application with no operating system, on a PC or in a virtual machine. Its emitter compiles every device construct listed above. Linux x86-64 is hosted, and its emitter refuses them. Hosted or raw decides this, not the architecture. On x86_64-pc_uefi the windows are the PCIe functions' configuration spaces and memory BARs found at start-up, the device descriptor page and the DMA area (that target's sheet, Devices section). Each window except the shared descriptor page belongs to the first actor that maps it, and is released when that actor ends (§8).
 
 Hosted `device_io` print does not use this specification.
 
@@ -399,7 +410,7 @@ These checks are in the shared compiler and behave the same on every port. The c
 
 | Situation | Result |
 | --- | --- |
-| Poke prim compiled for a target that cannot reach devices (every OS-hosted target today) | Error naming the module, function, and prim (§10) |
+| Device construct compiled for a target that cannot reach devices (every OS-hosted target) | E2220 from the emitter, naming the module, function, and construct (§10) |
 | `peek` / `poke` width the port's board pack does not allow | Error naming the width |
 | Constant `map_device` outside the board pack's windows | Error |
 
