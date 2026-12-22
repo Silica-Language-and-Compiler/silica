@@ -20,11 +20,23 @@
 // OS-hosted target, file io on the bare-metal board -- is reported here with the module, the function
 // and the prim, before emit_module runs and before any .sams is written. The emitter answers through
 // emitter_core@unsupported_prim_reason; a lowered builtin call is kind 4/5 and a prim kind 6.
+//
+// Device elements (device spec §10): an OS-hosted emitter refuses every one of them, not only the poke
+// prims. The prims (spawn_device, spawn_device_registered, cast_device, cast_device_registered,
+// map_device, peek, poke) are answered by emitter_core@unsupported_prim_reason like any other prim; the
+// elements that are not prims -- a supervisor child spec with `flavor: :device` (a record that also has
+// an atom `agent_type`, as the type checker identifies one), the `register_rwr` effect, the built-in
+// types device_window and device_actor_ref in a signature (whole names), a device description
+// -- are found in the declarations and answered by emitter_core@unsupported_device_element_reason.
+// Which target refuses is decided only in emitter/<TARGET>/emitter_core.silica; the shared language
+// rules (E2201 onward, E2233 / E2095 / E2094 for a :device child) stay in the type checker and are
+// reported first, on every target.
 
 use type_checker_core;
 use type_checker_links;
 use emitter_core;
 use transport_pack;
+use parser_ast;
 
 export verify_module_targets/2;
 
@@ -35,7 +47,13 @@ fn verify_module_targets(sir_module: { module_name: string, used_modules: List[s
     links_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- verify_link_declarations(program.declarations, sir_module.module_name);
     case links_r.is_ok of {
         false -> links_r;
-        true -> verify_functions(sir_module.functions, sir_module, program)
+        true -> {
+            fns_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- verify_functions(sir_module.functions, sir_module, program);
+            case fns_r.is_ok of {
+                false -> fns_r;
+                true -> verify_device_declarations(program.declarations, sir_module.module_name)
+            }
+        }
     }
 }
 
@@ -75,7 +93,7 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
                 true -> "sect16.4.10";
                 false -> case is_pin_prim(nodes.head.name) of {
                     true -> "sect9.2.2.5";
-                    false -> case nodes.head.name == "map_device" or nodes.head.name == "peek" or nodes.head.name == "poke" of {
+                    false -> case is_device_prim_name(nodes.head.name) of {
                         true -> "sect9.2.2";
                         false -> "sect5.2"
                     }
@@ -92,7 +110,7 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
                         true -> verify_nodes(nodes.tail, all, fn_name, sir_module, program)
                     }
                 };
-                false -> type_checker_core@type_check_err(code, declaration_location(program.declarations, fn_name, program.location), concat(concat(concat(concat(concat(concat(concat(concat(concat("module '", sir_module.module_name), "', function '"), fn_name), "': the prim '"), nodes.head.name), "' cannot be compiled for "), emitter_core@target_name()), ": "), reason), section)
+                false -> type_checker_core@type_check_err(code, declaration_location(program.declarations, fn_name, program.location), concat(concat(concat(concat(concat(concat(concat(concat(concat("module '", sir_module.module_name), "', function '"), fn_name), "': the prim '"), prim_source_name(nodes.head.name)), "' cannot be compiled for "), emitter_core@target_name()), ": "), reason), section)
             }
         }
     }
@@ -101,6 +119,306 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
 
 
 
+
+// The device prims as the SIR names them (sir_generator/terms/actor_calls.silica,
+// sir_device_calls.silica), and the name the programmer wrote, for the message.
+fn is_device_prim_name(name: string) -> boolean {
+    name == "map_device" or name == "peek" or name == "poke"
+        or name == "spawn_device" or name == "spawn_device_registered"
+        or name == "actor_cast_device" or name == "actor_cast_device_registered"
+}
+
+fn prim_source_name(name: string) -> string {
+    case name of {
+        "actor_cast_device" -> "cast_device";
+        "actor_cast_device_registered" -> "cast_device_registered";
+        _: string -> name
+    }
+}
+
+// Device elements that are not prims (see the head of this file). `element` is the key the emitter is
+// asked about; `shown` is the construct as the message names it.
+fn device_element_check(element: string, shown: string, section: string, loc: { file: string, line: int64, column: int64, offset: int64 }, module_name: string, fn_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    reason: string <- emitter_core@unsupported_device_element_reason(element);
+    case reason == "" of {
+        true -> type_checker_core@type_check_ok();
+        false -> type_checker_core@type_check_err("E2220", loc, concat(concat(concat(concat(concat(concat(concat(concat(concat("module '", module_name), "', function '"), fn_name), "': "), shown), " cannot be compiled for "), emitter_core@target_name()), ": "), reason), section)
+    }
+}
+
+// The built-in device types in a type text, matched as the types and not as text: `device_window` only
+// as `device_window(`, `device_actor_ref` only as a whole name that is not a field or parameter name
+// (not followed by `:`), and neither as part of a longer name (my_device_actor_ref_info) nor as an atom
+// (`:device_actor_ref`). "" when the text names no device type, otherwise the element key. `contains`
+// is asked first: nearly every type text has neither name and is not scanned.
+fn is_identifier_char(c: string) -> boolean {
+    contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c)
+}
+
+// The first byte at or after i that is not a space, "" at the end of the text.
+fn next_non_space(text: string, i: int64) -> string {
+    case i >= length_bytes(text) of {
+        true -> "";
+        false -> case substring(text, i, i + 1) == " " of {
+            true -> next_non_space(text, i + 1);
+            false -> substring(text, i, i + 1)
+        }
+    }
+}
+
+// What may precede the name: the start of the text, or a byte that neither continues a name nor makes
+// it an atom.
+fn type_name_start_ok(text: string, i: int64) -> boolean {
+    case i == 0 of {
+        true -> true;
+        false -> {
+            c: string <- substring(text, i - 1, i);
+            case is_identifier_char(c) of {
+                true -> false;
+                false -> (c == ":") == false
+            }
+        }
+    }
+}
+
+// What may follow the name, `after` being the byte after it: `(` for a type that takes arguments;
+// otherwise the end of the text or a byte that does not continue the name, and no `:` next (a `:` makes
+// it the name of a record field or of a parameter).
+fn type_name_end_ok(text: string, after: int64, takes_arguments: boolean) -> boolean {
+    case takes_arguments of {
+        true -> next_non_space(text, after) == "(";
+        false -> case after >= length_bytes(text) of {
+            true -> true;
+            false -> case is_identifier_char(substring(text, after, after + 1)) of {
+                true -> false;
+                false -> (next_non_space(text, after) == ":") == false
+            }
+        }
+    }
+}
+
+fn has_type_name_from(text: string, type_name: string, takes_arguments: boolean, i: int64) -> boolean {
+    k: int64 <- length_bytes(type_name);
+    case i + k > length_bytes(text) of {
+        true -> false;
+        false -> {
+            here: boolean <- case substring(text, i, i + k) == type_name of {
+                false -> false;
+                true -> case type_name_start_ok(text, i) of {
+                    false -> false;
+                    true -> type_name_end_ok(text, i + k, takes_arguments)
+                }
+            };
+            case here of {
+                true -> true;
+                false -> has_type_name_from(text, type_name, takes_arguments, i + 1)
+            }
+        }
+    }
+}
+
+fn has_type_name(text: string, type_name: string, takes_arguments: boolean) -> boolean {
+    case contains(text, type_name) of {
+        false -> false;
+        true -> has_type_name_from(text, type_name, takes_arguments, 0)
+    }
+}
+
+fn device_type_in(type_text: string) -> string {
+    case has_type_name(type_text, "device_window", true) of {
+        true -> "device_window";
+        false -> case has_type_name(type_text, "device_actor_ref", false) of {
+            true -> "device_actor_ref";
+            false -> ""
+        }
+    }
+}
+
+fn device_type_check(type_text: string, loc: { file: string, line: int64, column: int64, offset: int64 }, module_name: string, fn_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    element: string <- device_type_in(type_text);
+    case element == "" of {
+        true -> type_checker_core@type_check_ok();
+        false -> device_element_check(element, concat(concat("the type '", element), "'"), "sect9.2.2", loc, module_name, fn_name)
+    }
+}
+
+fn effects_have_register_rwr(effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> boolean {
+    case effects.is_nil of {
+        true -> false;
+        false -> case effects.head.name == "register_rwr" of {
+            true -> true;
+            false -> effects_have_register_rwr(effects.tail)
+        }
+    }
+}
+
+fn register_rwr_check(effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], loc: { file: string, line: int64, column: int64, offset: int64 }, module_name: string, fn_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case effects_have_register_rwr(effects) of {
+        false -> type_checker_core@type_check_ok();
+        true -> device_element_check("register_rwr", "the effect 'register_rwr'", "sect9.2.2", loc, module_name, fn_name)
+    }
+}
+
+fn verify_device_params(params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], module_name: string, fn_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case params.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> {
+            r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- device_type_check(params.head.type_name, params.head.location, module_name, fn_name);
+            case r.is_ok of {
+                false -> r;
+                true -> verify_device_params(params.tail, module_name, fn_name)
+            }
+        }
+    }
+}
+
+// A device description (device spec §4.9): `impl fn registers(device: (:tag))`. The name is compared by
+// its start because overload mangling renames `registers` when one module describes two devices.
+fn is_device_description(decl: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }) -> boolean {
+    case decl.tag == 0 and starts_with(decl.name, "registers") of {
+        false -> false;
+        true -> case decl.parameters.is_nil of {
+            true -> false;
+            false -> {
+                t: string <- decl.parameters.head.type_name;
+                case starts_with(t, "(:") of {
+                    false -> false;
+                    true -> contains(t, ",") == false
+                }
+            }
+        }
+    }
+}
+
+// A supervisor child spec, identified as the type checker identifies one
+// (type_checker_supervisor@is_child_spec_record_chain): a record literal whose `agent_type` and `flavor`
+// fields are both atom literals. A record literal is a chain of field nodes (kind 21: `name` the field,
+// `inner` its value, `right_expr` the next field); an atom literal is kind 5. chain_atom_field answers
+// the atom of the named field in the chain that starts at `field`, "" when the chain has no such field
+// or its value is not an atom literal.
+fn chain_atom_field(body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, field: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, field_name: string) -> string {
+    case field.kind == 21 of {
+        false -> "";
+        true -> case field.name == field_name of {
+            true -> {
+                v: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(parser_ast@expr_at(body, field.inner));
+                case v.kind == 5 of {
+                    true -> v.value;
+                    false -> ""
+                }
+            };
+            false -> chain_atom_field(body, parser_ast@expr_root_node(parser_ast@expr_at(body, field.right_expr)), field_name)
+        }
+    }
+}
+
+// True when the chain that starts at `field` reaches the field node at `offset` (a source offset names
+// one field).
+fn chain_reaches_field(body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, field: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, offset: int64) -> boolean {
+    case field.kind == 21 of {
+        false -> false;
+        true -> case field.location.offset == offset of {
+            true -> true;
+            false -> chain_reaches_field(body, parser_ast@expr_root_node(parser_ast@expr_at(body, field.right_expr)), offset)
+        }
+    }
+}
+
+// True when the `flavor: :device` field at `offset` belongs to a child spec: some record chain of the
+// body holds that field together with an atom-literal `agent_type`. A record with a field named flavor
+// and no agent_type is not a child spec and is not refused.
+fn flavor_field_is_in_child_spec(nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, offset: int64) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> {
+            here: boolean <- case nodes.head.kind == 21 of {
+                false -> false;
+                true -> case chain_reaches_field(body, nodes.head, offset) of {
+                    false -> false;
+                    true -> length_bytes(chain_atom_field(body, nodes.head, "agent_type")) > 0
+                }
+            };
+            case here of {
+                true -> true;
+                false -> flavor_field_is_in_child_spec(nodes.tail, body, offset)
+            }
+        }
+    }
+}
+
+// The nodes of one body, in list order: a `sequence proc[register_rwr]`, and a supervisor child spec
+// with `flavor: :device` (silica-specification.md §15.4.13.2: in an init child list, in an add_child
+// message of call_supervisor, or built in a helper).
+fn verify_device_body_nodes(nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, module_name: string, fn_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case nodes.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> {
+            re: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- register_rwr_check(nodes.head.sequence_effects, nodes.head.location, module_name, fn_name);
+            case re.is_ok of {
+                false -> re;
+                true -> {
+                    is_device_flavor: boolean <- case nodes.head.kind == 21 and nodes.head.name == "flavor" of {
+                        false -> false;
+                        true -> case chain_atom_field(body, nodes.head, "flavor") == ":device" of {
+                            false -> false;
+                            true -> flavor_field_is_in_child_spec(body.nodes, body, nodes.head.location.offset)
+                        }
+                    };
+                    rf: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case is_device_flavor of {
+                        false -> type_checker_core@type_check_ok();
+                        true -> device_element_check("device_child_flavor", "the child spec 'flavor: :device'", "sect15.4.13.2", nodes.head.location, module_name, fn_name)
+                    };
+                    case rf.is_ok of {
+                        false -> rf;
+                        true -> verify_device_body_nodes(nodes.tail, body, module_name, fn_name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn verify_device_declaration(decl: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, module_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    rd: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case is_device_description(decl) of {
+        false -> type_checker_core@type_check_ok();
+        true -> device_element_check("device_description", "the device description 'impl fn registers'", "sect9.2.2.2", decl.location, module_name, decl.name)
+    };
+    case rd.is_ok of {
+        false -> rd;
+        true -> {
+            re: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- register_rwr_check(decl.declared_effects, decl.location, module_name, decl.name);
+            case re.is_ok of {
+                false -> re;
+                true -> {
+                    rp: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- verify_device_params(decl.parameters, module_name, decl.name);
+                    case rp.is_ok of {
+                        false -> rp;
+                        true -> {
+                            rr: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- device_type_check(decl.return_type_name, decl.return_type_location, module_name, decl.name);
+                            case rr.is_ok of {
+                                false -> rr;
+                                true -> verify_device_body_nodes(decl.body.nodes, decl.body, module_name, decl.name)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn verify_device_declarations(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], module_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case decls.is_nil of {
+        true -> type_checker_core@type_check_ok();
+        false -> {
+            r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- verify_device_declaration(decls.head, module_name);
+            case r.is_ok of {
+                false -> r;
+                true -> verify_device_declarations(decls.tail, module_name)
+            }
+        }
+    }
+}
 
 // Board pin builtins with a literal pin (board_pin_builtins_design.md §5): the emitter this binary was
 // built with checks the number against its board pack's pin table -- E2221 a pin the board does not

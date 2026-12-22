@@ -1,0 +1,291 @@
+// Slot 6 gate of a platform pack (compiler/design_documents/target_platform_packs_design.md, Appendix A):
+// one actor on one core: spawn, cast, cast-back and call. A pinger casts (:ping, n, self) to a ponger, which
+// casts (:pong, n) back, 1000 round trips; then main calls a counter actor three times and prints its
+// replies. The pinger ends the wait with the number of round trips. Every actor is supervised: each is
+// added to the supervisor with :add_child.
+// Expected:
+//   round trips: 1000
+//   call: 1
+//   call: 2
+//   call: 3
+// exit status 0
+use Supervisor;
+impl PingSup for Supervisor;
+
+fn ponger(msg: (:ping, int64, actor_ref), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:ping, n: int64, from: actor_ref) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(from, (:pong, n) impl ActorMessage {})
+            produces
+                pure (:no_reply, state + 1)
+            end
+        }
+    }
+}
+
+fn pinger(msg: (:go, actor_ref) | (:pong, int64), st: { peer: actor_ref, done: int64 }) -> (:no_reply, { peer: actor_ref, done: int64 }) {
+    case msg of {
+        (:go, peer: actor_ref) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(peer, (:ping, 1, self()) impl ActorMessage {})
+            produces
+                pure (:no_reply, { peer: peer, done: 0 })
+            end
+        };
+        (:pong, n: int64) -> case n >= 1000 of {
+            true -> {
+                sequence proc[concurrency]
+                    _: boolean <- cast_exit(n)
+                produces
+                    pure (:no_reply, { peer: st.peer, done: n })
+                end
+            };
+            false -> {
+                sequence proc[concurrency]
+                    _: boolean <- cast(st.peer, (:ping, n + 1, self()) impl ActorMessage {})
+                produces
+                    pure (:no_reply, { peer: st.peer, done: n })
+                end
+            }
+        }
+    }
+}
+
+fn counter(msg: :next, count: int64) -> (:reply, int64, int64) {
+    case msg of {
+        :next -> (:reply, count + 1, count + 1)
+    }
+}
+
+
+fn add_ponger(sup: supervisor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :ping_ponger,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: ponger,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+fn add_pinger(sup: supervisor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :ping_pinger,
+                agent_type: :worker,
+                initial_state: { peer: actor_ref_of_word(0), done: 0 },
+                behavior: pinger,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+fn add_counter(sup: supervisor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :ping_counter,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: counter,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(PingSup, 0, :ping_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        pong: actor_ref <- add_ponger(sup);
+        ping: actor_ref <- add_pinger(sup);
+        _: boolean <- cast(ping, (:go, pong) impl ActorMessage {});
+        trips: int64 <- wait_for_exit();
+        _: atom <- print("round trips: ");
+        _: atom <- print_int64(trips);
+        _: atom <- println("");
+        c: actor_ref <- add_counter(sup);
+        one: int64 <- call(c, :next impl ActorMessage {});
+        two: int64 <- call(c, :next impl ActorMessage {});
+        three: int64 <- call(c, :next impl ActorMessage {});
+        _: atom <- print("call: ");
+        _: atom <- print_int64(one);
+        _: atom <- println("");
+        _: atom <- print("call: ");
+        _: atom <- print_int64(two);
+        _: atom <- println("");
+        _: atom <- print("call: ");
+        _: atom <- print_int64(three);
+        _: atom <- println("")
+    produces
+        pure 0
+    end
+}
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[{
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            }, mem(normal)]()
+    produces
+        pure (flags, children)
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), as in trials/supervisors_addition: every report goes to standard
+// error; only the root supervisor's own report ends the program (status 70).
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure :ok
+    end
+}

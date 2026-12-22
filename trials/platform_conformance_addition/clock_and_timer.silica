@@ -1,0 +1,196 @@
+// Slot 5 gate of a platform pack (compiler/design_documents/target_platform_packs_design.md, Appendix A):
+// the monotonic clock advances, and send_after delivers its message no earlier than asked. An actor reads
+// the clock, asks for a :tick in 50 ms, and on the tick checks that at least 50 ms and less than 5 s
+// have passed; it reports through cast_exit (1: in range, 2: too early, 3: too late). The actor is supervised.
+// Expected:
+//   clock advances
+//   timer in range
+// exit status 0
+use Supervisor;
+impl ClockSup for Supervisor;
+
+fn verdict(elapsed: int64) -> int64 {
+    case elapsed < 50000000 of {
+        true -> 2;
+        false -> case elapsed >= 5000000000 of {
+            true -> 3;
+            false -> 1
+        }
+    }
+}
+
+fn ticker(msg: :start | :tick, t0: int64) -> (:no_reply, int64) {
+    case msg of {
+        :start -> {
+            sequence proc[concurrency]
+                now: int64 <- monotonic_time();
+                _: timer_ref <- send_after(50, self(), :tick impl ActorMessage {})
+            produces
+                pure (:no_reply, now)
+            end
+        };
+        :tick -> {
+            sequence proc[concurrency]
+                now: int64 <- monotonic_time();
+                _: boolean <- cast_exit(verdict(now - t0))
+            produces
+                pure (:no_reply, t0)
+            end
+        }
+    }
+}
+
+fn advances(a: int64, b: int64) -> string {
+    case b > a of {
+        true -> "clock advances";
+        false -> "clock does not advance"
+    }
+}
+
+fn in_range(code: int64) -> string {
+    case code of {
+        1 -> "timer in range";
+        2 -> "timer too early";
+        3 -> "timer too late";
+        _: int64 -> "timer: unexpected exit value"
+    }
+}
+
+
+fn add_ticker(sup: supervisor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :clock_ticker,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: ticker,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(ClockSup, 0, :clock_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        a: int64 <- monotonic_time();
+        t: actor_ref <- add_ticker(sup);
+        _: boolean <- cast(t, :start impl ActorMessage {});
+        code: int64 <- wait_for_exit();
+        b: int64 <- monotonic_time();
+        _: atom <- println(advances(a, b));
+        _: atom <- println(in_range(code))
+    produces
+        pure 0
+    end
+}
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[{
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            }, mem(normal)]()
+    produces
+        pure (flags, children)
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), as in trials/supervisors_addition: every report goes to standard
+// error; only the root supervisor's own report ends the program (status 70).
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure :ok
+    end
+}
