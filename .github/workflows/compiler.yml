@@ -23,16 +23,17 @@
 # the newest committed binary for that platform (lowest silica-NNNNNN), not the
 # seed. The seeds are older and, on these runners, are killed while
 # type-checking lib/wbt_map.silica (macOS signal 9, Linux runner shutdown).
-# ESP32-S3_raw and STM32-L476RG_raw have no host: their cross compilers are built
-# on three runners each. On macOS (macos-latest) binaries/silica-compiler builds them, which
-# is what compiler/src/Makefile does. On Linux (ubuntu-24.04-arm and ubuntu-24.04)
-# binaries/silica-compiler is a macOS binary and cannot run, so the job uses the newest
-# committed host compiler for that runner's platform (linux-aarch64 or linux-x86_64),
-# chosen the same way as for the hosted targets. Every runner uploads its own artifact
-# (<emit target>-<OS>-<arch>). The release names the compilers
-# silica-NNNNNN-<ESP32_S3_raw|STM32_L476RG_raw>-<platform>, so it carries a macos-applesilicon,
-# a linux-aarch64 and a linux-x86_64 one of each; the Trials workflow runs its board shards
-# on the linux-aarch64 ones.
+# ESP32-S3_raw and STM32-L476RG_raw have no host: their cross compilers are built on the two
+# Linux runners (ubuntu-24.04-arm and ubuntu-24.04). Those jobs use the newest committed host
+# compiler for that runner's platform (linux-aarch64 or linux-x86_64), chosen the same way as for
+# the hosted targets. Every runner uploads its own artifact (<emit target>-<OS>-<arch>). The
+# release names the compilers silica-NNNNNN-<ESP32_S3_raw|STM32_L476RG_raw>-<platform>; the Trials
+# workflow runs its board shards on the linux-aarch64 ones.
+#
+# The macOS cross compilers are not built in CI. Their jobs (kind: prebuilt) run on a Linux runner
+# and publish the committed binaries behind binaries/silica-compiler-<target>, uploaded as
+# <emit target>-macOS-ARM64. Those binaries are built on a Mac and committed with the compilers,
+# so they must be committed whenever the compiler changes.
 #
 # Each job restores compiler/build/<emit target>/ from the Actions cache (the newest entry made
 # with the same host compiler) and saves it afterwards, even when the build fails. The Makefile
@@ -80,7 +81,7 @@ concurrency:
 
 jobs:
   build:
-    name: ${{ matrix.emit_target }} (${{ matrix.runner }})
+    name: ${{ matrix.emit_target }} (${{ matrix.kind == 'prebuilt' && 'prebuilt macOS' || matrix.runner }})
     runs-on: ${{ matrix.runner }}
     # A full rebuild (every unit, as after new Linux compilers are published and the build cache
     # no longer matches) takes about 3 hours on a Linux runner; 360 is GitHub's limit for a job.
@@ -98,12 +99,15 @@ jobs:
           - emit_target: linux_x86_64
             runner: ubuntu-24.04
             kind: selfhost
+          # Not built: publish the committed macOS cross compiler (see the header).
           - emit_target: ESP32-S3_raw
-            runner: macos-latest
-            kind: cross
+            runner: ubuntu-24.04
+            kind: prebuilt
+            artifact: ESP32-S3_raw-macOS-ARM64
           - emit_target: STM32-L476RG_raw
-            runner: macos-latest
-            kind: cross
+            runner: ubuntu-24.04
+            kind: prebuilt
+            artifact: STM32-L476RG_raw-macOS-ARM64
           - emit_target: ESP32-S3_raw
             runner: ubuntu-24.04-arm
             kind: cross
@@ -123,10 +127,11 @@ jobs:
           fetch-depth: 1
 
       - name: Install Linux host tools
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.kind != 'prebuilt'
         run: sudo apt-get update && sudo apt-get install -y build-essential clang
 
       - name: Leave memory for the compiler
+        if: matrix.kind != 'prebuilt'
         shell: bash
         run: |
           set -euo pipefail
@@ -169,6 +174,7 @@ jobs:
 
       - name: Choose the compiler that builds this one
         id: host
+        if: matrix.kind != 'prebuilt'
         env:
           EMIT_TARGET: ${{ matrix.emit_target }}
           BUILD_KIND: ${{ matrix.kind }}
@@ -214,6 +220,7 @@ jobs:
       # With it restored, compiler/tools/unit_cache.sh recompiles only units whose source, used
       # interfaces or host compiler changed. Pull requests can restore what main saved.
       - name: Restore the build cache
+        if: matrix.kind != 'prebuilt'
         uses: actions/cache/restore@v4
         with:
           path: compiler/build/${{ matrix.emit_target }}
@@ -222,6 +229,7 @@ jobs:
             compiler-build-v1-${{ matrix.emit_target }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.host.outputs.compiler_sha }}-
 
       - name: Build the compiler
+        if: matrix.kind != 'prebuilt'
         env:
           EMIT_TARGET: ${{ matrix.emit_target }}
           BUILD_KIND: ${{ matrix.kind }}
@@ -249,7 +257,7 @@ jobs:
       # the manifest and the next run keeps them; a unit of an unfinished round has no entry and
       # is compiled again.
       - name: Save the build cache
-        if: always() && steps.host.outputs.compiler_sha != ''
+        if: always() && matrix.kind != 'prebuilt' && steps.host.outputs.compiler_sha != ''
         uses: actions/cache/save@v4
         with:
           path: compiler/build/${{ matrix.emit_target }}
@@ -271,7 +279,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${BUILD_KIND}" = "cross" ]; then
+          if [ "${BUILD_KIND}" = "cross" ] || [ "${BUILD_KIND}" = "prebuilt" ]; then
             link="binaries/silica-compiler-${EMIT_TARGET}"
           else
             link="binaries/silica-compiler"
@@ -281,6 +289,12 @@ jobs:
             exit 1
           fi
           name="$(readlink "${link}")"
+          if [ "${BUILD_KIND}" = "prebuilt" ]; then
+            case "${name}" in
+              *-macos-applesilicon) ;;
+              *) echo "${link} must point at a committed macOS build (name ending -macos-applesilicon), got: ${name}" >&2; exit 1 ;;
+            esac
+          fi
           case "${name}" in
             /*) echo "published link points outside binaries/: ${name}" >&2; exit 1 ;;
           esac
@@ -299,7 +313,7 @@ jobs:
       - name: Upload the compiler artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.emit_target }}-${{ runner.os }}-${{ runner.arch }}
+          name: ${{ matrix.artifact || format('{0}-{1}-{2}', matrix.emit_target, runner.os, runner.arch) }}
           path: ${{ steps.published.outputs.path }}
           if-no-files-found: error
 
