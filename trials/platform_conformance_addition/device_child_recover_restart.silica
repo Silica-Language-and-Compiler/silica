@@ -1,0 +1,159 @@
+// A :device child of a supervisor is started, receives :recover, fails, is restarted and receives :recover
+// again (silica_device_actor_specification.md §8, specification 15.4.13.2): on every start and every restart the
+// supervisor enqueues :recover before it registers the child, so no client message reaches the worker first.
+// The raw runtime releases the device windows the dead worker owned when it ends, so a restarted worker can map
+// them again (device_pci_discovery.silica maps windows; this trial checks the start and restart sequence only).
+//
+// The supervisor starts a plain logger child. main adds the :device child :device_recover_probe (call_supervisor
+// :add_child). The probe prints a line on :recover and casts the logger one message. The logger counts them:
+// after the first it casts the probe :tick (cast_device_registered), on which the probe fails itself (fail_self), after the second it ends the program. The logger's
+// count survives the probe's restart because it is the logger's state.
+//
+// Expected:
+//   device worker: recover
+//   log: 1
+//   device worker: recover
+//   log: 2
+// exit status 0
+use Supervisor;
+
+impl DeviceRecoverSup for Supervisor;
+
+fn logger(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        n: int64 <- state + 1;
+        _: atom <- print("log: ");
+        _: atom <- print_int64(n);
+        _: atom <- println("");
+        _: boolean <- case n == 1 of {
+            true -> cast_device_registered(:device_recover_probe, :tick impl ActorMessage {});
+            false -> true
+        };
+        _: boolean <- case n == 2 of {
+            true -> cast_exit(0);
+            false -> true
+        }
+    produces
+        pure (:no_reply, n)
+    end
+}
+
+fn probe(msg: :recover | :tick, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- case msg == :recover of {
+            true -> println("device worker: recover");
+            false -> fail_self(:probe_killed)
+        };
+        _: boolean <- cast_registered(:recover_log, 1 impl ActorMessage {})
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+
+fn init(initial_state: int64) -> (
+    {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:no_reply, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous | :device, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:no_reply, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous | :device, state_policy: state_policy
+        },
+            mem(normal)
+        ] <- [
+            { id: :recover_log, agent_type: :worker, initial_state: initial_state, behavior: logger, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces
+        pure (flags, children)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        _: atom <- println_stderr(report)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure :ok
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(DeviceRecoverSup, 0, :device_recover_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :device_recover_probe,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: probe,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :device, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

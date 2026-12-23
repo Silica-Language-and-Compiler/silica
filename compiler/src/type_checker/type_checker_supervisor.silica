@@ -42,6 +42,10 @@ export validate_supervisor_init_body_literal_agent_types_if_needed/2;
 export validate_supervisor_init_body_literal_flavor_if_needed/2;
 export validate_supervisor_init_body_dangerous_flavor_constraints_if_needed/3;
 export validate_supervisor_init_body_duplicate_child_ids_if_needed/2;
+export device_child_spec_check/3;
+export param_types_joined/1;
+export find_fn_ref_name_in_record_chain/2;
+export is_child_spec_record_chain/1;
 
 fn supervisor_string_contains_from(h: string, needle: string, i: int64, nh: int64) -> boolean {
     case i + nh > length_bytes(h) of {
@@ -617,7 +621,7 @@ fn supervisor_child_spec_flavor_initializer_ok(init_e: { nodes: List[{ kind: int
     node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(init_e);
     case node.kind == 5 of {
         false -> false;
-        true -> node.value == ":plain" or node.value == ":dangerous"
+        true -> node.value == ":plain" or node.value == ":dangerous" or node.value == ":device"
     }
 }
 
@@ -632,7 +636,7 @@ fn supervisor_validate_record_field_flavor(field_e: { nodes: List[{ kind: int64,
                 false -> type_checker_core@type_check_err(
                     "E2094",
                     node.location,
-                    "child_spec flavor must be a literal :plain or :dangerous (§15.4.13.2 / supervisor child table)",
+                    "child_spec flavor must be a literal :plain, :dangerous or :device (§15.4.13.2 / supervisor child table)",
                     "sect15.4.13.2"
                 );
                 true -> case supervisor_child_spec_flavor_initializer_ok(inner_e) of {
@@ -640,7 +644,7 @@ fn supervisor_validate_record_field_flavor(field_e: { nodes: List[{ kind: int64,
                     false -> type_checker_core@type_check_err(
                         "E2094",
                         inner_node.location,
-                        concat(concat("invalid child_spec flavor ", inner_node.value), "; only :plain or :dangerous are allowed"),
+                        concat(concat("invalid child_spec flavor ", inner_node.value), "; only :plain, :dangerous or :device are allowed"),
                         "sect15.4.13.2"
                     )
                 }
@@ -754,10 +758,84 @@ fn starts_with_dangerous_prefix(s: string) -> boolean {
     length_bytes(s) >= 11 and substring(s, 0, 11) == ":dangerous_"
 }
 
+fn starts_with_device_prefix(s: string) -> boolean {
+    length_bytes(s) >= 8 and substring(s, 0, 8) == ":device_"
+}
+
+// A message type (its text) has :recover as one of its top-level variants.
+fn message_type_has_recover(t: string) -> boolean {
+    contains(concat(concat("| ", t), " |"), "| :recover |")
+}
+
+// The rules of a :device child (silica_device_actor_specification.md §8, Supervisor docs): its id names it in
+// the device registry, so it begins with :device_ (E2233, as spawn_device_registered); its behavior is
+// cast-only (E2095), as a device worker is (§4.5); and its message type includes :recover, the first message
+// of every start of the child, initial and restart, on which it resets its hardware (E2094).
+// beh_param_type / beh_ret_type are the behavior's message parameter and return type texts, "" when the
+// behavior is not a named function the caller could resolve (then those two rules are not checked).
+fn device_child_spec_check(field_chain: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, beh_param_type: string, beh_ret_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    flavor: string <- find_atom_field_in_record_chain(field_chain, "flavor");
+    case flavor == ":device" of {
+        false -> type_checker_core@type_check_ok();
+        true -> {
+            id_val: string <- find_atom_field_in_record_chain(field_chain, "id");
+            beh_loc: { file: string, line: int64, column: int64, offset: int64 } <- find_field_location_in_record_chain(field_chain, "behavior");
+            case starts_with_device_prefix(id_val) of {
+                false -> type_checker_core@type_check_err(
+                    "E2233",
+                    find_field_location_in_record_chain(field_chain, "id"),
+                    concat(concat("child_spec with flavor :device requires id starting with :device_ (the device registry); got ", id_val), " (§15.4.13.2)"),
+                    "sect15.4.13.2"
+                );
+                true -> case length_bytes(beh_ret_type) > 0 and type_checker_expressions_actors@behavior_return_is_cast_only(beh_ret_type) == false of {
+                    true -> type_checker_core@type_check_err(
+                        "E2095",
+                        beh_loc,
+                        "child_spec with flavor :device requires a cast-type behavior returning (:no_reply, State): a device worker is cast-only (§15.4.13.2; device spec §4.5)",
+                        "sect15.4.13.2"
+                    );
+                    false -> case length_bytes(beh_param_type) > 0 and message_type_has_recover(beh_param_type) == false of {
+                        true -> type_checker_core@type_check_err(
+                            "E2094",
+                            beh_loc,
+                            concat(concat("child_spec with flavor :device requires the behavior's message type to include :recover (every start of the child receives :recover first, to reset its hardware); got ", beh_param_type), " (§15.4.13.2; device spec §8)"),
+                            "sect15.4.13.2"
+                        );
+                        false -> type_checker_core@type_check_ok()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Every parameter type of a behaviour, joined with " | ". A behaviour read back from another module's
+// interface may list its parameters in a different order, so the :recover rule looks at all of them.
+fn param_types_joined(params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> string {
+    case params.is_nil of {
+        true -> "";
+        false -> case params.tail.is_nil of {
+            true -> params.head.type_name;
+            false -> concat(concat(params.head.type_name, " | "), param_types_joined(params.tail))
+        }
+    }
+}
+
+fn first_param_type_in_decls(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], fn_name: string) -> string {
+    case decls.is_nil of {
+        true -> "";
+        false -> case decls.head.tag == 0 and decls.head.name == fn_name of {
+            true -> param_types_joined(decls.head.parameters);
+            false -> first_param_type_in_decls(decls.tail, fn_name)
+        }
+    }
+}
+
 fn validate_dangerous_child_spec_record(field_chain: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     flavor: string <- find_atom_field_in_record_chain(field_chain, "flavor");
+    beh_name: string <- find_fn_ref_name_in_record_chain(field_chain, "behavior");
     case flavor == ":dangerous" of {
-        false -> type_checker_core@type_check_ok();
+        false -> device_child_spec_check(field_chain, first_param_type_in_decls(decls, beh_name), find_fn_return_type_in_decls(decls, beh_name));
         true -> {
             id_val: string <- find_atom_field_in_record_chain(field_chain, "id");
             case starts_with_dangerous_prefix(id_val) of {

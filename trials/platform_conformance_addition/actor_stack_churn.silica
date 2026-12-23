@@ -1,0 +1,187 @@
+// Slot 7 gate of a platform pack (compiler/design_documents/target_platform_packs_design.md, Appendix A),
+// actor memory: an actor's stack is a chain of chunks it maps for itself and gives back when it ends.
+// main adds a :temporary worker to a supervisor, calls it to sum 1..20000 by plain (not tail) recursion,
+// so its stack grows across chunks, then has the supervisor terminate it; 600 times. That is about 750 MB
+// of actor stack in all, more than the 512 MB the x86_64-pc_uefi emulator has, so the trial finishes only
+// when ended actors' chunks are reused. Every actor is supervised.
+// Expected:
+//   workers: 600
+//   every sum: 200010000
+// exit status 0
+use Supervisor;
+impl ChurnSup for Supervisor;
+
+fn deep_sum(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> n + deep_sum(n - 1)
+    }
+}
+
+fn worker(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, deep_sum(msg), state)
+}
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- [
+            { id: :churn_first, agent_type: :worker, initial_state: initial_state, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces
+        pure (flags, children)
+    end
+}
+
+// One round: add the worker, call it, terminate it. Answers 1 when its sum is right.
+fn round(sup: supervisor_ref) -> int64 {
+    sequence proc[concurrency]
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :churn_worker,
+                agent_type: :worker,
+                initial_state: 0,
+                behavior: worker,
+                restart: :temporary,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {});
+        sum: int64 <- call(added.child, 20000 impl ActorMessage {});
+        ended: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, { op: :terminate_child, id: :churn_worker } impl SupervisorMessage {})
+    produces
+        pure case sum == 200010000 and ended.tag == :ok of {
+            true -> 1;
+            false -> 0
+        }
+    end
+}
+
+fn rounds(sup: supervisor_ref, n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> round(sup) + rounds(sup, n - 1)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(ChurnSup, 0, :churn_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        good: int64 <- rounds(sup, 600);
+        _: atom <- print("workers: ");
+        _: atom <- print_int64(good);
+        _: atom <- println("");
+        _: atom <- println(case good == 600 of { true -> "every sum: 200010000"; false -> "some sums were wrong" })
+    produces
+        pure 0
+    end
+}
+
+// FailureReporter (spec §15.4.13.4), as in trials/supervisors_addition: every report goes to standard
+// error; only the root supervisor's own report ends the program (status 70).
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    no_supervisor: boolean <- contains(report, "supervisor_acb:  0x0\n") or contains(report, "supervisor_acb:  (nil)\n") or contains(report, "supervisor_acb:  0x00000000\n");
+    no_supervisor and contains(report, "#0  <unknown behavior>")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure :ok
+    end
+}

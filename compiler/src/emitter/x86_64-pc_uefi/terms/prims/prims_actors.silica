@@ -1,0 +1,1410 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// Actor / concurrency prim emission (silica-specification §4.5, §15–16; sir_generator actor_calls.silica).
+// Supervisors Phase B (supervisors_implementation_development_plan.md §15.4.9, §16.2.7): ingress vs standard
+// mailbox drain ordering for recv; runtime implements dequeue.
+// Supervisors Phase G (same plan §15.4.8.4–§15.4.8.7): link, monitor, demonitor lower here — silica-specification
+// §15.4.8.5 (link, idempotent; dead target → immediate exit path), §15.4.8.6 (DOWN only to standard mailbox);
+// SIR `value` tags [concurrency] vs [concurrency, mailbox] from sir_generator match send/cast.
+// Supervisors Phase C (§15.4.10–§15.4.11, §16.2.7): recv → silica_rt_actor_recv (ingress before standard; stub in runtime chunk).
+// Supervisors Phase D (same plan §15.4.13): impl_supervisor metadata is emitted in module_linkage (not here).
+// Phase E e3b: SIR `value` may be \"[concurrency]|e3b:<StateT>\" (sir_generator) → store silica_supervisor_start_<T> to the child's supervision block (SB #48 on the hosts, SB_TRAMP on the board; item I).
+// Lowers SIR kind-6 prims to BL of compiler-bundled runtime (silica_rt_*), appended by emitter_core
+// from prims_actors_runtime_asm.silica (AArch64 assembly strings, compiler-owned).
+// Operands: binary prims expect inner -> X9, right_expr -> X10 (same as arithmetic).
+// spawn: right_expr is the flat chain tuple_make(behavior, stack_policy[, placement]); X10 points at the flat words
+// [beh, policy(, core)] and X11 holds the initial state (§15.1.2.2: the stack policy is a required argument; the
+// runtime takes it in X4 as (reserve & ~63) | state policy << 4 | algorithm). stack_policy(reserve, release) itself is
+// packed inline; a following state policy (decision 40) is joined into bits 4-5 by "spawn_policy_join".
+// Structured returns (cpu_topology, core_info, List[...]): runtime passes a heap pointer in X0 per AAPCS; Phase G fills layout in prims_actors_runtime_asm.silica.
+
+use reg_conventions;
+use atom_table;
+use prims_record;
+use prims_tuple;
+use term_message_copy;
+use sir_state_release;
+use var;
+use module_linkage;
+use x86_isa;
+use x86_mem;
+
+export is_actor_prim/1;
+export actor_prim_is_nullary/1;
+export actor_prim_is_unary/1;
+export emit_prim_op/2;
+export emit_prim_op_with_atoms/4;
+export module_uses_actor_prims/1;
+export module_uses_link_monitor_prims/1;
+export gpr_x_view/1;
+export behaviour_result_move_asm/4;
+export behaviour_convention_prefix/2;
+
+
+// Local SIRTerm arena helpers (sir_ast node accessors are not exported).
+fn sir_term_nodes_len(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> int64 {
+    sequence proc[mem(normal)]
+        result: int64 <- length[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)](nodes)
+    produces
+        pure result
+    end
+}
+
+fn sir_term_node_at_from_head(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case nodes.is_nil of {
+        true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+        false -> case idx <= 0 of {
+            true -> nodes.head;
+            false -> sir_term_node_at_from_head(nodes.tail, idx - 1)
+        }
+    }
+}
+
+
+fn sir_term_node_at(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], idx: int64) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case idx < 0 of {
+        true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+        false -> {
+            n: int64 <- sir_term_nodes_len(nodes);
+            case idx >= n of {
+                true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+                false -> {
+                    e: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- list_nth(nodes, n - 1 - idx);
+                    { kind: e.kind, type_name: e.type_name, value: e.value, name: e.name, inner: e.inner, right_expr: e.right_expr }
+                }
+            }
+        }
+    }
+}
+
+
+fn sir_term_root_node(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case term.root < 0 of {
+        true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+        false -> sir_term_node_at(term.nodes, term.root)
+    }
+}
+
+fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, idx: int64) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    { nodes: term.nodes, root: idx }
+}
+
+fn term_has_actor_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> bool {
+    case term.root < 0 of {
+        true -> false;
+        false -> case sir_term_root_node(term).kind of {
+            6 -> is_actor_prim(sir_term_root_node(term).name);
+            2 -> case term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            3 -> case term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            4 -> case term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            5 -> case term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            7 -> case term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            8 -> case term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_actor_prim(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            _: int64 -> false
+        }
+    }
+}
+
+fn actor_in_functions(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> bool {
+    case fns.is_nil of {
+        true -> false;
+        false -> case term_has_actor_prim(fns.head.body) of {
+            true -> true;
+            false -> actor_in_functions(fns.tail)
+        }
+    }
+}
+
+fn module_uses_actor_prims(sir_module: { module_name: string, used_modules: List[string, mem(normal)], exports: List[{ fn_name: string, arity: string }, mem(normal)], export_trait_names: List[string, mem(normal)], marker_impl_types: List[string, mem(normal)], supervisor_impl_types: List[string, mem(normal)], supervisor_phase_e: List[{ actor_type: string, init_return_sir: string, init_return_type_name: string }, mem(normal)], failure_reporter_impl_types: List[string, mem(normal)], trait_layouts: string, required_method_sigs: List[{ name: string, param_names: string, param_types: string, return_type: string, effects: string }, mem(normal)], runtime_dependencies: List[string, mem(normal)], is_dangerous_module: boolean, wrapper_meta_paths: List[string, mem(normal)], foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], link_libraries: List[string, mem(normal)], functions: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] }) -> bool {
+    actor_in_functions(sir_module.functions)
+}
+
+fn term_has_link_monitor_demonitor(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> bool {
+    case term.root < 0 of {
+        true -> false;
+        false -> case sir_term_root_node(term).kind of {
+            6 -> sir_term_root_node(term).name == "link" or sir_term_root_node(term).name == "unlink" or sir_term_root_node(term).name == "monitor" or sir_term_root_node(term).name == "demonitor";
+            2 -> case term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            3 -> case term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            4 -> case term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            5 -> case term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            7 -> case term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            8 -> case term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).inner)) of {
+                true -> true;
+                false -> term_has_link_monitor_demonitor(sir_term_at(term, sir_term_root_node(term).right_expr))
+            };
+            _: int64 -> false
+        }
+    }
+}
+
+fn link_monitor_demonitor_in_functions(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> bool {
+    case fns.is_nil of {
+        true -> false;
+        false -> case term_has_link_monitor_demonitor(fns.head.body) of {
+            true -> true;
+            false -> link_monitor_demonitor_in_functions(fns.tail)
+        }
+    }
+}
+
+// True when the module uses link, monitor, or demonitor (supervisors plan Phase G matrix / silica-spec §15.4.8.4–8.7).
+fn module_uses_link_monitor_prims(sir_module: { module_name: string, used_modules: List[string, mem(normal)], exports: List[{ fn_name: string, arity: string }, mem(normal)], export_trait_names: List[string, mem(normal)], marker_impl_types: List[string, mem(normal)], supervisor_impl_types: List[string, mem(normal)], supervisor_phase_e: List[{ actor_type: string, init_return_sir: string, init_return_type_name: string }, mem(normal)], failure_reporter_impl_types: List[string, mem(normal)], trait_layouts: string, required_method_sigs: List[{ name: string, param_names: string, param_types: string, return_type: string, effects: string }, mem(normal)], runtime_dependencies: List[string, mem(normal)], is_dangerous_module: boolean, wrapper_meta_paths: List[string, mem(normal)], foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], link_libraries: List[string, mem(normal)], functions: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] }) -> bool {
+    link_monitor_demonitor_in_functions(sir_module.functions)
+}
+
+fn is_actor_prim(name: string) -> bool {
+    name == "spawn" or name == "spawn_dangerous" or name == "spawn_registered" or name == "spawn_dangerous_registered" or name == "spawn_registered_supervisor" or name == "add_child" or name == "send" or name == "actor_call" or name == "actor_call_registered" or name == "actor_cast" or name == "actor_cast_registered" or name == "actor_cast_dangerous_registered" or name == "spawn_device" or name == "spawn_device_registered" or name == "actor_cast_device" or name == "actor_cast_device_registered" or name == "self"
+        or name == "recv"
+        or name == "link" or name == "unlink" or name == "monitor" or name == "demonitor" or name == "supervision_ingress_enqueue"
+        or name == "supervision_wait_and_drain_one" or name == "child_table_first_ref"
+        or name == "child_table_row_ref"
+        or name == "kill_abnormal"
+        or name == "stop_self_normal" or name == "stop_self_explicit" or name == "fail_self"
+        or name == "monotonic_time" or name == "current_time" or name == "send_after" or name == "timer_cast" or name == "cancel_timer"
+        or name == "call_timed_prepare" or name == "call_with_timeout"
+        or name == "program_args"
+        or name == "failure_reason_tag" or name == "failure_reason_atom" or name == "failure_reason_key"
+        or name == "failure_agent_type" or name == "failure_release" or name == "start_child" or name == "supervisor_add_child"
+        or name == "supervisor_remove_child" or name == "supervisor_restart_child" or name == "supervisor_terminate_child"
+        or name == "supervisor_set_report_sink"
+        or name == "supervisor_terminate_actor"
+        or name == "supervisor_op_tag" or name == "supervisor_op_error" or name == "supervisor_op_child"
+        or name == "supervisor_child_error"
+        or name == "supervisor_which_children" or name == "supervisor_count_children" or name == "supervisor_get_child"
+        or name == "supervisor_get_child_info"
+        or name == "supervisor_get_child_id" or name == "supervisor_get_child_agent_type" or name == "supervisor_get_child_restart"
+        or name == "pin_actor_to_core" or name == "pin_actor_to_efficiency_core" or name == "pin_actor_to_performance_core"
+        or name == "pin_actor_realtime" or name == "remove_actor" or name == "register_actor" or name == "get_registry_actor" or name == "get_pid_registry" or name == "pin_actor_to_numa_node"
+        or name == "unpin_actor" or name == "set_actor_priority" or name == "set_scheduler_policy"
+        or name == "set_actor_watch_limit"
+        or name == "get_cpu_topology" or name == "get_efficiency_cores" or name == "get_performance_cores"
+        or name == "get_core_capabilities"
+        or name == "get_actor_memory_usage"
+        or name == "migrate_actor"
+        or name == "register_failure_reporter"
+        or name == "wait_for_exit" or name == "cast_exit"
+        or name == "stack_policy" or name == "state_policy" or name == "spawn_policy_join"
+        or name == "state_area_bytes" or name == "compact_state" or name == "actor_carrier_index"
+}
+
+fn actor_prim_is_nullary(name: string) -> bool {
+    name == "self" or name == "recv" or name == "get_cpu_topology" or name == "get_efficiency_cores" or name == "get_performance_cores"
+        or name == "supervision_wait_and_drain_one" or name == "wait_for_exit" or name == "child_table_first_ref"
+        or name == "get_registry_actor" or name == "get_pid_registry" or name == "state_area_bytes" or name == "compact_state"
+        or name == "stop_self_normal"
+        or name == "monotonic_time" or name == "current_time"
+        or name == "program_args"
+}
+
+fn actor_prim_is_unary(name: string) -> bool {
+    name == "link" or name == "unlink" or name == "monitor" or name == "demonitor"
+        or name == "get_core_capabilities" or name == "pin_actor_to_efficiency_core" or name == "pin_actor_to_performance_core"
+        or name == "unpin_actor" or name == "remove_actor" or name == "register_actor" or name == "get_actor_memory_usage"
+        or name == "failure_reason_tag" or name == "failure_reason_atom" or name == "failure_reason_key" or name == "failure_agent_type" or name == "failure_release"
+        or name == "start_child" or name == "kill_abnormal" or name == "child_table_row_ref"
+        or name == "stop_self_explicit" or name == "fail_self"
+        or name == "cancel_timer"
+        or name == "supervisor_which_children" or name == "supervisor_count_children"
+        or name == "supervisor_op_child"
+        or name == "register_failure_reporter" or name == "set_scheduler_policy" or name == "cast_exit"
+        or name == "actor_carrier_index"
+        or name == "state_policy"
+}
+
+fn asm_bl(label: string) -> string {
+    x86_isa@x86_call(label)
+}
+
+// X0 <- a, X1 <- b: the two-argument runtime staging.
+fn stage_x0_x1(a: string, b: string) -> string {
+    concat(x86_isa@x86_mov("X0", a), x86_isa@x86_mov("X1", b))
+}
+
+// Runtime returns in X0 (or W0 for some narrow/bool paths). LLVM rejects `MOV Wn, X0`; use `MOV Wn, W0` then.
+// For actor_ref / int64 / pointers / lists, use full `MOV Xn, X0` (Wn and Xn are the same AArch64 GPR).
+// `substring(s, start, end)` uses end exclusive (same as var.silica emit_var_reg).
+// Used by term_emitter spill path (spawn/call may assign W* dest for GPR values).
+fn gpr_x_view(dest: string) -> string {
+    case length_bytes(dest) > 1 and substring(dest, 0, 1) == "W" of {
+        true -> concat("X", substring(dest, 1, length_bytes(dest)));
+        false -> dest
+    }
+}
+
+fn prim_return_uses_w32_from_x0(result_type: string) -> bool {
+    result_type == "int32" or result_type == "int16" or result_type == "int8"
+        or result_type == "uint32" or result_type == "uint16" or result_type == "uint8"
+        or result_type == "bool"
+}
+
+// Phase E e3b: extract \"<TypeName>\" from SIR value \"[concurrency]|e3b:<TypeName>\".
+// \"[concurrency]\" is 13 chars, so \"|e3b:\" starts at index 13 and the type name at 18.
+fn e3b_extract_type_name(value: string) -> string {
+    case length_bytes(value) > 18 and substring(value, 13, 18) == "|e3b:" of {
+        true -> substring(value, 18, length_bytes(value));
+        false -> ""
+    }
+}
+
+// Phase E e3b: load supervisor trampoline address into X3 before spawn call.
+// For non-supervisor spawns emits MOV X3, XZR so no supervision block is made.
+fn e3b_trampoline_x3_prefix(value: string) -> string {
+    tn: string <- e3b_extract_type_name(value);
+    case length_bytes(tn) == 0 of {
+        true -> x86_isa@x86_mov("X3", "XZR");
+        false -> x86_isa@x86_adr("X3", concat("silica_supervisor_start_", tn))
+    }
+}
+
+fn e3b_trampoline_x4_prefix(value: string) -> string {
+    tn: string <- e3b_extract_type_name(value);
+    case length_bytes(tn) == 0 of {
+        true -> x86_isa@x86_mov("X4", "XZR");
+        false -> x86_isa@x86_adr("X4", concat("silica_supervisor_start_", tn))
+    }
+}
+
+// A W0 destination keeps the AArch64 `MOV W0, W0` meaning: zero-extend the 32-bit result in place.
+fn mov_dest_from_x0_for_type(dest: string, result_type: string) -> string {
+    case dest == "X0" of {
+        true -> "";
+        false -> case prim_return_uses_w32_from_x0(result_type) of {
+            true -> case length_bytes(dest) > 0 and substring(dest, 0, 1) == "W" of {
+                true -> case dest == "W0" of {
+                    true -> x86_isa@x86_ext("UXTW", "X0", "W0");
+                    false -> x86_isa@x86_mov(dest, "W0")
+                };
+                false -> x86_isa@x86_mov(dest, "X0")
+            };
+            false -> x86_isa@x86_mov(gpr_x_view(dest), "X0")
+        }
+    }
+}
+
+// 3-arg: term_emitter saves initial state to X11 before building the behavior/placement tuple (which reuses X9).
+// spawn_linked: §15.4.8.3 / supervisors_implementation_development_plan Phase A.
+// ABI silica_rt_actor_spawn_linked(X0 init, X1 beh, X2 agent_atom, X3 core_id): core_id 0 = default placement.
+// 3-arg SIR: right = tuple_make(beh, agent); 4-arg: flat [beh, agent, core] at X10 (nested tuple_make layout).
+fn emit_spawn_linked(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, desc: { load: string, data: string }) -> string {
+    e3b_pfx: string <- e3b_trampoline_x4_prefix(sir_term_root_node(term).value);
+    four_args: bool <- sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).kind == 6 and sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).name == "tuple_make"
+        and sir_term_root_node(sir_term_at(sir_term_at(term, sir_term_root_node(term).right_expr), sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).inner)).kind == 6 and sir_term_root_node(sir_term_at(sir_term_at(term, sir_term_root_node(term).right_expr), sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).inner)).name == "tuple_make";
+    case four_args of {
+        true -> {
+            args4: string <- concat(concat(x86_isa@x86_mov("X0", "X11"), x86_mem@x86_ldr("X1", "[X10]")), concat(x86_mem@x86_ldr("X2", "[X10, #8]"), x86_mem@x86_ldr("X3", "[X10, #16]")));
+            concat(concat(concat(concat(e3b_pfx, concat(args4, desc.load)), asm_bl("silica_rt_actor_spawn_linked")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)), desc.data)
+        };
+        false -> case sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).kind == 6 and sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).name == "tuple_make" of {
+            true -> {
+                args3: string <- concat(concat(x86_isa@x86_mov("X0", "X11"), x86_mem@x86_ldr("X1", "[X10]")), concat(x86_mem@x86_ldr("X2", "[X10, #8]"), x86_isa@x86_mov("X3", "XZR")));
+                concat(concat(concat(concat(e3b_pfx, concat(args3, desc.load)), asm_bl("silica_rt_actor_spawn_linked")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)), desc.data)
+            };
+            false -> {
+                args2: string <- concat(stage_x0_x1("X9", "X10"), concat(x86_isa@x86_mov("X2", "XZR"), x86_isa@x86_mov("X3", "XZR")));
+                concat(concat(concat(concat(e3b_pfx, concat(args2, desc.load)), asm_bl("silica_rt_actor_spawn_linked")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)), desc.data)
+            }
+        }
+    }
+}
+
+fn spawn_right_is_tuple(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> bool {
+    sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).kind == 6 and sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).name == "tuple_make"
+}
+
+fn spawn_right_count(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    prims_tuple@count_flat_elements(sir_term_at(term, sir_term_root_node(term).right_expr))
+}
+
+// Optional core id is the word after the policy: MOV W2 from it, else W2 = 0 (default placement).
+fn spawn_core_from_flat(count: int64, core_idx: int64) -> string {
+    case count > core_idx of {
+        true -> concat(x86_mem@x86_ldr("X12", concat(concat("[X10, #", atom_table@int64_to_decimal_string(core_idx * 8)), "]")), x86_isa@x86_mov("W2", "W12"));
+        false -> x86_isa@x86_mov("W2", "WZR")
+    }
+}
+
+// The initial state is held in X11 while the flat argument words are built into X10. Since chunk 15
+// phase 3b (design §5.4) the runtime copies a composite initial state into the child's state area
+// (silica_rt_state_install reads it where it lies: a frame, the state area, a literal) through the
+// root-word descriptor the spawn site hands it (spawn_state_desc_asm). Since the 2026-11-03 port of the
+// Mac emitter's rule (its stage 4e): every type whose root is a node (a record, tuple, sum, ref, buffer,
+// list or string; term_message_copy@ev_type_has_node_root) gets the descriptor, a type parameter or trait
+// type inside it included: such a word is spelled as a scalar entry and carried as it is, which is what
+// the one-level shell promote to the heap did for every word, so nothing is promoted before a spawn and
+// the heap has no spawn-path caller. A scalar state (an int64, an atom), a function value and a bare type
+// parameter are the word at ACB #0.
+fn spawn_state_described(t0: string) -> bool {
+    t: string <- prims_record@strip_spaces_rt(t0);
+    length_bytes(t) > 0 and reg_conventions@is_frame_free_scalar_type(t) == false and term_message_copy@ev_type_boundary_root(t)
+}
+
+// Chunk 15 phase 3b (design §5.4, P5; the Mac emitter's spawn_state_desc_asm): the spawn site hands the
+// runtime the ROOT-WORD descriptor of the initial state's type (`L_sd_<fn>_<node>_0: .quad 1, -1; .quad
+// KIND, AUX`), in `reg` (X6 = r14 for the spawn family, X7 = r15 for spawn_linked), or 0 for a scalar type
+// and for one whose root is not a node. silica_rt_state_install (prims_actors_state_asm) measures the
+// value and copies it into the child's state area, one copier table per state slot, once the child's
+// reservation exists and before it can run. The `|mv` and `|_mvs` elisions do not apply to a spawn: the
+// child's state must lie in its own stack (decision 15), so it is always copied. `load` goes right before
+// the runtime call; `data` is the descriptor's rodata block.
+fn spawn_state_desc_asm(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, reg: string) -> { load: string, data: string } {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- sir_term_root_node(term);
+    t: string <- prims_record@strip_spaces_rt(sir_term_root_node(sir_term_at(term, n.inner)).type_name);
+    case spawn_state_described(t) of {
+        false -> spawn_no_desc(reg);
+        true -> {
+            label: string <- concat("L_sd_", concat(term_message_copy@md_fn_label_of(outer_reg), concat("_", atom_table@int64_to_decimal_string(term.root))));
+            { load: x86_isa@x86_adr(reg, concat(label, "_0")), data: term_message_copy@md_rodata_block(term_message_copy@ev_site_descriptor_rodata(term_message_copy@md_site_type(t, outer_reg), label, table)) }
+        }
+    }
+}
+
+fn spawn_no_desc(reg: string) -> { load: string, data: string } {
+    { load: x86_isa@x86_mov(reg, "XZR"), data: "" }
+}
+
+// --- The behaviour boundary (chunk15_stack_memory_design.md §4.3-§4.6, §5.3) ------------------------
+//
+// A behaviour's result is (:no_reply, next) or (:reply, r, next). The pair or triple is a temporary in
+// the runtime's result slot; `r` is copied into the blocked caller's stack by the epilogue
+// (bmv_reply_stack_asm) and `next` is placed in the state area by the runtime's dispatch end, which the
+// epilogue prepares (bmv_state_asm). Nothing is moved to a heap. Outside an actor (main, or a helper of
+// this shape called directly) nothing happens.
+
+// The reply into the blocked caller's stack (chunk 15 phase 4c, chunk15_stack_memory_design.md §5.3,
+// decision 33; the Mac emitter's bmv_reply_stack_asm): every reply whose type has a node root (a record,
+// tuple, sum, list, string or ref; term_message_copy@ev_type_has_node_root; one the descriptors cannot
+// follow to every word too, its unknown words carried as they are) is deep-copied by
+// silica_rt_reply_place (prims_actors_state_asm: measure, grow the caller's reservation, copy with one
+// table) into the CALLER's stack below the rsp the caller published in the call record, read where it
+// lies (the behaviour's frame, live here; the state area; the message buffer), and the copy's root
+// replaces the result tuple's +8; the caller lowers its rsp onto the copy when it wakes and its call site
+// adopts it into its frame. The runtime answers the reply as given for a scalar word, a literal string, a
+// cast that reached a call-style behaviour (node +16 = 0) and outside an actor, so no guard is emitted
+// here. X0 = the result tuple on entry ([SP, #8] too); the call clobbers the caller-saved homes. `data`
+// is the root-word descriptor of the reply type, L_evb_<entry>_r_0.
+fn bmv_reply_stack_asm(rtype: string, entry_label: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> { code: string, data: string } {
+    label: string <- concat("L_evb_", concat(entry_label, "_r"));
+    call: string <- concat(x86_isa@x86_adr("X1", concat(label, "_0")), x86_isa@x86_call("silica_rt_reply_place"));
+    code: string <- concat(x86_mem@x86_ldr("X0", "[X0, #8]"), concat(call, concat(x86_mem@x86_ldr("X9", "[SP, #8]"), x86_mem@x86_str("X0", "[X9, #8]"))));
+    { code: code, data: term_message_copy@md_rodata_block(term_message_copy@ev_site_descriptor_rodata(rtype, label, table)) }
+}
+
+// The state part of the behaviour epilogue (chunk 15 phase 3c, chunk15_stack_memory_design.md §4.3-§4.6;
+// the Mac emitter's bmv_state_asm). The behaviour frame lies directly below the state area (the dispatch
+// switched rsp to the edge), so nothing can be placed at the edge here: the epilogue records what the
+// runtime's dispatch end needs (prims_actors_state_asm silica_rt_state_dispatch_end, called from
+// LBB1_post_beh on the carrier's stack) and the state is never moved to a heap. [SP] = ACB. A state type
+// whose root is a node stores its root-word descriptor at ACB #600 (L_std_<fn>_0, the form every spawn site
+// emits; the Mac's #592); a scalar state stores 0 there. A composite type the descriptors cannot follow to
+// every word (a type parameter, a trait type; term_message_copy@ev_type_described false) stores its
+// descriptor like any other, the unknown words spelled as scalar entries and carried as they are (what the
+// one-level heap promote did for every word before the 2026-11-03 port), and sets ACB #608 (the Mac's
+// #600) so that LBB1_free_user keeps the message buffer: a word it kept may still point into it (the
+// retain rule of phase 4a, set here only now that silica_rt_region_alloc is gone, chunk 15 stage 4e).
+// The proof flag goes to #560 last (the prefix word set it at dispatch start; a
+// behaviour-shaped helper called in the body may have set its own, and the function returning to the
+// runtime decides).
+fn bmv_state_asm(stype: string, entry_label: string, proven: bool, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> { code: string, data: string } {
+    flag: string <- case proven of { true -> "1"; false -> "0" };
+    flag_asm: string <- concat("    mov QWORD PTR [r11 + 560], ", concat(flag, "\n"));
+    scalar: bool <- length_bytes(stype) == 0 or reg_conventions@is_frame_free_scalar_type(stype);
+    has_desc: bool <- scalar == false and term_message_copy@ev_type_boundary_root(stype);
+    retain: string <- case scalar or term_message_copy@ev_type_described(stype) of {
+        true -> "";
+        false -> "    mov QWORD PTR [r11 + 608], 1\n"
+    };
+    label: string <- concat("L_std_", entry_label);
+    case has_desc of {
+        true -> {
+            desc: string <- concat("    mov r11, QWORD PTR [rsp]\n    lea rax, [rip + ", concat(label, "_0]\n    mov QWORD PTR [r11 + 600], rax\n"));
+            { code: concat(desc, concat(retain, flag_asm)), data: term_message_copy@md_rodata_block(term_message_copy@ev_site_descriptor_rodata(stype, label, table)) }
+        };
+        false -> {
+            clear: string <- "    mov r11, QWORD PTR [rsp]\n    mov QWORD PTR [r11 + 600], 0\n";
+            { code: concat(clear, concat(retain, flag_asm)), data: "" }
+        }
+    }
+}
+
+// Buffers in state (Lee 2026-11-01; chunk15_stack_memory_design.md §4.2; the Mac emitter's
+// bmv_state_buffer_retire_asm, whose comment gives the rule in full): when the state's buffers are at one
+// field offset each (sir_state_release@state_buffer_variant: S a buffer, a record whose fields are buffers
+// or hold none, a sum of atoms and one of these, or the tuple shape (region, A)), a proven behaviour's
+// epilogue retires every OLD buffer the new state does not keep, and the dispatch end frees it with the
+// rest of the release log after the evacuation. It runs only when this function's result IS the
+// dispatch's result (the tuple is the runtime's buffer, the carrier rsp the dispatch saved at ACB #368),
+// empties the log first (#544 = 0) and stores #560 = 2, the mark that tells the dispatch end to drain the
+// log (with 1 it drops it: a retire() whose updated version was discarded frees nothing, Lee
+// 2026-11-01). The old root is ACB #0, the new one the result tuple's state word. Registers (everything
+// is dead in the epilogue; each block reloads, the retire call clobbers the caller-saved homes): r11 the
+// ACB, r10 the tuple, r8 the new root, r9 the old root, rdi the buffer, rax a compared word.
+fn bsr_csv_first(csv: string) -> string {
+    i: int64 <- bsr_find_comma(csv, 0);
+    case i < 0 of { true -> csv; false -> substring(csv, 0, i) }
+}
+
+fn bsr_csv_rest(csv: string) -> string {
+    i: int64 <- bsr_find_comma(csv, 0);
+    case i < 0 of { true -> ""; false -> substring(csv, i + 1, length_bytes(csv)) }
+}
+
+fn bsr_find_comma(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> -1;
+        false -> case substring(s, i, i + 1) == "," of {
+            true -> i;
+            false -> bsr_find_comma(s, i + 1)
+        }
+    }
+}
+
+fn bsr_contains(h: string, needle: string, i: int64) -> bool {
+    case i + length_bytes(needle) > length_bytes(h) of {
+        true -> false;
+        false -> case substring(h, i, i + length_bytes(needle)) == needle of {
+            true -> true;
+            false -> bsr_contains(h, needle, i + 1)
+        }
+    }
+}
+
+// A buffer's element bytes, exactly as prims_memory@elem_size_bytes_from_buf_type sizes the allocation:
+// 1 for int8 / uint8, 2 for int16 / uint16, 4 for int32 / uint32, else 8.
+fn bsr_elem_bytes(buf_type: string) -> int64 {
+    case length_bytes(prims_tuple@buf_elem_type(buf_type)) > 0 of {
+        true -> prims_tuple@buf_elem_bytes(buf_type);
+        false -> bsr_elem_bytes_by_name(buf_type)
+    }
+}
+
+fn bsr_elem_bytes_by_name(buf_type: string) -> int64 {
+    case bsr_contains(buf_type, "int8", 0) of {
+        true -> 1;
+        false -> case bsr_contains(buf_type, "int16", 0) of {
+            true -> 2;
+            false -> case bsr_contains(buf_type, "int32", 0) of {
+                true -> 4;
+                false -> 8
+            }
+        }
+    }
+}
+
+fn bsr_dec(n: int64) -> string {
+    atom_table@int64_to_decimal_string(n)
+}
+
+// Every buffer field's offset is a real field of the variant.
+fn bsr_offsets_ok(variant: string, names: string) -> bool {
+    case length_bytes(names) == 0 of {
+        true -> true;
+        false -> prims_record@offset_bytes_before_field(variant, bsr_csv_first(names)) > 0 and bsr_offsets_ok(variant, bsr_csv_rest(names))
+    }
+}
+
+// "mov rax, [base + off]; cmp rdi, rax; je keep" for each buffer field in names.
+fn bsr_compare_fields(variant: string, names: string, base: string, keep: string) -> string {
+    case length_bytes(names) == 0 of {
+        true -> "";
+        false -> {
+            off: int64 <- prims_record@offset_bytes_before_field(variant, bsr_csv_first(names));
+            here: string <- concat(concat(concat("    mov rax, QWORD PTR [", base), concat(" + ", concat(bsr_dec(off), "]\n"))), concat("    cmp rdi, rax\n    je ", concat(keep, "\n")));
+            concat(here, bsr_compare_fields(variant, bsr_csv_rest(names), base, keep))
+        }
+    }
+}
+
+fn bsr_reload(soff: string) -> string {
+    concat("    mov r11, QWORD PTR [rsp]\n    mov r10, QWORD PTR [rsp + 8]\n    mov r8, QWORD PTR [r10 + ", concat(soff, "]\n    mov r9, QWORD PTR [r11]\n"))
+}
+
+// rdi = the buffer value: its node and size into rdi / rsi, then the retire.
+fn bsr_retire_x0(elem_bytes: int64) -> string {
+    concat(concat("    mov rsi, QWORD PTR [rdi - 8]\n    imul rsi, rsi, ", concat(bsr_dec(elem_bytes), "\n")), "    add rsi, 15\n    and rsi, -8\n    sub rdi, 8\n    call silica_rt_state_retire\n")
+}
+
+// One block per buffer field, in field order; earlier = the fields before this one.
+fn bsr_field_blocks(variant: string, names: string, all: string, earlier: string, soff: string, lbl: string, i: int64) -> string {
+    case length_bytes(names) == 0 of {
+        true -> "";
+        false -> {
+            fname: string <- bsr_csv_first(names);
+            off: int64 <- prims_record@offset_bytes_before_field(variant, fname);
+            keep: string <- concat(lbl, concat("_k", bsr_dec(i)));
+            go: string <- concat(lbl, concat("_r", bsr_dec(i)));
+            load: string <- concat(bsr_reload(soff), concat("    mov rdi, QWORD PTR [r9 + ", concat(bsr_dec(off), concat("]\n    cmp rdi, 65536\n    jb ", concat(keep, "\n")))));
+            dedupe: string <- bsr_compare_fields(variant, earlier, "r9", keep);
+            kept: string <- concat(concat("    cmp r8, 65536\n    jb ", concat(go, "\n")), bsr_compare_fields(variant, all, "r8", keep));
+            retire: string <- concat(concat(go, ":\n"), bsr_retire_x0(bsr_elem_bytes(prims_record@find_field_type_in_record(variant, fname))));
+            block: string <- concat(concat(load, dedupe), concat(kept, concat(retire, concat(keep, ":\n"))));
+            concat(block, bsr_field_blocks(variant, bsr_csv_rest(names), all, concat(earlier, concat(fname, ",")), soff, lbl, i + 1))
+        }
+    }
+}
+
+// The tuple buffer shape: r8 / r9 = the new / old root tuples (bsr_reload, still live: no call since).
+// Element 1 is the sum A at [root + 8]; the region element (+0) is carried by the proof and left alone.
+// The old element 1 is kept when it is an atom or the new root's element 1; any other old buffer is retired.
+fn bsr_tuple_block(buf_type: string, lbl: string) -> string {
+    keep: string <- concat(lbl, "_k0");
+    go: string <- concat(lbl, "_r0");
+    load: string <- concat("    mov rdi, QWORD PTR [r9 + 8]\n    cmp rdi, 65536\n    jb ", concat(keep, "\n"));
+    kept: string <- concat(concat("    cmp r8, 65536\n    jb ", concat(go, "\n")), concat("    mov rax, QWORD PTR [r8 + 8]\n    cmp rdi, rax\n    je ", concat(keep, "\n")));
+    retire: string <- concat(concat(go, ":\n"), bsr_retire_x0(bsr_elem_bytes(buf_type)));
+    concat(concat(load, kept), concat(retire, concat(keep, ":\n")))
+}
+
+fn bmv_state_buffer_retire_asm(return_type: string, entry_label: string, proven: bool) -> string {
+    variant: string <- sir_state_release@state_buffer_variant(return_type);
+    names: string <- sir_state_release@state_buffer_field_names(variant);
+    is_buf: bool <- length_bytes(variant) >= 4 and substring(variant, 0, 4) == "buf(";
+    is_tuple: bool <- length_bytes(variant) >= 10 and substring(variant, 0, 10) == "#tuplebuf,";
+    case proven == false or length_bytes(variant) == 0 or (is_buf == false and is_tuple == false and (length_bytes(names) == 0 or bsr_offsets_ok(variant, names) == false)) of {
+        true -> "";
+        false -> {
+            t: string <- prims_record@strip_spaces_rt(return_type);
+            soff: string <- case length_bytes(t) >= 8 and substring(t, 0, 8) == "(:reply," of { true -> "16"; false -> "8" };
+            lbl: string <- concat("L_bsr_", entry_label);
+            done: string <- concat(lbl, "_done");
+            dispatched: string <- concat("    mov r11, QWORD PTR [rsp]\n    mov r10, QWORD PTR [rsp + 8]\n    cmp r10, QWORD PTR [r11 + 368]\n    jne ", concat(done, "\n    mov QWORD PTR [r11 + 544], 0\n    mov QWORD PTR [r11 + 560], 2\n"));
+            changed: string <- concat(bsr_reload(soff), concat("    cmp r8, r9\n    je ", concat(done, concat("\n    cmp r9, 65536\n    jb ", concat(done, "\n")))));
+            body: string <- case is_buf of {
+                true -> concat("    mov rdi, r9\n", bsr_retire_x0(bsr_elem_bytes(variant)));
+                false -> case is_tuple of {
+                    true -> bsr_tuple_block(substring(variant, 10, length_bytes(variant)), lbl);
+                    false -> bsr_field_blocks(variant, names, names, "", soff, lbl, 0)
+                }
+            };
+            concat(concat(dispatched, changed), concat(body, concat(done, ":\n")))
+        }
+    }
+}
+
+// Spec §16.2.6.4: the calling convention that a spawn of this function records. The word sits
+// immediately before the function's entry: 0x5C1AC0F1 call-only ((:reply, ...)), 0x5C1AC0F2
+// cast-only ((:no_reply, ...)); the runtime reads it at spawn and compares it on every call/cast.
+// Bit 2 (0x5C1AC0F5 / 0x5C1AC0F6) is the state-release proof of chunk15_stack_memory_design.md §4.1
+// (sir_state_release, chunk 15 phase 3c; the Mac emitter's word): the runtime reads it at every
+// dispatch start into ACB #560 (silica_rt_beh_proven_store), so retire() logs during a proven
+// behaviour's dispatch; silica_rt_beh_convention reads bits 0-1 only.
+fn behaviour_convention_prefix(return_type: string, proven: bool) -> string {
+    t: string <- prims_record@strip_spaces_rt(return_type);
+    case length_bytes(t) >= 8 and substring(t, 0, 8) == "(:reply," of {
+        true -> case proven of {
+            true -> "    .p2align 2\n    .long 0x5C1AC0F5\n";
+            false -> "    .p2align 2\n    .long 0x5C1AC0F1\n"
+        };
+        false -> case length_bytes(t) >= 11 and substring(t, 0, 11) == "(:no_reply," of {
+            true -> case proven of {
+                true -> "    .p2align 2\n    .long 0x5C1AC0F6\n";
+                false -> "    .p2align 2\n    .long 0x5C1AC0F2\n"
+            };
+            false -> ""
+        }
+    }
+}
+
+// The behaviour epilogue's boundary work (chunk15_stack_memory_design.md §4.6 steps 1-3): X0 = the result
+// tuple. Inside an actor ([SP] = this ACB and [SP, #8] = the tuple after the head; outside one, main,
+// nothing happens) a composite reply is copied into the caller's stack (chunk 15 phase 4c,
+// bmv_reply_stack_asm; every reply whose type has a node root, one the descriptors cannot follow to every
+// word included), the state part records the descriptor and the proof flag for the dispatch end
+// (bmv_state_asm), and a proven behaviour whose state is a buffer shape retires the old buffers the new
+// state does not keep (bmv_state_buffer_retire_asm). Every behaviour-shaped function runs this, a
+// scalar-state one too: its epilogue must clear ACB #600, which a behaviour-shaped helper called in the
+// body may have set to its own descriptor.
+fn behaviour_result_move_asm(return_type: string, entry_label: string, proven: bool, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    t: string <- prims_record@strip_spaces_rt(return_type);
+    reply_form: bool <- length_bytes(t) >= 8 and substring(t, 0, 8) == "(:reply,";
+    rtype: string <- case reply_form of {
+        true -> prims_tuple@tuple_type_nth_element(t, 1);
+        false -> ""
+    };
+    stype: string <- case reply_form of {
+        true -> prims_tuple@tuple_type_nth_element(t, 2);
+        false -> prims_tuple@tuple_type_nth_element(t, 1)
+    };
+    lbl: string <- concat("L_bmv_", entry_label);
+    l_end: string <- concat(lbl, "_end");
+    head: string <- concat(x86_mem@x86_str("X0", "[SP, #-16]!"), concat(asm_bl("silica_rt_tls_current_actor_get"), concat(x86_isa@x86_mov("X10", "X0"), concat(x86_mem@x86_ldr("X0", "[SP, #0]"), concat(x86_isa@x86_cbz("X10", l_end), x86_mem@x86_stp("X10", "X0", "[SP, #-16]!"))))));
+    r_copied: bool <- length_bytes(rtype) > 0 and reg_conventions@is_frame_free_scalar_type(rtype) == false and term_message_copy@ev_type_boundary_root(rtype);
+    reply: { code: string, data: string } <- case r_copied of {
+        true -> bmv_reply_stack_asm(rtype, entry_label, table);
+        false -> { code: "", data: "" }
+    };
+    state: { code: string, data: string } <- bmv_state_asm(stype, entry_label, proven, table);
+    buffers: string <- bmv_state_buffer_retire_asm(return_type, entry_label, proven);
+    tail: string <- concat(x86_mem@x86_ldp("X10", "X0", "[SP], #16"), concat(concat(l_end, ":\n"), x86_isa@x86_add("SP", "SP", "#16")));
+    concat(concat(concat(head, reply.code), concat(concat(state.code, buffers), tail)), concat(reply.data, state.data))
+}
+
+// Chunk 15 phase 4a (chunk15_stack_memory_design.md §5.1; the Mac emitter's send_buffer_copy_asm): the
+// message of a cast-family send (cast, send, the registered casts) is copied into a MAILBOX BUFFER of
+// exactly its measured size by the runtime copier (silica_rt_message_buffer, prims_actors_state_asm:
+// silica_rt_message_measure, then malloc, then silica_rt_message_copy with one table for the whole
+// message), which reads the value where it lies (frame, state area, literal) through the root-word
+// descriptor of its type (the L_evs_ label). Leaves X10 = the copy's root (the value as given when nothing
+// is copied), X12 = the buffer's bytes and X13 = its block (0, 0 for an inline message); X11 is kept
+// (parked around the call). "" for a scalar type and for a type whose root is not a node (a function
+// value, a bare type parameter: the word travels as it is). A composite type the descriptors cannot follow
+// to every word (a type parameter, a trait type inside it) takes the same call; its unknown words are
+// spelled as scalar entries and carried as they are. `|mv` does not skip the copy (decision 6; the sender
+// keeps its original, which pops with its frame). The buffer is the receiver's: freed at its dispatch end,
+// on a failed send, or by the end-of-actor drain (prims_actors_runtime_asm LBB1_free_user, LBB3_7,
+// LBBsigpend_free_user). Chunk 15 phase 4c: the call family comes here too; a call node's buffer is freed
+// by the replier after its reply copy and dispatch end (LBB1_reply_drain_done), by a failed send
+// (LBB4_dead, Lcallw_*) or by the target's death (silica_rt_actor_signal_call_death). A timer's message
+// too (emit_timer_cast): the block is the timer record's until the timer fires, when the node takes it,
+// or is released with the record.
+// Chunk 15 phase 4b (design §5.2, decision 32): at a FORWARDING site ("|_mvs", term_message_copy
+// fn_copy_markers: the operand is the behaviour's whole message parameter, used for the last time, no part
+// of it reaching the new state) the same call goes to silica_rt_message_forward with X2 = this function's
+// entry, which hands the serving node's own buffer on (X0/X1/X2 = its root, bytes and block; the node's
+// +40/+48 zeroed) when this function is the behaviour being dispatched (ACB #8), the node is a plain user
+// cast node with a buffer whose root is the message, and no shallow copy has run in the dispatch
+// (ACB #608); in every other case it copies exactly as silica_rt_message_buffer does.
+fn send_buffer_copy_asm(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, outer_reg: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- sir_term_root_node(term);
+    t: string <- message_term_type(sir_term_at(term, n.right_expr));
+    case length_bytes(t) == 0 or reg_conventions@is_frame_free_scalar_type(t) or term_message_copy@ev_type_boundary_root(t) == false of {
+        true -> "";
+        false -> {
+            label: string <- concat("L_evs_", concat(term_message_copy@md_fn_label_of(outer_reg), concat("_", atom_table@int64_to_decimal_string(term.root))));
+            fn_sym: string <- term_message_copy@md_fn_label_of(outer_reg);
+            copy_call: string <- case term_message_copy@md_site_forwards(outer_reg, term.root) of {
+                true -> concat(x86_isa@x86_adr("X2", fn_sym), asm_bl("silica_rt_message_forward"));
+                false -> asm_bl("silica_rt_message_buffer")
+            };
+            pre: string <- concat(x86_mem@x86_str("X11", "[SP, #-16]!"), concat(x86_isa@x86_mov("X0", "X10"), x86_isa@x86_adr("X1", concat(label, "_0"))));
+            post: string <- concat(concat(x86_isa@x86_mov("X10", "X0"), x86_isa@x86_mov("X12", "X1")), concat(x86_isa@x86_mov("X13", "X2"), x86_mem@x86_ldr("X11", "[SP], #16")));
+            concat(concat(pre, concat(copy_call, post)), term_message_copy@md_rodata_block(term_message_copy@ev_site_descriptor_rodata(term_message_copy@md_site_type(t, outer_reg), label, table)))
+        }
+    }
+}
+
+// The type the message copier follows for a message term: the term's type_name, except for a tuple
+// LITERAL whose type_name names no node (the Mac emitter's message_term_type). The cast and call family
+// lower their message with no expected type (terms_actor_lowering actor_message_expected_type answers
+// "discard" for anything but a record literal), so a tuple literal's tuple_make node carries "discard",
+// which mc_kind_of reads as a word: the gate above would then send the sender's frame address uncopied,
+// and the receiver would read the frame after it popped. The buffer copy needs a type, so one is spelled
+// from the literal's shape, the layout emit_flat_tuple_stores stores for an untyped literal: one element
+// per chain link (the inner of every tuple_make, then the last right), each element's own type_name, a
+// nested untyped literal spelled the same way, an element with no type_name a word. A tuple_make whose
+// type_name already names a node (a typed literal, an inline sum variant) keeps it.
+fn message_term_type(msg: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- sir_term_root_node(msg);
+    case n.kind == 6 and n.name == "tuple_make" and term_message_copy@ev_type_has_node_root(n.type_name) == false of {
+        true -> concat("(", concat(tuple_literal_chain_types(msg), ")"));
+        false -> n.type_name
+    }
+}
+
+fn tuple_literal_chain_types(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- sir_term_root_node(t);
+    case n.kind == 6 and n.name == "tuple_make" of {
+        true -> concat(tuple_literal_elem_type(sir_term_at(t, n.inner)), concat(",", tuple_literal_chain_types(sir_term_at(t, n.right_expr))));
+        false -> tuple_literal_elem_type(t)
+    }
+}
+
+fn tuple_literal_elem_type(e: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    t: string <- message_term_type(e);
+    case length_bytes(t) == 0 of {
+        true -> "int64";
+        false -> t
+    }
+}
+
+// The buffer words a cast-family runtime entry takes after the target and the message: X2 = bytes, X3 =
+// block, zero when the message was not buffered (an inline scalar, a function value, a bare type parameter).
+fn cast_buffer_args_asm(deep: string) -> string {
+    case length_bytes(deep) > 0 of {
+        true -> concat(x86_isa@x86_mov("X2", "X12"), x86_isa@x86_mov("X3", "X13"));
+        false -> concat(x86_isa@x86_mov("X2", "XZR"), x86_isa@x86_mov("X3", "XZR"))
+    }
+}
+
+// spawn / spawn_dangerous / spawn_device: X0 init, X1 beh, W2 core (0 default), X3 supervisor
+// trampoline, X4 stack_policy. The runtime entry is the prim's: silica_rt_actor_spawn binds the
+// actor to a carrier; silica_rt_actor_spawn_dangerous (spawn_dangerous) gives it a thread of its
+// own, since a dangerous actor's foreign call may block and its guarded-FFI recovery state is per
+// thread (actor_memory_budget_plan.md item N; spec §15.4.13.5). A device actor does no foreign
+// call (silica_device_actor_specification.md: disjoint from dangerous) and is a carrier actor.
+fn spawn_runtime_label(prim: string) -> string {
+    case prim == "spawn_dangerous" or prim == "spawn_dangerous_registered" of {
+        true -> "silica_rt_actor_spawn_dangerous";
+        false -> "silica_rt_actor_spawn"
+    }
+}
+
+fn emit_spawn(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, prim: string, desc: { load: string, data: string }) -> string {
+    e3b_pfx: string <- e3b_trampoline_x3_prefix(sir_term_root_node(term).value);
+    case spawn_right_is_tuple(term) of {
+        true -> {
+            count: int64 <- spawn_right_count(term);
+            loads: string <- concat(concat(concat(concat(x86_isa@x86_mov("X0", "X11"), x86_mem@x86_ldr("X1", "[X10]")), x86_mem@x86_ldr("X4", "[X10, #8]")), spawn_core_from_flat(count, 2)), desc.load);
+            concat(concat(concat(concat(e3b_pfx, loads), asm_bl(spawn_runtime_label(prim))), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)), desc.data)
+        };
+        // No policy word (not reachable from source: the type checker requires one). X4 = 0 inherits.
+        false -> {
+            args: string <- concat(stage_x0_x1("X9", "X10"), concat(x86_isa@x86_mov("W2", "WZR"), concat(x86_isa@x86_mov("X4", "XZR"), x86_isa@x86_mov("X6", "XZR"))));
+            concat(concat(concat(e3b_pfx, args), asm_bl(spawn_runtime_label(prim))), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+        }
+    }
+}
+
+// spawn_registered / spawn_dangerous_registered / spawn_device_registered: X10 -> [beh, name,
+// policy(, core)], X11 = init. The registration entry picks the registry; the spawn entry is the
+// prim's (spawn_runtime_label).
+fn emit_spawn_registered(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, register_label: string, prim: string, desc: { load: string, data: string }) -> string {
+    e3b_pfx: string <- e3b_trampoline_x3_prefix(sir_term_root_node(term).value);
+    count: int64 <- spawn_right_count(term);
+    save_name: string <- concat(concat(x86_isa@x86_sub("SP", "SP", "#16"), x86_mem@x86_ldr("X12", "[X10, #8]")), x86_mem@x86_str("X12", "[SP, #8]"));
+    // §20.3.1: a name a live actor already holds spawns nothing; the caller fails with :language_error.
+    // X10/X11 (operand block, init) are caller-saved, so they are kept across the runtime call.
+    check: string <- concat(concat(concat(x86_isa@x86_sub("SP", "SP", "#16"), x86_mem@x86_str("X10", "[SP, #0]")), concat(x86_mem@x86_str("X11", "[SP, #8]"), x86_mem@x86_ldr("X0", "[X10, #8]"))), concat(concat(asm_bl(registry_check_label(register_label)), x86_mem@x86_ldr("X10", "[SP, #0]")), concat(x86_mem@x86_ldr("X11", "[SP, #8]"), x86_isa@x86_add("SP", "SP", "#16"))));
+    loads: string <- concat(concat(concat(concat(x86_isa@x86_mov("X0", "X11"), x86_mem@x86_ldr("X1", "[X10]")), x86_mem@x86_ldr("X4", "[X10, #16]")), spawn_core_from_flat(count, 3)), desc.load);
+    spawn_asm: string <- concat(concat(e3b_pfx, loads), asm_bl(spawn_runtime_label(prim)));
+    save_actor: string <- x86_mem@x86_str("X0", "[SP, #0]");
+    reg: string <- concat(concat(x86_mem@x86_ldr("X1", "[SP, #8]"), asm_bl(register_label)), concat(x86_mem@x86_ldr("X0", "[SP, #0]"), x86_isa@x86_add("SP", "SP", "#16")));
+    concat(concat(concat(concat(concat(concat(check, save_name), spawn_asm), save_actor), reg), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)), desc.data)
+}
+
+// The pre-spawn registry check that goes with a registration entry: the same table, probed before
+// the spawn (silica_rt_registry_require_free{,_dangerous,_device} in prims_actors_runtime_asm_c).
+fn registry_check_label(register_label: string) -> string {
+    case register_label == "silica_rt_register_dangerous_actor_named" of {
+        true -> "silica_rt_registry_require_free_dangerous";
+        false -> case register_label == "silica_rt_register_device_actor_named" of {
+            true -> "silica_rt_registry_require_free_device";
+            false -> "silica_rt_registry_require_free"
+        }
+    }
+}
+
+// Phase C runtime supervisor startup. The actor is created with a compiler-owned first-schedule
+// trampoline in X3 and no user behavior function. The trampoline calls init/1 exactly once and
+// materializes the returned child specs before silica_rt_actor_spawn returns to user code.
+fn emit_spawn_registered_supervisor(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    e3b_pfx: string <- e3b_trampoline_x3_prefix(sir_term_root_node(term).value);
+    count: int64 <- spawn_right_count(term);
+    save_name: string <- concat(concat(x86_isa@x86_sub("SP", "SP", "#16"), x86_mem@x86_ldr("X12", "[X10]")), x86_mem@x86_str("X12", "[SP, #8]"));
+    // §20.3.1: a name a live actor or supervisor already holds spawns nothing; the caller fails.
+    check: string <- concat(concat(concat(x86_isa@x86_sub("SP", "SP", "#16"), x86_mem@x86_str("X10", "[SP, #0]")), concat(x86_mem@x86_str("X11", "[SP, #8]"), x86_mem@x86_ldr("X0", "[X10]"))), concat(concat(asm_bl("silica_rt_registry_require_free"), x86_mem@x86_ldr("X10", "[SP, #0]")), concat(x86_mem@x86_ldr("X11", "[SP, #8]"), x86_isa@x86_add("SP", "SP", "#16"))));
+    loads: string <- concat(concat(concat(x86_isa@x86_mov("X0", "X11"), x86_isa@x86_mov("X1", "XZR")), x86_mem@x86_ldr("X4", "[X10, #8]")), concat(spawn_core_from_flat(count, 2), x86_isa@x86_mov("X6", "XZR")));
+    spawn_asm: string <- concat(concat(e3b_pfx, loads), asm_bl("silica_rt_actor_spawn"));
+    save_actor: string <- x86_mem@x86_str("X0", "[SP, #0]");
+    reg: string <- concat(concat(x86_mem@x86_ldr("X1", "[SP, #8]"), asm_bl("silica_rt_register_actor_named")), concat(x86_mem@x86_ldr("X0", "[SP, #0]"), x86_isa@x86_add("SP", "SP", "#16")));
+    concat(concat(concat(concat(concat(check, save_name), spawn_asm), save_actor), reg), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+// stack_policy(reserve, release) -> one word: (reserve rounded up to 64) | algorithm index (bits 0-3).
+// The release atom is a literal (the type checker requires one), so the index is fixed here. Bits 4-5
+// hold the state policy (decision 40, emit_spawn_policy_join; every spawning form joins one since chunk
+// 15 phase 3d; the Mac emitter's packing).
+fn release_algorithm_index(lexeme: string) -> int64 {
+    case lexeme of {
+        ":release_on_return" -> 1;
+        "release_on_return" -> 1;
+        ":keep_last_message" -> 2;
+        "keep_last_message" -> 2;
+        ":track_recent_peak" -> 3;
+        "track_recent_peak" -> 3;
+        ":release_when_idle" -> 4;
+        "release_when_idle" -> 4;
+        ":keep_high_water" -> 5;
+        "keep_high_water" -> 5;
+        _: string -> 0
+    }
+}
+
+fn emit_stack_policy(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    alg: int64 <- release_algorithm_index(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).right_expr)).value);
+    pack: string <- concat(concat(x86_isa@x86_add("X9", "X9", "#63"), x86_isa@x86_and("X9", "X9", "#0xffffffffffffffc0")), concat(x86_isa@x86_movi("X10", alg), x86_isa@x86_orr("X9", "X9", "X10")));
+    case gpr_x_view(dest) == "X9" of {
+        true -> pack;
+        false -> concat(pack, x86_isa@x86_mov(gpr_x_view(dest), "X9"))
+    }
+}
+
+// state_policy(choice) (decision 40, P15; chunk15_stack_memory_design.md §4.7, §5.4): a value of type
+// state_policy is one word, the choice index << 4 (0 :keep_state_area, 16 :shrink_after_compaction,
+// 32 :compact_on_request), the bits it occupies in the policy word a spawn passes in X4. The choice is
+// an atom literal (the type checker requires one), so the value is fixed here.
+fn state_policy_choice_index(lexeme: string) -> int64 {
+    case lexeme of {
+        ":shrink_after_compaction" -> 1;
+        "shrink_after_compaction" -> 1;
+        ":compact_on_request" -> 2;
+        "compact_on_request" -> 2;
+        _: string -> 0
+    }
+}
+
+fn emit_state_policy(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    choice: int64 <- state_policy_choice_index(sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).value);
+    x86_isa@x86_movi(gpr_x_view(dest), choice * 16)
+}
+
+// A spawn's policy word with its state policy: X9 = the stack policy word, X10 = the state policy value;
+// the value replaces bits 4-5 of the word; silica_rt_actor_stack_reserve stores them at ACB #576.
+fn emit_spawn_policy_join(dest: string) -> string {
+    pack: string <- concat(concat(x86_isa@x86_and("X9", "X9", "#0xffffffffffffffcf"), x86_isa@x86_and("X10", "X10", "#0x30")), x86_isa@x86_orr("X9", "X9", "X10"));
+    case gpr_x_view(dest) == "X9" of {
+        true -> pack;
+        false -> concat(pack, x86_isa@x86_mov(gpr_x_view(dest), "X9"))
+    }
+}
+
+// The cast family (send, cast, the registered casts): `deep` is send_buffer_copy_asm's code ("" when the
+// message is not buffered), and the runtime entry takes the buffer words in X2/X3 (cast_buffer_args_asm).
+fn emit_send(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    concat(deep, concat(concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), asm_bl("silica_rt_actor_send")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)))
+}
+
+// A call site (chunk 15 phase 4c, chunk15_stack_memory_design.md §5.3, decision 33; the Mac emitter's
+// emit_actor_call_entry). The message travels in a mailbox buffer (X2 = bytes, X3 = block, as a cast's;
+// cast_buffer_args_asm), and a composite reply comes back IN THIS FRAME: the replier copied it into this
+// stack below the rsp the runtime published in the call record, and silica_rt_actor_call returns with rsp
+// at the reply's bottom, below the pre-call rsp recorded at [rbp - 16] exactly as before a user call
+// (call@call_precall_sp_asm). L_adopt (prims_memory) then makes [rsp, pre-call rsp) the bottom of this
+// frame's dynamic part, so the reply pops with the frame (the dead runtime frames and the published margin
+// are adopted with it; L_adopt restores the pre-call rsp when nothing was placed). A scalar result type
+// restores the pre-call rsp as a scalar user call does: the behaviour epilogue copies only a composite
+// reply, so rsp is not lowered unless the static result type and the behaviour's reply type disagree
+// through an untyped reference, which this settles.
+fn call_reply_sp_asm(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    t: string <- sir_term_root_node(term).type_name;
+    case length_bytes(t) == 0 or reg_conventions@is_frame_free_scalar_type(t) of {
+        true -> "    mov rsp, QWORD PTR [rbp - 16]\n";
+        false -> "    call L_adopt\n"
+    }
+}
+
+fn emit_actor_call_entry(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string, entry: string) -> string {
+    args: string <- concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), "    mov QWORD PTR [rbp - 16], rsp\n");
+    concat(deep, concat(concat(args, asm_bl(entry)), concat(call_reply_sp_asm(term), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))))
+}
+
+fn emit_actor_call(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    emit_actor_call_entry(dest, term, deep, "silica_rt_actor_call")
+}
+
+fn emit_actor_call_registered(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    emit_actor_call_entry(dest, term, deep, "silica_rt_actor_call_registered")
+}
+
+fn emit_actor_cast(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    // bool in W0 per AAPCS; widen to X for dest
+    concat(deep, concat(concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), asm_bl("silica_rt_actor_cast")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)))
+}
+
+fn emit_actor_cast_registered(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    concat(deep, concat(concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), asm_bl("silica_rt_actor_cast_registered")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)))
+}
+
+fn emit_actor_cast_dangerous_registered(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    concat(deep, concat(concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), asm_bl("silica_rt_actor_cast_dangerous_registered")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)))
+}
+
+fn emit_actor_cast_device_registered(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    concat(deep, concat(concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), asm_bl("silica_rt_actor_cast_device_registered")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name)))
+}
+
+fn emit_supervisor_add_child(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    concat(concat(stage_x0_x1("X11", "X10"), asm_bl("silica_rt_supervisor_add_child")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+fn emit_self(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    concat(asm_bl("silica_rt_actor_self"), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+fn emit_recv(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    concat(asm_bl("silica_rt_actor_recv"), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+fn runtime_label(name: string) -> string {
+    case name of {
+        "recv" -> "silica_rt_actor_recv";
+        "add_child" -> "silica_rt_actor_add_child";
+        "supervision_ingress_enqueue" -> "silica_rt_actor_supervision_ingress_enqueue";
+        "supervision_wait_and_drain_one" -> "silica_rt_actor_supervision_wait_and_drain_one";
+        "child_table_first_ref" -> "silica_rt_child_table_first_ref";
+        "child_table_row_ref" -> "silica_rt_child_table_row_ref";
+        "failure_reason_tag" -> "silica_rt_actor_failure_reason_tag";
+        "failure_reason_key" -> "silica_rt_failure_reason_key";
+        "failure_reason_atom" -> "silica_rt_actor_failure_reason_atom";
+        "failure_agent_type" -> "silica_rt_actor_failure_agent_type";
+        "failure_release" -> "silica_rt_actor_failure_release";
+        "link" -> "silica_rt_actor_link";
+        "unlink" -> "silica_rt_actor_unlink";
+        "monitor" -> "silica_rt_actor_monitor";
+        "demonitor" -> "silica_rt_actor_demonitor";
+        "get_cpu_topology" -> "silica_rt_get_cpu_topology";
+        "get_efficiency_cores" -> "silica_rt_get_efficiency_cores";
+        "get_performance_cores" -> "silica_rt_get_performance_cores";
+        "get_core_capabilities" -> "silica_rt_get_core_capabilities";
+        "pin_actor_to_core" -> "silica_rt_pin_actor_to_core";
+        "pin_actor_to_efficiency_core" -> "silica_rt_pin_actor_to_efficiency_core";
+        "pin_actor_to_performance_core" -> "silica_rt_pin_actor_to_performance_core";
+        "pin_actor_realtime" -> "silica_rt_pin_actor_realtime";
+        "remove_actor" -> "silica_rt_remove_actor";
+        "register_actor" -> "silica_rt_register_actor";
+        "get_registry_actor" -> "silica_rt_get_registry_actor";
+        "get_pid_registry" -> "silica_rt_get_registry_actor";
+        "pin_actor_to_numa_node" -> "silica_rt_pin_actor_to_numa_node";
+        "unpin_actor" -> "silica_rt_unpin_actor";
+        "set_actor_priority" -> "silica_rt_set_actor_priority";
+        "set_actor_watch_limit" -> "silica_rt_set_actor_watch_limit";
+        "set_scheduler_policy" -> "silica_rt_set_scheduler_policy";
+        "get_actor_memory_usage" -> "silica_rt_get_actor_memory_usage";
+        "migrate_actor" -> "silica_rt_migrate_actor";
+        "start_child" -> "silica_rt_supervisor_start_child";
+        "supervisor_add_child" -> "silica_rt_supervisor_add_child";
+        "supervisor_remove_child" -> "silica_rt_supervisor_remove_child";
+        "supervisor_restart_child" -> "silica_rt_supervisor_restart_child";
+        "supervisor_terminate_child" -> "silica_rt_supervisor_terminate_child";
+        "supervisor_set_report_sink" -> "silica_rt_supervisor_set_report_sink";
+        "supervisor_terminate_actor" -> "silica_rt_supervisor_terminate_actor";
+        // The reply fields of the three operations above, chosen from the operation's answer
+        // (terms_actor_lowering build_call_supervisor_op_reply; -2 = the error reply).
+        "supervisor_op_tag" -> "silica_rt_sup_op_tag";
+        "supervisor_op_error" -> "silica_rt_sup_op_error";
+        "supervisor_op_child" -> "silica_rt_sup_op_child";
+        "supervisor_child_error" -> "silica_rt_sup_child_error";
+        "supervisor_which_children" -> "silica_rt_supervisor_which_children";
+        "supervisor_count_children" -> "silica_rt_supervisor_count_children";
+        "supervisor_get_child" -> "silica_rt_supervisor_get_child";
+        "supervisor_get_child_info" -> "silica_rt_supervisor_get_child_info";
+        "supervisor_get_child_id" -> "silica_rt_supervisor_get_child_id";
+        "supervisor_get_child_agent_type" -> "silica_rt_supervisor_get_child_agent_type";
+        "supervisor_get_child_restart" -> "silica_rt_supervisor_get_child_restart";
+        "kill_abnormal" -> "silica_rt_actor_kill_abnormal";
+        "stop_self_normal" -> "silica_rt_stop_self_normal";
+        "stop_self_explicit" -> "silica_rt_stop_self_explicit";
+        "fail_self" -> "silica_rt_fail_self";
+        "register_failure_reporter" -> "silica_rt_failure_reporter_register";
+        "wait_for_exit" -> "silica_rt_wait_for_exit";
+        "cast_exit" -> "silica_rt_cast_exit";
+        "state_area_bytes" -> "silica_rt_state_area_bytes";
+        "compact_state" -> "silica_rt_compact_state";
+        "actor_carrier_index" -> "silica_rt_actor_carrier_index";
+        // Clocks and timers (spec §22.14; prims_actors_timer_asm).
+        "monotonic_time" -> "silica_rt_monotonic_time";
+        "current_time" -> "silica_rt_current_time";
+        "send_after" -> "silica_rt_send_after";
+        "timer_cast" -> "silica_rt_timer_prepare";
+        "cancel_timer" -> "silica_rt_cancel_timer";
+        // §5.4.1 (prims_actors_runtime_asm_b silica_rt_program_args).
+        "program_args" -> "silica_rt_program_args";
+        _: string -> "silica_rt_actor_unknown"
+    }
+}
+
+// Runtime prims whose result is a list or a record the runtime builds at run time (chunk 15 stage 4e,
+// chunk15_stack_memory_design.md §9.1: get_cpu_topology, get_efficiency_cores, get_performance_cores,
+// get_core_capabilities, supervisor_which_children, supervisor_get_child_info). The runtime builds the
+// value in the dynamic part of its own frame and returns with rsp left at the value's bottom (an
+// rbp-relative leave, as silica_rt_actor_call does for a reply since phase 4c), so the call site records
+// the pre-call rsp at [rbp - 16] and adopts [rsp, pre-call rsp) into this frame's dynamic part (prims_memory
+// L_adopt), exactly as after an actor call: the value pops with this frame and nothing comes from a heap.
+// A nil or scalar answer leaves rsp where it was and L_adopt restores the pre-call rsp. The answer is in
+// rdi (X0), which L_adopt keeps (it changes only rax, r12, r13, xmm8 and xmm9).
+fn runtime_result_in_frame(name: string) -> bool {
+    name == "get_cpu_topology" or name == "get_efficiency_cores" or name == "get_performance_cores"
+        or name == "get_core_capabilities" or name == "supervisor_which_children" or name == "supervisor_get_child_info"
+        or name == "program_args"
+}
+
+fn runtime_call_asm(name: string) -> string {
+    case runtime_result_in_frame(name) of {
+        true -> concat("    mov QWORD PTR [rbp - 16], rsp\n", concat(asm_bl(runtime_label(name)), "    call L_adopt\n"));
+        false -> asm_bl(runtime_label(name))
+    }
+}
+
+fn emit_runtime_nullary(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    concat(runtime_call_asm(sir_term_root_node(term).name), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+// The caller's module for an unqualified local call: outer_reg carries |_lm=module (emitter_core);
+// `main` is the fallback, as in module_linkage@asm_linkage_symbol_for_call.
+fn caller_module_from_outer_reg(outer_reg: string) -> string {
+    lm: string <- var@find_sp_binding(outer_reg, "_lm");
+    case length_bytes(lm) > 0 of {
+        true -> lm;
+        false -> "main"
+    }
+}
+
+// Emit register_failure_reporter(fr): before calling silica_rt_failure_reporter_register, call
+// region_dump_limit() (the required FailureReporter trait method, always in-unit for current trials)
+// and pass the result to silica_rt_failure_reporter_set_dump_limit so the runtime caches the limit.
+// X9 holds the fr actor_ref; save it across the region_dump_limit/set_dump_limit calls since X9 is caller-saved.
+fn emit_register_failure_reporter(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, caller_module: string) -> string {
+    rdl_label: string <- module_linkage@asm_symbol_for_definition(caller_module, "region_dump_limit");
+    save: string <- concat(x86_isa@x86_sub("SP", "SP", "#16"), x86_mem@x86_str("X9", "[SP, #0]"));
+    // region_dump_limit is a Silica function: it may return with rsp lowered (chunk 15 phase 2), so rsp
+    // is recorded before the call and put back after it, as at every user call (call@call_precall_sp_asm).
+    call_rdl: string <- concat(concat("    mov QWORD PTR [rbp - 16], rsp\n", concat(asm_bl(rdl_label), "    mov rsp, QWORD PTR [rbp - 16]\n")), asm_bl("silica_rt_failure_reporter_set_dump_limit"));
+    restore: string <- concat(x86_mem@x86_ldr("X9", "[SP, #0]"), x86_isa@x86_add("SP", "SP", "#16"));
+    reg: string <- concat(x86_isa@x86_mov("X0", "X9"), asm_bl("silica_rt_failure_reporter_register"));
+    concat(concat(concat(concat(save, call_rdl), restore), reg), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+fn emit_runtime_unary(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    concat(concat(x86_isa@x86_mov("X0", "X9"), runtime_call_asm(sir_term_root_node(term).name)), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+fn emit_kill_abnormal_named(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    concat(concat(x86_isa@x86_mov("X0", "X9"), asm_bl("silica_rt_actor_kill_abnormal_named")), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+fn emit_runtime_binary(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    concat(concat(stage_x0_x1("X9", "X10"), runtime_call_asm(sir_term_root_node(term).name)), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))
+}
+
+// timer_cast(target, message) (the inner half of send_after; prims_actors_timer_asm): the message travels
+// in a mailbox buffer like a cast's (`deep` is send_buffer_copy_asm's code; X2 = bytes, X3 = block through
+// cast_buffer_args_asm; the Mac emitter's stage 4e form). silica_rt_timer_prepare keeps the block in the
+// timer record; the fire hands it to the receiver's node (silica_rt_actor_cast_flagged_buffered) and a
+// timer that will not deliver frees it with the record. Before the 2026-11-03 port the message was walked
+// into the sender's heap and the record carried a release thunk, always 0 since phase 2.
+fn emit_timer_cast(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    concat(deep, concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), concat(asm_bl("silica_rt_timer_prepare"), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))))
+}
+
+// call_with_timeout(actor, message, timeout_ms) (spec §16.1.1.2) is two prims, as send_after is
+// (sir_generator actor_calls build_call_timed_prepare_prim / build_call_with_timeout_prim).
+// The inner call_timed_prepare(target, message) is a message prim: X11 = the target, X10 = the message,
+// copied into a mailbox buffer exactly as a call's (`deep` is send_buffer_copy_asm's code; X2 = bytes,
+// X3 = block through cast_buffer_args_asm). silica_rt_call_timed_prepare keeps the four words in a 32 B
+// record (prims_actors_timer_asm) and answers it as an int64, the outer prim's right operand.
+fn emit_call_timed_prepare(dest: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, deep: string) -> string {
+    concat(deep, concat(concat(stage_x0_x1("X11", "X10"), cast_buffer_args_asm(deep)), concat(asm_bl("silica_rt_call_timed_prepare"), mov_dest_from_x0_for_type(dest, sir_term_root_node(term).type_name))))
+}
+
+// The outer call_with_timeout(timeout_ms, prepared): X9 = the limit (uint64), X10 = the prepared record.
+// silica_rt_actor_call_timed(X0 = prepared, X1 = timeout_ms) -> X0 = the reply, X1 = 1 replied, 0 timed
+// out (rdi, rsi); a target that is dead or ends before replying raises actor_not_found inside, as call()
+// does. A composite reply lies in this frame below the pre-call rsp exactly as after call()
+// (emit_actor_call_entry), so the site records the pre-call rsp at [rbp - 16] and always adopts (L_adopt
+// restores the pre-call rsp when nothing was placed: a scalar reply, a timeout; it changes only rax, r12,
+// r13, xmm8 and xmm9, so X0 and X1 survive it). The result is one word, the sum's representation
+// (term_case_patterns: an atom index or a tuple pointer): on a reply a 16 B block of this frame's dynamic
+// part (L_dyn_alloc: rax = bytes in, the block out; it keeps X0-X8) holding [the atom :reply, the reply
+// word], the layout of the tuple variant `(:reply, R)` (every element one word; a composite R is the
+// pointer to its adopted copy); on a timeout the atom :timeout. atom_table collect_atoms_from_term interns
+// both atoms for this prim.
+fn emit_call_with_timeout(dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    reply_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":reply");
+    timeout_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":timeout");
+    call_asm: string <- concat(stage_x0_x1("X10", "X9"), concat("    mov QWORD PTR [rbp - 16], rsp\n", concat(asm_bl("silica_rt_actor_call_timed"), "    call L_adopt\n")));
+    reply_asm: string <- concat("    test rsi, rsi\n    jz 8f\n    mov rdx, rdi\n    mov eax, 16\n    call L_dyn_alloc\n    mov QWORD PTR [rax], ", concat(atom_table@int64_to_decimal_string(reply_idx), "\n    mov QWORD PTR [rax + 8], rdx\n    mov rdi, rax\n    jmp 9f\n"));
+    timeout_asm: string <- concat("8:\n    mov rdi, ", concat(atom_table@int64_to_decimal_string(timeout_idx), "\n9:\n"));
+    concat(concat(call_asm, concat(reply_asm, timeout_asm)), mov_dest_from_x0_for_type(dest, "int64"))
+}
+
+// cancel_timer(timer) -> :cancelled | :not_found (spec §22.14.2): the runtime answers 0 or 1.
+fn emit_cancel_timer_with_atoms(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    c_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":cancelled");
+    nf_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":not_found");
+    call_asm: string <- concat(x86_isa@x86_mov("X0", "X9"), asm_bl(runtime_label("cancel_timer")));
+    map_asm: string <- concat(x86_isa@x86_movi("X12", c_idx), select_eq_idx("X12", nf_idx, "X0", "#1"));
+    concat(concat(call_asm, map_asm), x86_isa@x86_mov(gpr_x_view(dest), "X12"))
+}
+
+// The builtins whose spec result is only ever :ok (spec §15.4.8, §20.3, §22.4): link, demonitor,
+// add_child, kill_abnormal, register_failure_reporter, unpin_actor, register_actor, and the trial
+// hooks failure_release and supervision_ingress_enqueue. The runtime returns 0 from each; the atom
+// is answered here. Before 2026-10-09 the program received that 0, which is :efficiency, the first
+// atom of the fixed prefix (atoms/atom_table.silica seed_actor_runtime_atoms).
+fn always_ok_prim(name: string) -> boolean {
+    name == "link" or name == "unlink" or name == "demonitor" or name == "set_actor_watch_limit" or name == "add_child" or name == "kill_abnormal" or name == "stop_self_normal" or name == "stop_self_explicit" or name == "register_failure_reporter" or name == "unpin_actor" or name == "register_actor" or name == "failure_release" or name == "supervision_ingress_enqueue"
+}
+
+// Builtins whose spec result is an atom answer the program's own atom indices (spec §15.1.2, §22.10).
+// The runtime returns small codes (0 success, then the error atoms in spec order) because atom indices
+// are per executable; this site maps each code to the index the atom has in this program's table,
+// as the ESP32-S3_raw emitter does. atom_table collect_atoms_from_term interns the result atoms of
+// these prims, so every index exists; an index below 0 would mean the table is missing one, and no
+// compare is emitted for it. Every other actor prim keeps its emit_prim_op emission.
+fn imm_of_index(n: int64) -> string {
+    concat("#", atom_table@int64_to_decimal_string(n))
+}
+
+// dst <- (a == b) ? imm : dst.
+fn select_eq(dst: string, imm: string, a: string, b: string) -> string {
+    x86_isa@x86_cmp_select(dst, imm, dst, "EQ", a, b)
+}
+
+// dst <- (a == b) ? the atom at idx : dst; nothing when the atom is not in the table.
+fn select_eq_idx(dst: string, idx: int64, a: string, b: string) -> string {
+    case idx < 0 of {
+        true -> "";
+        false -> select_eq(dst, imm_of_index(idx), a, b)
+    }
+}
+
+// migrate_actor(ref, core) -> :ok | :invalid_target | :actor_not_found | :migration_blocked: codes 0..3.
+fn emit_migrate_actor_with_atoms(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    ok_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":ok");
+    inv_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":invalid_target");
+    nf_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":actor_not_found");
+    blk_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":migration_blocked");
+    call_asm: string <- concat(stage_x0_x1("X9", "X10"), asm_bl(runtime_label("migrate_actor")));
+    map_asm: string <- concat(x86_isa@x86_movi("X12", ok_idx), concat(select_eq_idx("X12", inv_idx, "X0", "#1"), concat(select_eq_idx("X12", nf_idx, "X0", "#2"), select_eq_idx("X12", blk_idx, "X0", "#3"))));
+    concat(concat(call_asm, map_asm), x86_isa@x86_mov(gpr_x_view(dest), "X12"))
+}
+
+// set_actor_priority(ref, level) -> :ok | :actor_not_found (spec §22.10). The level is the atom type
+// priority_level = :low | :normal | :high; the runtime takes 0 low, 1 normal, 2 high in X1, so the
+// program's atom indices are mapped to the levels first (an unknown atom is normal, as the runtime
+// treats any other value), and the runtime's 0 / 1 result is mapped back.
+fn emit_set_actor_priority_with_atoms(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    ok_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":ok");
+    nf_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":actor_not_found");
+    low_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":low");
+    high_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":high");
+    low_sel: string <- case low_idx < 0 of { true -> ""; false -> select_eq("X1", "#0", "X10", imm_of_index(low_idx)) };
+    high_sel: string <- case high_idx < 0 of { true -> ""; false -> select_eq("X1", "#2", "X10", imm_of_index(high_idx)) };
+    to_code: string <- concat(x86_isa@x86_movi("X1", 1), concat(low_sel, high_sel));
+    call_asm: string <- concat(x86_isa@x86_mov("X0", "X9"), asm_bl(runtime_label("set_actor_priority")));
+    map_asm: string <- concat(x86_isa@x86_movi("X12", ok_idx), select_eq_idx("X12", nf_idx, "X0", "#1"));
+    concat(concat(concat(to_code, call_asm), map_asm), x86_isa@x86_mov(gpr_x_view(dest), "X12"))
+}
+
+// set_scheduler_policy(policy) -> :ok | :invalid_policy: the order in which the ready actors of one
+// carrier are dispatched (actor_memory_budget_plan.md item N stage 4; the policies are the ESP32-S3_raw
+// runtime's, design_documents/ports/esp32s3_xtensa_port.md §8.10). The policy atom arrives in X9; the
+// runtime takes a code (0 :priority_fifo, 1 :round_robin, 2 :weighted_fair, 3 :lottery, anything else
+// rejected) and answers 0 :ok or 1 :invalid_policy, so this site maps the program's atom indices to
+// the codes before the call and the code back to an atom after it, as the ESP32-S3_raw emitter does.
+// An atom the program never names has index -1 and gets no compare (X9 cannot hold it); the code
+// then stays 4, rejected. Every carrier reads the policy at its next push or pop; a dangerous actor's
+// own thread is scheduled by the OS and takes no part.
+fn policy_atom_to_code(table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, lexeme: string, code: int64) -> string {
+    idx: int64 <- atom_table@atom_lexeme_to_index(table, lexeme);
+    case idx < 0 of {
+        true -> "";
+        false -> select_eq("X0", imm_of_index(code), "X9", imm_of_index(idx))
+    }
+}
+
+fn emit_set_scheduler_policy_with_atoms(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    ok_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":ok");
+    inv_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":invalid_policy");
+    to_code: string <- concat(x86_isa@x86_movi("X0", 4), concat(concat(policy_atom_to_code(table, ":priority_fifo", 0), policy_atom_to_code(table, ":round_robin", 1)), concat(policy_atom_to_code(table, ":weighted_fair", 2), policy_atom_to_code(table, ":lottery", 3))));
+    call_asm: string <- asm_bl(runtime_label("set_scheduler_policy"));
+    map_asm: string <- concat(x86_isa@x86_movi("X12", ok_idx), select_eq_idx("X12", inv_idx, "X0", "#1"));
+    concat(concat(concat(to_code, call_asm), map_asm), x86_isa@x86_mov(gpr_x_view(dest), "X12"))
+}
+
+fn emit_prim_op_with_atoms(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, outer_reg: string) -> string {
+    ok_idx: int64 <- atom_table@atom_lexeme_to_index(table, ":ok");
+    case sir_term_root_node(term).name of {
+        // register_failure_reporter calls the caller unit's region_dump_limit, so its label needs the
+        // caller's module: outer_reg carries |_lm=module (emitter_core), as for any unqualified local call.
+        "register_failure_reporter" -> emit_register_failure_reporter(dest, term, caller_module_from_outer_reg(outer_reg));
+        // The actor-boundary operands (region design Q18): the copy decisions need the function's
+        // markers (outer_reg) and the atom table (sum tags and record shapes in the descriptors).
+        "send" -> emit_send(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "actor_call" -> emit_actor_call(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "actor_call_registered" -> emit_actor_call_registered(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "actor_cast" -> emit_actor_cast(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "timer_cast" -> emit_timer_cast(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        // call_with_timeout (spec §16.1.1.2): the inner prim copies the message as a call's, the outer
+        // waits with the limit and builds the (:reply, v) | :timeout value (needs the atom table).
+        "call_timed_prepare" -> emit_call_timed_prepare(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "call_with_timeout" -> emit_call_with_timeout(dest, table);
+        "actor_cast_device" -> emit_actor_cast(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "actor_cast_registered" -> emit_actor_cast_registered(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "actor_cast_dangerous_registered" -> emit_actor_cast_dangerous_registered(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "actor_cast_device_registered" -> emit_actor_cast_device_registered(dest, term, send_buffer_copy_asm(term, outer_reg, table));
+        "spawn" -> emit_spawn(dest, term, "spawn", spawn_state_desc_asm(term, outer_reg, table, "X6"));
+        "spawn_dangerous" -> emit_spawn(dest, term, "spawn_dangerous", spawn_state_desc_asm(term, outer_reg, table, "X6"));
+        "spawn_device" -> emit_spawn(dest, term, "spawn_device", spawn_state_desc_asm(term, outer_reg, table, "X6"));
+        "spawn_registered" -> emit_spawn_registered(dest, term, "silica_rt_register_actor_named", "spawn_registered", spawn_state_desc_asm(term, outer_reg, table, "X6"));
+        "spawn_dangerous_registered" -> emit_spawn_registered(dest, term, "silica_rt_register_dangerous_actor_named", "spawn_dangerous_registered", spawn_state_desc_asm(term, outer_reg, table, "X6"));
+        "spawn_device_registered" -> emit_spawn_registered(dest, term, "silica_rt_register_device_actor_named", "spawn_device_registered", spawn_state_desc_asm(term, outer_reg, table, "X6"));
+        "spawn_linked" -> emit_spawn_linked(dest, term, spawn_state_desc_asm(term, outer_reg, table, "X7"));
+        "migrate_actor" -> emit_migrate_actor_with_atoms(term, dest, table);
+        "cancel_timer" -> emit_cancel_timer_with_atoms(term, dest, table);
+        "set_actor_priority" -> emit_set_actor_priority_with_atoms(term, dest, table);
+        "set_scheduler_policy" -> emit_set_scheduler_policy_with_atoms(term, dest, table);
+        _: string -> case always_ok_prim(sir_term_root_node(term).name) of {
+            true -> concat(emit_prim_op(term, dest), x86_isa@x86_movi(gpr_x_view(dest), ok_idx));
+            false -> concat(emit_prim_op(term, dest), core_capabilities_none_asm(term, dest, table))
+        }
+    }
+}
+
+// get_core_capabilities(core) -> :no_such_core | core_info (spec §22.10). The runtime answers 0 for a core
+// id that names no core (and builds no record); this site answers the program's own index of the atom
+// :no_such_core for it, as the placement prims map their codes (atom_table collect_atoms_from_term interns
+// the atom for the prim). Empty for every other prim.
+fn core_capabilities_none_asm(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    case sir_term_root_node(term).name == "get_core_capabilities" of {
+        false -> "";
+        true -> select_eq_idx(gpr_x_view(dest), atom_table@atom_lexeme_to_index(table, ":no_such_core"), gpr_x_view(dest), "#0")
+    }
+}
+
+fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    case sir_term_root_node(term).name of {
+        "spawn" -> emit_spawn(dest, term, "spawn", spawn_no_desc("X6"));
+        "spawn_dangerous" -> emit_spawn(dest, term, "spawn_dangerous", spawn_no_desc("X6"));
+        "spawn_registered" -> emit_spawn_registered(dest, term, "silica_rt_register_actor_named", "spawn_registered", spawn_no_desc("X6"));
+        "spawn_dangerous_registered" -> emit_spawn_registered(dest, term, "silica_rt_register_dangerous_actor_named", "spawn_dangerous_registered", spawn_no_desc("X6"));
+        "spawn_device" -> emit_spawn(dest, term, "spawn_device", spawn_no_desc("X6"));
+        "spawn_device_registered" -> emit_spawn_registered(dest, term, "silica_rt_register_device_actor_named", "spawn_device_registered", spawn_no_desc("X6"));
+        "spawn_registered_supervisor" -> emit_spawn_registered_supervisor(dest, term);
+        "spawn_linked" -> emit_spawn_linked(dest, term, spawn_no_desc("X7"));
+        "send" -> emit_send(dest, term, "");
+        "actor_call" -> emit_actor_call(dest, term, "");
+        "actor_call_registered" -> emit_actor_call_registered(dest, term, "");
+        "actor_cast" -> emit_actor_cast(dest, term, "");
+        "actor_cast_device" -> emit_actor_cast(dest, term, "");
+        "actor_cast_registered" -> emit_actor_cast_registered(dest, term, "");
+        "actor_cast_dangerous_registered" -> emit_actor_cast_dangerous_registered(dest, term, "");
+        "actor_cast_device_registered" -> emit_actor_cast_device_registered(dest, term, "");
+        "self" -> emit_self(dest, term);
+        "recv" -> emit_recv(dest, term);
+        "link" -> emit_runtime_unary(dest, term);
+        "unlink" -> emit_runtime_unary(dest, term);
+        "add_child" -> emit_runtime_binary(dest, term);
+        "monitor" -> emit_runtime_unary(dest, term);
+        "demonitor" -> emit_runtime_unary(dest, term);
+        "supervision_ingress_enqueue" -> emit_runtime_binary(dest, term);
+        "supervision_wait_and_drain_one" -> emit_runtime_nullary(dest, term);
+        "child_table_first_ref" -> emit_runtime_nullary(dest, term);
+        "child_table_row_ref" -> emit_runtime_unary(dest, term);
+        "failure_reason_tag" -> emit_runtime_unary(dest, term);
+        "failure_reason_key" -> emit_runtime_unary(dest, term);
+        "failure_reason_atom" -> emit_runtime_unary(dest, term);
+        "failure_agent_type" -> emit_runtime_unary(dest, term);
+        "failure_release" -> emit_runtime_unary(dest, term);
+        "get_cpu_topology" -> emit_runtime_nullary(dest, term);
+        "get_efficiency_cores" -> emit_runtime_nullary(dest, term);
+        "get_performance_cores" -> emit_runtime_nullary(dest, term);
+        "get_core_capabilities" -> emit_runtime_unary(dest, term);
+        "pin_actor_to_core" -> emit_runtime_binary(dest, term);
+        "pin_actor_to_efficiency_core" -> emit_runtime_unary(dest, term);
+        "pin_actor_to_performance_core" -> emit_runtime_unary(dest, term);
+        "pin_actor_realtime" -> emit_runtime_binary(dest, term);
+        "remove_actor" -> emit_runtime_unary(dest, term);
+        "register_actor" -> emit_runtime_unary(dest, term);
+        "get_registry_actor" -> emit_runtime_nullary(dest, term);
+        "get_pid_registry" -> emit_runtime_nullary(dest, term);
+        "pin_actor_to_numa_node" -> emit_runtime_binary(dest, term);
+        "unpin_actor" -> emit_runtime_unary(dest, term);
+        "set_actor_priority" -> emit_runtime_binary(dest, term);
+        "set_actor_watch_limit" -> emit_runtime_binary(dest, term);
+        "set_scheduler_policy" -> emit_runtime_unary(dest, term);
+        "get_actor_memory_usage" -> emit_runtime_unary(dest, term);
+        "migrate_actor" -> emit_runtime_binary(dest, term);
+        "start_child" -> emit_runtime_unary(dest, term);
+        "supervisor_add_child" -> emit_supervisor_add_child(dest, term);
+        "supervisor_remove_child" -> emit_runtime_binary(dest, term);
+        "supervisor_restart_child" -> emit_runtime_binary(dest, term);
+        "supervisor_terminate_child" -> emit_runtime_binary(dest, term);
+        "supervisor_set_report_sink" -> emit_runtime_binary(dest, term);
+        "supervisor_terminate_actor" -> emit_runtime_binary(dest, term);
+        "supervisor_op_tag" -> emit_runtime_binary(dest, term);
+        "supervisor_op_error" -> emit_runtime_binary(dest, term);
+        "supervisor_op_child" -> emit_runtime_unary(dest, term);
+        "supervisor_child_error" -> emit_runtime_binary(dest, term);
+        "supervisor_which_children" -> emit_runtime_unary(dest, term);
+        "supervisor_count_children" -> emit_runtime_unary(dest, term);
+        "supervisor_get_child" -> emit_runtime_binary(dest, term);
+        "supervisor_get_child_info" -> emit_runtime_binary(dest, term);
+        "supervisor_get_child_id" -> emit_runtime_binary(dest, term);
+        "supervisor_get_child_agent_type" -> emit_runtime_binary(dest, term);
+        "supervisor_get_child_restart" -> emit_runtime_binary(dest, term);
+        // An identity can be numerically small, so the runtime can no longer tell an atom from a
+        // reference by its value (spec 15.1.4): the atom form has its own entry.
+        "kill_abnormal" -> case sir_term_root_node(sir_term_at(term, sir_term_root_node(term).inner)).type_name == "actor_ref" of {
+            true -> emit_runtime_unary(dest, term);
+            false -> emit_kill_abnormal_named(dest, term)
+        };
+        // §15.1.2.3: stop_self ends the calling actor at its next dispatch boundary (the runtime answers 0,
+        // the atom :ok is answered above); fail_self never returns, so nothing after its call matters.
+        "stop_self_normal" -> emit_runtime_nullary(dest, term);
+        "stop_self_explicit" -> emit_runtime_unary(dest, term);
+        "fail_self" -> emit_runtime_unary(dest, term);
+        "register_failure_reporter" -> emit_register_failure_reporter(dest, term, "main");
+        "wait_for_exit" -> emit_runtime_nullary(dest, term);
+        "cast_exit" -> emit_runtime_unary(dest, term);
+        // actor_carrier_index(ref) -> int64: test-only (item N stage 3), hosted carrier runtime only
+        // (-1 for a dangerous actor, which has a thread of its own).
+        "actor_carrier_index" -> emit_runtime_unary(dest, term);
+        // Clocks and timers (spec §22.14): the clocks are nullary, send_after takes the delay (X9) and
+        // the prepared timer record (X10), timer_cast is a message prim (its atom-free form here),
+        // cancel_timer is answered with atoms above.
+        "monotonic_time" -> emit_runtime_nullary(dest, term);
+        "current_time" -> emit_runtime_nullary(dest, term);
+        "program_args" -> emit_runtime_nullary(dest, term);
+        "send_after" -> emit_runtime_binary(dest, term);
+        "timer_cast" -> emit_timer_cast(dest, term, "");
+        "cancel_timer" -> emit_runtime_unary(dest, term);
+        "call_timed_prepare" -> emit_call_timed_prepare(dest, term, "");
+        "stack_policy" -> emit_stack_policy(dest, term);
+        // state_area_bytes() -> int64: ACB #568 (state bytes live) of the calling actor; 0 outside an actor.
+        "state_area_bytes" -> emit_runtime_nullary(dest, term);
+        // compact_state() (decision 40): the runtime sets the request only under :compact_on_request.
+        "compact_state" -> emit_runtime_nullary(dest, term);
+        "state_policy" -> emit_state_policy(dest, term);
+        "spawn_policy_join" -> emit_spawn_policy_join(dest);
+        _: string -> concat(concat(".error \"unsupported actor prim: ", concat(sir_term_root_node(term).name, "\"\n")), "\n")
+    }
+}

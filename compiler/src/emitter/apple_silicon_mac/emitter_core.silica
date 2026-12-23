@@ -69,6 +69,7 @@ use ffi_foreign;
 
 export emit_module/1;
 export unsupported_prim_reason/1;
+export unsupported_device_element_reason/1;
 export pin_literal_reason/2;
 export pin_literal_code/2;
 export target_name/0;
@@ -672,8 +673,8 @@ fn bind_reg_for_param(param_types: string, idx: int64, ptype: string, string_sha
 // handle stays in its ABI home register, and a later statement's result landing
 // in X0 silently replaces it -- alloc_buf(r, n) after alloc_ref(r, n) then passes
 // the ref, not the region.
-// A device_window is the same kind of handle. It never reaches codegen on this target (device prims
-// are refused, device spec §10); it is classified here so the four emitters agree.
+// A device_window is the same kind of handle on a raw target; this target refuses the type before
+// emit (E2220, unsupported_device_element_reason), so it is not classified here.
 fn type_name_is_region_handle(ptype: string) -> boolean {
     n: int64 <- length_bytes(ptype);
     (n >= 7 and substring(ptype, 0, 7) == "region(")
@@ -681,7 +682,6 @@ fn type_name_is_region_handle(ptype: string) -> boolean {
         or (n >= 4 and substring(ptype, 0, 4) == "ref(")
         or (n >= 4 and substring(ptype, 0, 4) == "buf(")
         or (n >= 9 and substring(ptype, 0, 9) == "buf_view(")
-        or (n >= 14 and substring(ptype, 0, 14) == "device_window(")
 }
 
 fn is_gpr64_param_type(ptype: string) -> boolean {
@@ -3445,7 +3445,7 @@ fn emit_sir_function(fn_val: { name: string, return_type: string, effects: strin
         // stores the actor_ref in _silica_pid_registry_ref.
         is_program_main: boolean <- fn_val.name == "main" or fn_val.name == "main.main";
         registry_init_inject: string <- case is_program_main of {
-            true -> concat(program_args_capture_asm(fn_val.body.nodes), "    ADRP X28, _silica_rt_stack_ctx_unbounded@PAGE\n    ADD X28, X28, _silica_rt_stack_ctx_unbounded@PAGEOFF\n    BL _silica_pid_registry_init\n    BL _silica_dangerous_pid_registry_init\n    BL _silica_device_pid_registry_init\n");
+            true -> concat(program_args_capture_asm(fn_val.body.nodes), "    ADRP X28, _silica_rt_stack_ctx_unbounded@PAGE\n    ADD X28, X28, _silica_rt_stack_ctx_unbounded@PAGEOFF\n    BL _silica_pid_registry_init\n    BL _silica_dangerous_pid_registry_init\n");
             false -> ""
         };
         // A function whose body IS a tuple literal used to get |_tuple_sret=X8, making the make store its
@@ -3599,12 +3599,18 @@ fn main_returns_float16(name: string, return_type: string) -> boolean {
 }
 
 // Capability query for the driver's pre-emit rejection pass (device spec §10; peek/poke plan items
-// 10-11): "" when this target lowers the prim, otherwise one line saying why it cannot.
+// 10-11): "" when this target lowers the prim, otherwise one line saying why it cannot. This target is
+// OS-hosted, so every device prim is refused (E2220): the poke prims and the device-worker intrinsics
+// (spawn_device, spawn_device_registered, cast_device, cast_device_registered, under their SIR names).
 fn unsupported_prim_reason(prim_name: string) -> string {
     case prim_name of {
-        "map_device" -> "this target cannot reach a device (silica_device_actor_specification.md §10)";
-        "peek" -> "this target cannot reach a device (silica_device_actor_specification.md §10)";
-        "poke" -> "this target cannot reach a device (silica_device_actor_specification.md §10)";
+        "map_device" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "peek" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "poke" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "spawn_device" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "spawn_device_registered" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "actor_cast_device" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "actor_cast_device_registered" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
         "pin_mode" -> "this target has no GPIO pins (board_pin_builtins_design.md §4)";
         "pin_pull" -> "this target has no GPIO pins (board_pin_builtins_design.md §4)";
         "pin_write" -> "this target has no GPIO pins (board_pin_builtins_design.md §4)";
@@ -3622,6 +3628,23 @@ fn pin_literal_reason(prim_name: string, pin_text: string) -> string {
 
 fn pin_literal_code(prim_name: string, pin_text: string) -> string {
     ""
+}
+
+// Capability query for the device elements that are not prims (sir_target_verify; device spec §10):
+// "" when this target compiles the element, otherwise one line saying why it cannot. This target is
+// OS-hosted and refuses every one (E2220): a supervisor child with `flavor: :device`
+// ("device_child_flavor"), the `register_rwr` effect, the types `device_window` and `device_actor_ref`,
+// and a device description `impl fn registers` ("device_description"). With no device worker on this
+// target, nothing owns an interrupt, so the `:irq` delivery of §9 has no receiver here either.
+fn unsupported_device_element_reason(element: string) -> string {
+    case element of {
+        "device_child_flavor" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "register_rwr" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "device_window" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "device_actor_ref" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        "device_description" -> "device constructs need a raw target: this target is OS-hosted and cannot reach a device (silica_device_actor_specification.md §10)";
+        _: string -> ""
+    }
 }
 
 // The emit target this compiler was built for (emitter/<TARGET>/), for diagnostics.
