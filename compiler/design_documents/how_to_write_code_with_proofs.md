@@ -31,80 +31,87 @@ Nobody types the Unicode symbols by hand. The LLM writes them, so the rules use 
 
 This is every symbol a rule may use. The set is a draft, like the rest of the notation. Each symbol's example is a single line that could appear above or below a rule line.
 
+Typing the symbols: editor input methods for VS Code, Emacs and Vim are in `proof_symbol_input/` (the README has loading instructions for macOS, Windows and Linux). Type a backslash abbreviation such as `\vdash` to get `⊢`.
+
+- [README with the abbreviation table and loading instructions](../../proof_symbol_input/README.md)
+- [VS Code snippets](../../proof_symbol_input/vscode/silica-proof-symbols.code-snippets)
+- [Emacs input method](../../proof_symbol_input/emacs/silica-proof-input.el)
+- [Vim and Neovim mappings](../../proof_symbol_input/vim/silica_proof_symbols.vim)
+
 Silica is functional: there are no objects, methods or mutable fields. A rule talks about values, pure function results, records, tuples, lists, atoms, regions and actors, using Silica's own terms. A behaviour is a function from a message and the old state to a reply and the new state, so the rules for actors are rules about that function.
 
 ### Rule structure
 
-| Symbol | Meaning | Example |
-|---|---|---|
-| `─────` (rule line) | Separates premises (above) from the conclusion (below) | `Γ ⊢ n : int64` above the line, `Γ ⊢ double(n) : int64` below it |
-| `name` after the line | The rule's name: the function or behaviour it describes | `───── double` |
-| (space between premises) | "and": every premise must hold | `Γ ⊢ a : int64    Γ ⊢ b : int64` |
-| `Γ` | The context: the bindings and facts known at this point | `Γ ⊢ x : int64` |
-| `⊢` | "proves": what is on the right holds in the context on the left | `Γ ⊢ x ≥ 0` |
-| `:` | "has type", with the type written in Silica syntax | `Γ ⊢ xs : List[int64, mem(normal)]` |
-| `,` (in Γ) | Extends the context with one more binding or fact | `Γ, x : int64 ⊢ x + 1 : int64` |
-| `₁ ₂ … ₙ` | Subscripts number similar items | `Γ ⊢ e₁ : T₁    Γ ⊢ e₂ : T₂` |
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `─────` (rule line) | Separates premises (above) from the conclusion (below) | `Γ ⊢ n : int64` above the line, `Γ ⊢ double(n) : int64` below it | `\rule` | AltGr/Option+H |
+| `name` after the line | The rule's name: the function or behaviour it describes | `───── double` | ASCII | ASCII |
+| (space between premises) | "and": every premise must hold | `Γ ⊢ a : int64    Γ ⊢ b : int64` | ASCII | ASCII |
+| `Γ` | The context: the bindings and facts known at this point | `Γ ⊢ x : int64` | `\Gamma` | AltGr/Option+G |
+| `⊢` | "proves": what is on the right holds in the context on the left | `Γ ⊢ x ≥ 0` | `\vdash` | AltGr/Option+Backslash |
+| `:` | "has type", with the type written in Silica syntax | `Γ ⊢ xs : List[int64, mem(normal)]` | ASCII | ASCII |
+| `,` (in Γ) | Extends the context with one more binding or fact | `Γ, x : int64 ⊢ x + 1 : int64` | ASCII | ASCII |
+| `₁ ₂ … ₙ` | Subscripts number similar items | `Γ ⊢ e₁ : T₁    Γ ⊢ e₂ : T₂` | `\_1` `\_2` `\_n` | AltGr/Option+1, 2, 3 |
 
 ### Comparison
 
-| Symbol | Meaning | Example |
-|---|---|---|
-| `=` | Equal. With a tuple or sum pattern on one side it also names the parts, as Silica's case patterns do | `Γ ⊢ counter(msg, s) = (:no_reply, t)` |
-| `≠` | Not equal | `Γ ⊢ divisor ≠ 0` |
-| `<` | Less than | `Γ ⊢ i < length(xs)` |
-| `≤` | Less than or equal; may be chained | `Γ ⊢ lo ≤ clamp(x, lo, hi) ≤ hi` |
-| `>` | Greater than | `Γ ⊢ timeout_ms > 0` |
-| `≥` | Greater than or equal | `Γ ⊢ abs(x) ≥ 0` |
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `=` | Equal. With a tuple or sum pattern on one side it also names the parts, as Silica's case patterns do | `Γ ⊢ counter(msg, s) = (:no_reply, t)` | ASCII | ASCII |
+| `≠` | Not equal | `Γ ⊢ divisor ≠ 0` | `\ne` | AltGr/Option+Slash |
+| `<` | Less than | `Γ ⊢ i < length(xs)` | ASCII | ASCII |
+| `≤` | Less than or equal; may be chained | `Γ ⊢ lo ≤ clamp(x, lo, hi) ≤ hi` | `\le` | AltGr/Option+Comma |
+| `>` | Greater than | `Γ ⊢ timeout_ms > 0` | ASCII | ASCII |
+| `≥` | Greater than or equal | `Γ ⊢ abs(x) ≥ 0` | `\ge` | AltGr/Option+Period |
 
 ### Arithmetic
 
-| Symbol | Meaning | Example |
-|---|---|---|
-| `+` | Addition | `Γ ⊢ t.count = s.count + 1` |
-| `−` | Subtraction | `Γ ⊢ length(xs.tail) = length(xs) − 1` |
-| `·` | Multiplication by a constant (linear arithmetic only) | `Γ ⊢ double(n) = 2 · n` |
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `+` | Addition | `Γ ⊢ t.count = s.count + 1` | ASCII | ASCII |
+| `−` | Subtraction | `Γ ⊢ length(xs.tail) = length(xs) − 1` | `\minus` | AltGr/Option+Minus |
+| `·` | Multiplication by a constant (linear arithmetic only) | `Γ ⊢ double(n) = 2 · n` | `\cdot` | AltGr/Option+8 |
 
 ### Logic
 
-| Symbol | Meaning | Example |
-|---|---|---|
-| `∧` | And, inside one proposition | `Γ ⊢ 0 ≤ i ∧ i < length(xs)` |
-| `∨` | Or | `Γ ⊢ r = :ok ∨ r = :timeout` |
-| `¬` | Not | `Γ ⊢ ¬ xs.is_nil` |
-| `⇒` | Implies | `Γ ⊢ x ≥ 0 ⇒ abs(x) = x` |
-| `⇔` | If and only if | `Γ ⊢ xs.is_nil ⇔ length(xs) = 0` |
-| `⊤` | True: always holds | `Γ ⊢ ⊤` (a rule with no real premise) |
-| `⊥` | False: never holds | `Γ, x < 0, x ≥ 0 ⊢ ⊥` (the case cannot happen) |
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `∧` | And, inside one proposition | `Γ ⊢ 0 ≤ i ∧ i < length(xs)` | `\and` | AltGr/Option+A |
+| `∨` | Or | `Γ ⊢ r = :ok ∨ r = :timeout` | `\or` | AltGr/Option+O |
+| `¬` | Not | `Γ ⊢ ¬ xs.is_nil` | `\neg` | AltGr/Option+Shift+1 |
+| `⇒` | Implies | `Γ ⊢ x ≥ 0 ⇒ abs(x) = x` | `\Rightarrow` | AltGr/Option+Equals |
+| `⇔` | If and only if | `Γ ⊢ xs.is_nil ⇔ length(xs) = 0` | `\Leftrightarrow` | AltGr/Option+Shift+Equals |
+| `⊤` | True: always holds | `Γ ⊢ ⊤` (a rule with no real premise) | `\top` | AltGr/Option+T |
+| `⊥` | False: never holds | `Γ, x < 0, x ≥ 0 ⊢ ⊥` (the case cannot happen) | `\bot` | AltGr/Option+Shift+T |
 
 ### Quantifiers
 
 Only bounded forms are allowed, over an integer range or the elements of a list, so the compiler can decide them.
 
-| Symbol | Meaning | Example |
-|---|---|---|
-| `∀` | For every | `Γ ⊢ ∀ i ∈ [0, length(xs)) . list_at(xs, i) ≥ 0` |
-| `∃` | There is at least one | `Γ ⊢ ∃ i ∈ [0, length(xs)) . list_at(xs, i) = key` |
-| `.` (after a quantifier) | Separates the quantifier's variable from its body. A `.` followed by a field name is Silica field access | `∀ y ∈ ys . y > 0` |
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `∀` | For every | `Γ ⊢ ∀ i ∈ [0, length(xs)) . list_at(xs, i) ≥ 0` | `\forall` | AltGr/Option+Shift+A |
+| `∃` | There is at least one | `Γ ⊢ ∃ i ∈ [0, length(xs)) . list_at(xs, i) = key` | `\exists` | AltGr/Option+X |
+| `.` (after a quantifier) | Separates the quantifier's variable from its body. A `.` followed by a field name is Silica field access | `∀ y ∈ ys . y > 0` | ASCII | ASCII |
 
 ### Membership and ranges
 
-| Symbol | Meaning | Example |
-|---|---|---|
-| `∈` | Is an element of a list, range or atom set | `Γ ⊢ key ∈ xs` |
-| `∉` | Is not an element of | `Γ ⊢ key ∉ xs.tail` |
-| `[a, b]` | Integer range including both ends | `Γ ⊢ n ∈ [1, 10]` |
-| `[a, b)` | Integer range including a, excluding b | `Γ ⊢ i ∈ [0, length(xs))` |
-| `{ … }` | A set of atoms | `Γ ⊢ msg ∈ { :start, :stop }` |
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `∈` | Is an element of a list, range or atom set | `Γ ⊢ key ∈ xs` | `\in` | AltGr/Option+9 |
+| `∉` | Is not an element of | `Γ ⊢ key ∉ xs.tail` | `\notin` | AltGr/Option+Shift+9 |
+| `[a, b]` | Integer range including both ends | `Γ ⊢ n ∈ [1, 10]` | ASCII | ASCII |
+| `[a, b)` | Integer range including a, excluding b | `Γ ⊢ i ∈ [0, length(xs))` | ASCII | ASCII |
+| `{ … }` | A set of atoms | `Γ ⊢ msg ∈ { :start, :stop }` | ASCII | ASCII |
 
 ### Recursive types and substitution
 
 These come from the formal-verification specification, where the compiler states its own rules with them.
 
-| Symbol | Meaning | Example |
-|---|---|---|
-| `rec` | The enclosing recursive tuple type (Silica's `rec`) | `Γ ⊢ node : (int64, ref?(L, normal, rec), ref?(L, normal, rec))` |
-| `[x ↦ e]` | Substitution: every `x` replaced by `e` | `T₂[rec ↦ (T₁, rec, rec)]` |
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `rec` | The enclosing recursive tuple type (Silica's `rec`) | `Γ ⊢ node : (int64, ref?(L, normal, rec), ref?(L, normal, rec))` | ASCII | ASCII |
+| `[x ↦ e]` | Substitution: every `x` replaced by `e` | `T₂[rec ↦ (T₁, rec, rec)]` | `\mapsto` | AltGr/Option+Shift+Backslash |
 
 ## Silica terms inside a rule
 
