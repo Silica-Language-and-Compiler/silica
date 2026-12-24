@@ -745,6 +745,7 @@ Lsaf_done:
 	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rcx
 	xor	ecx, ecx
 	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_wl_any@tpoff, 1
 Lsaf_no_ctx:
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 320], 0
@@ -2302,7 +2303,10 @@ Lcmf_digit:
 # contiguous path. The block (ACB #624: 80 bytes, the first chunk's header behind it) is laid out as on
 # AArch64: +0 top, +8 span, +16 the current chunk's header, +24 the native SP (unused yet), +32 the first
 # chunk, +40 the bytes held in mapped chunks, +48 the cap (0: none), +56 the deepest chain index this
-# message reached, +64 the ACB, +72 the most bytes held. The block's top and span are the master copy:
+# message reached, +64 the ACB, +72 the most bytes held; the chain's 64-byte anchor follows (+80) and then
+# the write log's words (prims_memory L_wl_write): +144 the log head (0: empty; cleared when a dispatch
+# starts), +152 the owner frame, +168 and +176 return addresses, +184 xmm0, +192..+216 saved registers:
+# 224 bytes in all. The block's top and span are the master copy:
 # whoever re-points the running context writes the block and the two words here, and a parked actor's
 # words are reloaded from its block when it is resumed (prims_actors_carrier_asm silica_rt_ctx_resume).
 # A stale top or span can only fail an entry check (it compares with both ends of the chunk); the block
@@ -2321,6 +2325,24 @@ silica_rt_stack_span:
 	.type	silica_rt_stack_ctx, @tls_object
 	.size	silica_rt_stack_ctx, 8
 silica_rt_stack_ctx:
+	.quad	0
+# The write log's words of a thread that has no stack context (main, a thread on its own stack;
+# prims_memory L_wl_write): 224 bytes read at the offsets of a context block, +144 the log head,
+# +152 the owner frame, +168 and +176 return addresses, +184 xmm0, +192..+216 saved registers.
+	.globl	silica_rt_wl_tls
+	.type	silica_rt_wl_tls, @tls_object
+	.size	silica_rt_wl_tls, 224
+silica_rt_wl_tls:
+	.zero	224
+# Not 0 whenever the write log of the code this thread runs may hold an entry (the context block's log,
+# or the block above for a thread with no context): what a scalar call site and a clearing epilogue test.
+# A logging write sets it (prims_memory L_wl_write); every change of the context word sets it
+# (silica_rt_stack_ctx_load: the log head of the block it chose; a resume and an actor's release: 1);
+# L_wl_scalar_return clears it when it finds the log empty.
+	.globl	silica_rt_wl_any
+	.type	silica_rt_wl_any, @tls_object
+	.size	silica_rt_wl_any, 8
+silica_rt_wl_any:
 	.quad	0
 	.data
 	.p2align	3
@@ -2590,6 +2612,15 @@ silica_rt_stack_ctx_load:
 	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rcx
 	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, r8
 Lscl_ret:
+# The write log's word of this thread (silica_rt_wl_any): the log head of the block chosen above.
+	mov	rax, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	test	rax, rax
+	jnz	Lscl_wl
+	mov	rax, QWORD PTR fs:0
+	lea	rax, [rax + silica_rt_wl_tls@tpoff]
+Lscl_wl:
+	mov	rax, QWORD PTR [rax + 144]
+	mov	QWORD PTR fs:silica_rt_wl_any@tpoff, rax
 	mov	rdx, QWORD PTR [rbp - 24]
 	mov	rcx, QWORD PTR [rbp - 32]
 	mov	r8, QWORD PTR [rbp - 40]
@@ -2641,6 +2672,7 @@ Lsds_enter:
 	mov	rdi, QWORD PTR [rax + 624]
 	test	rdi, rdi
 	jz	Lsds_ctx
+	mov	QWORD PTR [rdi + 144], 0
 	mov	rcx, QWORD PTR [rdi + 80]
 	test	rcx, rcx
 	jz	Lsds_map
@@ -2656,7 +2688,7 @@ Lsds_enter:
 	jmp	Lsds_out
 Lsds_ctx:
 	mov	edi, 1
-	mov	esi, 144
+	mov	esi, 224
 	call	silica_rt_nc_calloc
 	test	rax, rax
 	jz	Lsds_no_ctx
