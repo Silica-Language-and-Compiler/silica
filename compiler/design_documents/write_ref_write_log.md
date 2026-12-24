@@ -95,6 +95,8 @@ A behaviour that writes a pointer into a ref cell of its state leaves an entry w
 
 A function that returns a frame-free scalar and may hold nodes in its frame normally zeroes everything between SP and its frame record before it returns (clear on release; `emitter_core@frame_clear_on_return_asm`). It must not do so when the log needs the frame: the caller copies young nodes out of it right after the return, and the entries lie in it. The epilogue therefore reads the log head; if the log is not empty and the owner is this frame, or a deeper frame that this frame adopted, the clear is skipped.
 
+The caller clears what the epilogue left (Lee 2026-12-24). A walk that took the log (context word +160 is 2 from the end of the log walk to the routine's end) clears in three places. First, when the scan is done, the callee's whole range: by then every node the caller keeps is a copy in the scratch block, and the final pass writes the copies over that range afterwards. When the callee stayed in one chunk that is the range from its SP to the pre-call SP; when it ran across chunks, each chunk's part is cleared in turn from the pre-call SP's chunk to the callee SP's, and the lookup table of the callee's chunks is cleared with it. Second, a scratch block that is outgrown is cleared when the walk leaves it. Third, at the routine's end, the walk's own area: its current scratch block, and up to the callee's SP its frame, its table and what a shift of the scratch block vacated; the new SP ends that range where the copies reach down into it. A chunk the destination took holds only what this walk put there, the copies and the transient area, so the walk leaves nothing of its own to clear in it. A frame that is adopted instead (§3.7) is kept whole, so nothing is released and nothing is cleared.
+
 ### 3.10 A worked example: `write_ref_young_into_older_cell`
 
 1. `main` allocates `old` in its own dynamic part and calls `attach(r, (r, old), nothing)`. `attach` returns `region(L, normal)`, a frame-free scalar word, so the site after the call is the scalar-return form.
@@ -136,7 +138,7 @@ Every `.ascomp` assembly golden of the affected targets changes, because every c
 | The return where the owner is deeper than the caller | One evacuation walk where a scalar call would have been a two-instruction drop. `L_ev_frame` sets up a 256-byte frame, scans the log, classifies each entry (4 instructions to test that the descriptor is non-zero, then the in-callee test, then the in-own-frame test), and for a live older cell scans its words by descriptor. It copies exactly the young nodes those cells reach, not the whole frame. The walk's scratch is transient, about the size of what is copied (design §3.5). |
 | Garbage | A value overwritten in a cell stays in the owner's frame until that frame returns. This is true of every run-time option in §2. |
 | Actor state | One whole-state copy for that dispatch instead of an evacuation of the new nodes: time proportional to the live state, not to the new nodes. |
-| Clear on release | A frame whose nodes are being rescued is not zeroed by its epilogue, so what the caller does not copy is released uncleared. This is a gap in clear-on-release (design §2.8) for exactly those returns. |
+| Clear on release | The callee's epilogue leaves a frame the log needs uncleared; the caller's walk clears it instead (Lee 2026-12-24: what the caller does not copy is cleared, so the memory in use reflects the computation). The cost is zeroing, 16 bytes a store, of: the callee's whole range (every chunk part of it when the callee ran across stack chunks); each scratch block the walk outgrew; and at the end the walk's own frame, lookup table and current scratch block. Every evacuation, logged or not, also runs 3 more instructions at setup to record where the walk's own area is, and clears a scratch block it outgrows. |
 | An undescribed stored type | The callee's whole frame is kept until the caller returns (§3.7), and the same at each level above while entries remain. |
 
 ### 4.3 Notes
@@ -170,7 +172,8 @@ Measured 2026-12-24 on the Mac (Apple silicon), median of 7 runs, user plus syst
 - The main thread, and any thread that runs emitted code on its own (non-chunk) stack, share one context (`_silica_rt_stack_ctx_unbounded`), so the log there assumes only `main` logs.
 - A self tail call that drops its dynamic part assumes the loop holds no log entries of its own frame. This holds because such a loop has no pointer-carrying parameter and a frame's own cells are never logged (§3.2).
 - Every `.ascomp` assembly golden of the affected targets changes, because every scalar call site changed.
-- The fast paths were sized by reading the code; §5 is empty until the benchmark run is finished.
+- The fast paths were sized by reading the code; §5 holds the measurements made so far. No trial observes the cleared memory directly: the trials show that the clearing does no harm, not that it happens.
+- A return that does not go through the log, an ordinary evacuated result, does not clear what it leaves under the new SP. That is how the evacuation behaved before this change and it is not changed here; a chunk the walk reuses for its destination can therefore hold residue of earlier calls.
 
 ## 7. Files changed and trials
 
