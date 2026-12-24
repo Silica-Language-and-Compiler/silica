@@ -1,0 +1,72 @@
+// write_ref_log_older_value
+// Checks the write log does no harm when no young data is involved: main allocates the node `older`
+// (9) and the cell `old`; the callee receives `older` as a parameter and write_refs it into `old`
+// (the value is not younger than the cell's frame). After a scrub, main reads 9 through the cell.
+// Pass prints 9, then 0 (exit status).
+
+fn first_of(c_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec))))) -> int64 {
+    (_: region(L, normal), c: ref(L, normal, (int64, ref?(L, normal, rec)))) <- c_pair;
+    sequence proc[mem(normal)]
+        w: (int64, ref?(L, normal, rec)) <- read_ref(c);
+        (v: int64, _: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- w
+    produces
+        pure v
+    end
+}
+
+fn scrub(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L2: lifetime <- fresh_lifetime();
+        c: ref(L2, normal, int64) <- alloc_ref(999 + n);
+        v: int64 <- read_ref(c);
+        rest: int64 <- case n == 0 of { true -> 0; false -> scrub(n - 1) }
+    produces
+        pure v + rest
+    end
+}
+
+fn follow(old_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec))))) -> int64 {
+    (old_region: region(L, normal), old: ref(L, normal, (int64, ref?(L, normal, rec)))) <- old_pair;
+    sequence proc[mem(normal)]
+        w: (int64, ref?(L, normal, rec)) <- read_ref(old);
+        (_: int64, next_ref: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- w;
+        out: int64 <- case next_ref of {
+            :none -> 0 - 1;
+            y: ref(L, normal, (int64, ref?(L, normal, rec))) -> first_of((old_region, y))
+        }
+    produces
+        pure out
+    end
+}
+
+fn link_older(
+    r: region(L, normal),
+    old_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec)))),
+    node_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec))))
+) -> region(L, normal) {
+    (_: region(L, normal), old: ref(L, normal, (int64, ref?(L, normal, rec)))) <- old_pair;
+    (_: region(L, normal), node: ref(L, normal, (int64, ref?(L, normal, rec)))) <- node_pair;
+    sequence proc[mem(normal)]
+        _: atom <- write_ref(old, (1, node));
+        noise: int64 <- scrub(20)
+    produces
+        pure r
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[mem(normal), device_io]
+        L: lifetime <- fresh_lifetime();
+        r: region(L, normal) <- alloc_region(normal);
+        nothing: ref?(L, normal, (int64, ref?(L, normal, rec))) <- :none;
+        older: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec(r, (9, nothing));
+        old: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec(r, (0, nothing));
+        r1: region(L, normal) <- link_older(r, (r, old), (r, older));
+        noise: int64 <- scrub(60);
+        got: int64 <- follow((r1, old));
+        print_int64(got);
+        println("")
+    produces
+        pure 0
+    end
+}

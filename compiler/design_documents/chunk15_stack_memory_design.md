@@ -590,6 +590,8 @@ Condition (c) is where decision 35 lives: a cell reached from `state` (a paramet
 
 The spec's other E2302 reading (a `ref` of a region used after the region was released) has no instance left: regions are released only at frame pops, and a ref cannot be used after its frame has popped except through a cell, which the rule above forbids.
 
+**Update (2026-12-24):** without `strict region_check;` the `write_ref` of a frame-young value into an older cell is now correct on `apple_silicon_mac`, through the write log described in [write_ref_write_log.md](write_ref_write_log.md); E2302 under the strict directive is unchanged.
+
 ### 6.4 E2300 ReferenceOutlivesRegion (stays, narrowed)
 
 Its earlier condition (a returned, sent or spawned value holding `ref` of L without `region(L)`) describes a case that evacuation now handles safely: a returned `ref?` is copied with its node (H8 is closed by evacuation, not by a rejection). What remains unsafe is a reference that leaves the frame by a path that does **not** copy:
