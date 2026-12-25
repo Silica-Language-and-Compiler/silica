@@ -124,17 +124,17 @@ not include state-chain bytes on the board.
 
 Budget, measured on compiler_addition/actor_call_record_msg (a base-suite image with trial support:
 .text 30.0 KiB, .bss 2.7 KiB): SRAM1 heap 59,312 bytes, SRAM2 arena 29,696 bytes. An actor at its first
-dispatch costs 224 bytes of SRAM1 (the 208-byte ACB and its block header) plus 2,064 + 528 bytes of chunks
+dispatch costs 240 bytes of SRAM1 (the 216-byte ACB and its block header, rounded up to the heap's 16-byte blocks) plus 2,064 + 528 bytes of chunks
 (2 KiB machine + 512 B auxiliary with their headers). Before: everything in SRAM1, 2,816 bytes an actor,
 21 actors. After: the first 11 actors' chunk pairs (28,512 bytes) and 2 more auxiliary chunks fit in SRAM2,
-so 2,816 N - 22,704 - 6,864 <= 59,312 gives 31 actors (+10, +48%). An actor with a described state also
+so 2,832 N - 22,704 - 6,864 <= 59,312 gives 31 actors (+10, +48%). An actor with a described state also
 holds a 2,064-byte state chain in SRAM1, and each queued message a 64-byte node (80 with its header) plus
 its mailbox buffer.
 
 Measured on the smoke images (2026-11-07): .text 8.5 KiB, .bss 2.7 KiB, heap 80.9 KiB
 (`0x20002bf0-0x20016800`), SRAM2 used 3 KiB of 32 before the chunk arena. An emitted base trial on the ESP32 is ~3,300 lines
 of Xtensa; the Thumb-2 form should be 10-15 KiB, leaving ~65-70 KiB of heap. Per actor at its first
-dispatch: ACB 208 B + 2 KiB machine chunk + 512 B auxiliary chunk (+ 72 B SB and 112 B row for a
+dispatch: ACB 216 B + 2 KiB machine chunk + 512 B auxiliary chunk (+ 72 B SB and 112 B row for a
 supervisor's child); chunks double to 8 KiB / 2 KiB. The base trials run four contexts (reporter,
 supervisor, worker, main's pseudo-ACB): under 12 KiB. Defaults to override per image:
 `BOARD_MAIN_STACK`, `BOARD_MAIN_AUX` (build_image.sh), and the runtime depth reserve

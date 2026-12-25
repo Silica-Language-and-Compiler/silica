@@ -1,6 +1,6 @@
 # The write log: `write_ref` of a frame-young value into an older cell (2026-12-24)
 
-Status: implemented and verified on `apple_silicon_mac`; built and run on `linux_aarch64` (pix, 2026-12-24: the eleven affected suites pass, and the 19 `write_ref*` trials pass 10 runs each); not done on `linux_x86_64`, `ESP32-S3_raw` and `STM32-L476RG_raw` (§6). Branch `write-ref-young-escape`. The hazard is the one listed in [Phase2_notes.md](Phase2_notes.md) §3 item 4 and decided against in [chunk15_stack_memory_design.md](chunk15_stack_memory_design.md) §6.3 (decision 35). This document describes the mechanism as built and, in §4, what it costs. §5 holds the measurements and is not filled yet.
+Status (2026-12-24): implemented on all five targets; verification differs by target (§6). Built and run on `apple_silicon_mac`, `linux_aarch64` (pix) and `linux_x86_64` (nix); built and run in QEMU only on `STM32-L476RG_raw` (not on the Nucleo); on `ESP32-S3_raw` the cross compiler builds and the runtime assembles, but nothing has been run, so that port is unverified. No assembly golden (`.ascomp`) was compared on any target and the goldens are not refreshed. Branch `write-ref-young-escape`. The hazard is the one listed in [Phase2_notes.md](Phase2_notes.md) §3 item 4 and decided against in [chunk15_stack_memory_design.md](chunk15_stack_memory_design.md) §6.3 (decision 35). This document describes the mechanism as built and, in §4, what it costs. §5 holds the measurements and is not filled yet.
 
 Vocabulary is that of the chunk 15 design: *frame*, *floor*, *dynamic part* and *transient area* are as in Phase2_notes.md §0 and design §3.1; *evacuation* is design §3.5 (`L_ev_frame`); *adoption* is design §3.3 (a), `L_adopt`; the descriptor kinds REF1 (2), REFTUP (3) and AGG (4) are those of §3.6. Addresses on the stack grow downward, so "deeper" means a lower address and "older" means a higher one.
 
@@ -31,7 +31,7 @@ Ranked on speed and RAM together, best first. The ranking comes from reading the
 
 ## 3. The mechanism
 
-The mechanism has five parts: a call at each `write_ref` that can store a pointer, a log of the cells written, a check after each call, a walk inside the evacuation, and a change to one epilogue. The implementation comments are the block "The write log" above `emit_evacuation_helper` in `terms/prims/prims_memory.silica`, and the functions named below.
+The mechanism has five parts, plus a restart step for self tail loops (§3.11): a call at each `write_ref` that can store a pointer, a log of the cells written, a check after each call, a walk inside the evacuation, and a change to one epilogue. The implementation comments are the block "The write log" above `emit_evacuation_helper` in `terms/prims/prims_memory.silica`, and the functions named below.
 
 ### 3.1 The write site
 
@@ -45,7 +45,7 @@ For a described type the site loads the descriptor's AUX word from a read-only d
 
 An entry is 32 bytes allocated in the writing frame's dynamic part with `L_dyn_alloc`: the address of the words written; their descriptor, or 0; the next entry; a spare word. The log is a singly linked list. A second write to an address already in the log does not add an entry: the descriptor of the existing entry is replaced (the walk must reach each cell once). The search is linear in the number of entries.
 
-A cell in the writing frame's own dynamic part is never logged, because it dies with the value written into it. On a contiguous stack that is the range `[SP, X29)`. On stack chunks it is the same test when SP and X29 are in the context's current chunk, and otherwise the chain is asked (`_silica_rt_stack_chunk_of` for both addresses, then the chunk index and address order). Because a frame's own cells are never logged, a self tail call that drops the frame's dynamic part cannot lose an entry (§6).
+A cell in the writing frame's own dynamic part is never logged, because it dies with the value written into it. On a contiguous stack that is the range `[SP, X29)`. On stack chunks it is the same test when SP and X29 are in the context's current chunk, and otherwise the chain is asked (`_silica_rt_stack_chunk_of` for both addresses, then the chunk index and address order). Because a frame's own cells are never logged, a self tail call that drops the frame's dynamic part loses only entries a callee logged for a cell of this frame, and the restart pops those (§3.11).
 
 For a one-word cell of an undescribed type, the value is also tested: a value below 65536 is not a pointer and a value outside `[SP, caller's X29)` is not in the writing frame, so neither is logged. For a described type the value's age is not tested; every write into a cell older than the frame is logged and the walk decides what to copy.
 
@@ -104,6 +104,33 @@ The caller clears what the epilogue left (Lee 2026-12-24). A walk that took the 
 3. `attach` returns. Its epilogue sees a non-empty log with A as owner and does not clear the frame. The site in `main` reads the log head, finds it non-empty, and calls `L_wl_scalar_return`. A is deeper than `main`, so `L_ev_frame` runs.
 4. The walk finds the entry. The cell is not in A's range, so it is queued as an old root; the scan reads `(1, young)`, finds `young` in A's range, copies it below `main`'s floor and rewrites the payload word. The cell lies in `main`'s own frame, so the entry is dropped. The log is empty; `main` is the owner. The new floor and SP keep the copy.
 5. `scrub(50)` pushes and overwrites the stack below `main`'s SP, which no longer includes the dead frame of `attach`. `follow` reads the link from `old` and the first word of the copy: 7.
+
+### 3.11 The tail-loop restart
+
+A callee can log a write to a cell in its caller's frame. When the stored type is one the descriptors cannot follow (§3.7), the caller keeps (adopts) the callee's frame, and the entries stay in the caller's dynamic part. A self tail loop that does not keep its dynamic part used to drop that memory at the restart and leave the log head naming it. The restart now calls `L_wl_frame_drop` first (hosted targets; `emitter_core.silica`, the restart stub `tco_restart_stub`; the routine is in `prims_memory.silica`). It tests the log head and, while the head entry lies in this frame, pops it. No trial reaches this case. It is checked by reading the code and by the suites still passing.
+
+## 3A. Per-target differences
+
+Sections 3.1 to 3.11 describe `apple_silicon_mac`; `linux_aarch64` uses the same files. The other three targets re-express the same algorithm. Each statement below was read from the comment blocks the ports added (`prims_memory.silica` of `linux_x86_64`; `rt_frame.S`, `rt_defs.h`, `shared/xt_frame.silica` and `shared/arm_frame.silica` of the two board trees) or from the port notes. Nothing here is a measurement.
+
+| | `apple_silicon_mac`, `linux_aarch64` | `linux_x86_64` | `ESP32-S3_raw` | `STM32-L476RG_raw` |
+| --- | --- | --- | --- | --- |
+| Where the log words live | stack context `X28`, +144 to +216 (§3.3) | no context register: the stack context block when the thread has one (`fs:silica_rt_stack_ctx`), otherwise a 224-byte thread-local block `silica_rt_wl_tls`, at the same offsets; a thread-local word `silica_rt_wl_any` is non-zero whenever the log may hold an entry and is what a scalar call site tests | two words of the core's register block, `VRG_WLHEAD` (+152) and `VRG_WLOWNER` (+156), saved and restored in the frame of `silica_rt_ctx_switch`; the ACB is unchanged | `VRG_WLOG` (+152) in the register block, saved with the context in `ACB_CTX_WLOG` (+208); `ACB_SIZE` 208 to 216 bytes; no owner word (the list is kept newest frame first) |
+| Entry size | 32 bytes | 32 bytes | 16 bytes | 16 bytes |
+| Walk | Cheney scan after the result root | Cheney scan (the evacuator is machine-translated from the AArch64 one) | extra roots in both passes (measure, copy) of the two-pass copier, in the same order | extra roots in both passes of the two-pass copier; kept entries are copied as 16-byte nodes |
+| Scalar call site | load the log head, `CBZ`, `BL L_wl_scalar_return` | `cmp fs:silica_rt_wl_any, 0; je; call L_wl_scalar_return` | load `VRG_WLHEAD` through THREADPTR, branch if 0 (three instructions), else `silica_rt_wl_return` | read `VRG_WLOG`, else `silica_rt_ev_frame_scalar` (`postcall_scalar_asm`) |
+| Undescribed old cell | adopt (§3.7) | adopt | measure answers -1, then `silica_rt_adopt` (a loop reclaim reclaims nothing) | measure answers -1, then `silica_rt_adopt` (the soft form answers "not done") |
+| Own-frame cell not logged | yes | yes | yes | yes |
+| Pruning of an entry whose cell is in the caller's own frame | yes (§3.6 step 3) | yes | no: the runtime does not know the caller's entry SP there, so such an entry goes when the cell's frame returns | yes, from the caller's entry SP passed in the high word of X3 (or `r11` at a scalar site); none in a loop reclaim |
+| Clear on release | the caller's walk clears (§3.9) | same, in 8-byte steps | the existing evacuation paths already clear what is not copied; the callee's clear is skipped when the owner lies in its frame | same as ESP32-S3: the evacuation clears what is not copied; `silica_rt_frame_clear` skips when the head entry lies in the frame |
+| Extra guards | none | none | before a call, the release of a dynamic part (`dyn_release_asm`) and the restart of a loop that drops its dynamic part ask `silica_rt_wl_keep` first: an owner inside the part about to go keeps it | the release before a call (`dyn_release_call_asm`) asks `silica_rt_wl_frame_quiet`; a loop restart unlinks the frame's entries (`silica_rt_wl_frame_drop`); makes in a function that contains a `write_ref` or has a `ref(` or `ref?(` parameter are built in the dynamic part (`_dynagg`; `body_has_write_ref`, `fn_reaches_ref_cells` in `emitter_core.silica`), because the machine stack is separate from the auxiliary stack |
+
+Further points, from the port notes:
+
+- `linux_x86_64`: `L_wl_write` takes the address in `rax` and the descriptor in `r12` and changes only `rax`, `r12`, `r13`, `xmm8`, `xmm9` and the flags. The thread's own block is used when the thread has no stack context (main, a thread on its own stack).
+- `ESP32-S3_raw`: the owner is an auxiliary SP value, tested as "not provably at or above the boundary"; it is conservative when stale (an owner in no chunk of the chain counts as the callee's, which costs a walk only). A dispatch that ends with entries copies the whole live state, as on the hosted targets.
+- `STM32-L476RG_raw`: a write to a cell that already has an entry in an older frame unlinks that entry (16 dead bytes of that frame) and enters a fresh one at the head. The log is emptied when a dispatch starts and ends; a dispatch end with entries copies the whole live state.
+- Both boards: the tail-loop restart (§3.11) is handled through the loop-restart guard in the last row (`silica_rt_wl_keep` on the ESP32-S3, `silica_rt_wl_frame_drop` on the STM32), not through `L_wl_frame_drop`.
 
 ## 4. Costs
 
@@ -166,18 +193,22 @@ Measured 2026-12-24 on the Mac (Apple silicon), median of 7 runs, user plus syst
 ## 6. Limits and open items
 
 - **A cell overwritten in a loop grows its owner's frame without bound.** Every young value written into an older cell is copied into the frames between the writer and the cell's owner and stays in the owner's frame until that frame returns; nothing reclaims a value the cell no longer names. A loop that writes a new node into one long-lived cell 400,000 times exhausts `main`'s 8 MB stack (§5, program 4); in an actor the same loop ends the actor with its stack reservation's reason. A cell in an actor's state does not have this problem across messages: the whole-state copy at the dispatch end keeps only what is reachable. Trial `write_ref_log_repeated_overwrite` runs 100,000 turns; a 1,000,000-turn version was written and removed because it cannot pass under this design.
-- Implemented and verified on `apple_silicon_mac` only. Both hazard trials pass, five runs each; eleven affected suites (866 trials) pass.
-- Ported to `linux_aarch64` (the same files changed). Built on pix on 2026-12-24; the eleven affected suites pass there (`memory_region_addition` 443 of 443) and each of the 19 `write_ref*` trials passes 10 runs. No assembly golden comparison was run.
-- `linux_x86_64`, `ESP32-S3_raw` and `STM32-L476RG_raw` are not done. The hazard remains on those targets.
+- Implemented on all five targets. Verification state, 2026-12-24:
+  - `apple_silicon_mac`: built. `memory_region_addition` 451 pass; the suites `loop_homes`, `recursive_function`, `stack_chunks`, `compile_defects_tail_loop_evacuation_chunk`, `tail_loop_string_param_reclaim`, `release_clear`, `state_segments` and `actor_end_memory` pass with 0 failures. (The two hazard trials passed five runs each, and eleven affected suites, 866 trials, passed in the first version.)
+  - `linux_aarch64` (pix) and `linux_x86_64` (nix): built; the same nine suites pass with 0 failures; `memory_region_addition` 451 pass. On pix the 19 earlier `write_ref*` trials also passed 10 runs each.
+  - `STM32-L476RG_raw`: built; run in QEMU only, not on the Nucleo. `memory_region_addition` 389 pass, 0 fail; `loop_homes_addition` 11; `recursive_function_addition` 326.
+  - `ESP32-S3_raw`: the cross compiler builds and the runtime assembles. Nothing has been run: its images cannot run in the emulator and no board run has been made. The port is unverified.
+  - No assembly golden (`.ascomp`) comparison was run on any target and the goldens are not refreshed.
+- **The boards keep an entry per logged write in the owner's frame.** Measured in QEMU on the STM32: `main` on the board has a fixed 2 KiB auxiliary stack, so a chain built by repeated logged writes in `main` passes at 30 writes and aborts out of memory at 31; the same program in an actor passes 300. The hosted-size trials that exceed the board limits are skipped on both board targets (`trials/targets/STM32-L476RG_raw.skip`, `ESP32-S3_raw.skip`): `write_ref_log_chain_append` and the six `write_ref_log_chunks_*`. The STM32 limits in the skip lines are measured; the ESP32-S3 limits are assumed, not measured.
 - The main thread, and any thread that runs emitted code on its own (non-chunk) stack, share one context (`_silica_rt_stack_ctx_unbounded`), so the log there assumes only `main` logs.
-- A self tail call that drops its dynamic part assumes the loop holds no log entries of its own frame. This holds because such a loop has no pointer-carrying parameter and a frame's own cells are never logged (§3.2).
-- Every `.ascomp` assembly golden of the affected targets changes, because every scalar call site changed.
+- A self tail call that drops its dynamic part: entries of its own frame can still arrive when a callee logs a cell of this frame and the frame keeps the callee's; the restart pops them (§3.11). No trial reaches this case; it is checked by reading and by the suites still passing.
+- Every `.ascomp` assembly golden of the affected targets changes, because every scalar call site changed. None was compared or refreshed (see the status above).
 - The fast paths were sized by reading the code; §5 holds the measurements made so far. No trial observes the cleared memory directly: the trials show that the clearing does no harm, not that it happens.
 - A return that does not go through the log, an ordinary evacuated result, does not clear what it leaves under the new SP. That is how the evacuation behaved before this change and it is not changed here; a chunk the walk reuses for its destination can therefore hold residue of earlier calls.
 
 ## 7. Files changed and trials
 
-Compiler, `apple_silicon_mac` (the same set under `linux_aarch64`):
+Compiler, `apple_silicon_mac` (the same set under `linux_aarch64`; `linux_x86_64` changes the same files and adds `terms/prims/prims_actors_carrier_asm.silica`):
 
 - `terms/prims/prims_memory.silica`: the write-log comment block, and the helper text (`L_wl_write`, `L_wl_deeper`, `L_wl_scalar_return`, `Lev_in_callee`, the log parts of `L_ev_frame`).
 - `terms/term_message_copy.silica`: `wl_write_site_asm` and the functions above it (type tests, the undescribed site).
@@ -188,3 +219,13 @@ Compiler, `apple_silicon_mac` (the same set under `linux_aarch64`):
 - `terms/prims/prims_actors_state_asm.silica`: `silica_rt_state_dispatch_end`, the whole-state copy when the log is not empty.
 
 Trials (`trials/memory_region_addition`): `write_ref_young_into_older_cell`, `write_ref_young_into_heap_shell_ref`, and `write_ref_log_older_value`, `write_ref_log_repeated_overwrite`, `write_ref_log_three_levels_record`, `write_ref_log_two_levels`. `error_enforcement_addition/write_ref_young_into_older_cell_e2302` is unchanged.
+
+Other targets (files that carry the port; read from the port notes):
+
+- `linux_x86_64`: the files above plus `prims_actors_carrier_asm.silica`; `emitter_core.silica` also carries the restart call of `L_wl_frame_drop`.
+- `ESP32-S3_raw`: `board/runtime/rt_frame.S`, `rt_state.S`, `rt_actors.S`; `shared/xt_frame.silica`; `terms/term_message_copy.silica`, `terms/term_emit_kind_compound_part2.silica`, `terms/prims/prims_memory.silica`; `emitter_core.silica`.
+- `STM32-L476RG_raw`: `board/runtime/rt_defs.h`, `rt_actors.S`, `rt_frame.S`, `rt_state.S`; `shared/arm_frame.silica`; `terms/call.silica`; `native/native_machine.silica`; `terms/term_message_copy.silica`, `terms/term_emit_kind_compound_part2.silica`, `terms/prims/prims_memory.silica`; `emitter_core.silica`.
+
+Board trials (`trials/memory_region_addition`), eight, sized for the boards (each header gives the hosted form it scales down): `write_ref_log_board_big_chain` (150-frame non-tail recursion, each frame writing into the previous node's cell), `write_ref_log_board_big_string` (a 640-byte string built by doubling and written into an older frame's cell), `write_ref_log_board_chain_actor` (100-node chain append inside a behaviour; also runs on hosted targets), `write_ref_log_board_chain_append` (15-node chain append from `main`), `write_ref_log_board_deep_frame_cell` (a cell in the behaviour's frame written 400 calls deep), `write_ref_log_board_deep_state_cell` (a cell in the actor's state written 400 calls deep, read by a second message), `write_ref_log_board_main_control` (30-level recursion in `main`), `write_ref_log_board_repeated` (state-cell writes at depth about 100 to 220 over 20 message pairs).
+
+Hosted-size trials skipped on both board targets: `write_ref_log_chain_append`, `write_ref_log_chunks_big_chain`, `write_ref_log_chunks_big_string`, `write_ref_log_chunks_deep_frame_cell`, `write_ref_log_chunks_deep_state_cell`, `write_ref_log_chunks_main_control`, `write_ref_log_chunks_repeated` (seven).
