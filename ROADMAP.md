@@ -78,7 +78,9 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
 
 Renumbering note: the chunks now numbered 12, 13 and 14 were numbered 13, 14 and 15 until 2026-12-25. Older documents,
-the history file and source comments use the earlier numbers.
+the history file and source comments use the earlier numbers, and so do the dated history statements in this roadmap:
+"chunk 15 phase 4" and the like name the phases of the stack memory model, now chunk 14, as they were called when the
+work was done.
 
 ### What is next
 
@@ -326,7 +328,7 @@ The current model, as the code does it (checked in the source on 2026-12-25):
   allocation of the function that called `alloc_region`. The memory goes when the frame is released (at the latest when
   the actor ends), so there is nothing to release twice or leak.
 - No `arena(L, S)` type is introduced, standard structures carry no region field, and there is no never-freed family
-  arena (chunk 14 direction of 2026-10-24).
+  arena (chunk 15 direction of 2026-10-24).
 - Safety is by lifetimes. On by default, a reference stays with its region: E2100 when a returned reference's region is
   not in the return type, E2319 when a reference is passed without its region, E2311 for a lifetime conflict at a call.
 - Under `strict region_check;`: E2301 (use after an explicit `move(x)`), E2300 case (a) (a frame value passed to a
@@ -351,9 +353,9 @@ stage 6.
 - Lifetimes: per-call lifetime substitution, E2311, trial `error_enforcement_addition/lifetime_conflict_at_call`; E2100
   and E2319 as above. Silent hazards are closed per the plan's 2026-11-18 audit, except H8 (not re-read) and H10
   (atomics).
-- The family-arena field removed from the stdlib records (chunk 14 phase 5, 2026-10-31).
+- The family-arena field removed from the stdlib records (chunk 15 phase 5, 2026-10-31).
 - A region checker (`region_checker_core.silica`) under `strict region_check;`, with E2301, E2300 (a), E2302 and E2242
-  as errors, with five trials. Copy-on-send and the `move(x)` marker came in chunk 14 phase 4 (2026-10-31).
+  as errors, with five trials. Copy-on-send and the `move(x)` marker came in chunk 15 phase 4 (2026-10-31).
 - Bounds:
   - Run-time buffer bounds checks on every target since 2026-09-19, with the actor-failure outcome (Q9) and the
     E2313/E2314 literal checks.
@@ -638,7 +640,7 @@ runtime. Prerequisite: chunk 4's buffer bounds checks.
 **Status (2026-12-20).** Partly delivered (numbered 13 until 2026-12-25). `recreate` for composite values is open.
 
 **Delivered.**
-- FFI buffers (chunk 14 phase 7): `retains:` and pinned buffers; trials `ffi_addition/app_frame_buf_nonretaining_wrapper`
+- FFI buffers (chunk 15 phase 7): `retains:` and pinned buffers; trials `ffi_addition/app_frame_buf_nonretaining_wrapper`
   and `app_retained_buf_keep_state_area`.
 - Fifi on the ESP32-S3 board, in the actor's stack chain, with 30 FFI trials on the board. The STM32 port has `rt_ffi.S`.
 - Scalar `recreate`, derived by `src/sir_generator/transport_derive.silica`, with E2406 from
@@ -730,7 +732,7 @@ targets. Full board runs of both boards were started on 2026-12-25.
 - Phases 0 to 8 on the three hosted paths (2026-11-04), phase 9 on the ESP32-S3 (2026-11-07; board run 22,694 pass, 0
   fail), the NUCLEO-L476RG runtime moved to the same model (2026-11-18), and phase 10, fixed points on all three hosted
   paths (2026-11-15).
-- The stdlib change-result reshaping (design §3.14) is done (chunk 14 plan phase 5c): change results are result sums, in
+- The stdlib change-result reshaping (design §3.14) is done (chunk 15 plan phase 5c): change results are result sums, in
   179 updaters and their callers.
 - 1,000 idle actors on the ESP32-S3 are covered by `stack_budget_board_addition/thousand_actors_at_rest`; a separate
   `state_chain_1000_actors` trial is not wanted.
@@ -798,7 +800,7 @@ lines.
   2026-11-18: the whole trial tree ran green on the board on 2026-11-07 (22,694 pass), goldens were regenerated
   2026-11-12, and peek and poke were done on every path on 2026-11-18.
 - **NUCLEO-L476RG board release 1:** reached; the date of the first full green run is not recorded here.
-- **Latest fixed points:** 2026-11-15, on the post-chunk-14 sources: compilers 999910 (Mac), 999937 (Linux AArch64) and
+- **Latest fixed points:** 2026-11-15, on the post-chunk-15 sources: compilers 999910 (Mac), 999937 (Linux AArch64) and
   999945 (Linux x86-64), commits `bddbec327c` and `63645829fa`. Fixed points are made only on request; every compiler
   published since is a normal build.
 - Fixed-point compilers committed on 2026-10-21 were removed from `binaries/` by #133 on 2026-12-18; they stay in git
