@@ -75,7 +75,9 @@
 //   silica_rt_state_hole_pop(r0 = acb, r1 = bytes) -> r0 node or 0  silica_rt_state_contains(r0 acb, r1 ptr) -> 0/1
 //   silica_rt_state_chain_init(r0 = acb)   silica_rt_state_chain_free_all(r0 = acb)   silica_rt_state_log_drain(r0 = acb)
 //   silica_rt_frame_measure(r0 = value lo, r1 = kind, r2 = aux, r3 = p, [sp] = C0) -> r0 = bytes
-//                                                  (rounded to 16; 0: nothing new)
+//                                                  (rounded to 16; 0: nothing new; -1: the write log
+//                                                  holds a cell the descriptors cannot follow)
+//   silica_rt_wl_skip_new()                        (after a measure that answered 0)
 //   silica_rt_frame_copy_delta(r0 = delta)
 //   silica_rt_frame_copy(r0:r1 = value, r2 = kind, r3 = aux, [sp] = dest low) -> r0:r1 the root
 
@@ -95,6 +97,7 @@
 #define CCB_NODES        44
 #define CCB_PASS         48
 #define CCB_BLOCK        52      /* the heap block a bump copy fills (a mailbox buffer), 0 none: rt_copy_fail frees it */
+#define CCB_WE           56      /* frame rule: the entry SP of the frame the copies go to (0: unknown), for the write log */
 #define CCB_SIZE         64
 
 #define SCH_NEXT         0
@@ -1520,25 +1523,36 @@ silica_rt_ccb_block:
     bl      rt_ccb_reset
     str     r7, [r0, #CCB_P]
     str     r8, [r0, #CCB_C0]
+    ldr     r1, [r9, #4]                    // X3's high word: the entry SP of the frame the copies go
+    str     r1, [r0, #CCB_WE]               // to, 0 when the site does not give it (rt_wl_keep)
     mov     r0, r4
     mov     r1, r5
     mov     r2, r6
     bl      rt_frame_root_desc
     cmp     r0, #0
     beq.w   1f
-    mov     r1, r0
+    mov     r6, r0                          // an old aggregate root: its words (r6 = their descriptor)
     mov     r0, r4
-    bl      rt_sm_fields                    // an old aggregate root: its words
+    bl      rt_wl_mark                      // (the write log may name the same words)
+    mov     r0, r4
+    mov     r1, r6
+    bl      rt_sm_fields
     b.w     2f
 1:  mov     r0, r4
     mov     r1, r5
     mov     r2, r6
     bl      rt_sm_val
-2:  bl      rt_tab_drop
+2:  bl      rt_wl_measure                   // the write log's cells: more roots (1: adopt instead)
+    mov     r7, r0
+    bl      rt_tab_drop
+    cmp     r7, #0
+    bne.w   3f
     MOV32   r12, silica_rt_ccb_block
     ldr     r0, [r12, #CCB_TOTAL]
     add     r0, r0, #15
     bic     r0, r0, #15
+    pop     {r4-r8, pc}
+3:  mvn     r0, #0
     pop     {r4-r8, pc}
     .size   silica_rt_frame_measure, . - silica_rt_frame_measure
 
@@ -1576,9 +1590,12 @@ silica_rt_ccb_block:
     bl      rt_frame_root_desc
     cmp     r0, #0
     beq.w   1f
-    mov     r2, r0                          // an old aggregate root: each word's copy is stored back
+    mov     r6, r0                          // an old aggregate root: each word's copy is stored back
     mov     r0, r4                          // in place and the root is answered as it came (r4:r5)
+    bl      rt_wl_mark
+    mov     r0, r4
     mov     r1, r4
+    mov     r2, r6
     bl      rt_sc_fields
     b.w     2f
 1:  mov     r0, r4
@@ -1588,11 +1605,171 @@ silica_rt_ccb_block:
     bl      rt_sc_val
     mov     r4, r0
     mov     r5, r1
-2:  bl      rt_tab_drop
+2:  bl      rt_wl_copy                      // the write log's cells, and the entries that stay
+    bl      rt_tab_drop
     mov     r0, r4
     mov     r1, r5
     pop     {r4-r8, pc}
     .size   silica_rt_frame_copy, . - silica_rt_frame_copy
+
+// ---- the write log in an evacuation (rt_frame.S "The write log") -----------------------------------
+// The log is a list of 16-byte entries ([0] the address A of the words a write_ref wrote, [4] their
+// descriptor D: N at +0 and N entries from +16, or 0 / 1 for words the descriptors cannot follow, [8] the
+// next entry, [12] 0), newest frame first, its head at VRG_WLOG. Under the frame rule the entries of the
+// callee's frames are the list's PREFIX: the walk stops at the first OLD entry (rt_is_old), which the
+// caller or an older frame holds, and whose cell no callee wrote (a write moves the cell's entry to the
+// head, silica_rt_wl_write). For each entry of the prefix:
+//   A is new      the cell died with the callee, or the result's copy holds its copy: the entry goes;
+//   A is old      the cell is one more root: its words are followed by D and each copy is stored back in
+//                 place, as for an old aggregate root (the same words are followed once: the table holds A,
+//                 and the root's address when it is such a root); then the entry goes when the cell lies
+//                 in the frame the copies go to (rt_wl_keep: no older frame's cell names them), and is
+//                 otherwise copied with the nodes (16 bytes) and linked, in the list's order, in front
+//                 of the old entries, so the same happens at that frame's return.
+// D below 65536 on an old cell: the cell cannot be walked, so the measure answers 1 and the evacuation
+// keeps the callee's frames instead (silica_rt_adopt); nothing is changed.
+
+// rt_wl_mark(r0 = address): entered in the table when the log is not empty, so no entry follows the same
+// words again. Clobbers r0-r3, r12.
+    LFUNC rt_wl_mark
+    ldr     r1, [r9, #VRG_WLOG]
+    cmp     r1, #0
+    beq.w   9f
+    push    {r4, lr}
+    mov     r4, r0
+    bl      rt_tab_find
+    cmp     r0, #0
+    bne.w   1f
+    mov     r0, r4
+    movw    r1, #1
+    bl      rt_tab_put
+1:  pop     {r4, pc}
+9:  bx      lr
+    .size   rt_wl_mark, . - rt_wl_mark
+
+// rt_wl_keep(r0 = A, an old cell) -> r0 = 1 when its entry stays in the log after the walk: the frame the
+// copies go to is unknown (CCB_WE 0: a loop's reclaim, where the cell may be the same frame's and still
+// older than the next reclaim's floor), or the cell is not in that frame (rt_frame.S silica_rt_frame_new).
+    LFUNC rt_wl_keep
+    MOV32   r12, silica_rt_ccb_block
+    ldr     r1, [r12, #CCB_WE]
+    cmp     r1, #0
+    beq.w   8f
+    push    {r4, lr}
+    bl      silica_rt_frame_new
+    eor     r0, r0, #1
+    pop     {r4, pc}
+8:  movw    r0, #1
+    bx      lr
+    .size   rt_wl_keep, . - rt_wl_keep
+
+// rt_wl_measure() -> r0 = 0, the bytes of what the log's cells name added to CCB_TOTAL with 16 for each
+// entry that stays; or 1: an old cell the descriptors cannot follow. r4 = entry, r5 = A, r6 = D.
+    LFUNC rt_wl_measure
+    push    {r4-r6, lr}
+    ldr     r4, [r9, #VRG_WLOG]
+1:  cmp     r4, #0
+    beq.w   9f
+    mov     r0, r4
+    bl      rt_is_old
+    cmp     r0, #0
+    bne.w   9f                              // the first old entry ends the callee's prefix
+    ldr     r5, [r4, #0]
+    mov     r0, r5
+    bl      rt_is_old
+    cmp     r0, #0
+    beq.w   3f                              // a cell of the callee's frames
+    ldr     r6, [r4, #4]
+    cmp     r6, #65536
+    blo.w   8f
+    mov     r0, r5
+    bl      rt_tab_find
+    cmp     r0, #0
+    bne.w   2f
+    mov     r0, r5
+    movw    r1, #1
+    bl      rt_tab_put
+    mov     r0, r5
+    mov     r1, r6
+    bl      rt_sm_fields
+2:  mov     r0, r5
+    bl      rt_wl_keep
+    cmp     r0, #0
+    beq.w   3f
+    movw    r0, #16
+    bl      rt_sm_add
+3:  ldr     r4, [r4, #8]
+    b.w     1b
+8:  movw    r0, #1
+    pop     {r4-r6, pc}
+9:  movw    r0, #0
+    pop     {r4-r6, pc}
+    .size   rt_wl_measure, . - rt_wl_measure
+
+// rt_wl_copy(): the copy pass over the same prefix. r4 = entry, r5 = A, r6 = D, r7 = where the next
+// kept entry's address is stored (VRG_WLOG first, then the last copy's link word); the list ends in the
+// first old entry.
+    LFUNC rt_wl_copy
+    push    {r4-r7, lr}
+    ldr     r4, [r9, #VRG_WLOG]
+    add     r7, r9, #VRG_WLOG
+1:  cmp     r4, #0
+    beq.w   9f
+    mov     r0, r4
+    bl      rt_is_old
+    cmp     r0, #0
+    bne.w   9f
+    ldr     r5, [r4, #0]
+    mov     r0, r5
+    bl      rt_is_old
+    cmp     r0, #0
+    beq.w   3f
+    ldr     r6, [r4, #4]
+    mov     r0, r5
+    bl      rt_tab_find
+    cmp     r0, #0
+    bne.w   2f
+    mov     r0, r5
+    movw    r1, #1
+    bl      rt_tab_put
+    mov     r0, r5
+    mov     r1, r5
+    mov     r2, r6
+    bl      rt_sc_fields                    // each word's copy is stored back in the cell
+2:  mov     r0, r5
+    bl      rt_wl_keep
+    cmp     r0, #0
+    beq.w   3f
+    movw    r0, #16
+    bl      rt_place                        // r0 = where the entry is written, r1 = its final address
+    str     r1, [r7]
+    str     r5, [r0, #0]
+    str     r6, [r0, #4]
+    movw    r1, #0
+    str     r1, [r0, #12]
+    add     r7, r0, #8
+3:  ldr     r4, [r4, #8]
+    b.w     1b
+9:  str     r4, [r7]
+    pop     {r4-r7, pc}
+    .size   rt_wl_copy, . - rt_wl_copy
+
+// silica_rt_wl_skip_new(): after a measure that found nothing to copy (the CCB is the measure's): the
+// entries of the callee's frames go, the head is the first old entry. AAPCS.
+    FUNC silica_rt_wl_skip_new
+    push    {r4, lr}
+1:  ldr     r4, [r9, #VRG_WLOG]
+    cmp     r4, #0
+    beq.w   9f
+    mov     r0, r4
+    bl      rt_is_old
+    cmp     r0, #0
+    bne.w   9f
+    ldr     r0, [r4, #8]
+    str     r0, [r9, #VRG_WLOG]
+    b.w     1b
+9:  pop     {r4, pc}
+    .size   silica_rt_wl_skip_new, . - silica_rt_wl_skip_new
 
 // ---- the two passes over a root-word descriptor -----------------------------------------------------
 // rt_measure_root(r0 = value lo, r1 = root descriptor) -> r0 = CCB_TOTAL (the CCB was reset by the
@@ -1921,6 +2098,13 @@ silica_rt_ccb_block:
     ldr     r0, [r4, #ACB_SPOLICY]
     tst     r0, #0x100
     bne.w   5f
+    // The write log (rt_frame.S "The write log"): this dispatch stored a pointer into a ref cell older
+    // than the storing frame, which may be a cell of the old state naming a new node. The evacuation
+    // does not look into old nodes, so the whole live state is copied instead, as for an unproven
+    // behaviour.
+    ldr     r0, [r9, #VRG_WLOG]
+    cmp     r0, #0
+    bne.w   5f
     // the proven path: evacuate the new nodes into the chain
     mov     r0, r4
     bl      silica_rt_state_chain_init
@@ -1997,6 +2181,7 @@ silica_rt_ccb_block:
 6:  movw    r0, #0                          // the log is dropped
     str     r0, [r4, #ACB_SLOGN]
 7:  movw    r0, #0
+    str     r0, [r9, #VRG_WLOG]             // the log's entries lay in the behaviour's frames, which are dead now
     str     r0, [r4, #ACB_SDESC]
     str     r0, [r4, #ACB_SOLD]             // (the high word of ACB_SDESC) the old chain went back above
     str     r0, [r4, #ACB_SFLAGS]

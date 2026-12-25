@@ -1,169 +1,914 @@
 # Roadmap
 
-Development is organised by **emitter path**. Each path is a backend under
-[compiler/src/emitter/](compiler/src/emitter/), and each path advances through numbered **milestones**. What a
-milestone is depends on whether the path's machine can run a compiler at all.
+This roadmap covers what the Silica compiler and runtimes deliver on each target, what is being worked on, and what is
+left to do. What Silica is, and why, is described at [silicalang.org](https://silicalang.org).
 
-- **Hosted paths reach fixed points.** A fixed point is a build of the self-hosted compiler that passes the whole
-  [trial tree](trials/) when built by itself (gen2) and reproduces itself byte for byte (gen3 = gen2; see
-  [Build and test](README.md#building-the-compiler)).
-- **Raw paths reach board releases.** A raw target has no operating system and cannot host a compiler, so it can never
-  build itself and has no fixed point. Its compiler is a cross compiler built on a hosted machine, and its milestone is
-  a **board release**: every trial suite green on the board, run from that cross compiler's output.
+Part 1 is a short overview. [Part 2](#part-2-detail-for-contributors) holds the detail for each piece of work. The dated
+record of decisions and past status notes is in [roadmap_history.md](compiler/design_documents/roadmap_history.md).
 
-Between milestones the not-yet-implemented parts of the
-[specification](compiler/design_documents/silica-specification.md) are delivered in **chunks**;
-a chunk is closed by a new milestone, never by a build that merely compiles. Dates are deliberately absent.
+## Part 1: Overview
 
-## The four paths
+### Terms used here
 
-| Path | Emitter | Rule |
+- **Emitter path**: one compiler backend for one target, under [compiler/src/emitter/](compiler/src/emitter/).
+- **Hosted path**: a target with an operating system (macOS, Linux). The compiler runs there and builds itself.
+- **Raw path** (bare metal, OS-free): a board with no operating system. Its compiler is a **cross compiler** that runs
+  on a hosted machine.
+- **Trial**: a small Silica program with expected output, run by the test harness under [trials/](trials/).
+- **Golden**: a trial's stored expected output. `.scout` holds expected program output; `.ascomp` holds expected
+  assembly for one target.
+- **Self-hosted**: the compiler for that path is written in Silica and is built by a Silica compiler on that path.
+- **Fixed point**: a self-built compiler (gen2) that passes every trial and rebuilds itself byte for byte (gen3 = gen2;
+  see [Building the compiler](README.md#building-the-compiler)). This is the milestone of a hosted path.
+- **Board release**: every trial suite green on the board, from the cross compiler's output. This is the milestone of a
+  raw path, which can never build itself.
+- **Chunk**: one numbered piece of the [specification](compiler/design_documents/silica-specification.md) still to be
+  delivered. The numbers are identifiers, not an order or a priority.
+- **Actor**: a lightweight process with its own state and mailbox; programs are built from actors that pass messages.
+- **Supervisor**: an actor that starts child actors and restarts or stops them when they fail.
+- **Carrier**: on hosted paths, the runtime thread for one logical core, which runs many actors in turn. In the
+  transport design, a carrier is also an actor that owns a link such as a TCP connection.
+- **Region**: an area of memory with a lifetime; Silica's memory safety rules are stated in terms of regions.
+- **Fifi**: the Foreign Function Interface, Silica's way to call C libraries, only from actors named `dangerous_*`.
+- **Peek and poke**: reads and writes of device registers, only on raw paths.
+
+### Where things stand
+
+| Target path | Kind | Status (2026-12-25) |
 | --- | --- | --- |
-| Apple Silicon (macOS, AArch64) | `emitter/apple_silicon_mac/` | Leads. The code as it is today is the content of its first fixed point (FP1). |
-| Linux AArch64 | `emitter/linux_aarch64/` | **Lock-step** with Apple Silicon: fixed point *n* on Linux contains exactly the Silica behaviours of fixed point *n* on Apple Silicon. Apple leads inside a chunk; the chunk is not closed until Linux has caught up and both fixed points are re-established. Port notes: [linux_aarch64_port_checklist.md](compiler/design_documents/completed_plans/linux_aarch64_port_checklist.md). |
-| Linux x86-64 (AMD64, hosted) | `emitter/linux_x86_64/` | **Lock-step** with Linux AArch64, which it was copied from: the same Silica behaviours at each fixed point. It builds natively on its own machine (Ubuntu on x86-64, `nix`), has its own `.linux_x86_64.ascomp` goldens, and keeps its own fixed point; its first was reached 2026-09-19 and the build of 2026-10-16 reproduced it (355 units, gen3 byte-identical to gen2). Plan and status: [porting_to_linux_x86_64_hosted.md](compiler/design_documents/porting_to_linux_x86_64_hosted.md). |
-| ESP32-S3 (Xtensa LX7, OS-free) | `emitter/ESP32-S3_raw/` | **Not** in lock-step, and it has no fixed point: the board cannot host a compiler, so its milestone is a board release (above). Its first board release has all the behaviours of Apple Silicon FP1 **plus peek and poke** (device memory access, below). It then works through the same chunks at its own pace, skipping hosted-only items. Port notes: [esp32s3_xtensa_port.md](compiler/design_documents/ports/esp32s3_xtensa_port.md), [porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md). Peripheral drivers written in Silica are tracked in [esp32s3_board_peripherals_plan.md](compiler/design_documents/esp32s3_board_peripherals_plan.md). **Status 2026-11-18:** item G is done on the board except two outcomes: an I2C0 master controller driver and an MMA8452Q accelerometer driver (`device_lib/device_esp32s3_i2c0.silica`, `device_mma8452q.silica`, apps `silica_34` to `silica_37`, board-pack window 13, `de4a10e6c2`) ran on the board on 2026-11-16 (readings, `:nack` and `:stuck` outcomes), while `:timeout` and `:arbitration_lost` were not provoked and are logged there as not completed, as are the minibadge I2C and its GPIO lines. |
+| Apple Silicon Mac | Hosted | Leads every chunk. Self-hosted; full trial tree green. |
+| Linux AArch64 | Hosted | In lock-step with the Mac. Self-hosted; full trial tree green. |
+| Linux x86-64 | Hosted | In lock-step with Linux AArch64. Self-hosted; full trial tree green. |
+| ESP32-S3 | Raw | Follows at its own pace. Board release 1 reached (2026-11-18); full board run 2026-12-25: 23,684 passed, 3 failed (a harness defect, see [Board compilers](#board-compilers)). |
+| STM32 NUCLEO-L476RG | Raw | Delivered; board release 1 reached; full run 2026-12-25: 12,588 passed, 4 failed (see [Board compilers](#board-compilers)). A native Thumb-2 emitter is being built. |
+| Raw x86-64 (PC, UEFI) | Raw | Ported (emitter `x86_64-pc_uefi`, 2026-12-21). Runs as a UEFI application in QEMU/KVM on a Linux host. |
+| RP2350 | Raw | Started: a README only, no emitter. |
+| Bare-metal AArch64 | Raw | Planned, not started. |
+| RISC-V, Windows | — | Later. No path exists. |
 
-**Peek and poke (first delivered in the ESP32-S3's first board release).** Every device has a programmer-supplied **device description**, an
-implementation of the built-in `DeviceDescription` trait that lists its registers with offsets, widths, and access modes.
-`map_device(device, base) -> device_window(R, D)` binds that device's registers at a board-legal address (a bind, not an
-allocation); `peek(window, :register)` and `poke(window, :register, value)` are the volatile device load and store, dedicated
-prims that name registers rather than offsets, with the width stated at every access by a required `Register8`…`Register64`
-marker and checked against the description. Only a `spawn_device` worker in a `device_*` module may call them, and
-`register_rwr` ordering follows the port table. The lexer through the SIR generator are the same on every path, so
-the prims are part of every path's compiler: ESP32-S3 implements them in its emitter, and each hosted emitter rejects them with
-a compile error naming the module, function, and prim. That rejection needs a diagnostic channel from the emitter, which it
-did not have when this was written. **Status 2026-11-18: done.** Each emitter answers `unsupported_prim_reason` to the shared pre-emit pass, which reports E2220 naming the prim (`sir_target_verify.silica`; trial `error_enforcement_addition/device_hosted_rejection_trial`, with Apple Silicon, `linux_aarch64`, `linux_x86_64` and ESP32-S3 goldens, commit `146f34bf19`). **Status 2026-12-20: done.** The shared pre-emit pass has been in every compiler since `146f34bf19`, and the three hosted paths re-established their fixed points on it on 2026-11-15 (`bddbec327c`, `63645829fa`); nothing they already ran changed.
-Details: [silica_device_actor_specification.md §4.7–§4.9, §10](compiler/design_documents/silica_device_actor_specification.md) and
-[porting_for_os_free_targets.md §5](compiler/design_documents/porting_for_os_free_targets.md).
+### The chunks
 
-## Actor placement in chunk 2; raw chip features in chunk 14
+Status words: **Done**, **Partly done**, **Not started**. There is no chunk 12.
 
-**Chunk 2 is actor placement, pinning and cooperative multitasking, and it is on every path**, right after the actor
-stacks and data structures. On hosted paths it follows the BEAM pattern, and it may pull forward whatever part of
-chunk 11's scheduler it needs.
-The program surface is the same everywhere, and it is the one the compiler implements today (type checker, SIR and
-all four emitters):
+| # | Chunk | What it delivers | Status |
+| --- | --- | --- | --- |
+| [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
+| [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | Partly done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | Partly done |
+| [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
+| [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | Partly done |
+| [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | Partly done |
+| [7](#chunk-7) | Extended numerics | Big integers, big floats, rationals and 128-bit integers. | Not started |
+| [8](#chunk-8) | Tooling and proof | Formal verification tooling, the Silica CLI, editor support, tighter code. | Partly done |
+| [9](#chunk-9) | Networking through Fifi | Sockets, TCP and UDP through a foreign-function wrapper library. | Partly done |
+| [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | Partly done |
+| [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
+| [13](#chunk-13) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | Partly done |
+| [14](#chunk-14) | Raw chip features | Real memory attributes and chip-specific instructions on boards. | Partly done |
+| [15](#chunk-15) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
+A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
+
+### What is next
+
+Chunks are not ranked; any can be taken up. The open work the roadmap records, most immediate first:
+
+1. Fix the board harness so the three `ffi_addition` TLS apps compile on board targets, and give
+   `defect_trait_typed_record_call_x8` a board-sized form or a skip line on the STM32.
+2. Close the ESP32-S3 board gap from chunk 2: decide on acquire mode 2 and add the missing board trial.
+3. Finish chunk 10: `panic`, `register` / `whereis` / `unregister`, the `shutdown` time limit, and the exit-report
+   ordering race.
+4. Chunk 3: build list map, filter and reduce.
+5. Chunk 13: re-creation of composite foreign values.
+6. Chunk 9: many-connection and malformed-packet trials.
+7. Chunks 5, 6, 8 and 14 remainders, then chunk 7.
+8. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64.
+
+## Part 2: Detail for contributors
+
+<a id="the-chunks-after-the-first-milestone-enhancement-requests"></a>
+
+### How a chunk is delivered
+
+A chunk is done on Apple Silicon first, then on both Linux paths in lock-step, and picked up by each raw path when that
+path gets to it. On each path it ends in a new milestone: a fixed point on a hosted path, a board release on a raw path.
+A chunk is closed by that milestone, never by a build that merely compiles. Milestones are numbered in the order they
+are reached. Two placements were decided and still hold: chunk 1 comes first after the first milestone on every path,
+and chunk 2 follows it. Hosted-only items are skipped on raw paths, and raw-only items on hosted paths.
+
+<a id="chunk-1"></a>
+
+### Chunk 1: Actor stacks and data structures
+
+**Goal.** Runtime-managed actor stacks as specification §15.1.2.2 defines them (revised 2026-12-04). Each actor's stack
+is a chain of chunks the actor maps for itself. Nothing is taken at spawn. The first dispatch maps a small first chunk,
+and a further chunk is chained when a function's frame does not fit, up to an optional cap set in `stack_policy` (`0`
+means no cap). At each message boundary, memory is released under one of five named algorithms. `main` is not an actor.
+Alongside this, the remaining public data-structure traits and query backends: CSR and dense graph indexes, and
+`BinaryTree`.
+
+**Status (2026-12-25).** Done. Delivered on the three hosted paths and, in its own form, on the ESP32-S3 and the STM32
+NUCLEO-L476RG. The Nucleo has chained stack chunks taken from its heap, release at message end, and a fixed machine
+stack for `main`.
+
+**Delivered.**
+- Chained stack chunks on all three hosted paths since 2026-12-04
+  ([hosted_chained_stack_chunks.md](compiler/design_documents/hosted_chained_stack_chunks.md)). The boards already
+  chained chunks. The whole-machine reservation of the 2026-09-17 text and the segmented design before it are withdrawn.
+- Five release algorithms: `:release_on_return`, `:keep_last_message`, `:track_recent_peak`, `:release_when_idle`,
+  `:keep_high_water`. Every spawn requires a `stack_policy` argument.
+- ESP32-S3: heap-chunk chains with the same five algorithms and a 1,000-actor trial
+  ([actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md) item F).
+- Data structures in `compiler/stdlib/data_structures/`, covered by `trials/ordered_data_structures/`.
+- The compiler's own `main` has the small shape (start the supervisor, `wait_for_exit()` last; budget plan item L) and
+  ends the program with `cast_exit`.
+- STM32 NUCLEO-L476RG: chained stack chunks taken from the board heap (SRAM2 first, then SRAM1), released at message end
+  under the same release algorithms, and a fixed 6 KiB machine stack for `main`. Known board difference, not open work:
+  a lowered `stack_policy(n, ...)` reservation is not enforced on the Nucleo, and the hosted `stack_chunks_addition`
+  trials are skipped there because they recurse deeper than the board heap holds.
+
+**Follow-up (does not hold the chunk open).**
+- Follow-up verification: the constructor-record compile-fail trials for `BinaryTree`
+  (`trial_compile_fail_binary_tree_*`, `StubBinaryTree`).
+- Follow-up verification: the same kind of compile-fail trials for the graph, `Heap`, `PriorityQueue` and `Tree`
+  families.
+- Follow-up work: the weight-balanced tree operations `join`, `split` and `concat` (deferred).
+
+**Done when.** Deep recursion inside actors is bounded only by machine memory; stacks shrink after each message; idle
+actors hold no stack memory; the compiler runs as an actor; all with trials. All ten traits have goldens under
+`ordered_data_structures`. Met: all ten traits have passing trials with goldens under `ordered_data_structures`.
+
+**Documents.** Spec §15.1.2.2, §15.4.11.2, §22.4;
+[actor_growable_stack_design.md](compiler/design_documents/actor_growable_stack_design.md) §2, §4, §7;
+[actor_stack_growth_plan.md](compiler/design_documents/Phase1_TODOs/actor_stack_growth_plan.md);
+[data_structure_designs](compiler/design_documents/Phase1_TODOs/data_structure_designs/README.md);
+[history](compiler/design_documents/roadmap_history.md#chunk-1).
+
+<a id="chunk-2"></a>
+
+<a id="actor-placement-in-chunk-2-raw-chip-features-in-chunk-14"></a>
+
+### Chunk 2: Actor placement, pinning and cooperative multitasking
+
+**Goal.** One program surface on every path for placing actors on cores, moving them, pinning them, and choosing how
+they are scheduled. On hosted paths it follows the BEAM pattern: one carrier thread per logical core, many actors per
+carrier, cooperative switching at yield points (a behaviour's return, or a wait such as a call awaiting its reply). This
+is what lets one hosted machine hold millions of actors. Whatever part of chunk 11's scheduler this needed was moved into
+this chunk.
+
+The surface, as the compiler implements it (type checker, SIR and all emitters):
 - `spawn(initial_state, behaviour, stack_policy(...))` takes an optional last argument naming the core: a `uint64`
-  logical core id or `core_id(n)` (§4.6, §15.1.1); `spawn_registered` and the supervisor spawns take it in the same
-  position. A list of cores (a set of cores is a `List[uint64, mem(normal)]`) is not accepted as the core.
-- `migrate_actor(ref, core) -> :ok | :invalid_target | :actor_not_found | :migration_blocked` (§15.1.2, §22.10); the
-  older `move(ref, from, to)` builtin was removed on 2026-10-16 (an unknown function, E2007).
+  logical core id or `core_id(n)` (§4.6, §15.1.1). `spawn_registered` and the supervisor spawns take it in the same
+  position. A list of cores (`List[uint64, mem(normal)]`) is not accepted as the core.
+- `migrate_actor(ref, core) -> :ok | :invalid_target | :actor_not_found | :migration_blocked` (§15.1.2, §22.10). The
+  older `move(ref, from, to)` builtin was removed on 2026-10-16; it is now an unknown function (E2007).
 - `pin_actor_to_core(ref, core)`, `pin_actor_to_performance_core(ref)`, `pin_actor_to_efficiency_core(ref)`,
   `pin_actor_realtime(ref)`, `pin_actor_to_numa_node(ref, node)`, `unpin_actor(ref)` (§22.10).
 - `set_actor_priority(ref, :high | :normal | :low)` and
   `set_scheduler_policy(:priority_fifo | :round_robin | :weighted_fair | :lottery) -> :ok | :invalid_policy`
   ([tutorial](compiler/tutorials_and_howtos/actor_scheduler_policy_tutorial.md)).
-- `get_cpu_topology()` with the `cpu_topology` / `core_info` records, `get_core_capabilities(id)`,
+- `get_cpu_topology()` with the `cpu_topology` and `core_info` records, `get_core_capabilities(id)`,
   `get_performance_cores()`, `get_efficiency_cores()` (§22.10).
 
-What "pinned" means differs by target, exactly as the specification already says (§15.1.2 Actor Pinning Policy,
-§23.1.3):
+What "pinned" means differs by target, as the specification says (§15.1.2 Actor Pinning Policy, §23.1.3):
 
-| Path | What pinning means there |
+| Path | What pinning means |
 | --- | --- |
-| **OS-hosted** | The actor is bound to a **thread**: the runtime's carrier thread for that logical core, one carrier per core with many actors on it, switching cooperatively at yield points. The runtime never moves an actor to another carrier on its own. The runtime asks the OS for affinity for that thread where the OS allows it, but the OS still owns the cores, and Apple Silicon macOS offers no hard thread-to-core binding, so exclusive placement is **not** guaranteed. `migrate_actor` moves the actor between carrier threads, the way the BEAM moves processes between its scheduler threads. Hosted actors run on these carriers (delivered 2026-10-20, item N), which is what lets one machine hold millions of actors; only a `dangerous_` actor is its own operating-system thread. |
-| **Raw (OS-free)** | The actor is bound to a **core**: the runtime pins it to the named core, exclusively and for its whole life, unless the program moves it or it terminates, and reports the real topology. **Delivered on the ESP32-S3 (2026-09-28/29, [esp32s3_xtensa_port.md](compiler/design_documents/ports/esp32s3_xtensa_port.md) §8.5, §8.9, §8.10):** every actor is pinned from `spawn` (its core argument, else round robin over the running cores), one cooperative scheduler per core dispatches only that core's actors, nothing is preempted; `migrate_actor` moves the pin at the actor's next dispatch boundary (at once when it is parked) and its mailbox goes with it; `pin_actor_to_core` is a move, `pin_actor_to_performance_core` moves to core 0, the two LX7 cores are alike so `get_efficiency_cores()` is empty and `pin_actor_to_efficiency_core` is a no-op; `get_cpu_topology()` reports the two cores (capabilities empty, frequency 0, no NUMA or cache levels); the four dispatch-order policies and the three priority tiers are real. Trials: `actor_cross_core_call_reply`, `actor_cross_core_cast_stress`, `actor_migrate_and_move`, `migrate_actor_expression_core`, and the `scheduler_policy_addition` suite. Open: ending an actor that is running on the other core waits for its next dispatch boundary. **Status 2026-11-18 (Lee): working as designed.** Lee ruled that this wait is the intended design, not an open item. |
+| Hosted | The actor is bound to its core's carrier thread. The runtime never moves it to another carrier on its own. The runtime asks the OS for thread affinity where the OS allows it, but the OS owns the cores, and macOS on Apple Silicon offers no hard thread-to-core binding, so exclusive placement is not guaranteed. `migrate_actor` moves the actor between carriers. Only a `dangerous_` actor is its own OS thread. |
+| Raw | The actor is bound to a core, exclusively and for its whole life, unless the program moves it or it ends. The runtime reports the real topology. |
 
-**Chunk 14 is the rest of the chip's capabilities, and it is raw paths only**, wherever the chip has them; a feature the
-chip lacks is recorded in the port notes as not applicable rather than left open. Hosted paths are different by
-specification: on an OS the memory spaces are a discipline without guaranteed attribute differentiation (§12.1.1.0).
-Apple Silicon's side of the placement work is already planned in
-[cpu_topology_implementation_plan.md](compiler/design_documents/Phase1_TODOs/cpu_topology_implementation_plan.md).
+**Status (2026-12-25).** Delivered on the three hosted paths and the ESP32-S3. The ESP32-S3 board gap below and two
+held Linux measurements are open.
 
-| Feature (spec wording) | Where | What the raw path delivers |
+**Delivered.**
+- The Apple Silicon side of the placement work
+  ([cpu_topology_implementation_plan.md](compiler/design_documents/Phase1_TODOs/cpu_topology_implementation_plan.md)) is
+  closed: phases D, E, F and the emitter phase are done. The suite `trials/cpu_discovery_and_spawn_pinning` passed 8 of 8
+  on the Mac, Linux AArch64 and Linux x86-64 on 2026-12-25, and its `INTEGRATE_PENDING` marker was removed that day, so
+  it now runs with the full trial tree. Known limit, not open work: `frequency_mhz` in `core_info` is 0 on macOS because
+  the OS does not report it through the interface used.
+- Hosted carriers (item N of [actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md)),
+  done 2026-10-20 on Apple Silicon, Linux AArch64 and Linux x86-64. Carriers are the only hosted execution model; a
+  dangerous actor is its own thread.
+- Fixed points with the carrier runtime, verified 2026-10-21. The core-id list builtins and `get_cpu_topology` return
+  real lists. `cpu_discovery_and_spawn_pinning` is 14/14 on the Mac, pix and nix; `carriers_addition` is 124/124 at 1, 2
+  and 4 carriers on pix and nix. (pix is the Linux AArch64 build host, nix the Linux x86-64 one.)
+- Item N follow-ups, done and verified 2026-11-14: compiler-on-carriers fixed points (Linux 2026-11-04, Mac
+  2026-11-06), the dangerous-actor thread cap (option C), and the idle sweep.
+- ESP32-S3 (2026-09-28/29, [esp32s3_xtensa_port.md](compiler/design_documents/ports/esp32s3_xtensa_port.md) §8.5,
+  §8.9, §8.10):
+  - Every actor is pinned from `spawn`: its core argument, else round robin over the running cores. One cooperative
+    scheduler per core dispatches only that core's actors. Nothing is preempted.
+  - `migrate_actor` moves the pin at the actor's next dispatch boundary (at once when it is parked), and its mailbox
+    goes with it. `pin_actor_to_core` is a move; `pin_actor_to_performance_core` moves to core 0.
+  - The two LX7 cores are alike, so `get_efficiency_cores()` is empty and `pin_actor_to_efficiency_core` is a no-op.
+    `get_cpu_topology()` reports the two cores (capabilities empty, frequency 0, no NUMA or cache levels).
+  - The four dispatch-order policies and the three priority tiers are real.
+  - Trials: `actor_cross_core_call_reply`, `actor_cross_core_cast_stress`, `actor_migrate_and_move`,
+    `migrate_actor_expression_core`, and the `scheduler_policy_addition` suite.
+  - Ending an actor that is running on the other core waits for its next dispatch boundary. It was ruled on 2026-11-18
+    that this is the intended design, not an open item.
+
+**Open work.**
+- The ESP32-S3 board gap, below.
+- The held Linux `get_actor_memory_usage` measurements and the Linux x86-64 timing measurements.
+- A pooled FFI worker (option A of the thread cap) is deliberately deferred.
+
+<a id="open-item-the-esp32-s3-board-gap-chunk-2-item-n-follow-up-3"></a>
+
+#### Open item: the ESP32-S3 board gap
+
+Item N was finished on the hosted paths. The ESP32-S3 has its own per-core schedulers and was only partly brought along.
+State as of 2026-12-20:
+
+1. **Acquire mode 2 is not on the board.** On hosted paths, a row child that drains a sibling's exit notice under a
+   carrier-style supervisor waits for the restart token without draining. The board has no restart token and drains in
+   the caller's context, so this protection does not exist there. Whether the board needs it, and in what form, is an
+   open design question. It is the one behaviour-changing piece.
+2. **Gap 3 is built but has no board trial.** A row child that asks its own supervisor to terminate or restart its own
+   row, or a `:one_for_all` group containing it, gets `:error` with `:language_error` instead of waiting for ever. The
+   code is in every board compiler built since commit `1fb0357e30`, and the board suites ran green with it (2026-11-07,
+   2026-11-12). The gap trials (`carriers_addition/workers_zzzgap_row_asks_*`) have goldens on the Nucleo and hosted
+   paths only; an ESP32-S3 board trial is still to be added.
+3. **Not applicable to the board:** gap 7 (the hook node's restart token; the board has none), gap 4 (drains installing
+   the supervisor as the current actor, and `add_child` spinning at one carrier; the board has no thread-local current
+   actor and no carriers), option C of the thread cap (the board has no OS threads, and `spawn_dangerous_linked` is the
+   same entry as `spawn_linked`), and the carrier thread-exit and carrier-adoption fixes.
+
+The board compilers are listed under [Board compilers](#board-compilers). This work is done on a separate branch.
+Board runs are done by hand: nothing here is verified on the board until the board compiler is built and the trials are run.
+
+**Done when.** An actor spawned for a core runs there and stays there for its life unless the program moves it, as far
+as the target can guarantee it. `get_cpu_topology()` reports the real machine. `migrate_actor` moves a running actor. A
+hosted machine holds millions of actors, with no thread per actor and no starvation under load. All with trials on every
+path. The ESP32-S3 and the hosted paths meet this; the board gap items remain.
+
+**Documents.** Spec §4.5.2, §4.6, §15.1.2, §22.10, §23.1.1, §23.1.3;
+[actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md) item N;
+[history](compiler/design_documents/roadmap_history.md#chunk-2).
+
+<a id="chunk-3"></a>
+
+### Chunk 3: Immutable lists: map, filter, reduce
+
+**Goal.** `list_map`, `list_filter` and `list_reduce` over immutable lists, with region-backed chunked storage and
+Collectable elements.
+
+**Status (2026-12-25).** Partly done. The builtins are not delivered: there are no `list_map`, `list_filter` or `list_reduce` builtins in the
+type checker and no such trial under `trials/list_addition`. An earlier claim (2026-09-12) that milestones M1 to M3 were
+delivered was wrong. Vector instructions for the list `map` function are being worked on, on Apple Silicon and Linux
+x86-64, as direct language primitive functions; they are not yet available to programs.
+
+**Delivered.**
+- Element trials for records, sums and tuples: `list_of_record_sum_elements`, `list_of_tuple_literals`,
+  `list_at_record_elem`. E3011 is registered.
+
+**Open work.**
+- The `list_map`, `list_filter` and `list_reduce` builtins and their trials (TODO M1 to M3).
+- Vector instructions for `map` as direct language primitive functions (Apple Silicon and Linux x86-64): under way, not
+  yet available to programs. The same work is listed under chunk 14.
+- Negative trials for unsupported element shapes.
+- The closing audit against the specification.
+
+**Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3.
+
+**Documents.** [list_implementation_design.md](compiler/design_documents/list_implementation_design.md);
+[TODO M1–M3](compiler/design_documents/Phase1_TODOs/list_map_filter_reduce_and_hardening_todo.md);
+[history](compiler/design_documents/roadmap_history.md#chunk-3).
+
+<a id="chunk-4"></a>
+
+### Chunk 4: Region memory safety
+
+**Goal.** The safety properties of spec §12, enforced at compile time or halted at run time, never silent: static
+region-lifetime analysis, buffer bounds checking, region isolation, release without use-after-free, atomic references,
+and lifetime polymorphism.
+
+The current model, as the code does it (checked in the source on 2026-12-25):
+- A region is not linear. `alloc_region` for an ordinary memory space allocates nothing: it returns a lifetime witness
+  (a marker of the creating frame, never dereferenced), and allocations into the region go in the frame of the function
+  that runs them. For the `atomic` and `device` spaces the region has a 4,128-byte block that is itself a frame
+  allocation of the function that called `alloc_region`. The memory goes when the frame is released (at the latest when
+  the actor ends), so there is nothing to release twice or leak.
+- No `arena(L, S)` type is introduced, standard structures carry no region field, and there is no never-freed family
+  arena (chunk 15 direction of 2026-10-24).
+- Safety is by lifetimes. On by default, a reference stays with its region: E2100 when a returned reference's region is
+  not in the return type, E2319 when a reference is passed without its region, E2311 for a lifetime conflict at a call.
+- Under `strict region_check;`: E2301 (use after an explicit `move(x)`), E2300 case (a) (a frame value passed to a
+  foreign parameter that retains it), E2302 (a `write_ref` of a value built in this frame into an older cell), and E2242
+  (a device window used after it was moved).
+- At run time: buffer bounds checks on every target with the actor-failure outcome; the write log keeps a young value
+  written with `write_ref` into an older cell ([chunk 15](#chunk-15)); memory is cleared on release.
+- The linear-ownership design is withdrawn: E2303 to E2309 and E2312 are retired and never emitted, and there are no
+  owner lists and no `drop_owned`. Nothing in the compiler rejects using a region after passing it to a function. E2310
+  (rejecting a reference stored in a region of another lifetime) is not emitted: the 2026-11-18 isolation rule (both
+  regions move together when passed or returned) replaced it.
+- Messages are copied by default into a per-message mailbox buffer; an explicit `move` copies too. A part the receiver
+  keeps is evacuated to its stack base (design §18.7). A plain `spawn` state is copied into the new actor's stack base.
+  `copy_to` is retired (decisions 34 to 37).
+
+**Status (2026-12-25).** Done. The lifetime rules, the bounds checks and the write log meet the §12 properties. The
+follow-up items below do not hold the chunk open.
+
+**Delivered.** Grouped by what the code does. The old design §13 stage numbers map as follows: stages 0 to 4 and 8 are
+delivered as listed here, stage 5 (errors on by default) is follow-up, stage 7 (atomic references) moved to chunk 6, and there is no
+stage 6.
+- Lifetimes: per-call lifetime substitution, E2311, trial `error_enforcement_addition/lifetime_conflict_at_call`; E2100
+  and E2319 as above. Silent hazards are closed per the plan's 2026-11-18 audit, except H8 (not re-read) and H10
+  (atomics).
+- The family-arena field removed from the stdlib records (chunk 15 phase 5, 2026-10-31).
+- A region checker (`region_checker_core.silica`) under `strict region_check;`, with E2301, E2300 (a), E2302 and E2242
+  as errors, with five trials. Copy-on-send and the `move(x)` marker came in chunk 15 phase 4 (2026-10-31).
+- Bounds:
+  - Run-time buffer bounds checks on every target since 2026-09-19, with the actor-failure outcome (Q9) and the
+    E2313/E2314 literal checks.
+  - E2318 is emitted and registered (2026-11-19), with trials `compare_regions_e2318`, `compare_refs_e2318` and
+    `compare_ref_opt_none_e2318`.
+  - A buffer parameter with a named length takes a buffer of any length, with a once-per-call check: `(:explicit,
+    :buf_bounds)` in an actor, abort 71 in `main` (#121).
+  - A literal length in a buffer type is a guarantee: `alloc_buf` with a run-time count bound to it is E2327,
+    `alloc_buf_checked` compares once, E2328 covers a named-length type, and a differing literal is E2313 (#122).
+- The write log: a young value written with `write_ref` into an older cell is kept rather than left dangling
+  (2026-12-25; see chunk 15).
+
+**Follow-up (does not hold the chunk open).**
+- Make the `strict region_check;` errors (E2301, E2300, E2302) apply by default, not only under `strict`.
+- Atomic references, hazard H10 and E2315 to E2317: see [chunk 6](#chunk-6).
+- E2300 cases (b) and (c).
+- Re-read hazard H8.
+- Bring the specification text and the emitter and trial comments that still call region handles "move-only" (the text
+  trials cite as §3.247) into line with the non-linear model.
+
+**Done when.** The §12 safety properties are enforced at compile time or halted at run time, never silently, with trials
+for the misuse each is meant to catch. Met: by the lifetime rules, the bounds checks and the write log. The standard
+library and the compiler build and reach their fixed points under it.
+
+**Documents.** [region_memory_safety_design.md](compiler/design_documents/region_memory_safety_design.md);
+[region_memory_safety_todo.md](compiler/design_documents/Phase1_TODOs/region_memory_safety_todo.md); spec §12, §30,
+§4.4.2, §7.4; [history](compiler/design_documents/roadmap_history.md#chunk-4).
+
+<a id="chunk-5"></a>
+
+### Chunk 5: Variants and advanced control
+
+**Goal.** Variant types and variant patterns, behaviour switching by returning a different behaviour, and advanced
+effects.
+
+**Status (2026-11-14).** Partly delivered.
+
+**Delivered.**
+- Sum record and atom variants (`:none | { ... }`, 2026-10-02); trials `sum_atom_arm_before_record_arm` and
+  `compile_defects_sum_*`.
+- Effect declarations parse (`capability_effect_decl.silica`).
+- Returning a different behaviour works.
+- Not planned: the spec §4.2.5 constructor-with-type variants (no typed variant bindings was decided, 2026-10-02).
+
+**Open work.**
+- Spec §6.1.2 is not implemented.
+- A dedicated trial for effect composition.
+
+**Done when.** Each construct has trials.
+
+**Documents.** Spec §4.2.5, §6.1.2, §6.3, §15; [history](compiler/design_documents/roadmap_history.md#chunk-5).
+
+<a id="chunk-6"></a>
+
+### Chunk 6: Atomic operations and synchronization guarantees
+
+**Goal.** Atomic operations and synchronization guarantees audited against the specification and completed.
+
+**Status (2026-12-25).** Partly done.
+
+**Delivered.**
+- Regions and cells in the `atomic` memory space, with trials: 47 trials with "atomic" in the name in
+  `memory_region_addition` and 44 rejection trials in `error_enforcement_addition`.
+- The `atomic` space is real on both boards, with a barrier on each atomic read and write (see
+  [chunk 14](#chunk-14)).
+
+**Open work.**
+- The audit of every operation in specification §17 and §18 against a trial and a documented ordering.
+- Compare-and-swap style operations; no trial exists.
+- Atomic references and hazard H10.
+- The static checks E2315 to E2317.
+
+**Done when.** Every listed operation has a trial and a documented ordering.
+
+**Documents.** Spec §17, §18; [history](compiler/design_documents/roadmap_history.md#chunk-6).
+
+<a id="chunk-7"></a>
+
+### Chunk 7: Extended numerics
+
+**Goal.** Big integers, big floats, rationals, big rationals and 128-bit integers, all as distinct explicit types with
+no implicit widening.
+
+**Status.** Not started (2026-12-25). No trial for 128-bit integers, big integers or rationals exists.
+
+**Delivered.** Nothing.
+
+**Open work.**
+- All of the goal.
+
+**Done when.** Each numeric type has literals, arithmetic, comparison, conversion rules and printing, with trials; no
+implicit widening anywhere.
+
+**Documents.** Spec §30; Phase 3 of the previous roadmap; [history](compiler/design_documents/roadmap_history.md#chunk-7).
+
+<a id="chunk-8"></a>
+
+### Chunk 8: Tooling and proof
+
+**Goal.** Formal verification tooling, the IDE and developer-experience surface, and tighter emission. Cryptography is
+not part of the Silica language (2026-11-14); it is planned as part of Project BEES.
+
+**Status (2026-12-25).** Partly done. The Silica CLI, editor support and proof-symbol input are delivered, formal verification Part A is
+under way, and the language items the BEES library asked for are delivered.
+
+**Delivered.**
+- As ordinary language and compiler features, not as cryptography in the language: bitwise operators on narrow integers
+  and `xor_buf`, `inline_fn`, `random_bytes`, `con_time_fn`, `con_time_eq`, `con_time_lt`, `con_time_select`,
+  `zeroize`, byte-order and bulk-buffer prims, and buffer views (#107 to #118).
+- Code colouring (syntax highlighting) for VS Code and Vim in `editor_support/`.
+- Input methods for the proof symbols in `proof_symbol_input/`.
+- The Silica command-line tool (`silica` CLI), shipped in its own repository:
+  [silica-cli](https://github.com/Silica-Language-and-Compiler/silica-cli).
+
+**Under way.**
+- Formal verification Part A (the compiler enforces the specification's existing rules): trial suites
+  `formal_verification_products_addition`, `formal_verification_recursive_types_addition`,
+  `formal_verification_regions_addition`, `formal_verification_state_release_addition` and their `_errors_` suites.
+  `formal_verification_regions_open_errors_addition` is open. The last merges to main (#145, #146) made every reference
+  stay with its region.
+- Tighter emitted code is ongoing.
+
+**Open work.**
+- Finish Part A.
+- Part B (propositions written by the programmer and proved by the compiler) is designed in
+  [formal_verification_plan.md](compiler/design_documents/formal_verification_plan.md) and
+  [how_to_write_code_with_proofs.md](compiler/design_documents/how_to_write_code_with_proofs.md), and not built.
+- Tighter emission continues.
+
+**Done when.** Each tool lands with its own trials or diagnostics.
+
+**Documents.** Spec §29;
+[formal verification](compiler/design_documents/silica-formal-verification-specification.md);
+[history](compiler/design_documents/roadmap_history.md#chunk-8).
+
+<a id="chunk-9"></a>
+
+### Chunk 9: Networking through Fifi
+
+**Goal.** Networking is not part of the language (spec §20.4). A program reaches the host's sockets, TCP and UDP through
+Fifi (§26.3), like any other foreign library, inside guarded regions in dangerous actors. This chunk provides the Fifi
+wrapper library for the host socket interface and its trials on the hosted paths. No TCP/IP stack is written.
+Prerequisites: chunk 1 (one actor per connection needs growable stacks) and chunk 4's buffer bounds checks (every
+received byte is untrusted).
+
+**Status (2026-12-20).** Partly delivered. Many-connection trials do not exist yet.
+
+**Delivered.**
+- The Fifi socket wrapper library: `compiler/stdlib/net/silica_sockets.c`, `dangerous_sockets.silica`,
+  `dangerous_tcp_carrier.silica`, `dangerous_udp_carrier.silica` (2026-11-10 to 13).
+- Loopback and listener trials: `transport_addition/app_transport_tcp_loopback_link`, `tcp_listener`,
+  `udp_link_rules`, `ffi_addition/app_transport_tcp_loopback`.
+- More in `trials/transport_addition`: `app_transport_tcp_peer_close`, `app_transport_tcp_close_after_end`,
+  `app_transport_tcp_large_frame`, `app_transport_tcp_max_frame` (an oversized frame is rejected with `(:rejected,
+  :too_large)`), `app_transport_tcp_both_sides`. `transport_etf_rejections` covers rejected encodings.
+- Carriers and links: see [Transport and storage carriers](#transport-and-storage-carriers).
+
+**Open work.**
+- Many-connection trials.
+- Malformed-packet trials beyond the two rejection cases above.
+
+**Done when.** Loopback echo-server, client and many-connection trials pass through the wrappers on the hosted paths,
+and malformed-packet trials fail safely.
+
+**Documents.** Spec §20.4, §26.3, §15.4.13; [history](compiler/design_documents/roadmap_history.md#chunk-9).
+
+<a id="chunk-10"></a>
+
+### Chunk 10: Actor identity and lifecycle
+
+**Goal.**
+- A 64-bit actor identity (a 32-bit spawner position and a 32-bit child number), with equality and order on every actor
+  reference type. Positions are stable across restarts, and numbering continues across them. `self()` and `actor_id`.
+- Ways for actors to end: `stop_self`, `fail_self`, `kill_abnormal`, orderly shutdown by a supervisor, and removal of
+  `:temporary` rows.
+- Supervisor `:terminate_actor` and `:set_report_sink`, with exit reports cast to the report sink.
+- An atom-keyed registry: `register`, `whereis`, `unregister`, removal when an actor ends, and names carried across
+  restarts.
+- A run-time calling-convention check for references whose convention the compiler cannot see.
+
+**Status (2026-12-20).** Partly delivered. `panic`, `register`, `whereis`, `unregister` and the `shutdown` time limit
+are not implemented.
+
+**Delivered.**
+- The 64-bit identity with equality, order and dead-reference behaviour. Spawner positions are numbered at run time.
+- Sends to ended actors: `cast` and `cast_device` to an ended or unknown actor return `false` and the sender goes on.
+  `call`, `call_with_timeout`, the registered casts (including `cast_registered`) and the legacy `send` raise
+  `actor_not_found`. Trial `actors_addition/cast_to_ended_actor_returns_false` (PR #70). As recorded on 2026-11-18, it was
+  run on Apple Silicon and the ESP32-S3 board. It passed on 2026-12-24 on the Mac, Linux AArch64 and Linux x86-64 and on
+  the STM32 in QEMU; it passed on the ESP32-S3 boards on 2026-12-25 (see [Board compilers](#board-compilers)).
+- The run-time calling-convention check, and the compile-time cast/call convention checks (E2237, E2238).
+- Cascading shutdown: a supervisor stops its live children, last row first, before it ends; `:temporary` rows are
+  removed.
+- `register_failure_reporter` and the start-order check (E2236).
+- `stop_self` and `fail_self` (`trials/actor_self_stop_addition`) and `:set_report_sink` with exit reports
+  (`trials/supervisor_exit_reports_addition`) on all targets, including ESP32-S3 board runs.
+- Failure reason tags: 0 `:normal`, 2 `:language_error`, 3 `:memory_fault`, 4 every `(:explicit, atom)` including
+  `(:explicit, :killed)` (tag 1 is no longer written), 5 `:foreign_fault`. The failure banner has a readable `reason:`
+  line above `reason_tag:` (`trials/failure_reason_line_addition`).
+- Rejection of `remove_actor(self())` at compile time (E2241); trials
+  `error_enforcement_addition/terminate_self_by_remove_actor` and `terminate_self_by_kill_abnormal`.
+- Supervisor `:terminate_actor` on all five targets (2026-11-28; E2243 for an unknown literal operation).
+- Watch limits: `set_actor_watch_limit`, callable only by the actor itself, its supervisor, or `main` for an unsupervised
+  actor (2026-11-29 and 2026-12-01; `trials/watch_limit_addition`, `watch_limit_caller_addition`).
+- `monitor` and `demonitor` (§15.4.8.6) on all five targets (`trials/monitors_addition`).
+- `link` and `unlink` (§15.4.8.5) on all five targets (`trials/links_addition`, `monitor_values_addition`,
+  `failure_reason_values_addition`).
+- Monitors and links are stored per actor. Each actor holds its own half of every monitor and link in its own state
+  area. Every cross-actor change is a runtime message handled at the other actor's dispatch boundary: no shared records,
+  no global lock, no fixed table. A `:down` reaches a call-only watcher, `monitor_ref` compares with `==` and `!=`, and
+  `case` over a `failure_reason` works.
+- A child spec in the `start:` form is rejected (E2092 also requires `initial_state` and `behavior`), and every child a
+  supervisor operation or cascade stops is reported to the FailureReporter once per death
+  (`supervisor_operation_reports_addition`; #129).
+
+**Open work.**
+- `panic`.
+- `register`, `whereis` and `unregister`. Names bind only at spawn today.
+- Enforcement of the `shutdown` time limit.
+- Exit-report ordering (found 2026-10-27): when an actor is killed abnormally and its supervisor chain ends, the root
+  can exit before the `(:explicit, :killed)` banner is printed.
+  `trials/actors_addition/actor_call_after_abnormal_kill_returns_death` shows it about 1 run in 5 on Linux AArch64 and
+  never on the Mac. Exit reports for every ending path must reach the failure reporter before the root exits. Evidence:
+  `compiler/design_documents/Phase2_notes.md` section 6.
+- A related load-sensitive race (2026-10-27): under the full `ffi_addition` run on a 4-CPU Linux AArch64 host, the
+  supervisor guarded-fault trials in `trials/ffi_addition/app_supervisor_dangerous_guarded_fault_trials` and
+  `unguarded_null_deref_abort` intermittently fail their sorted output compare. The directory run alone passes 16 of
+  16. To be fixed with the exit-report ordering, so these trials can be a reliable gate.
+- Build-time numbering of spawner positions is still design only.
+
+**Done when.** A stale reference never equals a live actor, and sending to one never reads freed memory. Every ending
+path gives its documented `failure_reason`. A restarted named child is reachable by name under a new identity. Report
+sinks see every exit in ingress order. All with trials.
+
+**Documents.** Spec §4.5.1, §7.4, §15.1.2.3, §15.1.4, §15.4.8.3, §15.4.8.6, §15.4.10.5, §15.4.11.2, §15.4.12,
+§15.4.13.4, §16.2.6.4, §20.3.1; [history](compiler/design_documents/roadmap_history.md#chunk-10).
+
+<a id="chunk-11"></a>
+
+### Chunk 11: Time, and the scheduling chunk 2 did not take
+
+**Goal.** The monotonic and wall clocks, `send_after`, `cancel_timer`, `timer_ref` and `call_with_timeout`.
+`priority_level` hints and fairness beyond what the carriers do, and the raw paths' per-core schedulers. The hosted
+carrier model itself is chunk 2.
+
+**Status (2026-12-25).** Done. Delivered on every target. The `call_with_timeout` trials passed on the Nucleo, and the
+ESP32-S3 trials passed on the boards on 2026-12-25.
+
+**Delivered.**
+- `monotonic_time`, `current_time`, `send_after`, `cancel_timer`, `timer_ref` on all targets. Hosted: one timer service
+  thread per process with a deadline heap, started by the first `send_after`. ESP32-S3: a deadline list drained by the
+  per-core schedulers at their dispatch boundaries; the board's `current_time` is milliseconds since boot, not the Unix
+  epoch. Trials: `trials/timers_addition` (14 trials, one measuring peak RSS) and four compile-time rejections in
+  `error_enforcement_addition`.
+- `call_with_timeout` on all five targets (2026-12-02, PR #96): `trials/call_with_timeout_addition` (7/7 on the Mac and
+  Linux x86-64) and the `error_enforcement_addition/call_with_timeout_*` rejections. The Linux AArch64, ESP32-S3 and
+  STM32 compilers build the suite with no unsupported prims.
+- Priorities: `set_actor_priority` and the four policies on all targets; no level starves (`scheduler_policy_addition`).
+- Raw schedulers: the ESP32-S3 per-core cooperative schedulers (see chunk 2) with a 1,000-actor board trial; the STM32
+  raw port has `rt_actors.S`.
+
+- `call_with_timeout_addition` ran 10 of its 19 trials on the real NUCLEO-L476RG on 2026-12-24 and 2026-12-25, and they
+  passed; the other 9 are skipped there as too large for its heap. On the ESP32-S3 the trials not skipped on the board
+  passed on 2026-12-25.
+
+**Done when.** Timers fire no earlier than asked and never after cancellation. A timed-out call's late reply is
+discarded. Priority hints change scheduling order without starving anyone. Raw paths run many actors per core. All with
+trials.
+
+**Documents.** Spec §15.1.2 (Actor Pinning Policy), §16.1.1.2, §22.10, §22.14, §23.1.1;
+[history](compiler/design_documents/roadmap_history.md#chunk-11).
+
+<a id="chunk-13"></a>
+
+### Chunk 13: Foreign data: byte buffers and re-creation
+
+**Goal.** `buf(L, Space, uint8, N)` across the Fifi boundary, and the `Recreatable` trait: a compiler-derived `recreate`
+that checks declared limits and rebuilds a tainted value in a region the caller owns, so it may leave the handler that
+received it. Libraries that root their own `dangerous_` exposure source. On raw paths, Fifi through the board pack's C
+runtime. Prerequisite: chunk 4's buffer bounds checks.
+
+**Status (2026-12-20).** Partly delivered. `recreate` for composite values is open.
+
+**Delivered.**
+- FFI buffers (chunk 15 phase 7): `retains:` and pinned buffers; trials `ffi_addition/app_frame_buf_nonretaining_wrapper`
+  and `app_retained_buf_keep_state_area`.
+- Fifi on the ESP32-S3 board, in the actor's stack chain, with 30 FFI trials on the board. The STM32 port has `rt_ffi.S`.
+- Scalar `recreate`, derived by `src/sir_generator/transport_derive.silica`, with E2406 from
+  `src/ffi/ffi_taint_checker.silica`; the carriers in `compiler/stdlib` call it.
+- Library-rooted `dangerous_exposure_source` directories (`module_checker_ffi.silica`, `ffi_link_manifest.silica`).
+- A string or buf argument fills a raw foreign binding's pointer-plus-length pair anywhere in the argument list (FFI
+  wrapper spec §6.1 to §6.2; #111).
+
+**Open work.**
+- `Recreatable` / `recreate` for composites: the limit checks and the rebuild. §7.7 is implemented for scalars only.
+
+**Done when.** Byte buffers round-trip through a foreign call; every rejection atom of §7.7 has a trial; re-created
+values pass the taint checks that raw foreign values fail.
+
+**Documents.** [FFI wrapper spec](compiler/design_documents/silica_ffi_wrapper_specification.md) §6, §7.7, §14;
+[porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md) §9.1;
+[history](compiler/design_documents/roadmap_history.md#chunk-13).
+
+<a id="chunk-14"></a>
+
+### Chunk 14: Raw paths: chip features
+
+**Goal.** The rest of each chip's capabilities, on raw paths only. On hosted paths the memory spaces are a discipline
+without guaranteed attribute differentiation (§12.1.1.0). A feature the chip lacks is recorded in the port notes as not
+applicable rather than left open. Prerequisite: peek and poke, which define the `device` space.
+
+| Feature | Spec | What the raw path delivers |
 | --- | --- | --- |
-| **Memory spaces.** `region(L, Space)` with `normal`, `normal_writeback`, `normal_writethrough`, `normal_noncacheable`, `atomic`, and `device` (§4.4); OS-free runtimes give each space its real attributes, on AArch64 through `MAIR_EL1` (§12.1.1.0, §12.1.1.1). | §4.4, §12.1.1 | Every space the chip can distinguish maps to the matching cache policy, shareability, or device attribute; `device` is the peek-and-poke window. Spaces the chip cannot distinguish are documented as collapsed. |
-| **Chip-specific behaviours.** Feature detection and capability queries (§21.0), then whatever the chip has: on AArch64 SVE (§21.1), NEON (§21.2), MTE (§21.3), PAC (§21.4) and the system-register access of §21.0.2; on ESP32-S3 the Xtensa LX7 equivalents (its vector and cache-control instructions) and none of the AArch64-only items. | §21 | Each raw path carries the §21 items its chip supports, with trials, and lists the rest as not applicable. |
+| Memory spaces: `region(L, Space)` with `normal`, `normal_writeback`, `normal_writethrough`, `normal_noncacheable`, `atomic` and `device` (§4.4). OS-free runtimes give each space its real attributes, on AArch64 through `MAIR_EL1` (§12.1.1.0, §12.1.1.1). | §4.4, §12.1.1 | Every space the chip can distinguish maps to the matching cache policy, shareability or device attribute; `device` is the peek-and-poke window. Spaces the chip cannot distinguish are documented as collapsed. |
+| Chip-specific behaviours: feature detection and capability queries (§21.0), then whatever the chip has. On AArch64: SVE (§21.1), NEON (§21.2), MTE (§21.3), PAC (§21.4) and the system-register access of §21.0.2. On ESP32-S3: the Xtensa LX7 equivalents (vector and cache-control instructions), and none of the AArch64-only items. | §21 | Each raw path carries the §21 items its chip supports, with trials, and lists the rest as not applicable. |
 
-## Open item: the ESP32-S3 board gap (chunk 2, item N follow-up 3)
+**Status (2026-12-25).** Partly done. Memory spaces are delivered on both boards. Of the §21 behaviours only feature
+detection exists; the rest is not started or under way (checked in the code on 2026-12-25).
 
-**Open, recorded 2026-10-21 so it is not lost.** The hosted carrier work of chunk 2 (item N of
-[actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md)) was finished on Apple Silicon, Linux
-AArch64 and Linux x86-64 and fixed points were re-established on them. The ESP32-S3 board has its own per-core schedulers
-and was only partly brought along. What is missing, checked against the plan and the sources:
+**Delivered.**
+- ESP32-S3: `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`.
+- NUCLEO-L476RG: `normal`, `normal_writeback` and `atomic`.
+- Another space is an assembler error naming the board. Atomic reads and writes get a barrier (`memw` on the ESP32-S3,
+  `dmb sy` on the Nucleo).
+- Trials: `memory_space_esp32s3_addition`, `memory_space_nucleo_addition`.
+- §21 feature detection through `get_core_capabilities`: real capability flags on the Mac and Linux, an empty list on the
+  ESP32-S3.
 
-1. **Acquire mode 2 (row-child drain protection under a carrier-style supervisor) is not on the board.** On the hosted
-   paths a row child that drains a sibling's exit notice waits for the restart token without draining. The board has no
-   restart token and drains in the caller's context, so the protection does not exist there. This is the one
-   behaviour-changing piece, and whether the board needs it, and in what form, is the open design question.
-2. **Built, partly covered:** the gap 3 pieces of commit `1fb0357e30` (a row child asking its own supervisor to terminate or restart its own row, or a `:one_for_all` group containing it, now gets `:error` with `:language_error` instead of waiting for ever: the self check in `rt_supervisors.S`, the reply prims `silica_rt_sup_op_tag`, `silica_rt_sup_op_error`, `silica_rt_sup_op_child`, the two atom words in `rt_actors.S` and the registry words in `emitter_core.silica` and `prims_actors.silica`) are in every board compiler built since, and the ESP32-S3 board suites ran green (`029447ad31`, 2026-11-07; `978f663e08`, 2026-11-12). The gap trials (`carriers_addition/workers_zzzgap_row_asks_*`) have goldens on the Nucleo and hosted only; there is still no ESP32-S3 board trial for them (open).
-3. **Does not apply to the board, so not listed as missing:** gap 7 (the hook node's restart token: the board has no restart
-   token), gap 4 (drains installing the supervisor as the current actor, and `add_child` spinning at one carrier: the board
-   has no thread-local current actor and no carriers), option C of the dangerous-actor thread cap (a refused
-   `pthread_create` fails the spawner with `(:explicit, :thread_limit)`: the board has no OS threads and
-   `spawn_dangerous_linked` is the same entry as `spawn_linked`), and the carrier thread-exit and carrier-adoption
-   fixes.
-4. **Board compilers (2026-12-20).** `binaries/silica-compiler-ESP32-S3_raw` links `silica-999921-ESP32_S3_raw-macos-applesilicon` and `binaries/silica-compiler-STM32-L476RG_raw` links `silica-999952-STM32_L476RG_raw-macos-applesilicon`; both postdate `1fb0357e30`, and earlier numbered board compilers were removed by #133. The full board runs of PR #93 (2026-12-02) and PR #111 (2026-12-09) had no failures. CI builds the ESP32-S3 cross compiler but runs no ESP32-S3 trials (#131; the Espressif QEMU does not support a CPU behaviour the runtime uses), so ESP32-S3 trials run locally on the boards.
+**Open work.**
+- Vector instructions: being worked on as direct language primitive functions (the same work as
+  [chunk 3](#chunk-3)); not yet available to programs.
+- MTE: not started. There is no tag instruction anywhere; the string helpers use software bounds checking in its place
+  (§21.3).
+- PAC: not started. There is no PAC instruction anywhere.
+- System-register access: not offered to programs; the runtimes use system registers internally only.
+- For each raw path, the §21 items listed as delivered with trials or as not applicable in its port notes.
 
-**How it will be done:** on a separate branch (modify, commit, push), by Lee. Board runs are Lee's: nothing here is verified
-on the board until he builds the board compiler and runs the trials.
+**Done when.** Each raw path's port notes list every item as delivered with trials or as not applicable.
 
-## First milestone (each path)
+**Documents.** Spec §4.4, §12.1.1, §21; [history](compiler/design_documents/roadmap_history.md#chunk-14).
 
-- **Apple Silicon FP1** — the current behaviour set: every trial suite green under the selfhost built by the selfhost, and `make fixpoint` passing. Progress and open items: [self-host plan](compiler/design_documents/Phase1_TODOs/bootstrap_retirement_and_self_host_plan.md) (its opening status section records that self-hosting is reached and the bootstrap retired; the body below it is the 2026-09-08 plan, kept as history), [open defects](compiler/design_documents/HIGH_PRIORITY_compiler_defects_and_diagnostic_gaps_2026-09-08.md). Reaching it retired the Rust bootstrap for this path: nothing in the build path is Rust any more.
-- **Linux AArch64 FP1** — the same behaviours, same trials, on Linux.
-- **Linux x86-64 FP1** — the Linux AArch64 behaviours, same trials, on x86-64. Reached 2026-09-19 (`nix`); fixed points on this path were re-established on 2026-10-07 and again on 2026-10-16 (build log `remote-linux_x86_64.log` of the 2026-10-16 build; fixed-point compilers were committed on 2026-10-21 and were removed from `binaries/` by #133 on 2026-12-18; they stay in git history; status 2026-11-18: fixed points were reached again on all three hosted paths on 2026-11-15 on the post-chunk-15 sources, 999910 on the Mac, 999937 on aarch64 and 999945 on x86-64, `bddbec327c` and `63645829fa`).
-- **ESP32-S3 board release 1** — the same behaviours plus peek and poke (the hosted paths reject them with E2220; see above), with the hosted-only pieces (console and file `device_io` syscalls, sysctl CPU topology, Fifi against OS libraries) replaced by their board-pack equivalents. It is a board release, not a fixed point: the cross compiler is built on a hosted machine and the board runs its output.
+<a id="chunk-15"></a>
 
-**Status 2026-12-20 (main at v0.1.7, `7bb3ad1220`).** Releases are now made automatically: the Compiler workflow builds all five targets on every push to main that touches `compiler/`, `trials/` or `binaries/`, and publishes a semantic-version release with its own compilers, bill of materials and CBOM (#120; v0.1.0 on 2026-12-14 to v0.1.7 on 2026-12-20). `binaries/` holds only the compilers in use (the link targets, the seeds, `silica-gen1` and `silica-gen2`) and `binaries/prune_compilers.bash` prunes on every publish (#133); on macOS and on both Linux paths the build compiler defaults to the latest built compiler, not the fixed-point seed (#130, #134). The last fixed points were reached on 2026-11-15; every compiler published since is a normal build with no fixed point, on request only. CI runs the trials on the three hosted targets and the Nucleo (in QEMU), builds the ESP32-S3 cross compiler but runs no ESP32-S3 trials (#131), and does not compare `.ascomp` goldens. The Linux `.ascomp` goldens of most suites are stale after #130 and #138 (#136 refreshed eight suites). Language and runtime additions since 2026-12-05: `program_args()` (§5.4.1, E2244, #114), a buffer parameter with a named length that takes a buffer of any length and `alloc_buf_checked` (E2327, E2328, #121, #122), the bitwise, constant-time, byte-order, bulk-buffer and buffer-view additions (#107 to #118, #120), E2021 for ambiguous float widths (#127), rejection of `start:` child specs (E2092, #129), a hosted list prepend across stack chunks (#138), and Linux dangerous-actor threads sized for static TLS (#136). Open from #136: the 64 KB `__thread` buffers of `silica_console.c` and `silica_sockets.c` are to become lazy heap buffers, and the specification (§15.4.13.5), [actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md) and [porting_to_linux_x86_64_hosted.md](compiler/design_documents/porting_to_linux_x86_64_hosted.md) do not yet describe the sizing.
+### Chunk 15: Data structure redesign: the stack memory model
 
-## The chunks after the first milestone: enhancement requests
+**Goal.** Redesign the ownership, copying and release of the standard data structures (about 21 families in
+`compiler/stdlib/data_structures`), replacing the never-freed family-arena model. Release must be deterministic and
+proven by the compiler.
 
-The chunks are **enhancement requests, not an ordered list**. Their numbers are identifiers, not a sequence or a
-priority: any of them can be taken up when a contributor, a dependency, or demand calls for it, and several can be in
-progress at once. Two placements were decided explicitly and still hold: chunk 1 comes immediately after the first
-milestone on every path, and chunk 2 (actor placement and pinning) follows it on every path.
+**Status (2026-12-25).** Delivered on every target. The write log is in on all five targets. Full board runs of both
+boards were started on 2026-12-25.
 
-However a chunk is picked up, it is done on Apple Silicon first, then Linux (lock-step), and picked up by ESP32-S3
-when that path gets to it; each ends in a new milestone for the path, a fixed point on a hosted path and a board
-release on a raw one. Milestones are numbered in the order they are actually reached, so a chunk has no number until
-it lands.
+**Delivered.**
+- The design: [chunk15_stack_memory_design.md](compiler/design_documents/chunk15_stack_memory_design.md). Structures and
+  all escaping values live on the actors' stacks, with the state at the stack base.
+  - Each behaviour's use analysis proves the old state dead, and each update logs the nodes it replaced for release at
+    dispatch end. Where that is unproven, the whole live state is copied at dispatch end and the compiler reports it (a
+    note; strict mode makes it an error).
+  - Strings are ordinary escaping values allocated at exact length in the current frame; literals stay in read-only
+    data.
+  - Lists are copied on send. Pending mailbox buffers at actor end are freed by one walk of the mailbox queue. A reply
+    is copied straight into the blocked caller's stack, with no reply buffer.
+  - A ref cell takes only values of at least its lifetime (a compile-time check). FFI buffers a foreign function keeps
+    are declared in the wrapper and live in the dangerous actor's FFI arena until it ends.
+  - A required spawn argument `state_policy(:keep_state_area | :shrink_after_compaction | :compact_on_request)` after
+    `stack_policy(...)`, and a builtin `compact_state()`.
+  - Failure reasons by cause: `:reservation_exceeded` (a lowered reservation outgrown), `:out_of_memory` (the default
+    reservation or the board budget), `:state_too_large` (a child's initial state exceeds its reservation),
+    `:stack_reserve_failed`.
+- Phases 0 to 8 on the three hosted paths (2026-11-04), phase 9 on the ESP32-S3 (2026-11-07; board run 22,694 pass, 0
+  fail), the NUCLEO-L476RG runtime moved to the same model (2026-11-18), and phase 10, fixed points on all three hosted
+  paths (2026-11-15).
+- The stdlib change-result reshaping (design §3.14) is done (chunk 15 plan phase 5c): change results are result sums, in
+  179 updaters and their callers.
+- 1,000 idle actors on the ESP32-S3 are covered by `stack_budget_board_addition/thousand_actors_at_rest`; a separate
+  `state_chain_1000_actors` trial is not wanted.
+- Clear on release: runtime-owned memory is zeroed on release as well as on claim on all five targets (#102, #103), and
+  runtime frames and the foreign-call frame are cleared when released. Lowered reservations end with
+  `:reservation_exceeded` on the boards (#106). Copy cost has trials (`copy_cost_addition`).
+- The write log, on all five targets (2026-12-25;
+  [write_ref_write_log.md](compiler/design_documents/write_ref_write_log.md)). It closes the decision 35 case: without
+  `strict region_check;`, a young value written with `write_ref` into a cell of an older frame or an actor's state used
+  to leave a dangling pointer. Each such write is now logged, and the caller's evacuation treats the logged cells as
+  extra roots; what the caller does not copy is cleared on release. E2302 under `strict region_check;` is unchanged.
+  The two hazard trials of `region_hazards_open_addition` (`write_ref_young_into_older_cell`,
+  `write_ref_young_into_heap_shell_ref`) now pass in `trials/memory_region_addition`, with further `write_ref_log_*`
+  trials, including eight board-sized `write_ref_log_board_*` trials. On 2026-12-25 the full trial tree passed 24,411
+  trials with 0 failures on each of the Mac, pix and nix, and the hosted assembly goldens were refreshed from those
+  runs. The 20 `write_ref*` trials not skipped on the board passed on a real ESP32-S3 on 2026-12-24.
 
-| # | Chunk | Spec / design | What closes it |
-| --- | --- | --- | --- |
-| 1 | **Growable and shrinkable actor stacks, and the remaining standard data structures.** Runtime-managed stacks as the specification now defines them (§15.1.2.2, revised 2026-12-04): each actor's stack is a chain of chunks the actor maps for itself, nothing is taken at spawn, the first dispatch maps a small first chunk, and growth chains a further chunk when a function's frame does not fit, with an optional cap (`0` means none) set in `stack_policy`; release at the message boundary is under one of five named algorithms (`:release_on_return`, `:keep_last_message`, `:track_recent_peak`, `:release_when_idle`, `:keep_high_water`) chosen by the `stack_policy` argument every spawn requires; `main` is not an actor. The whole-machine reservation of the 2026-09-17 text and the segmented design before it are withdrawn ([hosted_chained_stack_chunks.md](compiler/design_documents/hosted_chained_stack_chunks.md), working on all three hosted paths since 2026-12-04; the boards already chained chunks). Alongside them, the remaining public data-structure traits and query backends (CSR and dense graph indexes, `BinaryTree`). | spec §15.1.2.2, §15.4.11.2, §22.4; [actor_growable_stack_design.md](compiler/design_documents/actor_growable_stack_design.md) §2, §4, §7; [actor_stack_growth_plan.md](compiler/design_documents/Phase1_TODOs/actor_stack_growth_plan.md); [data_structure_designs](compiler/design_documents/Phase1_TODOs/data_structure_designs/README.md) | Deep recursion inside actors bounded only by machine memory, stacks that shrink after each message, idle actors holding no stack memory, and the compiler running as an actor, with trials; all ten traits with goldens under `ordered_data_structures`. **Status 2026-10-16: delivered on the hosted paths** (at the time a reservation with chunked commit; chained chunks since 2026-12-04; five release algorithms, `stack_policy` on every spawn, `main` not an actor; specification §15.1.2.2) and **on the ESP32-S3 in its own form** (heap-chunk chains with the same five algorithms, a 1,000-actor trial; [actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md) item F). The data-structure designs are implemented in `compiler/stdlib/data_structures/` and covered by `trials/ordered_data_structures/`, with the exceptions listed in [data_structure_designs/README.md](compiler/design_documents/Phase1_TODOs/data_structure_designs/README.md). The compiler's own `main` is the small shape (start the supervisor, `wait_for_exit()` last; budget plan item L) and ends the program with `cast_exit`. |
-| 2 | **Actor placement, pinning, and cooperative multitasking.** The surface as built: `spawn(..., stack_policy(...), core)` with a `uint64` core id or `core_id(n)`; `migrate_actor(ref, core)`; the `pin_actor_to_core` / `_to_performance_core` / `_to_efficiency_core` / `_realtime` / `_to_numa_node` and `unpin_actor` family; `set_actor_priority` and `set_scheduler_policy` with its four policies; `get_cpu_topology()`, `get_core_capabilities(id)`, `get_performance_cores()`, `get_efficiency_cores()` — identical on every path, listed under "Actor placement in chunk 2" above. **ESP32-S3: delivered** (per-core cooperative schedulers, exclusive pinning from `spawn`, migration at the dispatch boundary, the policies and priorities). **Hosted paths: delivered (item N, see the status below)** — one carrier thread per logical core, many actors per carrier, placement, `migrate_actor` and the scheduler policies on carriers. The design was the **BEAM pattern**: one carrier thread per logical core, many actors per carrier, cooperative switching at yield points (a behaviour's return, or a wait such as a call awaiting its reply), an actor bound to its core's carrier and `migrate_actor` moving it between carriers; whatever of chunk 11's scheduler this needs is **moved forward into this chunk**. | §4.5.2, §4.6, §15.1.2, §22.10, §23.1.1, §23.1.3 | An actor spawned for a core runs there and stays there for its life unless the program moves it, as far as the target can guarantee it; `get_cpu_topology()` reports the real machine; `migrate_actor` moves a running actor; a hosted machine holds millions of actors, with no thread per actor and no starvation under load, which is the claim chunk 1 deliberately does not make; all with trials on every path. The ESP32-S3 meets its part of this gate today; the hosted gate is met by the carriers. **Status 2026-10-20:** the hosted half (item N of [actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md)) is done on Apple Silicon, Linux AArch64 and Linux x86-64: hosted carriers are the only execution model, a dangerous actor is its own thread; the ESP32-S3 mirror of the last supervisor fixes is only partly written and was never built or run (see "Open item: the ESP32-S3 board gap" above). Follow-ups are listed in item N (compiler-on-carriers verification, the dangerous-actor thread cap, idle-sweep cost; specification §15.1.2.2 implementation status); **done 2026-11-14 (verified): compiler-on-carriers fixed points (below, and Linux 2026-11-04, Mac 2026-11-06), the thread cap option C (`ffafc09791`), the idle sweep (Apple `53c8ce38d6`, Linux `7a3c57db2c`, `67ac65ad4c`, `82bdfc6208`); only option A (a pooled FFI worker) is deliberately deferred.** **Status 2026-10-21:** the core-id list builtins and `get_cpu_topology` now return real lists (`7b8260a0fe`, `42ec5a7c76`); the full gate ran on pix and nix, `cpu_discovery_and_spawn_pinning` is 14/14 on the Mac, pix and nix, and `carriers_addition` is 124/124 at 1, 2 and 4 carriers on pix and nix. The fixed points with the carrier runtime were reached and verified on 2026-10-21 (gen3 = gen2, 20 carrier symbols, 36 clean `make assembly` runs in `trials/actors_addition`). Still open: the **ESP32-S3 board gap** (see "Open item: the ESP32-S3 board gap" above; separate branch, Lee), and the held Linux `get_actor_memory_usage` and x86-64 timing measurements. **Status 2026-11-18 (against actor_memory_budget_plan.md):** the board gap is partly done: the ESP32-S3 supervisor code of `1fb0357e30` is built and linked into the board compiler, and the board suites ran green on 2026-11-07 (`029447ad31`) and 2026-11-12 (`978f663e08`), so the 2026-10-20 sentence that the mirror was never built or run is superseded; still open are acquire mode 2 on the board (a design question), a dedicated ESP32-S3 board trial for the gap 3 self check, the Linux measurements above, and the pooled FFI worker (option A, deferred). **Status 2026-12-20:** the 2026-11-18 ruling that ending an actor on the other core waits for its next dispatch boundary is the design, not an open item; the board gap items and the held Linux measurements are as listed above and in actor_memory_budget_plan.md item N. |
-| 3 | **Immutable lists: map, filter, reduce** with region-backed chunked storage and Collectable elements. | [list_implementation_design.md](compiler/design_documents/list_implementation_design.md), [TODO M1–M3](compiler/design_documents/Phase1_TODOs/list_map_filter_reduce_and_hardening_todo.md) | **Not delivered (corrected 2026-11-14; the earlier "M1–M3 delivered with trials" claim, from 2026-09-12, was wrong):** there are no `list_map`, `list_filter` or `list_reduce` builtins in the type checker and no such trial under `trials/list_addition`. Element trials exist for records, sums and tuples (`list_of_record_sum_elements`, `list_of_tuple_literals`, `list_at_record_elem`; E3011 registered); negative trials for unsupported element shapes and the closing spec audit are still open. |
-| 4 | **Region memory safety.** Static region-lifetime analysis, buffer bounds checking, region isolation, an ownership-based release strategy that ends use-after-free, atomic references, lifetime polymorphism. **Premise corrected (design §0, 2026-10-09).** The earlier plan made the 1,152 standard-library records with a region field linear under the aggregate move rule (§4.4.2). Measured, those records hold no owned regions: every standard structure takes its region from `canonical_arena_lookup`, one never-freed application-lifetime arena per family, which is the basis of persistence and constant-time meld. Linearity there would break that contract (149 trial updater calls reuse old versions) and buy no safety, since an arena that is never freed cannot dangle. That plan is withdrawn. **Plan now:** (1) split the type into an **owned region** (`alloc_region`; linear, and so is every record or tuple embedding one) and a **structure-storage kind** (Q1 decided 2026-10-22: handle spelled `arena(L, S)`; Q2 decided 2026-10-22: the never-freed family arena, counted regions dropped; **both superseded 2026-10-24 by the chunk 15 direction: `arena(L, S)` is not introduced, `region(L, S)` is a lifetime-scoped stack area, standard structures carry no region field, and there is no family arena**); (2) a new **region checker** pass (lifetime polymorphism, isolation, linearity for owned regions, codes E2300 to E2318); (3) **drop-based ownership release**: the checker's ownership facts place `drop` nodes in SIR, with per-actor owner lists in the runtime (Q5, decided 2026-10-22; **since 2026-10-24 owner lists are dropped (decision 16: stack regions are not linear, an actor's end releases its stack; Q5 superseded; mailbox buffers pending at actor end are an open mechanism question; **Status 2026-11-18 (Lee): resolved.** Lee ruled the question resolved: chunk 15 decisions 30 to 33 record the answer, one walk of the mailbox queue)**), replacing the emitters' heuristics; (4) **messages copy by default and move on request** (Q18, 2026-10-23, supersedes Q6's default; explicit move spelled `move`; §18, Q12 withdrawn as moot), with no counting (Q2 a, superseded 2026-10-24; the structure model is the standard of [data_structure_redesign_requirements.md](compiler/design_documents/data_structure_redesign_requirements.md), chunk 15); (5) atomic references (Q7, Q8); (6) the bounds outcome (Q9). Messages that carry regions are copied into a fresh owned region that moves on send (an explicit `move` sends the original), dispatch-scoped in the receiver, and kept only by an explicit `copy_to` or by moving the whole region into the state (design §18.7, Lee 2026-10-22). **Amended 2026-10-24: the copy goes into a per-message mailbox buffer, an explicit `move` copies too, and a kept part is evacuated to the actor's stack base (design §18.7).** The hosted carriers of item N are now the execution model; owner lists belong to the actor, not the thread, so carriers do not change the design. **Stages (design §13):** 0 silent hazards H1 to H10 (no decision needed); 1 lifetime polymorphism (Q10); 2 structure handle type `arena(L, S)` (Q1, Q2 decided 2026-10-22; **since 2026-10-24 stage 2 is the removal of the family-arena field from the stdlib records, no new type**); 3 report-only region checker; 4 drops and owner lists (Q5 decided) plus the Q18 language change (copy-on-send and the `move(x)` marker); 5 errors on (Q3, Q4, Q11; E2301 narrowed to explicit moves, Q18); there is no stage 6 (the counted-storage stage was removed, Q2 a, 2026-10-22); 7 atomics (Q7, Q8); 8 bounds outcome and static buffer checks (Q9). Stages 0, 1 and 8 need no open decision. **Stage status 2026-11-14 (verified against code and trials):** stage 1 done (per-call lifetime substitution, E2311, trial `error_enforcement_addition/lifetime_conflict_at_call`); stage 2 done (chunk 15 phase 5, 2026-10-31: family-arena field removed); stage 3 done (`region_checker_core.silica`, phase 6, `bf2f8c4630`: report-only under `strict region_check;`, E2301, E2300 (a), E2302); stage 4 done as superseded (owner lists and `drop_owned` dropped by decisions 15 to 17; Q18 copy-on-send and the `move(x)` marker delivered in chunk 15 phase 4, 2026-10-31); stage 0 partly done (H1, H3, H4, H5 in `4d04565566`, H6 as E2311, H7 gone, H1/H2/H9 moot after chunk 15 phases 2 and 5; H10, atomics, remains open; the plan's 2026-11-18 audit states stage 0 as done except H8, which is not re-read, and H10, which is stage 7); stage 5 partly done (E2301, E2300 and E2302 are errors only when the unit declares `strict region_check;`, five trials; not on by default); stage 8 partly done (run-time bounds on four targets, E2313/E2314, Linux trials in phase 8 and the ESP32-S3 mirror in phase 9, 22,694 pass; static buffer checks E2315 to E2318 not emitted; **Status 2026-11-19:** E2318 is now emitted and registered, `b67521cd75` and `63dffc7fd2`, trials `compare_regions_e2318`, `compare_refs_e2318` and `compare_ref_opt_none_e2318`; E2315 to E2317 are still not). **Status 2026-10-23:** buffer bounds checking is implemented at run time on all four targets (2026-09-19). Stage 0 (H1, H3, H4, H5) and stage 8 (the Q9 actor-failure outcome, the E2313/E2314 literal checks) are implemented and verified on the Mac and built on pix (linux_aarch64, compiler 999964) and nix (linux_x86_64) with no compile errors; the Linux trials and the ESP32-S3 mirror have since run (phases 8 and 9, see the stage status above). The remainder of this paragraph is the 2026-10-23 record, **stale where the stage status above differs**: lifetime analysis was Phase A only, there were no `drop` nodes, no region checker and no E2300 to E2312 or E2315 to E2318 codes, and hazards H2 and H6 to H10 (design §1.3) were open. Decided by Lee 2026-10-22/23: every decision of design §15 (Q1 to Q11, Q13 to Q18; Q12 withdrawn). **Stage 2 waited on chunk 15; done 2026-10-31 (see the stage status above)** (the data structure redesign, below; since 2026-10-24 `arena(L, S)` is not introduced (Q1 superseded): stage 2 is now the removal of the family-arena field from the stdlib records, allocating in the frame, with no new type and no rename script; it waits on the chunk 15 design, not on a new type): Q13 and Q14 are decided, but their open details (copy destination and spelling, type relation to `arena(L, S)` and Q16, who makes the copy, whether Q2 (a) gets an exception) are owned by chunk 15. **[2026-10-24: closed by the direction: Q13 withdrawn, Q14 confirmed in stack form (a copy into the child's stack base), Q2 (a) superseded; the open matters are now requirements section 7.4.]** **Decisions 15 to 17 (Lee, 2026-10-24):** stack regions are not linear and safety is by lifetimes only, so the region checker enforces lifetimes and isolation (E2300, E2302, E2310, E2311 and the unchanged bounds and atomics codes; **Status 2026-11-18 (Lee): isolation is not an outright rejection, a ref of one lifetime stored in a region of another is allowed as long as both regions move together when being passed or returned; Lee believes this is current behavior, and the rule replaces the plan to reject such a store outright with E2310. Checked by reading 2026-11-18: the compiler checks this only in part (the Phase A return check E2100 requires region(L) in the return type for each ref(L) there, E2311 checks lifetime conflicts at a call, and E2301 and E2300 cover moves and foreign retention); nothing checks that the region holding a ref of another lifetime travels with it when the value is passed or sent.**); the linear-ownership checks (E2303 to E2307, and E2308 and E2309), `drop_owned` and owner lists are dropped; Q11 and E2307 are retired and Q3 and Q4 are superseded; E2301 stays as a lifetime error, E2308 and E2309 are retired, and `device_window` keeps one owner with a check that still needs its own code (decisions 22 to 24; design §10); a plain `spawn` state is copied into the new actor's stack base. Later decisions 34 to 37 retire `copy_to`. The linearity wording of this row (owned regions linear, stages 3 to 5, the gate) is the 2026-10-09/23 record. **Aggregate move rule today:** the compiler checks only a parameter whose own declared type is a region, not returned and not passed on; a region carried in a record field moves nothing, which stays so for owned regions until stage 5. Design: [region_memory_safety_design.md](compiler/design_documents/region_memory_safety_design.md). | [region_memory_safety_design.md](compiler/design_documents/region_memory_safety_design.md); [region_memory_safety_todo.md](compiler/design_documents/Phase1_TODOs/region_memory_safety_todo.md); spec §12, §30, §4.4.2, §7.4 | The §12 safety properties enforced at compile time or halted at run time, never silent, and the linearity rule holding for an owned region in a record or tuple as it does for a bare one, with trials for the misuse it is meant to catch; the standard library and the compiler build and reach their fixed points under it. **Status 2026-12-20:** the run-time length checks grew: a buffer parameter with a named length takes a buffer of any length with a once-per-call check (`(:explicit, :buf_bounds)` in an actor, abort 71 in `main`; #121), a literal length in a buffer type is a guarantee (`alloc_buf` with a run-time count bound to it is E2327, `alloc_buf_checked` compares once, E2328 for a named-length type, a differing literal is E2313; #122). Stage 5 (errors on by default), stage 7 (atomics, H10, E2315 to E2317) and the rest of stage 8 are still open. |
-| 5 | **Variants and advanced control.** Variant types and variant patterns (typed constructor variants are not planned), behaviour switching by returning a different behaviour, advanced effects. | spec §4.2.5, §6.1.2, §6.3, §15 | Trials per construct. **Partly delivered (2026-11-14):** sum record and atom variants (`:none | { ... }`, 2026-10-02; trials `sum_atom_arm_before_record_arm`, `compile_defects_sum_*`), effect declarations parse (`capability_effect_decl.silica`), and returning a different behaviour works in the seed. **Not planned:** spec §4.2.5 constructor-with-type variants (Lee decided no typed variant bindings, 2026-10-02). Open: spec §6.1.2 is not implemented, and no dedicated trial for effect composition exists. |
-| 6 | **Atomic operations and synchronization guarantees** audited against the spec and completed. | spec §17, §18 | Every listed operation has a trial and a documented ordering. |
-| 7 | **Extended numerics.** Big integers, big floats, rationals, big rationals, and 128-bit integers, all as distinct explicit types with no implicit widening. | spec §30; Phase 3 in the previous roadmap | Each numeric type has literals, arithmetic, comparison, conversion rules, and printing, with trials; no implicit widening anywhere. |
-| 8 | **Tooling and proof.** Formal-verification tooling, IDE and developer-experience surface, tighter emission. Cryptography is not part of the Silica language (2026-11-14, Lee): it is planned as part of Project BEES. | spec §29; [formal verification](compiler/design_documents/silica-formal-verification-specification.md) | Each tool lands with its own trials or diagnostics. **Status 2026-12-20:** the language items the BEES library asked for are delivered as ordinary language and compiler features, not as cryptography in the language: bitwise operators on narrow integers and `xor_buf`, `inline_fn`, `random_bytes`, `con_time_fn`, `con_time_eq`, `con_time_lt`, `con_time_select`, `zeroize`, byte-order and bulk-buffer prims, and buffer views (#107 to #118). |
-| 9 | **Networking through Fifi.** Networking is not part of the language (spec §20.4): a program reaches the host's sockets, TCP and UDP through the Foreign Function Interface (§26.3) like any other foreign library, inside guarded regions in dangerous actors. This chunk provides the Fifi wrapper library for the host socket interface and the trials for it on the hosted paths; no TCP/IP stack is written. **Prerequisites:** chunk 1 (one actor per connection needs growable stacks) and the buffer bounds checking from chunk 4 (every received byte is untrusted input). | spec §20.4, §26.3, §15.4.13 | Loopback echo-server, client and many-connection trials through the wrappers on the hosted paths; malformed-packet trials that fail safely. **Partly delivered (2026-11-14, branch E2-transport-work, commits 2026-11-10 to 13):** the Fifi socket wrapper library (`compiler/stdlib/net/silica_sockets.c`, `dangerous_sockets.silica`, `dangerous_tcp_carrier.silica`, `dangerous_udp_carrier.silica`) and loopback and listener trials (`transport_addition/app_transport_tcp_loopback_link`, `tcp_listener`, `udp_link_rules`, `ffi_addition/app_transport_tcp_loopback`). **Status 2026-11-18:** `trials/transport_addition` also holds (`app_transport_tcp_peer_close`, `app_transport_tcp_close_after_end`, `app_transport_tcp_large_frame`, `app_transport_tcp_max_frame`, whose oversized frame is rejected with `(:rejected, :too_large)`, and `app_transport_tcp_both_sides`); `transport_etf_rejections` covers rejected encodings. Open: many-connection trials (none exist) and malformed-packet trials beyond those two rejection cases. The hosted carriers, storage carriers and links are described under "Transport and storage carriers" below. |
-| 10 | **Actor identity and lifecycle.** The 64-bit actor identity (a 32-bit spawner position and a 32-bit child number) with equality and order on every actor reference type, positions stable across restarts and numbering that continues across them; `self()` and `actor_id`. Ending actors: `stop_self`, `fail_self`, `kill_abnormal`, orderly shutdown by a supervisor, and removal of `:temporary` rows. Supervisor `:terminate_actor` and `:set_report_sink`, with exit reports cast to the report sink. The atom-keyed registry (`register`, `whereis`, `unregister`, removal when an actor ends, names carried across restarts). The run-time calling-convention check for references whose convention the compiler cannot see. | spec §4.5.1, §7.4, §15.1.2.3, §15.1.4, §15.4.8.3, §15.4.8.6, §15.4.10.5, §15.4.11.2, §15.4.12, §15.4.13.4, §16.2.6.4, §20.3.1 | A stale reference never equals a live actor, and sending to one never reads freed memory; every ending path gives its documented `failure_reason`; a restarted named child is reachable by name under a new identity; report sinks see every exit in ingress order; all with trials. **Status 2026-10-16: partly delivered.** Done, with trials: the 64-bit actor identity with equality, order and dead-reference behaviour (spawner positions are numbered at run time, build-time numbering is still design); `actor_not_found` for sends to ended or unheld names (**corrected 2026-11-18, PR #70, `fc1bc50b02`: `cast` and `cast_device` to an ended or unknown actor now return `false` and the sender goes on; `call`, `call_with_timeout`, the registered casts including `cast_registered`, and the legacy `send` still raise `actor_not_found`; trial `actors_addition/cast_to_ended_actor_returns_false`; built and run on Apple Silicon and, as the design records, run on the ESP32-S3 board on 2026-11-16; the Linux AArch64, Linux x86-64 and STM32 runtime changes were made by reading and not run, and the Linux goldens for the trial are assembly goldens only**); the run-time calling-convention check and the compile-time cast/call convention checks (E2237, E2238); cascading shutdown (a supervisor stops its live children, last row first, before it ends, and `:temporary` rows are removed); the failure-reporter start-order check (E2236); `register_failure_reporter`. **Update 2026-10-24:** `stop_self` and `fail_self` (spec §15.1.2.3; `trials/actor_self_stop_addition`) and the supervisor `:set_report_sink` with exit reports cast to the sink (§15.4.10.5; `trials/supervisor_exit_reports_addition`) are in, on all four targets; hosted targets verified on the Mac, pix and nix; **ESP32-S3 board runs done (2026-11-14: `.ESP32-S3_raw.sout` goldens for `actor_self_stop_addition`, `supervisor_exit_reports_addition`, `failure_reason_line_addition` and `timers_addition`; the full board run 22,694 pass, 0 fail, `029447ad31`, 2026-11-07, regenerated `978f663e08`, 2026-11-12)**. The reason tags are split (2026-10-23): 0 `:normal`, 2 `:language_error`, 3 `:memory_fault`, 4 every `(:explicit, atom)` including `(:explicit, :killed)` (tag 1 is no longer written), 5 `:foreign_fault` (new failure reason, Lee 2026-10-24). The actor failure banner has a readable `reason:` line above `reason_tag:` (`trials/failure_reason_line_addition`; all four targets implemented, verified on the Mac, Linux (phase 8) and the board). Open (rechecked 2026-12-05): `panic`; `register`, `whereis` and `unregister` (names bind only at spawn); enforcement of the `shutdown` time limit. **Done 2026-11-28:** supervisor `:terminate_actor` on all five targets (`d7ac2e508a`; E2243 for an unknown literal operation). **Done 2026-11-29 and 2026-12-01:** watch limits, `set_actor_watch_limit` (`5571ff5564`), callable only by the actor itself, its supervisor, or `main` for an unsupervised actor (`e0a3d812b2`; `trials/watch_limit_addition`, `watch_limit_caller_addition`). **Done (verified 2026-11-14):** rejection of `remove_actor(self())` at compile time (E2241, `type_checker_expressions_actors.silica`; trials `error_enforcement_addition/terminate_self_by_remove_actor` and `terminate_self_by_kill_abnormal`, `146f34bf19`, 2026-10-17). **Open item 2026-10-27 (found in chunk 15 phase 2, not caused by it):** a race in the runtime's exit and failure-report ordering: when an actor is killed abnormally and its supervisor chain ends, the root can exit before the killed actor's `(:explicit, :killed)` report banner is printed, so one of the four expected banners is occasionally missing. Trial `trials/actors_addition/actor_call_after_abnormal_kill_returns_death` shows it about 1 run in 5 on linux_aarch64 (10 runs: 9 of 10 with the phase 2 compiler, 8 of 10 with the earlier assembly) and 10 of 10 clean on the Mac; the cause is report ordering, not a dangling actor reference. Needed: exit reports for every ending path reach the failure reporter before the root exits (this chunk's "report sinks see every exit in ingress order"), then the trial can be a reliable gate. Evidence: compiler/design_documents/Phase2_notes.md section 6. **Related open item 2026-10-27:** under the full `ffi_addition` integrate on a 4-CPU linux_aarch64 host (pix), the supervisor guarded-fault trials (`trials/ffi_addition/app_supervisor_dangerous_guarded_fault_trials`: `sigbus_cast_registered`, `sigill_restart`, and intermittently the `sigfpe_*`, `arena_bounds_*` and `sigill_cast_registered` ones) fail their sorted output compare intermittently (`(:explicit, :killed)` or `actor_not_found` where `:foreign_fault` or `42` and `done` are expected), and `unguarded_null_deref_abort` once; the published phase-1 compiler shows the same failures (4 runs: 1, 2, 2 and 7 trials) so it is a pre-existing load-sensitive ordering race between a restarted or killed child, its supervisor and a cast, not a chunk 15 regression; the same directory run alone passes 16 of 16. Needed with the exit-report ordering above before these trials can be a reliable gate. **Update 2026-11-28: actor monitors.** `monitor` and `demonitor` (spec §15.4.8.6) are implemented on all five targets (apple_silicon_mac, linux_aarch64, linux_x86_64, ESP32-S3_raw, STM32-L476RG_raw), with trials in `trials/monitors_addition` (commit `c9a93afb91`). **Update 2026-11-29: links, and per-actor storage.** `link` and `unlink` (§15.4.8.5) are implemented on the same five targets, with trials in `trials/links_addition`, `trials/monitor_values_addition` and `trials/failure_reason_values_addition`. Monitors and links are now stored per actor: each actor holds its own half of every monitor and link in its own state area, and every cross-actor change (watch, unwatch, link, unlink, an actor's end) is a runtime message handled at the other actor's dispatch boundary, with no shared records, no global lock and no fixed table; the board tables of 16 and 64 entries are gone. A `:down` reaches a call-only watcher, `monitor_ref` compares with `==` and `!=`, and `case` over a `failure_reason` works. **Update 2026-12-17 (#129):** a child spec in the `start:` form is rejected at compile time (E2092 now also requires `initial_state` and `behavior`), and every child a supervisor operation or cascade stops is reported to the FailureReporter once per death (trials `supervisor_operation_reports_addition`). Rechecked 2026-12-20: `panic`, `register`, `whereis`, `unregister` and the `shutdown` time limit are still not implemented. |
-| 11 | **Time, and the scheduling chunk 2 did not take.** The monotonic and wall clocks, `send_after`, `cancel_timer` and `timer_ref`, and `call_with_timeout`. `priority_level` hints and the fairness work beyond what the carriers already do, and the raw paths' per-core schedulers. The hosted carrier model itself is chunk 2: whatever of this chunk that needed came forward with it, so what is left here is time and refinement. | spec §15.1.2 (Actor Pinning Policy), §16.1.1.2, §22.10, §22.14, §23.1.1 | **Status 2026-10-24 (same facts as 2026-10-23; hosted targets verified on the Mac, pix and nix, ESP32-S3 board runs since done, 2026-11-14; the board's `current_time` is milliseconds since boot, not the Unix epoch): the clocks and timers exist** (`monotonic_time`, `current_time`, `send_after`, `cancel_timer`, `timer_ref`, on all four targets: hosted, one timer service thread per process with a deadline heap, started by the first `send_after`, feeding the mailboxes like any cross-thread cast; ESP32-S3, a deadline list the per-core scheduler loops drain at their dispatch boundaries; `trials/timers_addition`, 14 trials incl. a peak-RSS one; the four compile-time rejections in `error_enforcement_addition`). **`call_with_timeout` is done (2026-12-02, `5acf34150a`, PR #96)** on all five targets: `trials/call_with_timeout_addition` (7/7 on the Mac and Linux x86-64) and the `error_enforcement_addition/call_with_timeout_*` rejections; the Linux AArch64, ESP32-S3 and STM32 compilers build the suite with no unsupported prims, and it has not yet been run on the boards. (Until then the 2026-11-18 recheck read: still open.) **Done (verified 2026-11-14):** the priority refinement (`set_actor_priority` and four policies, `priority_fifo`, `round_robin`, `weighted_fair`, `lottery`, on all targets; no level starves; trials `scheduler_policy_addition`; spec status 2026-10-21) and the raw paths' schedulers (ESP32-S3 per-core cooperative schedulers, exclusive pinning, four policies, three priority tiers, 2026-09-28/29; 1,000-actor board trial; the STM32 raw port has `rt_actors.S`). Timers fire no earlier than asked and never after cancellation; a timed-out call's late reply is discarded; priority hints change scheduling order without starving anyone; raw paths run many actors per core; with trials. |
-| 13 | **Foreign data: byte buffers and re-creation.** `buf(L, Space, uint8, N)` across the Fifi boundary, and the `Recreatable` trait: the compiler-derived `recreate` that checks declared limits and rebuilds a tainted value in a region the caller owns, so it may leave the handler that received it. Libraries that root their own `dangerous_` exposure source. On raw paths, Fifi through the board pack's C runtime. **Prerequisite:** the buffer bounds checking of chunk 4. | [FFI wrapper spec](compiler/design_documents/silica_ffi_wrapper_specification.md) §6, §7.7, §14; [porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md) §9.1 | Byte buffers round-trip through a foreign call; every rejection atom of §7.7 has a trial; re-created values pass the taint checks that raw foreign values fail. **Partly delivered (2026-11-14):** FFI buffers in chunk 15 phase 7 (`retains:`, pinned buffers; trials `ffi_addition/app_frame_buf_nonretaining_wrapper`, `app_retained_buf_keep_state_area`) and Fifi on the ESP32-S3 board (`d036d03b43`, 2026-11-07, in the actor's stack chain, 30 FFI trials on the board; STM32 has `rt_ffi.S` too). Open: `Recreatable` / `recreate` for composites (§7.7 is implemented for scalars only). Status 2026-11-18 (against the FFI wrapper specification): scalar `recreate` exists, derived by `src/sir_generator/transport_derive.silica`, with E2406 emitted by `src/ffi/ffi_taint_checker.silica` and the carriers in `compiler/stdlib` calling it; the limit checks and the rebuild for composites are still not implemented. Library-rooted `dangerous_exposure_source` directories are implemented (`module_checker_ffi.silica`, `ffi_link_manifest.silica`). **Status 2026-12-20:** a string or buf argument now fills a raw foreign binding's pointer-plus-length pair anywhere in the argument list (spec §6.1-6.2 of the FFI wrapper specification, #111); `recreate` for composites is still open. |
-| 14 | **Raw paths: chip features.** The memory spaces with their real attributes and the chip's §21 behaviours, as listed under "raw chip features in chunk 14" above. Raw paths only: on hosted paths the memory spaces are a discipline without guaranteed attribute differentiation (§12.1.1.0). **Prerequisite:** peek and poke, which define the `device` space. | §4.4, §12.1.1, §21 | Each raw path's port notes list every item as delivered with trials or as not applicable. **Status 2026-11-18 (memory spaces, `b9bdc0d547`):** the ESP32-S3 provides `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`, and the NUCLEO-L476RG provides `normal`, `normal_writeback` and `atomic`; a program that uses another space gets an assembler error naming the board, and atomic reads and writes get a barrier (`memw` on the ESP32-S3, `dmb sy` on the Nucleo). Trials: `memory_space_esp32s3_addition` and `memory_space_nucleo_addition`. |
-| 15 | **Data structure redesign: ownership, copy and release of the standard structures.** **Status 2026-12-05: delivered** as the stack memory model of [chunk15_stack_memory_design.md](compiler/design_documents/chunk15_stack_memory_design.md): phases 0 to 8 on every hosted path, phase 9 on the ESP32-S3 (`029447ad31`, board green 2026-11-07), the NUCLEO-L476RG runtime moved to the same model, and phase 10, the fixed points on all three hosts, on 2026-11-15 (`bddbec327c`, `63645829fa`). The text below is the history of the decisions. Lee (2026-10-23) is not happy with the design of the standard data structures, and the ~21 families in `compiler/stdlib/data_structures` are redesigned as a chunk. Lee's decisions of 2026-10-22/23 (Q1, Q2, Q3, Q4, Q5, Q6 as superseded by Q18, Q7, Q8, Q10, Q11, Q13, Q14, Q15, Q16, Q17, Q18, Q9) are not provisional: they are the redesign's requirements. (a) Reading an inner structure out of a container returns a structural copy built as `copy_to` builds one (Q13). (b) A supervised child's spec may hold a structure; the child receives a copy at each start, released when the child dies (Q14). (c) A copy released at a child's death (Q14) cannot live in the never-freed family arena of Q2 (a), which the redesign must resolve (requirements R1.2: an exception to Q2 (a), or a different storage model); the redesign decides where a structure's memory lives and who releases it. (d) Structures are copied on send by default, with sharing inside one message preserved, and moved only on request (Q18, which supersedes Q6's default; R4, R4.1, R4.2); whether they follow the owned-region rules (owner list release by Q5, move into state by Q16) is for the redesign to say (requirements section 5 items 1 to 3); `copy_to` is Q15 (retired 2026-10-24, decision 34). **[2026-10-24: (a) is withdrawn (Q13: a read returns the stored inner structure, no copy); (b) is confirmed in stack form (Q14); (c) is resolved (Q2 (a) superseded: no family arena); (d) is answered by the direction (messages copy into a mailbox buffer, an explicit `move` copies too, owner lists are a consequence to confirm); Q11 and Q15 are up for revisit (requirements 7.4 items 3, 4, 17). See the status below.]** (e) No generic code over linear items (Q11), the function rules of Q3 and Q4 **[2026-10-24: Q11 retired, Q3 and Q4 superseded: decisions 16 and 17]**, implicit lifetime quantification (Q10). It also takes over from chunk 4 the structure handle type and stdlib rename (stage 2, Q1; since 2026-10-24 no type and no rename, only the field removal), the returned-record leak (H9), and the stdlib change-result reshaping of design §3.14. **Prerequisite for chunk 4 stage 2.** | [region_memory_safety_design.md](compiler/design_documents/region_memory_safety_design.md) §3.1, §3.13, §3.14, §15 (Q1, Q2, Q13, Q14), §18.7; [data_structure_designs/README.md](compiler/design_documents/Phase1_TODOs/data_structure_designs/README.md); requirements: [data_structure_redesign_requirements.md](compiler/design_documents/data_structure_redesign_requirements.md) (the standard: where other documents disagree, it wins) | A written design replacing the family-arena model, with the Q13 and Q14 open details (copy destination and spelling; type relation to `arena(L, S)` and Q16; who makes the copy; whether Q2 (a) gets an exception) decided by Lee; the stdlib structures rebuilt or adapted under it; trials for each rule above; fixed points hold. **Status 2026-10-24: direction chosen: structures and all escaping values on the actors' stacks, state at the stack base, deterministic compiler-proven release; detailed design next. Release mechanism decided (decisions 18 to 21, 2026-10-24): a per-behaviour use analysis proves the old state dead and each update logs the nodes it replaced for release at dispatch end; where unproven, the whole live state is copied at dispatch end and the compiler reports it (note, strict mode makes it an error); evacuation copies the new nodes via scratch below the dispatch's deepest point, then up to the state edge (two copies of the new nodes); the state area keeps exact-size free lists, compacted when the fallback copy runs. Stack mechanics decided (decisions 26 to 29): state and structures count against the existing stack reservation, with `(:explicit, :stack_exhausted)` at the limit; `stack_policy` measures from a state-edge word in the actor control block and never decommits the state area; the fallback copy goes via scratch below the dispatch's deepest point and back (two copies of the state, about twice the state in peak); strings are ordinary escaping values allocated at exact length in the current frame, with literals kept in read-only data. Messages and replies decided (decisions 30 to 33): lists are copied on send (the copier gains a List kind); pending mailbox buffers at actor end are freed by one walk of the mailbox queue; last-use elision only forwards a received buffer in O(1); a reply is copied straight into the blocked caller's stack below its parked SP, with no reply buffer. Remaining items decided (decisions 34 to 37): an explicit region is an area in the current frame that is returned, kept and sent like any value, and `copy_to` (Q15) is retired; a ref cell takes only values of at least its lifetime (a compile-time check); FFI buffers a foreign function keeps are declared in the wrapper and live in the dangerous actor's FFI arena until the actor ends; H1 and H9 close with the family arenas, and the change-result reshaping stays in this chunk, done with the stdlib storage rewrite. Failure reasons are split by cause (decision 39, which amends decision 26): `:reservation_exceeded` (a lowered reservation outgrown), `:out_of_memory` (default reservation or board budget), `:state_too_large` (a child's initial state exceeds its reservation), with `:stack_reserve_failed` keeping its name. The detailed design is chunk15_stack_memory_design.md (Lee confirmed its proposals 2026-10-24; the single hosted fixed point comes after the ESP32-S3 phase). The state area's return of memory is the programmer's choice (decision 40, amending decision 27): a required spawn argument `state_policy(:keep_state_area | :shrink_after_compaction | :compact_on_request)` after `stack_policy(...)` and a builtin `compact_state()` (spellings confirmed by Lee 2026-10-24). Every open question of requirements section 7.4 is answered; what is left is listed in section 7.5 (Left to the detailed design).** Lee's decisions and the open questions are in [data_structure_redesign_requirements.md](compiler/design_documents/data_structure_redesign_requirements.md) section 2A and 7.4; Q2 (a) is superseded, Q13 withdrawn, Q16 and Q18 amended, Q14 confirmed in stack form; Q1 superseded (no `arena(L, S)`, `region(L, S)` is a lifetime-scoped stack area, structures carry no region field). (2026-10-23: not started, design needed first.) **Implementation status 2026-11-04: phases 0 to 8 done on all three hosted paths.** Apple Silicon (phases 0 to 7), Linux x86-64 and Linux AArch64 (phase 8) carry the whole stack memory model: frame allocation, the state area with dispatch-end retire, destination-block messages and replies, the region checker, FFI retention and pinned buffers, and no heap in compiled actor code (the FFI arena is out of compiled code; at the time only the ESP32-S3 emitter still kept it, since changed by phase 9). Each hosted compiler is a native fixed point with the full trial set green on its host (x86-64: 35,073 pass, 0 fail; AArch64: the same trial set, gen3 byte-identical to gen2). **Phase 9 (ESP32-S3) done 2026-11-07 (`029447ad31`, "ESP32-S3_raw: port to the chunk 15 stack memory model", `make integrate TRIAL_TARGET=ESP32-S3_raw` 22,694 pass, 0 fail; FFI on the board in the actor's stack chain, `d036d03b43`; goldens regenerated `978f663e08`, 2026-11-12; no `state_chain_1000_actors` trial). Phase 8 (Linux AArch64) done 2026-11-04 (`f81d3e136e`, fixed point `df3357ce38`). Phase 10 (the single hosted fixed point) is partly done: hosted fixed points were reached on Linux x86-64 and AArch64 on 2026-11-04 (`b745b426eb`, `df3357ce38`) and on the Mac on 2026-11-06 (`5e61795ada`), all before phase 9 landed; no fixed point was recorded on the post-phase-9 sources as of 2026-11-14 (superseded: see the status note that follows), and Lee's 2026-11-13 rule is fixed points only on request.** **Status 2026-11-18: phase 10 is done.** Fixed points on the post-phase-9 sources (phase 9 landed 2026-11-07, `029447ad31`) are recorded on 2026-11-15 on the Mac (compiler 999910, commit `bddbec327c`), Linux aarch64 (999937) and Linux x86-64 (999945) (commit `63645829fa`); the Mac reached a fixed point (`bddbec327c` records no more), and gen3 byte-identical to gen2 is recorded only for the two Linux compilers (`63645829fa`; **Status 2026-11-18 (Lee): Lee confirmed on 2026-11-18 that the missing Mac byte-identity record is resolved, so this wording is superseded**); chunk15_stack_memory_plan.md and chunk15_stack_memory_design.md say the same. All ten phases of chunk 15 are therefore done on the hosted paths and the ESP32-S3. **Status 2026-11-18 (Lee): the STM32-L476RG board runtime was moved to the chunk 15 stack model; done.** Status detail in chunk15_stack_memory_design.md section 11. **Status 2026-12-20: clear on release is done.** Runtime-owned memory is zeroed on release as well as on claim on all five targets (#102, #103, 2026-12-07), runtime frames and the foreign-call frame are cleared when released, and lowered reservations end with `:reservation_exceeded` on the boards (#106, 2026-12-08); copy cost has trials (`copy_cost_addition`). The hosted stack is now chained chunks (row 1). |
+- Full board runs of the write log on 2026-12-25: 12,588 passed and 4 failed on the STM32, 23,684 passed and 3 failed on
+  the ESP32-S3. No failure is caused by the write log. It adds 48 bytes (0.1%) to 1,904 bytes (6.3%) of `.text` on the
+  STM32, measured on four images. See [Board compilers](#board-compilers).
 
+**Done when.** A written design replaces the family-arena model; the stdlib structures are rebuilt or adapted under it;
+each rule has trials; fixed points hold. All met on the hosted paths and the ESP32-S3.
 
-## Transport and storage carriers
+**Documents.** [chunk15_stack_memory_design.md](compiler/design_documents/chunk15_stack_memory_design.md) (status in
+section 11); [data_structure_redesign_requirements.md](compiler/design_documents/data_structure_redesign_requirements.md)
+(the standard: where other documents disagree, it wins);
+[region_memory_safety_design.md](compiler/design_documents/region_memory_safety_design.md) §3.1, §3.13, §3.14, §15,
+§18.7; [data_structure_designs/README.md](compiler/design_documents/Phase1_TODOs/data_structure_designs/README.md);
+[history](compiler/design_documents/roadmap_history.md#chunk-15).
 
-**Status 2026-11-18.** Transport is not a chunk of its own; its design and status live in
+<a id="the-four-paths"></a>
+
+### The target paths
+
+| Path | Emitter | Rule |
+| --- | --- | --- |
+| Apple Silicon (macOS, AArch64) | `emitter/apple_silicon_mac/` | Leads. |
+| Linux AArch64 | `emitter/linux_aarch64/` | Lock-step with Apple Silicon: fixed point *n* on Linux has exactly the behaviours of fixed point *n* on Apple Silicon. A chunk is not closed until Linux has caught up and both fixed points are re-established. Port notes: [linux_aarch64_port_checklist.md](compiler/design_documents/completed_plans/linux_aarch64_port_checklist.md). |
+| Linux x86-64 (hosted) | `emitter/linux_x86_64/` | Lock-step with Linux AArch64, which it was copied from. Builds natively on its own machine (Ubuntu on x86-64, nix), has its own `.linux_x86_64.ascomp` goldens and its own fixed point. Plan: [porting_to_linux_x86_64_hosted.md](compiler/design_documents/porting_to_linux_x86_64_hosted.md). |
+| ESP32-S3 (Xtensa LX7, OS-free) | `emitter/ESP32-S3_raw/` | Not in lock-step; no fixed point. Its first board release has the behaviours of Apple Silicon's first fixed point plus peek and poke. It then works through the chunks at its own pace, skipping hosted-only items. Port notes: [esp32s3_xtensa_port.md](compiler/design_documents/ports/esp32s3_xtensa_port.md), [porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md). |
+| STM32 NUCLEO-L476RG (Cortex-M4F, OS-free) | `STM32-L476RG_raw` | A raw path like the ESP32-S3. See [Later paths](#later-paths). |
+| Raw x86-64 (PC, UEFI) | `x86_64-pc_uefi` | Ported 2026-12-21. A raw path that runs as a UEFI application in QEMU/KVM on a Linux host. A compiler for it is not yet published in `binaries/` (open). |
+
+**ESP32-S3 peripherals (2026-11-18).** Peripheral drivers written in Silica are tracked in
+[esp32s3_board_peripherals_plan.md](compiler/design_documents/esp32s3_board_peripherals_plan.md). Item G is done on the
+board except two outcomes. An I2C0 master driver and an MMA8452Q accelerometer driver
+(`device_lib/device_esp32s3_i2c0.silica`, `device_mma8452q.silica`, apps `silica_34` to `silica_37`, board-pack window
+13) ran on the board on 2026-11-16, with readings and the `:nack` and `:stuck` outcomes. `:timeout` and
+`:arbitration_lost` were not provoked and are logged there as not completed, as are the minibadge I2C and its GPIO
+lines.
+
+<a id="first-milestone-each-path"></a>
+
+### Milestones and fixed points
+
+- **First milestone on each path.** Apple Silicon, Linux AArch64 and Linux x86-64 each reached a first fixed point (FP1)
+  with every trial suite green under the self-built compiler and `make fixpoint` passing. Reaching it retired the Rust
+  bootstrap: nothing in the build is Rust any more. Linux x86-64 reached its first on 2026-09-19 (on nix). See the
+  [self-host plan](compiler/design_documents/Phase1_TODOs/bootstrap_retirement_and_self_host_plan.md) (its opening
+  section records that self-hosting is reached; the body is the 2026-09-08 plan, kept as history) and the
+  [open defects](compiler/design_documents/HIGH_PRIORITY_compiler_defects_and_diagnostic_gaps_2026-09-08.md).
+- **ESP32-S3 board release 1** is the same behaviours plus peek and poke, with the hosted-only pieces (console and file
+  `device_io` syscalls, sysctl CPU topology, Fifi against OS libraries) replaced by board-pack equivalents. Reached
+  2026-11-18: the whole trial tree ran green on the board on 2026-11-07 (22,694 pass), goldens were regenerated
+  2026-11-12, and peek and poke were done on every path on 2026-11-18.
+- **NUCLEO-L476RG board release 1:** reached; the date of the first full green run is not recorded here.
+- **Latest fixed points:** 2026-11-15, on the post-chunk-15 sources: compilers 999910 (Mac), 999937 (Linux AArch64) and
+  999945 (Linux x86-64), commits `bddbec327c` and `63645829fa`. Fixed points are made only on request; every compiler
+  published since is a normal build.
+- Fixed-point compilers committed on 2026-10-21 were removed from `binaries/` by #133 on 2026-12-18; they stay in git
+  history.
+
+### Peek and poke
+
+Done on every path (2026-11-18).
+
+- Every device has a programmer-supplied device description, an implementation of the built-in `DeviceDescription`
+  trait listing its registers with offsets, widths and access modes.
+- `map_device(device, base) -> device_window(R, D)` binds the device's registers at a board-legal address. It is a
+  bind, not an allocation.
+- `peek(window, :register)` and `poke(window, :register, value)` are the volatile device load and store. They name
+  registers, not offsets. The width is stated at every access by a required `Register8` to `Register64` marker and
+  checked against the description.
+- Only a `spawn_device` worker in a `device_*` module may call them. `register_rwr` ordering follows the port table.
+- The lexer through the SIR generator are shared, so the prims are in every compiler. The ESP32-S3 implements them. Each
+  hosted emitter answers `unsupported_prim_reason` to the shared pre-emit pass, which reports E2220 naming the prim
+  (`sir_target_verify.silica`; trial `error_enforcement_addition/device_hosted_rejection_trial` with Apple Silicon,
+  Linux AArch64, Linux x86-64 and ESP32-S3 goldens; commit `146f34bf19`). The hosted paths re-established their fixed
+  points on it on 2026-11-15, and nothing they already ran changed.
+
+Details: [silica_device_actor_specification.md §4.7–§4.9, §10](compiler/design_documents/silica_device_actor_specification.md)
+and [porting_for_os_free_targets.md §5](compiler/design_documents/porting_for_os_free_targets.md);
+[history](compiler/design_documents/roadmap_history.md#peek-and-poke).
+
+### Releases and CI
+
+State as of 2026-12-20, main at v0.1.7.
+
+- Releases are automatic. The Compiler workflow builds all five targets on every push to main that touches
+  `compiler/`, `trials/` or `binaries/`, and publishes a semantic-version release with its compilers, a bill of
+  materials and a CBOM (#120; v0.1.0 on 2026-12-14 to v0.1.7 on 2026-12-20).
+- `binaries/` holds only the compilers in use: the link targets, the seeds, `silica-gen1` and `silica-gen2`.
+  `binaries/prune_compilers.bash` prunes on every publish (#133).
+- On macOS and both Linux paths the build compiler defaults to the latest built compiler, not the fixed-point seed
+  (#130, #134).
+- CI runs the trials on the three hosted targets and on the Nucleo (in QEMU). It builds the ESP32-S3 cross compiler but
+  runs no ESP32-S3 trials (#131): the Espressif QEMU does not support a CPU behaviour the runtime uses. CI does not
+  compare `.ascomp` goldens.
+- Language and runtime additions since 2026-12-05: `program_args()` (§5.4.1, E2244, #114); a buffer parameter with a
+  named length that takes a buffer of any length, and `alloc_buf_checked` (E2327, E2328, #121, #122); the bitwise,
+  constant-time, byte-order, bulk-buffer and buffer-view additions (#107 to #118, #120); E2021 for ambiguous float widths
+  (#127); rejection of `start:` child specs (E2092, #129); a hosted list prepend across stack chunks (#138); Linux
+  dangerous-actor threads sized for static TLS (#136).
+
+Open work:
+- The 64 KB `__thread` buffers of `silica_console.c` and `silica_sockets.c` are to become lazy heap buffers (from #136).
+- The specification (§15.4.13.5), [actor_memory_budget_plan.md](compiler/design_documents/actor_memory_budget_plan.md)
+  and [porting_to_linux_x86_64_hosted.md](compiler/design_documents/porting_to_linux_x86_64_hosted.md) do not yet
+  describe the dangerous-actor thread sizing.
+- The hosted assembly goldens of all three hosted paths were refreshed on 2026-12-24 from full trial runs (24,411
+  passed, 0 failed on each); the stale Linux `.ascomp` goldens of 2026-12-20 are closed.
+
+<a id="board-compilers"></a>
+
+### Board compilers
+
+- `binaries/silica-compiler-ESP32-S3_raw` links `silica-999874-ESP32_S3_raw-macos-applesilicon`, and
+  `binaries/silica-compiler-STM32-L476RG_raw` links `silica-999874-STM32_L476RG_raw-macos-applesilicon` (2026-12-25,
+  branch `write-ref-young-escape`). The previous links, `silica-999921-ESP32_S3_raw-macos-applesilicon` and
+  `silica-999952-STM32_L476RG_raw-macos-applesilicon`, were pruned; earlier numbered board compilers were removed by #133.
+  All of these postdate `1fb0357e30`.
+- The full board runs of PR #93 (2026-12-02) and PR #111 (2026-12-09) had no failures.
+- CI builds the ESP32-S3 cross compiler but runs no ESP32-S3 trials (#131), so ESP32-S3 trials run locally on the
+  boards. Board runs are done by hand.
+- Full board runs, 2026-12-24 to 2026-12-25, with these compilers and the write log:
+  - STM32-L476RG_raw, full trial tree, on a mixed pool (QEMU for emulator-capable suites; the real NUCLEO-L476RG for the
+    hardware-only suites and for reruns of QEMU failures): 12,588 passed, 4 failed. Six trials that failed in QEMU (one
+    in `buffer_view_addition`, five `random_bytes_*` in `entropy_addition`) passed on the Nucleo, so they are emulator
+    differences, not failures.
+  - ESP32-S3_raw, full trial tree on the real boards: 23,684 passed, 3 failed. 155 suites ran; 58 are skipped by the
+    target's skip list. One of the two boards dropped its serial link twice, so most of the tree ran on one board.
+  - No failure is caused by the write log; each was reproduced with the previous published cross compilers, which fail
+    the same way.
+  - Open, both boards: the apps `ffi_addition/app_dangerous_tls_small`, `_medium` and `_large` do not compile on a board
+    target (E1009 unknown module in use: `Supervisor`). The board trial harness (`trials/targets/board_suite.sh`) does
+    not stage the `Supervisor` module for an app whose Makefile only sets `APP_USES_SUPERVISOR`. The apps pass on the
+    three hosted paths.
+  - Open, STM32 only: `compile_defects_trait_typed_record_call_x8_addition/defect_trait_typed_record_call_x8` does not
+    link. Its image is about 34 KiB larger than the Nucleo's 96 KiB SRAM1 allows with the required 16 KiB heap (it links
+    the `wbt_map` library); the write log adds 928 bytes (0.87%) to it. It needs a board-sized form or a skip line with
+    the measured reason.
+  - Code size cost of the write log on the STM32, measured on four images: +48 bytes (0.1%) to +1,904 bytes (6.3%) of
+    `.text`; the largest is a small program written to exercise the write log.
+  - Board assembly goldens were regenerated from these runs: `st_nucleo` 11,840 changed and 693 new; `esp32_s3` 11,834
+    changed and 493 new. Goldens of trials that are skipped or did not pass on the board were left as they were (122 and
+    238).
+
+### Transport and storage carriers
+
+Transport is not a chunk of its own. Its design and status live in
 [transport_serialization_design.md](compiler/design_documents/transport_serialization_design.md),
 [transport_links_design.md](compiler/design_documents/transport_links_design.md) and
-[transport_hosted_status.md](compiler/design_documents/transport_hosted_status.md), and this paragraph only records where it stands.
-On the hosted paths the `(:tcp)`, `(:udp)` and `(:serial)` carriers end themselves (`stop_self`) on `:close`, on a peer's close and on a fault, a write to a gone peer no longer raises SIGPIPE, and a dial address carries a required connect timeout (`71009f96f8`, design §6.2). Storage carriers (design §6.8) add the `(:store)` kind with `(:memory, capacity, retention)` and, on hosted targets, `(:backing, "<name>.sildat", capacity, retention)` (`store_memory_carrier.silica`, `storelog.silica`, `dangerous_store.silica`, `dangerous_store_backing_carrier.silica`, `net/silica_store.c`). Phases S0 and S1 are verified on Apple Silicon (`d11c763a1d`, `ec0b611759`; trials `transport_addition/app_transport_store_memory` and `app_transport_store_backing`, and the `store_*` trials in `error_enforcement_addition`). Phase S2 (Linux) is written in the source of both Linux packs and is verified on Linux by the full hosted trial runs of `6e3f85e229` (2026-11-13: green on host, linux_aarch64 and linux_x86_64, 35296 / 35305 / 35305 passed, 0 failed; both store trials were already in `SUB_TRIALS` with Linux goldens), which is the full hosted run and not a separate S2 gate run (status 2026-11-18, agreeing with spec §16.4.11); phase S3 (a board medium) is not built. Since `fc1bc50b02` a `cast` to an ended carrier returns `false`; the store carriers end only on `:close` (decision of 2026-11-16). `c063517bd9` (2026-11-18) added the IPv6 tcp bind and dial forms (`C4`, `C5`) and other items from the BEES requests, and it records that the board runs were not completed and that one Mac trial, `app_transport_tcp_close_after_end/dangerous_tcp_carrier_end_memory`, still failed under the macOS thread cap (analysed there as a load artefact). The mutual-TLS example `examples/transport_pairs/ethernet_direct_mtls/` is an example, not language TLS.
+[transport_hosted_status.md](compiler/design_documents/transport_hosted_status.md). State as of 2026-12-20:
 
-**Status 2026-12-20.** Since 2026-11-18: standard input is a dangerous carrier on the new `(:stdin)` link (`stdin_carrier_design.md`, #75; the boards have no `(:stdin)`, an open decision there); `(:ble_gatt)` is a carrier on macOS (CoreBluetooth), on the ESP32-S3 (NimBLE) and on Linux AArch64 (BlueZ, #87, #94; Linux x86-64 provides none), and the ESP32-S3 has a `(:tcp)` carrier over lwIP and a two-radio image on route R1 ([transport_ble_plan.md](compiler/design_documents/transport_ble_plan.md) stage 12); E2418 judges IPv6 listen literals (#77); three transit examples run supervised over ETF and `(:tcp)` (#85). Many-connection trials do not exist yet.
+- Hosted `(:tcp)`, `(:udp)` and `(:serial)` carriers end themselves (`stop_self`) on `:close`, on a peer's close and on a
+  fault. A write to a gone peer no longer raises SIGPIPE. A dial address carries a required connect timeout (design
+  §6.2). IPv6 tcp bind and dial forms exist; E2418 judges IPv6 listen literals (#77).
+- Storage carriers (design §6.8): the `(:store)` kind with `(:memory, capacity, retention)` and, on hosted targets,
+  `(:backing, "<name>.sildat", capacity, retention)`. Phases S0 and S1 are verified on Apple Silicon
+  (`transport_addition/app_transport_store_memory`, `app_transport_store_backing`, and the `store_*` trials in
+  `error_enforcement_addition`). Phase S2 (Linux) is verified by the full hosted trial runs of 2026-11-13, not by a
+  separate S2 gate run. Store carriers end only on `:close`.
+- A `cast` to an ended carrier returns `false`.
+- Standard input is a dangerous carrier on the `(:stdin)` link
+  ([stdin_carrier_design.md](compiler/design_documents/stdin_carrier_design.md), #75).
+- `(:ble_gatt)` is a carrier on macOS (CoreBluetooth), the ESP32-S3 (NimBLE) and Linux AArch64 (BlueZ; #87, #94). Linux
+  x86-64 provides none. The ESP32-S3 also has a `(:tcp)` carrier over lwIP and a two-radio image on route R1
+  ([transport_ble_plan.md](compiler/design_documents/transport_ble_plan.md) stage 12).
+- Three transit examples run supervised over ETF and `(:tcp)` (#85). The mutual-TLS example
+  `examples/transport_pairs/ethernet_direct_mtls/` is an example, not language TLS.
 
-## Later paths
+Open work:
+- Phase S3, a board storage medium, is not built.
+- The boards have no `(:stdin)`; this is an open decision.
+- Many-connection trials (also chunk 9).
+- `transport_addition/dangerous_tcp_carrier_end_memory` passed in the 2026-12-24 Mac full run, so the 2026-11-18 Mac
+  failure no longer stands. The board runs of 2026-12-25 had no transport failures (see
+  [Board compilers](#board-compilers)).
 
-A new emitter's first milestone has the same behaviours as the **analogous pre-existing milestone**, not
-Apple Silicon's: a hosted Linux path starts from Linux AArch64 (Linux x86-64 did exactly this and is now one of the four paths above), and a bare-metal path starts from the nearest bare-metal one (bare-metal AArch64
-takes the current ESP32-S3 board release, peek and poke included). From there it works through the chunks.
-Planned attention (updated 2026-11-14): the STM32-L476RG_raw path (Cortex-M4F, an MCU class) is delivered (emitter `e2fabdd3ef`, base trials green, first compiler linked 2026-11-14, `0fbc1f4c21`; the link now points at `silica-999952-STM32_L476RG_raw-macos-applesilicon`, 2026-12-20; a native Thumb-2 emitter, linked only into the STM32 cross compiler, replaces the virtual-register path function by function, slices 1, 2 and 4 built and run on the physical Nucleo, 2026-12-12 to 2026-12-14; #127 made the whole Nucleo trial set pass on the board, [native_board_emitter.md](compiler/design_documents/ports/native_board_emitter.md)) and `RP2350_raw` is started (a README only, no emitter); bare-metal AArch64 is not started (no emitter) and is no longer "next"; RISC-V after; Windows later (no Windows path exists).
+### Later paths
 
-**Bare-metal AArch64 (planned, not started as of 2026-11-14).** A new OS-free emitter. Its first board pack is QEMU's `virt` board, followed by
-real AArch64 boards as further packs over the same `aarch64` ISA layer ([target_platform_packs_design.md](compiler/design_documents/target_platform_packs_design.md), which also covers raw x86-64 PCs as one `pc_uefi` pack). It is a raw path, so its milestone is a board
-release too: its first one has the behaviours of ESP32-S3's current board release, peek and poke included. Chunk 2 then brings actor pinning, and chunk 14 the AArch64 chip features (memory spaces
-through `MAIR_EL1`, and SVE, NEON, MTE and PAC where the core has them), and chunk 13 brings Fifi through the board
-pack's C runtime. The BEES project lists raw AArch64 as a 1.0 platform, which makes it a planned bare-metal path (STM32-L476RG_raw came before it, 2026-11). Bring-up order and image format:
-[porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md) §8 and §11.
+A new emitter's first milestone has the behaviours of the analogous existing milestone, not Apple Silicon's. A hosted
+Linux path starts from Linux AArch64 (as Linux x86-64 did). A bare-metal path starts from the nearest bare-metal one:
+bare-metal AArch64 takes the current ESP32-S3 board release, peek and poke included. From there it works through the
+chunks.
 
-## Runtime (Track 2)
+Order of attention (updated 2026-11-14):
+- **STM32-L476RG_raw** (Cortex-M4F, an MCU class): delivered. Emitter `e2fabdd3ef`, base trials green, first compiler
+  linked 2026-11-14 (`0fbc1f4c21`). #127 made the whole Nucleo trial set pass on the board. A native Thumb-2 emitter,
+  linked only into the STM32 cross compiler, is replacing the virtual-register path function by function; slices 1, 2
+  and 4 were built and run on the physical Nucleo from 2026-12-12 to 2026-12-14
+  ([native_board_emitter.md](compiler/design_documents/ports/native_board_emitter.md)). The current link is under
+  [Board compilers](#board-compilers).
+- **RP2350_raw**: started, a README only, no emitter.
+- **Bare-metal AArch64**: planned, not started (no emitter), and no longer "next". A new OS-free emitter. Its first
+  board pack is QEMU's `virt` board, followed by real AArch64 boards as further packs over the same `aarch64` ISA layer
+  ([target_platform_packs_design.md](compiler/design_documents/target_platform_packs_design.md), whose `pc_uefi` pack for raw
+  x86-64 PCs is ported, see [The target paths](#the-four-paths)). Its first board release has the behaviours of the ESP32-S3's current board release.
+  Chunk 2 then brings actor pinning, chunk 14 the AArch64 chip features (memory spaces through `MAIR_EL1`; SVE, NEON,
+  MTE and PAC where the core has them), and chunk 13 Fifi through the board pack's C runtime. Project BEES lists raw
+  AArch64 as a 1.0 platform. Bring-up order and image format:
+  [porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md) §8 and §11.
+- **RISC-V** after that.
+- **Windows** later; no Windows path exists.
+
+### Runtime (Track 2)
 
 Fifi, calling C and C-ABI libraries, is in production on the hosted paths
 ([designing apps with foreign functions](compiler/tutorials_and_howtos/designing_apps_with_foreign_functions.md)).

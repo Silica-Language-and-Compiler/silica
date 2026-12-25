@@ -1,0 +1,94 @@
+// write_ref_log_chunks_big_string
+// Checks the write log when the young data is one large run-time string: the copy cannot fit in the
+// caller's chunk. The actor's first stack chunk is 16 KB. Message 12: `run_frame` (called by the
+// behaviour) allocates a region and a string cell holding "none" in its own frame and calls `put(12, ...)`:
+// `make(12)` builds "0123456789" doubled 12 times (concat of the result of make(k - 1) with
+// itself: 10 * 2^12 = 40,960 bytes; the intermediate strings are 20,480, 10,240, ... bytes), far
+// more than the 14 KB the caller's chunk has, and `put` write_refs it into the cell. Then `scrub(300)`
+// recurses 301 frames over the same stack, the string is read back through the cell and checked:
+// the reply is its length_bytes (40960) when it equals a copy built again after the scrub and
+// substring(s, 5, 15) is "5678901234", and -1 otherwise.
+// Pass prints 40960, then 0 (exit status).
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn rep(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn scrub(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L2: lifetime <- fresh_lifetime();
+        c: ref(L2, normal, int64) <- alloc_ref(999 + n);
+        v: int64 <- read_ref(c);
+        rest: int64 <- case n == 0 of { true -> 0; false -> scrub(n - 1) }
+    produces
+        pure v + rest
+    end
+}
+
+fn make(k: int64) -> string {
+    case k == 0 of {
+        true -> concat("0123", "456789");
+        false -> {
+            h: string <- make(k - 1);
+            concat(h, h)
+        }
+    }
+}
+
+fn put(k: int64, cell_pair: (region(L, normal), ref(L, normal, string))) -> int64 {
+    (_: region(L, normal), cell: ref(L, normal, string)) <- cell_pair;
+    sequence proc[mem(normal)]
+        s: string <- make(k);
+        _: atom <- write_ref(cell, s)
+    produces
+        pure 0
+    end
+}
+
+fn check(k: int64, cell_pair: (region(L, normal), ref(L, normal, string))) -> int64 {
+    (_: region(L, normal), cell: ref(L, normal, string)) <- cell_pair;
+    sequence proc[mem(normal)]
+        s: string <- read_ref(cell);
+        t: string <- make(k)
+    produces
+        pure case s == t of {
+            true -> case substring(s, 5, 15) == "5678901234" of { true -> length_bytes(s); false -> 0 - 2 };
+            false -> 0 - 1
+        }
+    end
+}
+
+fn run_frame(k: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L: lifetime <- fresh_lifetime();
+        r: region(L, normal) <- alloc_region(normal);
+        cell: ref(L, normal, string) <- alloc_ref(r, "none");
+        z: int64 <- put(k, (r, cell));
+        noise: int64 <- scrub(300);
+        x: int64 <- check(k, (r, cell))
+    produces
+        pure x
+    end
+}
+
+fn beh(msg: int64, state: int64) -> (:reply, int64, int64) {
+    v: int64 <- run_frame(msg);
+    (:reply, v, state)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        r: actor_ref <- spawn(0, rep, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(r);
+        a: actor_ref <- spawn(0, beh, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        x1: int64 <- call(a, 12 impl ActorMessage {});
+        print_int64(x1);
+        println("")
+    produces
+        pure 0
+    end
+}

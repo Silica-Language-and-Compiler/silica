@@ -1,0 +1,83 @@
+// write_ref_log_chain_append
+// Checks the write log on a chain: each call of append allocates a young node in its own frame,
+// write_refs it into the previous node's cell (which was itself young one call earlier) and returns
+// it (the write keeps the previous node's own value); 1,000 nodes (values 1..1000) hang off the head cell main owns. After a scrub the list is walked
+// and the values summed (the head holds 0). Pass prints 500500, then 0 (exit status).
+
+fn first_of(c_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec))))) -> int64 {
+    (_: region(L, normal), c: ref(L, normal, (int64, ref?(L, normal, rec)))) <- c_pair;
+    sequence proc[mem(normal)]
+        w: (int64, ref?(L, normal, rec)) <- read_ref(c);
+        (v: int64, _: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- w
+    produces
+        pure v
+    end
+}
+
+fn scrub(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L2: lifetime <- fresh_lifetime();
+        c: ref(L2, normal, int64) <- alloc_ref(999 + n);
+        v: int64 <- read_ref(c);
+        rest: int64 <- case n == 0 of { true -> 0; false -> scrub(n - 1) }
+    produces
+        pure v + rest
+    end
+}
+
+fn append(
+    r: region(L, normal),
+    last_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec)))),
+    nothing: ref?(L, normal, (int64, ref?(L, normal, rec))),
+    v: int64,
+    prev_v: int64
+) -> (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec)))) {
+    (_: region(L, normal), last: ref(L, normal, (int64, ref?(L, normal, rec)))) <- last_pair;
+    sequence proc[mem(normal)]
+        young: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec(r, (v, nothing));
+        _: atom <- write_ref(last, (prev_v, young))
+    produces
+        pure (r, young)
+    end
+}
+
+fn build(
+    r: region(L, normal),
+    last_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec)))),
+    nothing: ref?(L, normal, (int64, ref?(L, normal, rec))),
+    i: int64,
+    n: int64
+) -> int64 {
+    next_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec)))) <- append(r, last_pair, nothing, i, i - 1);
+    case i == n of { true -> 0; false -> build(r, next_pair, nothing, i + 1, n) }
+}
+
+fn sum_from(c_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec))))) -> int64 {
+    (r: region(L, normal), c: ref(L, normal, (int64, ref?(L, normal, rec)))) <- c_pair;
+    sequence proc[mem(normal)]
+        w: (int64, ref?(L, normal, rec)) <- read_ref(c);
+        (v: int64, next_ref: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- w;
+        rest: int64 <- case next_ref of {
+            :none -> 0;
+            y: ref(L, normal, (int64, ref?(L, normal, rec))) -> sum_from((r, y))
+        }
+    produces
+        pure v + rest
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[mem(normal), device_io]
+        L: lifetime <- fresh_lifetime();
+        r: region(L, normal) <- alloc_region(normal);
+        nothing: ref?(L, normal, (int64, ref?(L, normal, rec))) <- :none;
+        head: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec(r, (0, nothing));
+        z: int64 <- build(r, (r, head), nothing, 1, 1000);
+        noise: int64 <- scrub(60);
+        total: int64 <- sum_from((r, head));
+        print_int64(total);
+        println("")
+    produces
+        pure 0
+    end
+}

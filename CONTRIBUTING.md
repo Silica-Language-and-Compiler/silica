@@ -73,8 +73,6 @@ can affect.
 - Match the style of surrounding code and files in the same area of the tree.
 - Prefer minimal, purposeful changes over large refactors unless coordinated
   through an issue or design discussion.
-- For compiler-building agent graphs and tools, see
-  [`compiler/compiler-building-tools/`](compiler/compiler-building-tools/).
 
 ## Rules
 

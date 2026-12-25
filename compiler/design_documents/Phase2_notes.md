@@ -158,6 +158,10 @@ Apple Silicon (`emitter/apple_silicon_mac/`), mirrored in `emitter/linux_aarch64
      through other paths no longer reach the copy its shell now names.
    * `write_ref` of a pointer to a younger frame's node into a cell of an older frame (or the heap):
      evacuation only scans old *aggregates* in place, not old REF1/REFTUP cells.
+     **Update (2026-12-24):** both of the two hazards above (a frame-young value written into an older
+     cell, and old REF1/REFTUP cells that the evacuation does not scan) are closed on
+     `apple_silicon_mac` by the write log, described and costed in
+     [write_ref_write_log.md](write_ref_write_log.md). E2302 under `strict region_check;` is unchanged.
    * `main` runs on the 8 MB OS stack (design §13 item 11): trials that build large structures in
      `main` can exhaust it now that lists/strings/nodes live in frames.
    * Every frame is 16 bytes bigger (deep recursion on the main thread).

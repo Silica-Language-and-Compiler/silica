@@ -54,8 +54,6 @@ Deliver **end-to-end compiler and runtime support** for **structured CPU topolog
 
 **Primary artifact**: Spec sections + the Runtime contract section in this plan.
 
-**AALang tool**: Use the phase-planning and specification-driven workflow; no single codegen tool owns this—**human + spec**.
-
 ---
 
 ## Runtime contract (Apple Silicon + macOS, emitter)
@@ -90,8 +88,6 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 
 **Files (typical)**: `src/lexer/lexer_keywords.silica`, `src/lexer/lexer_token_kind.silica`
 
-**AALang tool**: [`../../compiler-building-tools/silica-lexer-code-generator.jsonld`](../../compiler-building-tools/silica-lexer-code-generator.jsonld)
-
 ---
 
 ## Phase C — Parser (capabilities)
@@ -104,8 +100,6 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 2. Ensure `get_core_capabilities(expr)` arity and argument types match the AST shape the type checker expects.
 
 **Files (typical)**: `src/parser/capabilities/capability_actors.silica`, constraint extractors if placement forms carry attributes
-
-**AALang tool**: [`../../compiler-building-tools/silica-parser-code-generator.jsonld`](../../compiler-building-tools/silica-parser-code-generator.jsonld)
 
 ---
 
@@ -123,8 +117,6 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 
 **Files (typical)**: `src/type_checker/expressions/type_checker_expressions.silica`, `type_checker_tuple_decompose_helpers.silica`, `type_checker_expressions_actors.silica`
 
-**AALang tool**: [`../../compiler-building-tools/silica-typechecker-code-generator.jsonld`](../../compiler-building-tools/silica-typechecker-code-generator.jsonld)
-
 ---
 
 ## Phase E — Effect checker
@@ -140,8 +132,6 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 
 **Files (typical)**: `src/effect_checker/effect_checker_core.silica`, `src/effect_checker/effect_checker_capabilities.silica`
 
-**AALang tool**: [`../../compiler-building-tools/silica-effect-code-generator.jsonld`](../../compiler-building-tools/silica-effect-code-generator.jsonld)
-
 ---
 
 ## Phase F — SIR generator
@@ -156,8 +146,6 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 2. Add or reuse **SIR terms** for constructing `cpu_topology` from runtime buffers if the ABI uses a two-step (query + fill) pattern.
 
 **Files (typical)**: `src/sir_generator/terms/actor_calls.silica`, `src/sir_generator/terms/terms.silica`
-
-**AALang tool**: [`../../compiler-building-tools/silica-sir_generator_builder.jsonld`](../../compiler-building-tools/silica-sir_generator_builder.jsonld)
 
 ---
 
@@ -176,8 +164,6 @@ The following is implemented in `src/emitter/apple_silicon_mac/terms/prims/prims
 **Follow-up (not Phase G)**: Fill **`frequency_mhz`** from **IOKit** (or similar) if desired while keeping sysctl **`capabilities`**; add non-Apple emitters if needed without changing Makefiles ad hoc.
 
 **Files (typical)**: `src/emitter/apple_silicon_mac/terms/prims/prims_actors_runtime_asm.silica`, `prims_actors.silica`, `src/emitter/apple_silicon_mac/atoms/atom_table.silica`
-
-**AALang tool**: [`../../compiler-building-tools/silica-emitter_builder.jsonld`](../../compiler-building-tools/silica-emitter_builder.jsonld)
 
 ---
 
@@ -207,16 +193,3 @@ B → C → D → E → F → G
 H last (uses stable surface)
 ```
 
----
-
-## Related AALang tooling (index)
-
-| Compiler area | Tool JSON-LD |
-|---------------|----------------|
-| Lexer | `compiler-building-tools/silica-lexer-code-generator.jsonld` |
-| Parser | `compiler-building-tools/silica-parser-code-generator.jsonld` |
-| Type checker | `compiler-building-tools/silica-typechecker-code-generator.jsonld` |
-| Effect checker | `compiler-building-tools/silica-effect-code-generator.jsonld` |
-| SIR generator | `compiler-building-tools/silica-sir_generator_builder.jsonld` |
-| Emitter | `compiler-building-tools/silica-emitter_builder.jsonld` |
-| Cross-phase planning | `compiler-building-tools/silica-compiler-phase-planning-tool.jsonld` |

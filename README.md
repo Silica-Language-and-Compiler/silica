@@ -53,7 +53,7 @@ Related notes: [actor capabilities](compiler/design_documents/silica_actor_capab
 
 Working on a self-hosted toolchain plus the runtime around it, in the open, with the spec and the errors meant to stay aligned. How to open issues and PRs is in [CONTRIBUTING.md](CONTRIBUTING.md). [Code organization](compiler/design_documents/silica-compiler-code-organization.md) is a map of the tree.
 
-Development is organised by emitter path — Apple Silicon leads, Linux AArch64 is in lock-step, ESP32-S3 follows at its own pace — and delivered in chunks between milestones: fixed points on the hosted paths, board releases on the raw ones, which cannot host a compiler. See the [roadmap](ROADMAP.md). Compiler-building tools (including JSON-LD agent graphs) live under [compiler-building-tools/](compiler/compiler-building-tools/).
+Development is organised by emitter path — Apple Silicon leads, Linux AArch64 is in lock-step, ESP32-S3 follows at its own pace — and delivered in chunks between milestones: fixed points on the hosted paths, board releases on the raw ones, which cannot host a compiler. See the [roadmap](ROADMAP.md).
 
 ## Documentation
 

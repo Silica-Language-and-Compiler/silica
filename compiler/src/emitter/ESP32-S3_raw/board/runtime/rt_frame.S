@@ -58,8 +58,57 @@
 //                          stack between SP and e is cleared, across chunks (memory is cleared when it
 //                          is released; see the routine).
 //
+//   silica_rt_wl_write / silica_rt_wl_write_tuple, silica_rt_wl_return, silica_rt_wl_keep
+//                          the write log: see "The write log" below.
+//
 // Frame depth: every routine here runs on the caller's machine chunk inside the runtime reserve
 // (tools/main_stack_bound.py: silica_rt_dyn_alloc__stack_bound and siblings below).
+//
+// THE WRITE LOG (compiler/design_documents/write_ref_write_log.md; the board re-expression of the hosted
+// emitters' L_wl_write and the log walk of L_ev_frame). write_ref(cell, value) can store a pointer to a
+// node of the writing frame into a cell that an older frame, the actor's state or a message owns. The
+// evacuation starts at a call's result, so such a node was never found: the cell kept the address of a
+// released frame. The pieces:
+//   The log. Per running context, two words of the core's register block: VRG_WLHEAD, the first entry,
+//     and VRG_WLOWNER, the auxiliary SP of the frame that last logged or took the log over (the OWNER:
+//     no entry and no node a logged cell names lies deeper than it). A context switch keeps both with the
+//     leaving context (rt_actors.S silica_rt_ctx_switch: in its own frame on that context's machine
+//     stack; a context entered afresh starts with 0, silica_rt_ctx_prepare). An entry is 16 bytes of the
+//     writing frame's dynamic part: [0] the address of the words written (the cell of a one-word ref, the
+//     payload of a tuple ref), [4] their descriptor (N at +0, the entries from +16; 0 or 1: the
+//     descriptors cannot follow the type), [8] the next entry, [12] 0.
+//   The write. A write_ref site whose stored type can hold a pointer calls silica_rt_wl_write (one-word
+//     cell) or silica_rt_wl_write_tuple (payload) after its store (terms/term_message_copy.silica
+//     wl_write_site_asm): the caller's X1 (a12, this window's a4) is the cell, VRG_ARG the descriptor,
+//     VRG_WLARG the frame's SP at entry ([X29, #0]). A cell of the writing frame itself (between SP and
+//     the entry SP, across chunks, as silica_rt_frame_clear walks them) is not logged: it dies with the
+//     value. An undescribed one-word value that is no pointer into this context's auxiliary chain is not
+//     logged. An address already in the log gets no second entry (each cell is copied back once). Every
+//     logging write makes the current SP the owner.
+//   The return. silica_rt_ev_frame looks at the log before it measures. With an owner that is not
+//     provably the caller's (silica_rt_wl_owner_new) the measure and the copy take every entry after the
+//     result (rt_state.S silica_rt_frame_measure / silica_rt_frame_copy): an entry whose cell lies in the
+//     callee's range is dropped; any other cell's words are copied back in place and the callee's nodes
+//     they name go under the caller's floor with the result's; an entry that lay in the callee's range is
+//     moved with them; and the caller's SP becomes the owner, so the same happens at the caller's return.
+//     An entry without a descriptor cannot be walked: the callee's frame is kept instead
+//     (silica_rt_adopt), or, for a loop reclaim, nothing is reclaimed.
+//   A scalar result. The call site reads VRG_WLHEAD (xt_frame postcall_sp_restore_asm: three
+//     instructions when the log is empty) and otherwise calls silica_rt_wl_return, the evacuation with a
+//     scalar result, which also puts SP back.
+//   The frame clear. silica_rt_frame_clear leaves a frame the owner lies in uncleared: the caller copies
+//     out of it right after the return and the evacuation then clears what the callee left, as it does
+//     for every callee (what the caller does not copy is cleared: the chunk path returns the callee's
+//     chunks and clears its part of the pre-call chunk, the in-place path clears from the scratch block
+//     to the new SP, a result with nothing new clears [SP, p)).
+//   The drops inside a frame. A dynamic-part release before a call (xt_frame dyn_release_asm) and the
+//     restart of a loop that does not keep its dynamic part (emitter_core tco_restart_stub) ask
+//     silica_rt_wl_keep first when the log is not empty: an owner inside the part about to go keeps it.
+//   The dispatch. A dispatch starts with an empty log (a fresh context; silica_rt_run_behaviour clears it
+//     too), and a dispatch that ends with entries has its whole live state copied (rt_state.S
+//     silica_rt_state_dispatch_end): a state cell may name a frame node.
+// The owner test is conservative: an owner address that is in no chunk of the chain any more (a
+// continuation chunk that was popped) counts as the callee's, which costs a walk and nothing else.
 
 #define VRG_VSP          112
 #define VRG_MLIMIT       116
@@ -70,6 +119,9 @@
 #define VRG_ARG          136
 #define VRG_FLOOR        140
 #define VRG_CCB          144
+#define VRG_WLHEAD       152
+#define VRG_WLOWNER      156
+#define VRG_WLARG        160
 
 #define CH_NEXT          0
 #define CH_PREV          4
@@ -452,7 +504,8 @@ silica_rt_adopt:
 // [16] p, [20] s, [24] floor, [28] C0 (p's chunk), [32] len, [36] total, [40] dest chunk, [44] acb,
 // [48] the destination chunk again (the copier's frame rule), [52..64] the caller's a4-a7 (its X1, X2:
 // this entry answers in X0 only, so a4-a7 go back at the return), [68] final low, [72] scratch low,
-// [76] the low end of the callee's bytes in C0.
+// [76] the low end of the callee's bytes in C0, [80] the write log's state (0 not walked, 1 walked,
+// 2 an entry without a descriptor: the callee's frame is kept).
     // The copier recurses through the descriptors (rt_state.S rt_sm_val / rt_sc_val: at most 13 levels,
     // term_message_copy mc_entry caps the depth at 12, each level 96 bytes of frames plus the leaf's
     // placement calls, under 300). In an actor the two recursive functions are checked frames that
@@ -461,7 +514,8 @@ silica_rt_adopt:
     // cannot grow, the copy runs in place while the room remains (rt_state.S CHECKED_FRAME,
     // STACK_FIXED_ROOM: a value linked through a bound `rec` ref is as deep as it is long), so the
     // depth the types bound is declared (tools/main_stack_bound.py <name>__stack_bound_fixed): 13 * 96 + 300 + this routine's own
-    // 112 + the two passes' 48, rounded up. The frame is 112 so that every local lies below the window
+    // 112 + the two passes' 48, rounded up (the frame is 128 since the write log's word at [80]: 16 more,
+    // inside the bound's slack). The frame is 128 so that every local lies below the window
     // spill area ([frame - 32, frame): this routine's a4-a7, then its caller's a0-a3); with 80, [64]
     // overwrote the caller's spilled a0 (main's RETW faulted).
     .set    silica_rt_ev_frame__stack_bound_fixed, 2560
@@ -475,15 +529,66 @@ silica_rt_adopt:
     .global silica_rt_ev_frame_soft
     .type   silica_rt_ev_frame_soft, @function
 silica_rt_ev_frame_soft:
-    entry   a1, 112
+    entry   a1, 128
     movi    a8, 1
     j       0f
     .size   silica_rt_ev_frame_soft, . - silica_rt_ev_frame_soft
+    // silica_rt_wl_return is the same routine for a call site whose result is a scalar and whose context
+    // has a write log (xt_frame postcall_sp_restore_asm; "The write log" at the head of the file): X0 =
+    // the result as it came (it is answered unchanged; the root is taken as KIND 0, a word), VRG_ARG =
+    // the pre-call SP. The caller's X1 and X2 (this window's a4-a7) come back as they were and the
+    // register block's X3 is not read or written: the site passes nothing in them.
+    // Mode 2: as the hard form, except that with nothing to walk (the owner is provably this frame's or
+    // an older one's) nothing is measured and the callee's frames are not cleared again: a scalar
+    // function clears its own frame (silica_rt_frame_clear) unless the log needed it.
+    // An entry of its own, so the stack tool does not read the site as an evacuation of a result of
+    // run-time size (tools/main_stack_bound.py matches silica_rt_ev_frame by name).
+    .set    silica_rt_wl_return__stack_bound_fixed, 2560
+    .align  4
+    .global silica_rt_wl_return
+    .type   silica_rt_wl_return, @function
+silica_rt_wl_return:
+    entry   a1, 128
+    // The usual case first: the pre-call SP p lies in the current chunk and the owner lies in that chunk
+    // at or above p (the log belongs to this frame or an older one: nothing of the callee's is named).
+    // SP goes back to p exactly as the site's own restore would put it (xt_vr vsp_restore_check).
+    rur     a8, threadptr
+    l32i    a9, a8, VRG_ARG             // p
+    l32i    a10, a8, VRG_ACHUNK
+    l32i    a11, a10, CH_LIMIT
+    bltu    a9, a11, 3f
+    l32i    a10, a10, CH_TOP
+    bltu    a10, a9, 3f
+    l32i    a11, a8, VRG_WLOWNER
+    bltu    a11, a9, 3f
+    bltu    a10, a11, 3f
+    s32i    a9, a8, VRG_VSP
+    l32i    a11, a8, VRG_ALIMIT
+    bltu    a9, a11, 1f
+    l32i    a11, a8, VRG_ATOP
+    bltu    a9, a11, 2f
+1:  call8   silica_rt_aux_release
+2:  retw
+3:  movi    a8, 2
+    s32i    a8, a1, 40                  // the mode
+    s32i    a2, a1, 0
+    s32i    a3, a1, 4
+    movi    a8, 0
+    s32i    a8, a1, 8                   // KIND 0
+    s32i    a8, a1, 12
+    s32i    a4, a1, 52
+    s32i    a5, a1, 56
+    s32i    a6, a1, 60
+    s32i    a7, a1, 64
+    rur     a8, threadptr
+    l32i    a9, a8, VRG_ARG             // p
+    j       100f
+    .size   silica_rt_wl_return, . - silica_rt_wl_return
     .align  4
     .global silica_rt_ev_frame
     .type   silica_rt_ev_frame, @function
 silica_rt_ev_frame:
-    entry   a1, 112
+    entry   a1, 128
     movi    a8, 0
 0:  s32i    a8, a1, 40                  // the mode
     s32i    a2, a1, 0
@@ -496,6 +601,7 @@ silica_rt_ev_frame:
     s32i    a7, a1, 64
     rur     a8, threadptr
     l32i    a9, a8, 0                   // X3 = p
+100:
     s32i    a9, a1, 16
     l32i    a9, a8, VRG_VSP
     s32i    a9, a1, 20
@@ -523,28 +629,49 @@ silica_rt_ev_frame:
     beq     a8, a5, 30f
     l32i    a9, a5, CH_LIMIT
 30: s32i    a9, a1, 76
-    // measure the new part of the value (rt_state.S, frame mode: a node is new when it lies in
-    // [C0 limit, p) or in a chunk above C0)
+    // the write log: walked with the result when it is not empty and its owner is not provably this
+    // frame's own ("The write log" at the head of the file)
+    movi    a8, 0
+    s32i    a8, a1, 80
+    rur     a8, threadptr
+    l32i    a8, a8, VRG_WLHEAD
+    beqz    a8, 35f
+    l32i    a10, a1, 16
+    l32i    a11, a1, 28
+    call8   silica_rt_wl_owner_new
+    s32i    a10, a1, 80
+    bnez    a10, 35f
+    l32i    a9, a1, 40                  // a scalar call (mode 2) with nothing to walk: SP = p, and the
+    beqi    a9, 2, 37f                  // callee's frames are not cleared again
+35: // measure the new part of the value (rt_state.S, frame mode: a node is new when it lies in
+    // [C0 limit, p) or in a chunk above C0), and of what the log's cells name
     l32i    a10, a1, 0
     l32i    a11, a1, 8
     l32i    a12, a1, 12
     l32i    a13, a1, 16
     l32i    a14, a1, 28
+    l32i    a15, a1, 80
     call8   silica_rt_frame_measure
     s32i    a10, a1, 36                 // total (a multiple of 16), 0: nothing new
+    s32i    a11, a1, 80                 // the log's state after the measure: 0, 1 walked, 2 kept
+    beqi    a11, 2, 90f                 // an entry without a descriptor: the callee's frame is kept
     bnez    a10, 4f
     // nothing new: the callee's frames are dead. They are cleared as a frame is at its release
-    // (memory is cleared when it is released: silica_rt_frame_clear, VRG_ARG = p, every byte of the
-    // auxiliary stack between SP and p, across chunks; main as an actor), then SP goes back to p
+    // (memory is cleared when it is released: silica_rt_frame_clear_raw, VRG_ARG = p, every byte of the
+    // auxiliary stack between SP and p, across chunks; main as an actor), then SP goes back to p.
+    // (A scalar call's callee whose frame the log needed did not clear it: silica_rt_frame_clear.)
     rur     a8, threadptr
     l32i    a9, a1, 16
     s32i    a9, a8, VRG_ARG
-    call8   silica_rt_frame_clear
-    rur     a8, threadptr
+    call8   silica_rt_frame_clear_raw
+37: rur     a8, threadptr
     l32i    a9, a1, 16
     s32i    a9, a8, VRG_VSP
     call8   silica_rt_aux_release
-    l32i    a2, a1, 0
+    l32i    a8, a1, 80
+    beqz    a8, 38f
+    call8   rt_wl_settle
+38: l32i    a2, a1, 0
     l32i    a3, a1, 4
     l32i    a4, a1, 52                  // the caller's X1, X2 back
     l32i    a5, a1, 56
@@ -647,7 +774,10 @@ silica_rt_ev_frame:
     bgeu    a10, a11, 50f
     sub     a11, a11, a10
     call8   silica_rt_zero_block
-50: l32i    a2, a1, 0
+50: l32i    a8, a1, 80
+    beqz    a8, 51f
+    call8   rt_wl_settle                // the log was walked: this frame's SP is its owner now
+51: l32i    a2, a1, 0
     l32i    a3, a1, 4
     l32i    a4, a1, 52                  // the caller's X1, X2 back
     l32i    a5, a1, 56
@@ -711,7 +841,10 @@ silica_rt_ev_frame:
     bgeu    a10, a9, 62f                // (a transient part that reaches down past the scratch covers it)
     sub     a11, a9, a10
     call8   silica_rt_zero_block
-62: l32i    a2, a1, 0
+62: l32i    a8, a1, 80
+    beqz    a8, 63f
+    call8   rt_wl_settle                // the log was walked, or the callee's frame kept: SP is its owner
+63: l32i    a2, a1, 0
     l32i    a3, a1, 4
     l32i    a4, a1, 52                  // the caller's X1, X2 back
     l32i    a5, a1, 56
@@ -728,6 +861,16 @@ silica_rt_ev_frame:
     j       8b
 80: call8   silica_rt_aux_reservation_reached
 81: j       81b
+90: // The write log holds an entry the descriptors cannot follow: the cell's value cannot be copied, so
+    // the callee's frame stays, as at a site that adopts (silica_rt_adopt: [SP, p) becomes the bottom of
+    // this frame's dynamic part); the result is answered as it came. A loop reclaim reclaims nothing.
+    l32i    a8, a1, 40
+    beqi    a8, 1, 83f
+    rur     a8, threadptr
+    l32i    a9, a1, 16
+    s32i    a9, a8, VRG_ARG
+    call8   silica_rt_adopt
+    j       62b
 83: rur     a8, threadptr               // soft: nothing was changed; [THREADPTR + 0] = 0 says "not done"
     movi    a9, 0
     s32i    a9, a8, 0
@@ -960,6 +1103,20 @@ silica_rt_in_aux_chain:
 // changed. The caller's X0-X2 (this window's a2-a7) survive: a4-a6 are saved at entry and put back, a2,
 // a3 and a7 are not written. Frame: 48 bytes, then silica_rt_zero_block's 32 (tools/main_stack_bound.py
 // walks both).
+// The write log ("The write log" at the head of the file): with a log whose owner is not provably above
+// e (silica_rt_wl_owner_new against e and its chunk) the frame is left as it is: the caller walks the
+// log right after the return (silica_rt_wl_return) and the evacuation clears what it does not copy.
+// silica_rt_frame_clear_raw is the clear without that test, the evacuation's own.
+    .align  4
+    .global silica_rt_frame_clear_raw
+    .type   silica_rt_frame_clear_raw, @function
+silica_rt_frame_clear_raw:
+    entry   a1, 48
+    s32i    a4, a1, 0
+    s32i    a5, a1, 4
+    s32i    a6, a1, 8
+    j       .Lrt_frame_clear_body
+    .size   silica_rt_frame_clear_raw, . - silica_rt_frame_clear_raw
     .align  4
     .global silica_rt_frame_clear
     .type   silica_rt_frame_clear, @function
@@ -968,6 +1125,23 @@ silica_rt_frame_clear:
     s32i    a4, a1, 0
     s32i    a5, a1, 4
     s32i    a6, a1, 8
+    rur     a8, threadptr
+    l32i    a9, a8, VRG_WLHEAD
+    beqz    a9, .Lrt_frame_clear_body
+    l32i    a4, a8, VRG_ARG             // e and the chunk it lies in
+    l32i    a6, a8, VRG_ACHUNK
+11: beqz    a6, .Lrt_frame_clear_body
+    l32i    a8, a6, CH_LIMIT
+    l32i    a9, a6, CH_TOP
+    bltu    a4, a8, 12f
+    bgeu    a9, a4, 13f
+12: l32i    a6, a6, CH_PREV
+    j       11b
+13: mov     a10, a4
+    mov     a11, a6
+    call8   silica_rt_wl_owner_new
+    bnez    a10, 9f                     // the log needs this frame: the caller copies out of it
+.Lrt_frame_clear_body:
     rur     a8, threadptr
     l32i    a4, a8, VRG_ARG             // a4 = e
     l32i    a5, a8, VRG_VSP             // a5 = lo
@@ -996,3 +1170,166 @@ silica_rt_frame_clear:
     l32i    a6, a1, 8
     retw
     .size   silica_rt_frame_clear, . - silica_rt_frame_clear
+
+// ---- the write log ("The write log" at the head of the file) -----------------------------------------
+
+// silica_rt_wl_owner_new(a2 = p, a3 = the chunk p lies in) -> a2 = 0 when the log's owner provably lies
+// at or above p in the stack's order (in p's chunk at or above p, or in a chunk before it in the chain),
+// else 1: the owner is in the range below p (the callee's), or in no chunk that is still in the chain.
+// Leaf.
+    .align  4
+    .global silica_rt_wl_owner_new
+    .type   silica_rt_wl_owner_new, @function
+silica_rt_wl_owner_new:
+    entry   a1, 32
+    rur     a8, threadptr
+    l32i    a4, a8, VRG_WLOWNER
+    l32i    a8, a3, CH_LIMIT
+    l32i    a9, a3, CH_TOP
+    bltu    a4, a8, 1f
+    bltu    a9, a4, 1f
+    bgeu    a4, a2, 8f                  // in p's chunk, at or above p
+    j       9f
+1:  l32i    a3, a3, CH_PREV             // a chunk before p's
+2:  beqz    a3, 9f
+    l32i    a8, a3, CH_LIMIT
+    l32i    a9, a3, CH_TOP
+    bltu    a4, a8, 3f
+    bgeu    a9, a4, 8f
+3:  l32i    a3, a3, CH_PREV
+    j       2b
+8:  movi    a2, 0
+    retw
+9:  movi    a2, 1
+    retw
+    .size   silica_rt_wl_owner_new, . - silica_rt_wl_owner_new
+
+// rt_wl_settle(): after an evacuation that walked the log (or kept the callee's frame for it): the
+// running frame's SP is the owner; no entry left, no owner.
+    .align  4
+    .type   rt_wl_settle, @function
+rt_wl_settle:
+    entry   a1, 32
+    rur     a8, threadptr
+    l32i    a9, a8, VRG_WLHEAD
+    beqz    a9, 1f
+    l32i    a9, a8, VRG_VSP
+1:  s32i    a9, a8, VRG_WLOWNER
+    retw
+    .size   rt_wl_settle, . - rt_wl_settle
+
+// silica_rt_wl_write / silica_rt_wl_write_tuple: a write_ref site, after its store. The caller's X1 low
+// word (its a12: this window's a4, read and never written) is the cell; VRG_ARG = the descriptor of the
+// words written (0: an undescribed one-word cell, 1: an undescribed payload); VRG_WLARG = the writing
+// frame's SP at entry. The tuple form logs the payload the cell points at. This window's a2-a7 (the
+// caller's X0-X2) are not written; the register block's X3-X8 are not touched. Frame: [0] the address
+// logged, [4] the descriptor, [8] e. One entry is 16 bytes of the caller's dynamic part
+// (silica_rt_dyn_alloc: the transient part moves under it, as for any frame allocation).
+    .set    silica_rt_wl_write__aux_bound, 16
+    .set    silica_rt_wl_write_tuple__aux_bound, 16
+    .align  4
+    .global silica_rt_wl_write_tuple
+    .type   silica_rt_wl_write_tuple, @function
+silica_rt_wl_write_tuple:
+    entry   a1, 48
+    l32i    a12, a4, 0                  // the payload
+    j       0f
+    .size   silica_rt_wl_write_tuple, . - silica_rt_wl_write_tuple
+    .align  4
+    .global silica_rt_wl_write
+    .type   silica_rt_wl_write, @function
+silica_rt_wl_write:
+    entry   a1, 48
+    mov     a12, a4                     // the cell
+0:  beqz    a12, 9f
+    s32i    a12, a1, 0
+    rur     a8, threadptr
+    l32i    a13, a8, VRG_ARG            // a13 = the descriptor
+    s32i    a13, a1, 4
+    l32i    a14, a8, VRG_WLARG          // a14 = e
+    // the writing frame's own cell? [SP, e) across chunks, as silica_rt_frame_clear walks them
+    l32i    a15, a8, VRG_VSP            // a15 = lo
+    l32i    a11, a8, VRG_ACHUNK         // a11 = the chunk lo is in
+1:  beqz    a11, 4f
+    l32i    a8, a11, CH_LIMIT
+    l32i    a9, a11, CH_TOP
+    bltu    a15, a8, 4f                 // lo outside this chunk: the walk ends
+    bltu    a9, a15, 4f
+    bltu    a14, a8, 2f
+    bltu    a9, a14, 2f
+    bltu    a12, a15, 4f                // e in this chunk: the frame's own when lo <= address < e
+    bltu    a12, a14, 9f
+    j       4f
+2:  bltu    a12, a15, 3f                // the frame continues below: its own when lo <= address < top
+    bltu    a12, a9, 9f
+3:  l32i    a15, a11, CH_RET
+    l32i    a11, a11, CH_PREV
+    j       1b
+4:  bnez    a13, 5f
+    // an undescribed one-word value: logged only when it can be a pointer into this context's frames
+    l32i    a10, a12, 0
+    movi    a8, 65536
+    bltu    a10, a8, 9f
+    call8   silica_rt_in_aux_chain
+    beqz    a10, 9f
+5:  // already in the log? (an entry that had no descriptor takes this one)
+    l32i    a12, a1, 0
+    l32i    a13, a1, 4
+    rur     a8, threadptr
+    l32i    a11, a8, VRG_WLHEAD
+6:  beqz    a11, 7f
+    l32i    a9, a11, 0
+    beq     a9, a12, 60f
+    l32i    a11, a11, 8
+    j       6b
+60: l32i    a9, a11, 4
+    bgeui   a9, 2, 8f
+    s32i    a13, a11, 4
+    j       8f
+7:  movi    a9, 16
+    s32i    a9, a8, VRG_ARG
+    call8   silica_rt_dyn_alloc
+    rur     a8, threadptr
+    l32i    a11, a8, VRG_ARG            // the entry
+    l32i    a9, a1, 0
+    s32i    a9, a11, 0
+    l32i    a9, a1, 4
+    s32i    a9, a11, 4
+    l32i    a9, a8, VRG_WLHEAD
+    s32i    a9, a11, 8
+    movi    a9, 0
+    s32i    a9, a11, 12
+    s32i    a11, a8, VRG_WLHEAD
+8:  rur     a8, threadptr               // the writing frame is the owner
+    l32i    a9, a8, VRG_VSP
+    s32i    a9, a8, VRG_WLOWNER
+9:  retw
+    .size   silica_rt_wl_write, . - silica_rt_wl_write
+
+// silica_rt_wl_keep: VRG_ARG = b, an auxiliary SP this frame is about to go back to, dropping what lies
+// below it (xt_frame dyn_release_asm: the frame's entry SP; emitter_core tco_restart_stub: the loop
+// floor) -> VRG_ARG = 1 when the write log's owner is not provably at or above b (the part about to go
+// may hold entries or nodes a logged cell names: it must stay), else 0. Called only with a log that is
+// not empty. This window's a2-a7 (the caller's X0-X2) are not written.
+    .align  4
+    .global silica_rt_wl_keep
+    .type   silica_rt_wl_keep, @function
+silica_rt_wl_keep:
+    entry   a1, 32
+    rur     a8, threadptr
+    l32i    a10, a8, VRG_ARG            // b and the chunk it lies in
+    l32i    a11, a8, VRG_ACHUNK
+1:  beqz    a11, 3f
+    l32i    a8, a11, CH_LIMIT
+    l32i    a9, a11, CH_TOP
+    bltu    a10, a8, 2f
+    bgeu    a9, a10, 4f
+2:  l32i    a11, a11, CH_PREV
+    j       1b
+3:  movi    a10, 1                      // b in no chunk of the chain: keep
+    j       5f
+4:  call8   silica_rt_wl_owner_new
+5:  rur     a8, threadptr
+    s32i    a10, a8, VRG_ARG
+    retw
+    .size   silica_rt_wl_keep, . - silica_rt_wl_keep
