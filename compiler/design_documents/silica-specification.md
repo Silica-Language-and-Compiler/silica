@@ -214,7 +214,8 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
 | E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
-| E2000 to E2021 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
+| E4059 | List `fast_map`: the function is not visible or not lane-pure | §5.6.4 |
+| E2000 to E2022 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
 | E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
 | E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
 | E2236, E2241, E2243 | Failure reporter start order, ending the calling actor, supervisor operation names | §15.4.13.4, §15.1.2.3, §15.4.8.3 |
@@ -4054,6 +4055,94 @@ empty_flag: boolean <- is_empty[string](my_list);  // false
 empty_list: List[string] <- empty[string]();
 ```
 
+#### 5.6.4 List `fast_map`
+
+```silica
+// Apply a function to every element; the result has the same length and the same element type.
+fn fast_map[ElementType, Space](list: List[ElementType, Space], f: fn(ElementType) -> ElementType) -> List[ElementType, Space]
+```
+
+`fast_map[T, S](xs, f)` returns a new list whose i-th element is `f` applied to the i-th element of `xs`, in order. The source list is unchanged (lists are persistent). Like `prepend`, `fast_map` allocates, so it is used inside a `sequence proc[mem(<space>)]` block. The result element type is the source element type: `f` has the type `fn(T) -> T`.
+
+`fast_map` runs `f` on the processor's vector unit, one list chunk at a time (a chunk holds 16 bytes of elements, so one chunk is one vector operation: 2 x 64-bit, 4 x 32-bit, 8 x 16-bit or 16 x 8-bit lanes). There is never a fallback to an element-by-element call. The rules that follow make that possible.
+
+- **Element type.** `T` is one of `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`, `float32`, `float64`. Any other type (boolean, string, atom, records, tuples, `float16`) is **E2022**.
+- **Argument count.** `fast_map` takes two arguments, the list and the function; another count is **E2005**.
+- **Visible function.** `f` must be visible where `fast_map` is called: a function literal written as the argument, a named function of the same module, or an `inline_fn` of another module (`module@name`). A function value held in a binding, a parameter or a record field is not visible.
+- **Lane-pure function.** The body of `f` may contain only: the element parameter; constants of the element type; `true` and `false`; `+`, `-`, `*` and negation on elements; `/` on float elements (integer `/` and `%` can fail and are rejected); comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between elements; `and`, `or` and `not` on booleans; selection `case <boolean condition> of { true -> a; false -> b }` (no guards; the patterns are `true`, `false` or `_`); bindings inside a block (`y: int64 <- x * 2;`); and calls to other visible functions that are themselves lane-pure. Calls are looked through up to 16 deep; recursion is rejected. A body nested more than 8 values deep is rejected.
+- **Not allowed.** Calls to builtins such as `print_int64`, calls to functions of other modules that are not `inline_fn`, recursion, integer division and remainder, shifts, `case` on a value that is not a boolean or with other patterns, allocation (`prepend`, records, strings) and message sends. A function that takes other than one parameter, or that returns a boolean, is also rejected. Every one of these is **E4059**, reported at the function that contains the `fast_map` call.
+- **Captured names.** A function literal captures only names bound to integer literals (§3.10, E1072): `n: int64 <- 3;` followed by `fn(x: int64) -> int64 { x * n }` works.
+
+```silica
+fn bump(x: int64) -> int64 {
+    x * 2 + 1
+}
+
+fn example() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [1, 2, 3, 4, 5];
+        ys: List[int64, mem(normal)] <- fast_map[int64, mem(normal)](xs, fn(x: int64) -> int64 { bump(x) + 1 });
+        zs: List[int64, mem(normal)] <- fast_map[int64, mem(normal)](ys, fn(x: int64) -> int64 { case x > 6 of { true -> x; false -> 0 - x } })
+    produces
+        pure zs
+    end
+}
+// ys is [4, 6, 8, 10, 12]; zs is [-4, -6, 8, 10, 12]; xs is unchanged.
+```
+
+**Error codes.**
+
+| Code | Meaning |
+| --- | --- |
+| E2005 | `fast_map` is called with other than two arguments: `fast_map expects 2 arguments (list, function)`. |
+| E2022 | The element type has no vector lanes: `fast_map over a List whose elements are <T>: fast_map runs its function on the processor's vector unit, and only the integer types, float32 and float64 have vector lanes`. |
+| E4059 | The function is not visible where `fast_map` is called, or it is not lane-pure: `function '<enclosing fn>': the function passed to fast_map, '<name>', <reason>. fast_map runs its function on the processor's vector unit, so the function must be visible where fast_map is called and lane-pure: ...`. |
+
+**Implementation status.** Implemented with NEON on macOS Apple Silicon and Linux AArch64. Not implemented on Linux x86-64 (SSE2 is planned), the board targets and UEFI: a `fast_map` call there fails at assembly. `filter` and `reduce` are not implemented. The result element type equals the source element type. Design and mechanism: `list_implementation_design.md`.
+
+#### 5.6.5 List `map`
+
+```silica
+// Apply a function to every element, one element at a time; the result has the same length.
+fn map[ElementType, ResultType, Space](list: List[ElementType, Space], f: fn(ElementType) -> ResultType) -> List[ResultType, Space]
+// Short form, ResultType = ElementType:
+fn map[ElementType, Space](list: List[ElementType, Space], f: fn(ElementType) -> ElementType) -> List[ElementType, Space]
+```
+
+`map[T, U, S](xs, f)` returns a new `List[U, S]` whose i-th element is `f` applied to the i-th element of `xs`. `f` is applied to one element at a time, first element first. The result has the same length and order as `xs`, and the source list is unchanged. `map[T, S](xs, f)` is the same call with `U = T`. `map` does not use the processor's vector unit; `fast_map` (§5.6.4) does.
+
+- **The function.** `f` is any function value of type `fn(T) -> U`: a function literal, a named function of the module, `module@name`, or a function value held in a binding or received as a parameter. It need not be pure or lane-pure: it may call builtins (such as `print_int64`), call other functions, recurse, use integer `/` and `%`, and allocate (strings, records, lists).
+- **Element types.** `T` and `U` are any list element types: integers, floats, `boolean`, `string`, atoms, records and tuples.
+- **Captured names.** A function literal captures only names bound to integer literals (§3.10, E1072), as for `fast_map`.
+- **Allocation.** `map` allocates the result with `mem(S)` inside its own helper, so the call needs no `sequence proc[mem(S)]` around it. As far as effects go, a `map` call is an ordinary function call: the sequence block that calls it does not need `mem(S)` for the call itself, because the generated function allocates inside its own sequence. A sequence block that declares an effect only for a `map` call therefore has an unused effect declaration (E3010). The block still needs `mem(S)` for any other operation in it that allocates.
+- **Stack.** Both walks (apply and reverse) are tail calls, so the stack does not grow with the length of the list.
+
+```silica
+fn digit_sum(n: int64) -> int64 {
+    case n == 0 of {
+        true -> 0;
+        false -> (n % 10) + digit_sum(n / 10)
+    }
+}
+
+fn example() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [123, 10, 9];
+        flags: List[boolean, mem(normal)] <- map[int64, boolean, mem(normal)](xs, fn(x: int64) -> boolean { x > 9 });
+        ys: List[int64, mem(normal)] <- map[int64, int64, mem(normal)](xs, digit_sum)
+    produces
+        pure ys
+    end
+}
+// flags is [true, true, false]; ys is [6, 1, 9]; xs is unchanged.
+```
+
+**Which one to use.** `fast_map` for lane-pure arithmetic on integer or float lists where the target has a vector unit; it is rejected for any other function or element type. `map` for everything else, and on every target.
+
+**Expansion and errors.** The compiler expands `map` before parsing (`parser/list_map_expand.silica`, called from `parser/parser_runner.silica`): each distinct `map[T, U, S]` in a unit becomes a call to a generated function `__silica_map_K` for that (T, U, S), and five small ordinary functions (`__silica_map_K`, `_run`, `_rev`, `_nil`, `_cons`) are added to the unit. A type error in a `map` call is therefore an ordinary call error (for example E2003 or E2005) that names `__silica_map_K` and is reported at the location of the `map` call. `map` after `@` or `.` (another module's function named `map`, or a field) is left alone, and so is a call `map(...)` without type arguments.
+
+**Implementation status.** Implemented on every target, hosted and boards, because the expansion happens before any target-specific stage. The code is written and not yet verified by a trial run on this branch; the trials are `trials/list_addition/list_map_*` and `trials/list_map_errors_addition/`. `filter` and `reduce` are not implemented. Design and mechanism: `list_implementation_design.md`.
+
 ### 5.7 Checked Integer Arithmetic
 
 ```
@@ -6435,6 +6524,7 @@ Variable x is not in scope
 - **E2007.** A call names a function that does not exist: `unknown function: my_apply`. A function of another module is called module-qualified, `module@name(...)` (§19.3.3), and the module needs a `use`.
 - **E2020.** A call is ambiguous because the name is both a built-in and a function of this module. Call the module's function as `module@name(...)` (§19.3.3).
 - **E2021.** An untyped float literal (or arithmetic on only such literals, in parentheses) is the first argument of a module-qualified trait call whose implementations cover two or more float widths: `ambiguous float width: ScaledBothFloats@twice has float32 and float64 implementations; give the argument a typed binding`. Bind the value to a typed name (`y: float64 <- 1.5`) and pass the name (§3.4.12).
+- **E2022.** `fast_map` is applied to a list whose element type is not an integer type, `float32` or `float64`: `fast_map over a List whose elements are boolean: fast_map runs its function on the processor's vector unit, and only the integer types, float32 and float64 have vector lanes`. Use `fast_map` on a list of numbers (§5.6.4).
 
 #### 10.3.4 Arity Mismatch
 ```
@@ -13364,6 +13454,8 @@ fn tail_int64(list: List[int64, normal]) -> List[int64, normal]
 The standard collection modules (ordered sets, ordered maps, heaps and graphs) and list indexing use a few built-ins whose types the compiler checks. A program that writes its own collection module uses the same rules.
 
 - **`list_at(list, index)` and `list_nth`.** They take two arguments, the list and an `int64` index, and return the element type. A call with another argument count is **E2005** (`list_at expects 2 arguments`); a result bound to a type other than the element type is **E2003** (`list_at yields <type>`). An out-of-range index ends the actor with `(:explicit, :list_index)` (§12.3.3).
+- **`fast_map(list, function)`.** It takes two arguments, the list and a function of type `fn(T) -> T`, and returns a list of the same type. A call with another argument count is **E2005** (`fast_map expects 2 arguments (list, function)`); an element type other than the integer types, `float32` and `float64` is **E2022**. The SIR stage checks that the function is visible and lane-pure (**E4059**). The rules are in §5.6.4.
+- **`map[T, U, S](list, function)` and `map[T, S](list, function)`.** They take two arguments, the list and a function of type `fn(T) -> U` (`fn(T) -> T` in the short form), and return a `List[U, S]`. The compiler expands each call before parsing into a call to a generated function `__silica_map_K`, so an argument count, argument type or result type error is an ordinary call error that names `__silica_map_K`. There is no restriction on the function or the element types. The rules are in §5.6.5.
 - **List operations on `List[Collectable, Space]`.** A list operation whose element type is the placeholder `Collectable` needs a concrete `List` type in context, from a typed binding, a parameter or a return type; if there is none, the operation is **E2016** (`cannot resolve List[Collectable, Space] for length without a concrete List type in context`).
 - **Collection declarations.** `OrderedSet[ItemType, mem(Space)]` and `OrderedMap[KeyType, ValueType, mem(Space)]` are written with exactly those bracket arguments; another count, or a last argument that is not `mem(Space)`, is **E2015** where the type is written (`OrderedSet type must be written ...`, `OrderedSet requires mem(Space): ...`). The collection's constructor record has exactly the fields its declaration names, and its comparison function's type witnesses the item type; a lookup returns the status atoms `:not_found | :found`. A violation is **E2017** (`constructor record has unexpected field extra_field`, `collection lookup status must be :not_found | :found`, `module <m> does not match collection binding type <t>`).
 - **Comparator results.** `comparator_result_validate(r: atom) -> atom` and `comparator_result_valid(r: atom) -> boolean` check the atom a comparison function returns. The argument is an atom. A result position of another type is **E2003** (`comparator_result_valid returns boolean, got <type>`), and any other name in this family is **E2005** (`unknown collection result built-in`).

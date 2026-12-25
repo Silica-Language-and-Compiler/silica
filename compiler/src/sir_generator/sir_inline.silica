@@ -701,7 +701,7 @@ fn check_missing(missing: List[string, mem(normal)], fallback: { file: string, l
 
 // fns: the unit's SIR functions. imported: the finished inline functions of the modules it uses, named
 // `module@name` (imported_from_lines). -> the functions to emit.
-fn inline_functions(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
+fn inline_functions_core(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
     case any_marker(program.declarations) == false and imported.is_nil of {
         true -> (type_checker_core@type_check_ok(), fns);
         false -> {
@@ -724,6 +724,523 @@ fn inline_functions(fns: List[{ name: string, return_type: string, effects: stri
                     }
                 }
             }
+        }
+    }
+}
+
+// ---- map kernels -----------------------------------------------------------------------------------
+//
+// fast_map[T, S](xs, f) (list_implementation_design.md §7, specification §20.1.4) runs f on the
+// processor's vector unit, one list chunk at a time, so f must be visible where fast_map is called and
+// lane-pure: straight-line arithmetic, comparison and selection on the element. Anything else is
+// E4059, never a fallback to an element-by-element call.
+//
+// The SIR generator leaves prim(list_map) with value "<element type>;@<function name>" and the list as
+// its only operand (list_terms@build_list_map_prim). This pass, run on the unit's functions after the
+// inline_fn expansion, looks the function up in the unit (a function literal is a function of the
+// unit: constraint_extract_lambda_lift) and among the imported inline_fn functions, sees through
+// every call it makes in the same way, and replaces the value with "<element type>;<kernel>". The
+// kernel is the body in postfix form, one token a blank:
+//     x            the element
+//     c<lexeme>    a constant of the element type
+//     t  f         true, false
+//     add sub mul div neg band bor bxor bnot      on elements (div on float elements only)
+//     eq nq lt le gt ge                           two elements -> a boolean
+//     and or not                                  on booleans
+//     sel          condition, then-value, else-value -> the selected value
+// A binding of the body is replaced by its value wherever it is used (the body is pure), so the
+// kernel holds no names. The emitters turn it into vector instructions (prims_list emit_list_map)
+// with one register a stack position, hence the depth limit.
+
+fn kern_lane_type_allowed(t: string) -> boolean {
+    case t of {
+        "int8" -> true; "int16" -> true; "int32" -> true; "int64" -> true;
+        "uint8" -> true; "uint16" -> true; "uint32" -> true; "uint64" -> true;
+        "float32" -> true; "float64" -> true;
+        _: string -> false
+    }
+}
+
+fn kern_lane_is_float(t: string) -> boolean {
+    t == "float32" or t == "float64"
+}
+
+fn kern_depth_limit() -> int64 {
+    8
+}
+
+fn kern_text_limit() -> int64 {
+    2000
+}
+
+// A kernel fragment is (ok, text, info): info = 2 * the registers it needs + 1 when it is a boolean.
+// When ok is false the text says what is in the way.
+fn kern_ok(text: string, depth: int64, is_mask: boolean) -> (boolean, string, int64) {
+    case is_mask of {
+        true -> (true, text, depth * 2 + 1);
+        false -> (true, text, depth * 2)
+    }
+}
+
+fn kern_err(why: string) -> (boolean, string, int64) {
+    (false, why, 0)
+}
+
+fn kern_depth(info: int64) -> int64 {
+    info / 2
+}
+
+fn kern_is_mask(info: int64) -> boolean {
+    info % 2 == 1
+}
+
+fn kern_max(a: int64, b: int64) -> int64 {
+    case a > b of {
+        true -> a;
+        false -> b
+    }
+}
+
+fn kern_env_nil() -> List[{ name: string, text: string, info: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ name: string, text: string, info: int64 }, mem(normal)] <- empty[{ name: string, text: string, info: int64 }, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn kern_env_cons(e: { name: string, text: string, info: int64 }, rest: List[{ name: string, text: string, info: int64 }, mem(normal)]) -> List[{ name: string, text: string, info: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ name: string, text: string, info: int64 }, mem(normal)] <- prepend[{ name: string, text: string, info: int64 }, mem(normal)](e, rest)
+    produces
+        pure r
+    end
+}
+
+fn kern_env_find(env: List[{ name: string, text: string, info: int64 }, mem(normal)], name: string) -> (boolean, string, int64) {
+    case env.is_nil of {
+        true -> kern_err(concat(concat("uses '", name), "', which is neither its parameter nor a binding of its own"));
+        false -> case env.head.name == name of {
+            true -> (true, env.head.text, env.head.info);
+            false -> kern_env_find(env.tail, name)
+        }
+    }
+}
+
+fn kern_const(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, lane: string) -> (boolean, string, int64) {
+    case n.type_name == "bool" of {
+        true -> case n.value == "true" of {
+            true -> kern_ok("t", 1, true);
+            false -> kern_ok("f", 1, true)
+        };
+        false -> case n.type_name == lane of {
+            false -> kern_err(concat(concat(concat("holds a constant of type ", n.type_name), ", not of the element type "), lane));
+            true -> case length_bytes(n.value) == 0 or contains(n.value, " ") or contains(n.value, ";") of {
+                true -> kern_err("holds a constant that cannot be copied");
+                false -> kern_ok(concat("c", n.value), 1, false)
+            }
+        }
+    }
+}
+
+// "arith": elements -> element. "cmp": elements -> boolean. "logic": booleans -> boolean. "": not allowed.
+fn kern_prim_class(name: string, is_float: boolean) -> string {
+    case name of {
+        "add" -> "arith"; "sub" -> "arith"; "mul" -> "arith"; "neg" -> "arith";
+        "div" -> case is_float of { true -> "arith"; false -> "" };
+        "band" -> case is_float of { true -> ""; false -> "arith" };
+        "bor" -> case is_float of { true -> ""; false -> "arith" };
+        "bxor" -> case is_float of { true -> ""; false -> "arith" };
+        "bnot" -> case is_float of { true -> ""; false -> "arith" };
+        "eq" -> "cmp"; "nq" -> "cmp"; "lt" -> "cmp"; "le" -> "cmp"; "gt" -> "cmp"; "ge" -> "cmp";
+        "and" -> "logic"; "or" -> "logic"; "not" -> "logic";
+        _: string -> ""
+    }
+}
+
+fn kern_prim_obstacle(name: string, is_float: boolean) -> string {
+    case (name == "div" or name == "rem") and is_float == false of {
+        true -> concat(concat("uses the operation '", name), "' on integers, which can fail (division by zero) and so is not lane-pure");
+        false -> concat(concat("uses the operation '", name), "', which is not arithmetic, comparison or selection on the element")
+    }
+}
+
+fn kern_unary(name: string, pclass: string, type_name: string, lane: string, text: string, info: int64) -> (boolean, string, int64) {
+    case pclass of {
+        "arith" -> case kern_is_mask(info) or type_name != lane of {
+            true -> kern_err(concat(concat("uses '", name), "' on a value that is not of the element type"));
+            false -> kern_ok(concat(concat(text, " "), name), kern_depth(info), false)
+        };
+        "logic" -> case kern_is_mask(info) of {
+            false -> kern_err(concat(concat("uses '", name), "' on a value that is not a boolean"));
+            true -> kern_ok(concat(concat(text, " "), name), kern_depth(info), true)
+        };
+        _: string -> kern_err(concat(concat("uses '", name), "' with one operand"))
+    }
+}
+
+fn kern_binary(name: string, pclass: string, type_name: string, lane: string, text_a: string, info_a: int64, text_b: string, info_b: int64) -> (boolean, string, int64) {
+    text: string <- concat(concat(concat(concat(text_a, " "), text_b), " "), name);
+    depth: int64 <- kern_max(kern_depth(info_a), kern_depth(info_b) + 1);
+    case pclass of {
+        "arith" -> case kern_is_mask(info_a) or kern_is_mask(info_b) or type_name != lane of {
+            true -> kern_err(concat(concat("uses '", name), "' on a value that is not of the element type"));
+            false -> kern_ok(text, depth, false)
+        };
+        "cmp" -> case kern_is_mask(info_a) or kern_is_mask(info_b) of {
+            true -> kern_err(concat(concat("compares booleans with '", name), "': only elements are compared"));
+            false -> kern_ok(text, depth, true)
+        };
+        "logic" -> case kern_is_mask(info_a) and kern_is_mask(info_b) of {
+            false -> kern_err(concat(concat("uses '", name), "' on a value that is not a boolean"));
+            true -> kern_ok(text, depth, true)
+        };
+        _: string -> kern_err(concat(concat("uses '", name), "' with two operands"))
+    }
+}
+
+// The body node of the branch that a boolean scrutinee equal to `want` takes: -1 none, -2 a branch
+// this pass does not select with (a guard, a pattern that is not true, false or _).
+fn kern_branch_body(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, idx: int64, want: string) -> int64 {
+    case idx < 0 of {
+        true -> -1;
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- node_at(nodes, len, idx);
+            b: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- case n.kind == 7 of {
+                true -> node_at(nodes, len, n.inner);
+                false -> n
+            };
+            rest: int64 <- case n.kind == 7 of {
+                true -> n.right_expr;
+                false -> -1
+            };
+            case b.kind == 8 and b.inner < 0 of {
+                false -> -2;
+                true -> case b.value of {
+                    "wild" -> b.right_expr;
+                    "bool" -> case b.name == want of {
+                        true -> b.right_expr;
+                        false -> kern_branch_body(nodes, len, rest, want)
+                    };
+                    _: string -> -2
+                }
+            }
+        }
+    }
+}
+
+fn kern_select(text_c: string, info_c: int64, text_t: string, info_t: int64, text_e: string, info_e: int64) -> (boolean, string, int64) {
+    case kern_is_mask(info_t) == kern_is_mask(info_e) of {
+        false -> kern_err("selects between a boolean and an element");
+        true -> kern_ok(concat(concat(concat(concat(concat(concat(text_c, " "), text_t), " "), text_e), " "), "sel"), kern_max(kern_depth(info_c), kern_max(kern_depth(info_t) + 1, kern_depth(info_e) + 2)), kern_is_mask(info_t))
+    }
+}
+
+fn kern_case(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], env: List[{ name: string, text: string, info: int64 }, mem(normal)], lane: string, fuel: int64) -> (boolean, string, int64) {
+    (ok_c: boolean, text_c: string, info_c: int64) <- kern_term(nodes, len, n.inner, units, imported, env, lane, fuel);
+    case ok_c of {
+        false -> (false, text_c, 0);
+        true -> case kern_is_mask(info_c) of {
+            false -> kern_err("holds a case on a value that is not a boolean: a selection is `case <condition> of { true -> a; false -> b }`");
+            true -> {
+                then_idx: int64 <- kern_branch_body(nodes, len, n.right_expr, "true");
+                else_idx: int64 <- kern_branch_body(nodes, len, n.right_expr, "false");
+                case then_idx < 0 or else_idx < 0 of {
+                    true -> kern_err("holds a case that is not a selection between a true and a false branch (no guards, no other patterns)");
+                    false -> {
+                        (ok_t: boolean, text_t: string, info_t: int64) <- kern_term(nodes, len, then_idx, units, imported, env, lane, fuel);
+                        case ok_t of {
+                            false -> (false, text_t, 0);
+                            true -> {
+                                (ok_e: boolean, text_e: string, info_e: int64) <- kern_term(nodes, len, else_idx, units, imported, env, lane, fuel);
+                                case ok_e of {
+                                    false -> (false, text_e, 0);
+                                    true -> kern_select(text_c, info_c, text_t, info_t, text_e, info_e)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kern_prim(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], env: List[{ name: string, text: string, info: int64 }, mem(normal)], lane: string, fuel: int64) -> (boolean, string, int64) {
+    pclass: string <- kern_prim_class(n.name, kern_lane_is_float(lane));
+    case length_bytes(pclass) == 0 or n.inner < 0 of {
+        true -> kern_err(kern_prim_obstacle(n.name, kern_lane_is_float(lane)));
+        false -> {
+            (ok_a: boolean, text_a: string, info_a: int64) <- kern_term(nodes, len, n.inner, units, imported, env, lane, fuel);
+            case ok_a of {
+                false -> (false, text_a, 0);
+                true -> case n.right_expr < 0 of {
+                    true -> kern_unary(n.name, pclass, n.type_name, lane, text_a, info_a);
+                    false -> {
+                        (ok_b: boolean, text_b: string, info_b: int64) <- kern_term(nodes, len, n.right_expr, units, imported, env, lane, fuel);
+                        case ok_b of {
+                            false -> (false, text_b, 0);
+                            true -> kern_binary(n.name, pclass, n.type_name, lane, text_a, info_a, text_b, info_b)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The callee's environment: each parameter bound to the kernel of its argument, the arguments read
+// in the caller's environment.
+fn kern_bind_args(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], args: List[int64, mem(normal)], names: List[string, mem(normal)], units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], env: List[{ name: string, text: string, info: int64 }, mem(normal)], lane: string, fuel: int64) -> (boolean, string, List[{ name: string, text: string, info: int64 }, mem(normal)]) {
+    case args.is_nil or names.is_nil of {
+        true -> (true, "", kern_env_nil());
+        false -> {
+            (ok: boolean, text: string, info: int64) <- kern_term(nodes, count_nodes(nodes, 0), args.head, units, imported, env, lane, fuel);
+            case ok of {
+                false -> (false, text, kern_env_nil());
+                true -> {
+                    (ok_r: boolean, why_r: string, rest: List[{ name: string, text: string, info: int64 }, mem(normal)]) <- kern_bind_args(nodes, args.tail, names.tail, units, imported, env, lane, fuel);
+                    case ok_r of {
+                        false -> (false, why_r, rest);
+                        true -> (true, "", kern_env_cons({ name: concat("%", names.head), text: text, info: info }, rest))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kern_call(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], env: List[{ name: string, text: string, info: int64 }, mem(normal)], lane: string, fuel: int64) -> (boolean, string, int64) {
+    case fuel <= 0 of {
+        true -> kern_err(concat(concat("calls '", n.name), "' through too many functions, or calls itself: a lane-pure function is straight-line"));
+        false -> {
+            (found_u: boolean, callee_u: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_fn(units, n.name);
+            (found_i: boolean, callee_i: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_fn(imported, n.name);
+            case found_u or found_i of {
+                false -> kern_err(concat(concat("calls '", n.name), "', which cannot be seen from here: only functions of this module and inline_fn functions of other modules are looked into, and a built-in that stays a call is not lane-pure"));
+                true -> {
+                    callee: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } <- case found_u of {
+                        true -> callee_u;
+                        false -> callee_i
+                    };
+                    args: List[int64, mem(normal)] <- call_args(nodes, len, n);
+                    names: List[string, mem(normal)] <- split_names(callee.param_names);
+                    case count_ints(args, 0) == count_strings(names, 0) of {
+                        false -> kern_err(concat(concat("calls '", n.name), "' with arguments that do not match its parameters one for one"));
+                        true -> {
+                            (ok_e: boolean, why_e: string, env2: List[{ name: string, text: string, info: int64 }, mem(normal)]) <- kern_bind_args(nodes, args, names, units, imported, env, lane, fuel);
+                            case ok_e of {
+                                false -> kern_err(why_e);
+                                true -> kern_term(callee.body.nodes, count_nodes(callee.body.nodes, 0), callee.body.root, units, imported, env2, lane, fuel - 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kern_term(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], len: int64, idx: int64, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], env: List[{ name: string, text: string, info: int64 }, mem(normal)], lane: string, fuel: int64) -> (boolean, string, int64) {
+    case idx < 0 of {
+        true -> kern_err("has no value where one is needed");
+        false -> {
+            n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- node_at(nodes, len, idx);
+            case n.kind of {
+                0 -> kern_const(n, lane);
+                1 -> kern_env_find(env, n.name);
+                2 -> {
+                    (ok_v: boolean, text_v: string, info_v: int64) <- kern_term(nodes, len, n.inner, units, imported, env, lane, fuel);
+                    case ok_v of {
+                        false -> (false, text_v, 0);
+                        true -> case length_bytes(text_v) > kern_text_limit() of {
+                            true -> kern_err("is too large to run on the vector unit");
+                            false -> kern_term(nodes, len, n.right_expr, units, imported, kern_env_cons({ name: n.name, text: text_v, info: info_v }, env), lane, fuel)
+                        }
+                    }
+                };
+                3 -> kern_case(nodes, len, n, units, imported, env, lane, fuel);
+                4 -> kern_call(nodes, len, n, units, imported, env, lane, fuel);
+                5 -> kern_call(nodes, len, n, units, imported, env, lane, fuel);
+                6 -> kern_prim(nodes, len, n, units, imported, env, lane, fuel);
+                _: int64 -> kern_err("holds a term that is not arithmetic, comparison or selection")
+            }
+        }
+    }
+}
+
+// The kernel of the function named callee_name for elements of type lane: (ok, kernel or what is in the way).
+fn kern_of_function(callee_name: string, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], lane: string) -> (boolean, string) {
+    (found_u: boolean, f_u: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_fn(units, callee_name);
+    (found_i: boolean, f_i: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_fn(imported, callee_name);
+    case found_u or found_i of {
+        false -> (false, "cannot be seen from here: pass a function literal, a function of this module or an inline_fn of another module (a function value held in a binding, a parameter or a record cannot be looked into)");
+        true -> {
+            f: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } <- case found_u of {
+                true -> f_u;
+                false -> f_i
+            };
+            names: List[string, mem(normal)] <- split_names(f.param_names);
+            case count_strings(names, 0) == 1 of {
+                false -> (false, "does not take exactly one parameter, the element");
+                true -> {
+                    (ok: boolean, text: string, info: int64) <- kern_term(f.body.nodes, count_nodes(f.body.nodes, 0), f.body.root, units, imported, kern_env_cons({ name: concat("%", names.head), text: "x", info: 2 }, kern_env_nil()), lane, 16);
+                    case ok of {
+                        false -> (false, text);
+                        true -> case kern_is_mask(info) of {
+                            true -> (false, "produces a boolean, not a value of the element type");
+                            false -> case kern_depth(info) > kern_depth_limit() of {
+                                true -> (false, "is nested too deeply to run on the vector unit (it needs more than 8 values at once): bind the inner parts to names in simpler steps or simplify it");
+                                false -> case length_bytes(text) > kern_text_limit() of {
+                                    true -> (false, "is too large to run on the vector unit");
+                                    false -> (true, text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kern_semicolon(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> -1;
+        false -> case substring(s, i, i + 1) == ";" of {
+            true -> i;
+            false -> kern_semicolon(s, i + 1)
+        }
+    }
+}
+
+fn kern_is_pending_map(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    case n.kind == 6 and n.name == "list_map" of {
+        false -> false;
+        true -> {
+            p: int64 <- kern_semicolon(n.value, 0);
+            case p < 0 of {
+                true -> false;
+                false -> starts_with_text(substring(n.value, p + 1, length_bytes(n.value)), "@")
+            }
+        }
+    }
+}
+
+fn kern_nodes_have_map(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case kern_is_pending_map(nodes.head) of {
+            true -> true;
+            false -> kern_nodes_have_map(nodes.tail)
+        }
+    }
+}
+
+fn kern_strip_percent(name: string) -> string {
+    case starts_with_text(name, "%") of {
+        true -> substring(name, 1, length_bytes(name));
+        false -> name
+    }
+}
+
+// A function literal reaches here under the name the lifting gave it (<enclosing>.__lamN, or the
+// capture wrapper <enclosing>.__lwN): a name the program never wrote, so the message does not show it.
+fn kern_is_lifted_name(name: string, i: int64) -> boolean {
+    case i + 5 > length_bytes(name) of {
+        true -> false;
+        false -> case substring(name, i, i + 5) == ".__la" or substring(name, i, i + 5) == ".__lw" of {
+            true -> true;
+            false -> kern_is_lifted_name(name, i + 1)
+        }
+    }
+}
+
+fn kern_callee_label(callee: string) -> string {
+    case kern_is_lifted_name(callee, 0) of {
+        true -> "the function literal passed to fast_map ";
+        false -> concat(concat("the function passed to fast_map, '", callee), "', ")
+    }
+}
+
+// (ok, what is in the way, the node with its kernel in place).
+fn kern_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> (boolean, string, { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) {
+    case kern_is_pending_map(n) of {
+        false -> (true, "", n);
+        true -> {
+            p: int64 <- kern_semicolon(n.value, 0);
+            lane: string <- substring(n.value, 0, p);
+            callee: string <- kern_strip_percent(substring(n.value, p + 2, length_bytes(n.value)));
+            case kern_lane_type_allowed(lane) of {
+                false -> (false, concat(concat("fast_map over elements of type ", lane), ": only the integer types and float32 and float64 have vector lanes"), n);
+                true -> {
+                    (ok: boolean, text: string) <- kern_of_function(callee, units, imported, lane);
+                    case ok of {
+                        false -> (false, concat(kern_callee_label(callee), text), n);
+                        true -> (true, "", { kind: n.kind, type_name: n.type_name, value: concat(concat(lane, ";"), text), name: n.name, inner: n.inner, right_expr: n.right_expr })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kern_nodes(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> (boolean, string, List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) {
+    case nodes.is_nil of {
+        true -> (true, "", nil_nodes());
+        false -> {
+            (ok_r: boolean, why_r: string, rest: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) <- kern_nodes(nodes.tail, units, imported);
+            case ok_r of {
+                false -> (false, why_r, rest);
+                true -> {
+                    (ok: boolean, why: string, m: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) <- kern_node(nodes.head, units, imported);
+                    case ok of {
+                        false -> (false, why, rest);
+                        true -> (true, "", cons_node(m, rest))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Every function of the unit that calls fast_map, with the kernels in place (E4059 when one cannot be made).
+fn kern_fns(scan: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], fallback: { file: string, line: int64, column: int64, offset: int64 }, acc: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
+    case scan.is_nil of {
+        true -> (type_checker_core@type_check_ok(), reverse_fns(acc, nil_fns()));
+        false -> case kern_nodes_have_map(scan.head.body.nodes) of {
+            false -> kern_fns(scan.tail, units, imported, decls, fallback, sir_ast@cons_sir_functions(scan.head, acc));
+            true -> {
+                (ok: boolean, why: string, nn: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) <- kern_nodes(scan.head.body.nodes, units, imported);
+                case ok of {
+                    false -> (type_checker_core@type_check_err("E4059", decl_location(decls, scan.head.name, fallback), concat(concat(concat(concat("function '", scan.head.name), "': "), why), ". fast_map runs its function on the processor's vector unit, so the function must be visible where fast_map is called and lane-pure: straight-line arithmetic, comparison and selection on the element, with no allocation, no message sends and no calls that cannot be seen through"), "sect20.1.4"), acc);
+                    true -> kern_fns(scan.tail, units, imported, decls, fallback, sir_ast@cons_sir_functions({ name: scan.head.name, return_type: scan.head.return_type, effects: scan.head.effects, body: { nodes: nn, root: scan.head.body.root }, param_names: scan.head.param_names, param_types: scan.head.param_types }, acc))
+                }
+            }
+        }
+    }
+}
+
+fn kern_fns_have_map(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> boolean {
+    case fns.is_nil of {
+        true -> false;
+        false -> case kern_nodes_have_map(fns.head.body.nodes) of {
+            true -> true;
+            false -> kern_fns_have_map(fns.tail)
+        }
+    }
+}
+
+// fns: the unit's SIR functions. imported: the finished inline functions of the modules it uses, named
+// `module@name` (imported_from_lines). -> the functions to emit: inline_fn calls expanded
+// (inline_functions_core), then the map kernels put in place.
+fn inline_functions(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> ({ is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) {
+    (r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, out: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) <- inline_functions_core(fns, program, imported);
+    case r.is_ok of {
+        false -> (r, out);
+        true -> case kern_fns_have_map(out) of {
+            false -> (r, out);
+            true -> kern_fns(out, out, imported, program.declarations, program.location, nil_fns())
         }
     }
 }

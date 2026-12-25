@@ -101,7 +101,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_list_prim(name: string) -> boolean {
-    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at"
+    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at" or name == "list_map"
 }
 
 fn term_has_list_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
@@ -607,6 +607,255 @@ fn emit_list_length_helper() -> string {
     "L_list_length_helper:\n    CBZ X0, L_list_len_nil\n    LDR X0, [X0]\n    RET\nL_list_len_nil:\n    MOV X0, #0\n    RET\n"
 }
 
+// ---- fast_map (list_map) --------------------------------------------------------------------------------
+//
+// prim(list_map) with value "<element type>;<kernel>" (sir_inline, map kernels): the list is in X9, the
+// function is the kernel. The result list has the source list's shape, chunk for chunk (fast_map keeps the
+// length, and only a list's first chunk is partly filled), so each result chunk is one 128-bit load
+// of the source chunk, the kernel on all its lanes at once, and one 128-bit store. The whole first
+// chunk is computed: its slots below the cursor are inside the allocation and the results for them
+// lie below the result's cursor, where nothing reads them.
+// The handle (32 bytes) and the chunks (CDATA + 16 = 32 bytes each) are one frame block
+// (L_dyn_alloc, as emit_list_cons). Element types with vector lanes have CDATA = 16.
+//
+// Registers: X0-X7, X10, X16 and V16-V31 only (a float parameter may still be in D0-D7 and a float
+// binding in D8-D15). V31 = the source chunk, V16.. = the kernel's stack (at most 8 deep,
+// sir_inline kern_depth_limit), V24 = scratch, V26-V30 = the kernel's first five constants, loaded
+// before the loop; a later constant is loaded where it is used.
+// Local labels 71-79 are this code's own.
+
+fn lmap_semicolon(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> -1;
+        false -> case substring(s, i, i + 1) == ";" of {
+            true -> i;
+            false -> lmap_semicolon(s, i + 1)
+        }
+    }
+}
+
+fn lmap_tok_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == " " of {
+            true -> i;
+            false -> lmap_tok_end(s, i + 1)
+        }
+    }
+}
+
+fn lmap_arr(lane: string) -> string {
+    case lane of {
+        "int8" -> "16B"; "uint8" -> "16B";
+        "int16" -> "8H"; "uint16" -> "8H";
+        "int32" -> "4S"; "uint32" -> "4S"; "float32" -> "4S";
+        _: string -> "2D"
+    }
+}
+
+fn lmap_is_float(lane: string) -> boolean {
+    lane == "float32" or lane == "float64"
+}
+
+fn lmap_is_unsigned(lane: string) -> boolean {
+    substring(lane, 0, 1) == "u"
+}
+
+fn lmap_v(n: int64) -> string {
+    concat("V", atom_table@int64_to_decimal_string(n))
+}
+
+fn lmap_ins3(op: string, d: int64, a: int64, b: int64, arr: string) -> string {
+    concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("    ", op), " "), lmap_v(d)), "."), arr), ", "), lmap_v(a)), "."), arr), concat(concat(concat(concat(", ", lmap_v(b)), "."), arr), "\n"))
+}
+
+fn lmap_ins2(op: string, d: int64, a: int64, arr: string) -> string {
+    concat(concat(concat(concat(concat(concat(concat(concat(concat("    ", op), " "), lmap_v(d)), "."), arr), ", "), lmap_v(a)), "."), concat(arr, "\n"))
+}
+
+// A constant of the element type in every lane of V<r>. The lexeme is assembled in place and
+// branched over, so integers of any size and base and floats need no conversion here.
+fn lmap_const_into(lex: string, r: int64, lane: string) -> string {
+    case lane of {
+        "float64" -> concat(concat("    B 77f\n    .p2align 3\n76:\n    .double ", lex), concat(concat("\n77:\n    LDR D24, 76b\n    DUP ", lmap_v(r)), ".2D, V24.D[0]\n"));
+        "float32" -> concat(concat("    B 77f\n    .p2align 3\n76:\n    .float ", lex), concat(concat("\n77:\n    LDR S24, 76b\n    DUP ", lmap_v(r)), ".4S, V24.S[0]\n"));
+        _: string -> {
+            src: string <- case lmap_arr(lane) == "2D" of {
+                true -> "X10";
+                false -> "W10"
+            };
+            concat(concat("    B 77f\n    .p2align 3\n76:\n    .quad ", lex), concat(concat(concat(concat(concat(concat("\n77:\n    LDR X10, 76b\n    DUP ", lmap_v(r)), "."), lmap_arr(lane)), ", "), src), "\n"))
+        }
+    }
+}
+
+fn lmap_is_const_tok(tok: string) -> boolean {
+    length_bytes(tok) > 1 and substring(tok, 0, 1) == "c"
+}
+
+// The kernel's first five constants into V26-V30, before the loop.
+fn lmap_hoist(k: string, i: int64, cidx: int64, lane: string) -> string {
+    case i >= length_bytes(k) or cidx >= 5 of {
+        true -> "";
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            tok: string <- substring(k, i, e);
+            case lmap_is_const_tok(tok) of {
+                true -> concat(lmap_const_into(substring(tok, 1, length_bytes(tok)), 26 + cidx, lane), lmap_hoist(k, e + 1, cidx + 1, lane));
+                false -> lmap_hoist(k, e + 1, cidx, lane)
+            }
+        }
+    }
+}
+
+// How a token changes the stack depth.
+fn lmap_delta(tok: string) -> int64 {
+    case lmap_is_const_tok(tok) of {
+        true -> 1;
+        false -> case tok of {
+            "x" -> 1; "t" -> 1; "f" -> 1;
+            "neg" -> 0; "bnot" -> 0; "not" -> 0;
+            "sel" -> -2;
+            _: string -> -1
+        }
+    }
+}
+
+// A 64-bit integer multiply has no vector instruction: each lane goes through a general register.
+fn lmap_mul64(a: int64, b: int64) -> string {
+    va: string <- lmap_v(a);
+    vb: string <- lmap_v(b);
+    concat(concat(concat(concat(concat(concat("    MOV X10, ", va), ".D[0]\n    MOV X16, "), vb), ".D[0]\n    MUL X10, X10, X16\n    MOV X7, "), concat(concat(concat(va, ".D[1]\n    MOV X16, "), vb), ".D[1]\n    MUL X7, X7, X16\n    MOV ")), concat(concat(concat(va, ".D[0], X10\n    MOV "), va), ".D[1], X7\n"))
+}
+
+fn lmap_gt_op(lane: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> "FCMGT";
+        false -> case lmap_is_unsigned(lane) of {
+            true -> "CMHI";
+            false -> "CMGT"
+        }
+    }
+}
+
+fn lmap_ge_op(lane: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> "FCMGE";
+        false -> case lmap_is_unsigned(lane) of {
+            true -> "CMHS";
+            false -> "CMGE"
+        }
+    }
+}
+
+fn lmap_eq_op(lane: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> "FCMEQ";
+        false -> "CMEQ"
+    }
+}
+
+fn lmap_arith_op(lane: string, int_op: string, float_op: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> float_op;
+        false -> int_op
+    }
+}
+
+// One token that is not a constant, with `depth` values on the stack before it: the stack is
+// V16 .. V(16 + depth - 1), so a binary operation reads a = top - 1 and b = top and leaves a.
+fn lmap_op(tok: string, depth: int64, lane: string) -> string {
+    arr: string <- lmap_arr(lane);
+    a: int64 <- 16 + depth - 2;
+    b: int64 <- 16 + depth - 1;
+    push: int64 <- 16 + depth;
+    case tok of {
+        "x" -> lmap_ins2("MOV", push, 31, "16B");
+        "t" -> concat(concat("    MOVI ", lmap_v(push)), ".16B, #255\n");
+        "f" -> concat(concat("    MOVI ", lmap_v(push)), ".16B, #0\n");
+        "add" -> lmap_ins3(lmap_arith_op(lane, "ADD", "FADD"), a, a, b, arr);
+        "sub" -> lmap_ins3(lmap_arith_op(lane, "SUB", "FSUB"), a, a, b, arr);
+        "mul" -> case lmap_is_float(lane) == false and arr == "2D" of {
+            true -> lmap_mul64(a, b);
+            false -> lmap_ins3(lmap_arith_op(lane, "MUL", "FMUL"), a, a, b, arr)
+        };
+        "div" -> lmap_ins3("FDIV", a, a, b, arr);
+        "neg" -> lmap_ins2(lmap_arith_op(lane, "NEG", "FNEG"), b, b, arr);
+        "band" -> lmap_ins3("AND", a, a, b, "16B");
+        "bor" -> lmap_ins3("ORR", a, a, b, "16B");
+        "bxor" -> lmap_ins3("EOR", a, a, b, "16B");
+        "bnot" -> lmap_ins2("MVN", b, b, "16B");
+        "eq" -> lmap_ins3(lmap_eq_op(lane), a, a, b, arr);
+        "nq" -> concat(lmap_ins3(lmap_eq_op(lane), a, a, b, arr), lmap_ins2("MVN", a, a, "16B"));
+        "gt" -> lmap_ins3(lmap_gt_op(lane), a, a, b, arr);
+        "ge" -> lmap_ins3(lmap_ge_op(lane), a, a, b, arr);
+        "lt" -> lmap_ins3(lmap_gt_op(lane), a, b, a, arr);
+        "le" -> lmap_ins3(lmap_ge_op(lane), a, b, a, arr);
+        "and" -> lmap_ins3("AND", a, a, b, "16B");
+        "or" -> lmap_ins3("ORR", a, a, b, "16B");
+        "not" -> lmap_ins2("MVN", b, b, "16B");
+        // condition, then, else: BSL keeps the then-lane where the condition lane is all ones.
+        "sel" -> lmap_ins3("BSL", 16 + depth - 3, 16 + depth - 2, 16 + depth - 1, "16B");
+        _: string -> concat(concat(".error \"unknown map kernel operation: ", tok), "\"\n")
+    }
+}
+
+fn lmap_body(k: string, i: int64, depth: int64, cidx: int64, lane: string) -> string {
+    case i >= length_bytes(k) of {
+        true -> "";
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            tok: string <- substring(k, i, e);
+            is_c: boolean <- lmap_is_const_tok(tok);
+            code: string <- case is_c of {
+                true -> case cidx < 5 of {
+                    true -> lmap_ins2("MOV", 16 + depth, 26 + cidx, "16B");
+                    false -> lmap_const_into(substring(tok, 1, length_bytes(tok)), 16 + depth, lane)
+                };
+                false -> lmap_op(tok, depth, lane)
+            };
+            next_c: int64 <- case is_c of {
+                true -> cidx + 1;
+                false -> cidx
+            };
+            concat(code, lmap_body(k, e + 1, depth + lmap_delta(tok), next_c, lane))
+        }
+    }
+}
+
+// X9 = the list. -> dest = the mapped list (0 for the empty list).
+fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    v: string <- sir_term_root_node(term).value;
+    p: int64 <- lmap_semicolon(v, 0);
+    lane: string <- case p < 0 of {
+        true -> "";
+        false -> substring(v, 0, p)
+    };
+    k: string <- case p < 0 of {
+        true -> "@";
+        false -> substring(v, p + 1, length_bytes(v))
+    };
+    case substring(k, 0, 1) == "@" or chunk_data_bytes(lane) != 16 or chunk_elem_slot_bytes(lane) > 8 of {
+        true -> ".error \"list_map without a kernel (sir_inline map kernels did not run)\"\n";
+        false -> {
+            es_s: string <- atom_table@int64_to_decimal_string(chunk_elem_slot_bytes(lane));
+            // X1 = length, X2 = source chunk, X3 = cursor, X4 = chunks = (cursor + length * slot + 15) / 16.
+            pre: string <- concat(concat("    CBZ X9, 79f\n    LDR X1, [X9]\n    LDR X2, [X9, #8]\n    LDR X3, [X9, #16]\n    MOV X4, #", es_s), "\n    MADD X4, X1, X4, X3\n    ADD X4, X4, #15\n    LSR X4, X4, #4\n    LSL X16, X4, #5\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n");
+            // The handle: length, first chunk (X5), cursor. X6 = the first chunk's claim (its cursor).
+            handle: string <- "    STR X1, [X16]\n    ADD X5, X16, #32\n    STR X5, [X16, #8]\n    STR X3, [X16, #16]\n    STR XZR, [X16, #24]\n    MOV X0, X16\n    MOV X6, X3\n";
+            hoist: string <- lmap_hoist(k, 0, 0, lane);
+            body: string <- lmap_body(k, 0, 0, 0, lane);
+            // Store the chunk, its claim; link the next result chunk unless this was the last.
+            post: string <- "    STR Q16, [X5]\n    STR X6, [X5, #24]\n    MOV X6, #0\n    LDR X2, [X2, #16]\n    SUBS X4, X4, #1\n    B.EQ 72f\n    ADD X7, X5, #32\n    STR X7, [X5, #16]\n    MOV X5, X7\n    B 71b\n72:\n    STR XZR, [X5, #16]\n    B 78f\n79:\n    MOV X0, #0\n78:\n";
+            mov_d: string <- case dest == "X0" of {
+                true -> "";
+                false -> concat(concat("    MOV ", dest), ", X0\n")
+            };
+            concat(concat(concat(concat(pre, handle), hoist), concat(concat("71:\n    LDR Q31, [X2]\n", body), post)), mov_d)
+        }
+    }
+}
+
 fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
     case sir_term_root_node(term).name of {
         "list_nil" -> emit_list_nil(dest);
@@ -615,6 +864,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "list_at" -> emit_list_at(term, dest);
         "list_head" -> emit_list_head(term, dest);
         "list_remove_head" -> emit_list_remove_head(term, dest);
+        "list_map" -> emit_list_map(term, dest);
         _: string -> concat(concat(".error \"unsupported list prim: ", concat(sir_term_root_node(term).name, "\"\n")), "\n")
     }
 }
