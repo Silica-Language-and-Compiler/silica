@@ -549,6 +549,8 @@ silica_rt_atom_names:
 #define VRG_FLOOR        140    // the running frame's floor (chunk 15: rt_frame.S; shared/xt_frame.silica)
 #define VRG_CCB          144    // the copier's control block of this core (rt_state.S)
 #define VRG_FFI          148    // 1 while a foreign call runs on this core (rt_ffi.S): a fault is :foreign_fault
+#define VRG_WLHEAD       152    // the running context's write log (rt_frame.S "The write log"): its first entry
+#define VRG_WLOWNER      156    //   and its owner; both go with the context at a switch (silica_rt_ctx_switch)
 
 // ---------------------------------------------------------------------------------------------
 // Macros
@@ -1586,8 +1588,13 @@ silica_rt_wake:
 // guest of ESP-IDF they are masked for the spill (below).
     .align  4
     .global silica_rt_ctx_switch
+// The write log's two words (VRG_WLHEAD, VRG_WLOWNER; rt_frame.S "The write log") belong to the
+// context, not to the core: the leaving context's are kept in this frame ([a1, #0] and [a1, #4], below
+// the window save areas of a 48-byte frame), which stays on its machine stack while it is parked, and
+// the loaded context's are read back from its own frame once a1 is its. A context entered for the
+// first time has zeros there (silica_rt_ctx_prepare). Nothing is added to the ACB.
 silica_rt_ctx_switch:
-    entry   a1, 32
+    entry   a1, 48
     call8   silica_rt_console_release_if_mine   // a context leaving mid-line gives the console up
     // Interrupts may be on: ESP-IDF's in a guest image, a level-3 handler of foreign code on bare
     // metal (rt_vectors.S). While the spill has the window rotated, a1 is some other frame's
@@ -1604,6 +1611,10 @@ silica_rt_ctx_switch:
     s32i    a5, a2, ACB_CTX_VSP
     l32i    a5, a4, VRG_FLOOR           // the frame floor goes with SP (chunk 15, rt_frame.S)
     s32i    a5, a2, ACB_CTX_FLOOR
+    l32i    a5, a4, VRG_WLHEAD          // the write log stays with the leaving context, in this frame
+    s32i    a5, a1, 0
+    l32i    a5, a4, VRG_WLOWNER
+    s32i    a5, a1, 4
     l32i    a5, a4, VRG_MCHUNK          // and the chunks the leaving context is in
     s32i    a5, a2, ACB_MCUR
     l32i    a5, a4, VRG_ACHUNK
@@ -1649,6 +1660,10 @@ silica_rt_ctx_switch:
 1:  isync
     l32i    a0, a3, ACB_CTX_A0
     l32i    a1, a3, ACB_CTX_A1
+    l32i    a5, a1, 0                   // the loaded context's write log, from its own frame
+    s32i    a5, a4, VRG_WLHEAD
+    l32i    a5, a1, 4
+    s32i    a5, a4, VRG_WLOWNER
     retw
     .size   silica_rt_ctx_switch, . - silica_rt_ctx_switch
 
@@ -2690,6 +2705,8 @@ silica_rt_ctx_prepare:
     s32i    a7, a6, 116
     s32i    a7, a6, 120
     s32i    a7, a6, 124
+    s32i    a7, a6, 16                  // [top-128], [top-124]: the first switch in reads the context's
+    s32i    a7, a6, 20                  // write log there (silica_rt_ctx_switch): empty
     movi    a7, 0x3fffffff
     and     a3, a3, a7
     movi    a7, 0x80000000              // call8 window increment in the return address
@@ -3306,6 +3323,8 @@ silica_rt_run_behaviour:
     mov     a14, a4
     movi    a15, 0
     rur     a7, threadptr               // a7 = SP (VRG_VSP) at the call
+    s32i    a9, a7, VRG_WLHEAD          // the dispatch starts with an empty write log (rt_frame.S)
+    s32i    a9, a7, VRG_WLOWNER
     l32i    a7, a7, VRG_VSP
     l32i    a8, a2, ACB_BEH
     callx8  a8
@@ -3950,6 +3969,8 @@ silica_rt_actor_fault_hook:
     l32i    a5, a3, ACB_CTX_FLOOR
     s32i    a5, a4, VRG_FLOOR
     movi    a5, 0
+    s32i    a5, a4, VRG_WLHEAD          // the abandoned context's write log goes with it
+    s32i    a5, a4, VRG_WLOWNER
     wsr     a5, dbreakc0
     wsr     a5, dbreakc1
     // the abandoned context may have held the console lock (a fault inside a print)

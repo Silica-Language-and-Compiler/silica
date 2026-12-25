@@ -154,6 +154,7 @@ export ev_type_scalar_word/1;
 export ev_type_has_node_root/1;
 export ev_type_boundary_root/1;
 export ev_site_descriptor_rodata/3;
+export wl_write_site_asm/6;
 export md_fn_trait_marker/2;
 export md_site_type/2;
 export md_resolve_type/2;
@@ -696,6 +697,81 @@ fn ev_site_descriptor_rodata(t0: string, label: string, table: { is_empty: boole
     t: string <- mc_strip(t0);
     e: { line: string, child: string, k: int64 } <- mc_entry(t, label, 1, table, 0, "");
     concat(mc_lbl(label, 0), concat(":\n    .quad 1, -1\n", concat(e.line, e.child)))
+}
+
+// ---- the write log (write_ref; prims_memory L_wl_write, design_documents/write_ref_write_log.md) -----
+
+// The ref type a write_ref site stores through: the cell operand's type when it is spelled as a ref, else
+// one made from the stored value's type, else "" (nothing known).
+fn wl_cell_type(cell_type: string, value_type: string) -> string {
+    c: string <- mc_strip(cell_type);
+    case mc_starts_with(c, "ref(") or mc_starts_with(c, "ref?(") of {
+        true -> c;
+        false -> {
+            v: string <- mc_strip(value_type);
+            case length_bytes(v) == 0 of {
+                true -> "";
+                false -> concat("ref(L,normal,", concat(v, ")"))
+            }
+        }
+    }
+}
+
+// A stored type that can hold no pointer into a frame: a scalar word, an atom sum, a record or tuple of
+// such words, a region witness, a function value or a builtin handle. Such a write is never logged.
+fn wl_elem_pointer_free(e: string) -> boolean {
+    case length_bytes(e) == 0 of {
+        true -> false;
+        false -> {
+            k: int64 <- mc_kind_of(e, true);
+            ev_flat_word(e) or ev_type_flat_aggregate(e) or k == 1 or k == 9 or (k == 0 and mc_known_word(e))
+        }
+    }
+}
+
+fn wl_undescribed_site(tuple_like: boolean) -> string {
+    case tuple_like of {
+        true -> "\n    mov rax, QWORD PTR [rsi]\n    mov r12d, 1\n    call L_wl_write";
+        false -> "\n    mov rax, rsi\n    xor r12d, r12d\n    call L_wl_write"
+    }
+}
+
+// The text a write_ref site adds after its store (X1 = rsi = the cell): nothing when the stored type holds
+// no pointer or the cell is in an atomic or device space; else the call of L_wl_write with the address of
+// the words written (rax) and their descriptor (r12: the AUX of the ref type's entry: the payload's tuple
+// descriptor, or the one-entry descriptor of a one-word cell), or 0 / 1 when the descriptors cannot
+// follow the type (the evacuation then keeps the writing frame instead of walking the cell). `tuple_like`
+// is the emitter's own choice between the payload copy and the one-word store; a type that disagrees
+// with it is treated as undescribed. rax and r12 are helper scratch: nothing is live in them, and the
+// flags are dead after the store. Starts with a newline and ends without one.
+fn wl_write_site_asm(cell_type: string, value_type: string, tuple_like: boolean, outer_reg: string, node: int64, table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }) -> string {
+    t: string <- wl_cell_type(cell_type, value_type);
+    case length_bytes(t) == 0 of {
+        true -> wl_undescribed_site(tuple_like);
+        false -> case contains(t, "atomic") or contains(t, "device") of {
+            true -> "";
+            false -> case wl_elem_pointer_free(mc_ref_elem_type(t)) of {
+                true -> "";
+                false -> {
+                    k: int64 <- mc_kind_of(t, false);
+                    agrees: boolean <- (k == 3 and tuple_like) or (k == 2 and tuple_like == false);
+                    case agrees and ev_type_described(t) of {
+                        false -> wl_undescribed_site(tuple_like);
+                        true -> {
+                            label: string <- concat("L_wl_", concat(md_fn_label_of(outer_reg), concat("_", mc_itos(node))));
+                            rodata: string <- md_rodata_block(ev_site_descriptor_rodata(t, label, table));
+                            addr: string <- case tuple_like of {
+                                true -> "    mov rax, QWORD PTR [rsi]\n";
+                                false -> "    mov rax, rsi\n"
+                            };
+                            load: string <- concat(concat("    lea r12, [rip + ", concat(label, "_0]\n")), "    mov r12, QWORD PTR [r12 + 24]\n");
+                            concat("\n", concat(rodata, concat(load, concat(addr, "    call L_wl_write"))))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---- what the descriptors can follow -----------------------------------------------------------

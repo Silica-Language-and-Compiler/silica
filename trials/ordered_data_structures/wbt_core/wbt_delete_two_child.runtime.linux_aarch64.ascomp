@@ -116,7 +116,10 @@ Lsp0_no_sb:
 	mov	x0, sp
 	bl	silica_rt_nc_pthread_attr_init
 	mov	x0, sp
-	movz	x1, #0x2, lsl #16
+// 128 KB plus the program's static TLS and the thread's own overhead (silica_rt_stack_runtime_init,
+// which silica_rt_actor_stack_reserve ran above).
+	adrp	x1, silica_rt_dangerous_thread_stack
+	ldr	x1, [x1, :lo12:silica_rt_dangerous_thread_stack]
 	bl	silica_rt_nc_pthread_attr_setstacksize
 Lloh0:
 	adrp	x2, actor_thread_main
@@ -389,7 +392,10 @@ Lslp_policy:
 	mov	x0, sp
 	bl	silica_rt_nc_pthread_attr_init
 	mov	x0, sp
-	movz	x1, #0x2, lsl #16
+// 128 KB plus the program's static TLS and the thread's own overhead (silica_rt_stack_runtime_init,
+// which silica_rt_actor_stack_reserve ran above).
+	adrp	x1, silica_rt_dangerous_thread_stack
+	ldr	x1, [x1, :lo12:silica_rt_dangerous_thread_stack]
 	bl	silica_rt_nc_pthread_attr_setstacksize
 Lslp_tm0:
 	adrp	x2, actor_thread_main
@@ -2091,34 +2097,6 @@ LBB3dr_not_found:
 	b	silica_rt_actor_not_found
 	.cfi_endproc
                                         // -- End function
-	.globl	silica_rt_actor_cast_device_registered // -- Begin function silica_rt_actor_cast_device_registered
-	.p2align	2
-silica_rt_actor_cast_device_registered: // @silica_rt_actor_cast_device_registered
-	.cfi_startproc
-// X0=atom registry key, X1=message. Resolve through the device PID registry, then tail-call actor_cast.
-	mov	x11, x0
-	mov	x12, x1
-	adrp	x8, silica_device_pid_registry_ref
-	ldr	x8, [x8, :lo12:silica_device_pid_registry_ref]
-	cbz	x8, LBB3dv_not_found
-	ldr	x9, [x8]
-	cbz	x9, LBB3dv_not_found
-	cmp	x11, #0
-	b.lt	LBB3dv_not_found
-	adrp	x13, silica_registry_slots
-	ldr	x13, [x13, :lo12:silica_registry_slots]
-	cmp	x11, x13
-	b.ge	LBB3dv_not_found
-	add	x10, x9, x11, lsl #3
-	ldar	x10, [x10]
-	cbz	x10, LBB3dv_not_found
-	sub	x0, x10, #1
-	mov	x1, x12
-	b	silica_rt_actor_cast_or_raise
-LBB3dv_not_found:
-	b	silica_rt_actor_not_found
-	.cfi_endproc
-                                        // -- End function
 	.globl	silica_rt_actor_self // -- Begin function silica_rt_actor_self
 	.p2align	2
 silica_rt_actor_self: // @silica_rt_actor_self
@@ -2895,71 +2873,6 @@ Lreg_danger_named_done:
 	ldp	x24, x23, [sp], #64
 	ret
 Lreg_danger_named_taken:
-	mov	x0, #1
-	ldp	x29, x30, [sp, #48]
-	ldp	x20, x19, [sp, #32]
-	ldp	x22, x21, [sp, #16]
-	ldp	x24, x23, [sp], #64
-	ret
-	.cfi_endproc
-                                        // -- End function
-	.globl	silica_rt_register_device_actor_named // -- Begin function silica_rt_register_device_actor_named
-	.p2align	2
-silica_rt_register_device_actor_named:
-	.cfi_startproc
-// X0 = reference, X1 = atom registry key -> X0 = 0 stored (or the actor already holds this name, or it
-// has ended: an ended actor is never named), 1 the name is held by a live actor or supervisor and
-// nothing was stored (§20.3.1). The slots hold identities (§15.1.4); liveness is the identity table's.
-// The slot word is the holder's identity + 1 (0 = free), changed only by compare-and-swap, so a
-// reader's one load never sees a half-written slot and two registrations of one name cannot both win.
-	stp	x24, x23, [sp, #-64]!
-	stp	x22, x21, [sp, #16]
-	stp	x20, x19, [sp, #32]
-	stp	x29, x30, [sp, #48]
-	add	x29, sp, #48
-	mov	x19, x0
-	mov	x20, x1
-	bl	silica_rt_ref_alive
-	cbz	x0, Lreg_device_named_done
-	adrp	x8, silica_device_pid_registry_ref
-	ldr	x8, [x8, :lo12:silica_device_pid_registry_ref]
-	cbz	x8, Lreg_device_named_done
-	ldr	x9, [x8]
-	cbz	x9, Lreg_device_named_done
-	cmp	x20, #0
-	b.lt	Lreg_device_named_taken
-	adrp	x13, silica_registry_slots
-	ldr	x13, [x13, :lo12:silica_registry_slots]
-	cmp	x20, x13
-	b.ge	Lreg_device_named_taken
-	add	x21, x9, x20, lsl #3
-	add	x22, x19, #1
-Lreg_device_named_load:
-	ldar	x23, [x21]
-	cbz	x23, Lreg_device_named_store
-	cmp	x23, x22
-	b.eq	Lreg_device_named_done
-	sub	x0, x23, #1
-	bl	silica_rt_ref_alive
-	cbnz	x0, Lreg_device_named_taken
-Lreg_device_named_store:
-	ldaxr	x10, [x21]
-	cmp	x10, x23
-	b.ne	Lreg_device_named_lost
-	stlxr	w11, x22, [x21]
-	cbnz	w11, Lreg_device_named_store
-	b	Lreg_device_named_done
-Lreg_device_named_lost:
-	clrex
-	b	Lreg_device_named_load
-Lreg_device_named_done:
-	mov	x0, #0
-	ldp	x29, x30, [sp, #48]
-	ldp	x20, x19, [sp, #32]
-	ldp	x22, x21, [sp, #16]
-	ldp	x24, x23, [sp], #64
-	ret
-Lreg_device_named_taken:
 	mov	x0, #1
 	ldp	x29, x30, [sp, #48]
 	ldp	x20, x19, [sp, #32]
@@ -8617,9 +8530,6 @@ Lsrs_ret:
 // Global slot for the dangerous PID registry actor_ref (written by silica_rt_register_dangerous_actor_named).
 .globl	silica_dangerous_pid_registry_ref
 .comm	silica_dangerous_pid_registry_ref,8,8
-// Global slot for the device PID registry actor_ref (written by silica_rt_register_device_actor_named).
-.globl	silica_device_pid_registry_ref
-.comm	silica_device_pid_registry_ref,8,8
 	.text
 
 // The registry slot count of this image: one slot per atom of the build (atoms/atom_table.silica
@@ -8968,7 +8878,7 @@ Lrtf_next:
 	b	Lrtf_loop
 Lrtf_done:
 	ret
-// silica_rt_registry_forget_actor(X0 = the ending actor's ACB): removes the actor's names from the three
+// silica_rt_registry_forget_actor(X0 = the ending actor's ACB): removes the actor's names from the two
 // registries. Runs on every exit path before the exit reaches the supervisor (§20.3.1, removal when
 // an actor ends), so a restarted child finds its own name free and a recycled control block address
 // never answers to an old name.
@@ -8991,14 +8901,6 @@ silica_rt_registry_forget_actor:
 Lrfa_dangerous:
 	adrp	x8, silica_dangerous_pid_registry_ref
 	ldr	x8, [x8, :lo12:silica_dangerous_pid_registry_ref]
-	cbz	x8, Lrfa_device
-	ldr	x0, [x8]
-	cbz	x0, Lrfa_device
-	mov	x1, x19
-	bl	silica_rt_registry_table_forget
-Lrfa_device:
-	adrp	x8, silica_device_pid_registry_ref
-	ldr	x8, [x8, :lo12:silica_device_pid_registry_ref]
 	cbz	x8, Lrfa_done
 	ldr	x0, [x8]
 	cbz	x0, Lrfa_done
@@ -9039,8 +8941,8 @@ silica_rt_registry_name_held:
 	adrp	x0, silica_pid_registry_ref
 	ldr	x0, [x0, :lo12:silica_pid_registry_ref]
 	b	silica_rt_registry_held_in
-// silica_rt_registry_require_free{,_dangerous,_device}(X0 = atom): the pre-spawn check of
-// spawn_registered, spawn_dangerous_registered, spawn_device_registered and
+// silica_rt_registry_require_free{,_dangerous}(X0 = atom): the pre-spawn check of
+// spawn_registered, spawn_dangerous_registered and
 // spawn_registered_supervisor (§20.3.1): when a live actor holds the name no actor is spawned and the
 // caller fails with :language_error (silica_rt_registry_name_taken, which does not return).
 	.globl	silica_rt_registry_require_free
@@ -9073,22 +8975,6 @@ silica_rt_registry_require_free_dangerous:
 	ldp	x29, x30, [sp], #16
 	ret
 Lrrfd_taken:
-	ldp	x29, x30, [sp], #16
-	b	silica_rt_registry_name_taken
-	.globl	silica_rt_registry_require_free_device
-	.p2align	2
-silica_rt_registry_require_free_device:
-	stp	x29, x30, [sp, #-16]!
-	mov	x29, sp
-	mov	x1, x0
-	adrp	x0, silica_device_pid_registry_ref
-	ldr	x0, [x0, :lo12:silica_device_pid_registry_ref]
-	bl	silica_rt_registry_held_in
-	cbnz	x0, Lrrfv_taken
-	mov	x0, #0
-	ldp	x29, x30, [sp], #16
-	ret
-Lrrfv_taken:
 	ldp	x29, x30, [sp], #16
 	b	silica_rt_registry_name_taken
 
@@ -9192,52 +9078,6 @@ silica_dangerous_pid_registry_init:
 	bl	silica_rt_dangerous_pid_registry_init_spawn
 	adrp	x1, silica_dangerous_pid_registry_ref
 	str	x0, [x1, :lo12:silica_dangerous_pid_registry_ref]
-	mov	x0, #0
-	ldp	x29, x30, [sp], #16
-	ret
-// Spawn path for the global device PID registry primitive actor.
-	.globl	silica_rt_device_pid_registry_init_spawn
-	.p2align	2
-silica_rt_device_pid_registry_init_spawn:
-	stp	x29, x30, [sp, #-16]!
-	stp	x19, x20, [sp, #-16]!
-	mov	x0, #1
-	adrp	x1, silica_registry_slots
-	ldr	x1, [x1, :lo12:silica_registry_slots]
-	lsl	x1, x1, #4
-	bl	silica_rt_nc_calloc
-	mov	x19, x0
-	mov	x9, x19
-	adrp	x10, silica_rt_pid_registry_beh
-	add	x10, x10, :lo12:silica_rt_pid_registry_beh
-	mov	x3, xzr
-	mov	x0, x9
-	mov	x1, x10
-	mov	w2, wzr
-	mov	x6, xzr
-	adrp	x8, silica_rt_runtime_spawner
-	add	x8, x8, :lo12:silica_rt_runtime_spawner
-	adrp	x9, silica_rt_spawn_rec_override
-	str	x8, [x9, :lo12:silica_rt_spawn_rec_override]
-	bl	silica_rt_actor_spawn
-	adrp	x9, silica_rt_spawn_rec_override
-	str	xzr, [x9, :lo12:silica_rt_spawn_rec_override]
-// The registries never end (remove_actor and kill_abnormal refuse them, silica_rt_is_registry_acb),
-// and the runtime keeps a hold on each for good, so their ACBs are never freed.
-	bl	silica_rt_ref_hold
-	ldp	x19, x20, [sp], #16
-	ldp	x29, x30, [sp], #16
-	ret
-// silica_device_pid_registry_init: called once at program start from emitter-injected main prologue.
-// Stores the spawned device registry actor_ref in silica_device_pid_registry_ref.
-	.globl	silica_device_pid_registry_init
-	.p2align	2
-silica_device_pid_registry_init:
-	stp	x29, x30, [sp, #-16]!
-	mov	x29, sp
-	bl	silica_rt_device_pid_registry_init_spawn
-	adrp	x1, silica_device_pid_registry_ref
-	str	x0, [x1, :lo12:silica_device_pid_registry_ref]
 	mov	x0, #0
 	ldp	x29, x30, [sp], #16
 	ret
@@ -11113,7 +10953,7 @@ Lacbh_add:
 	cbnz	w11, Lacbh_add
 Lacbh_ret:
 	ret
-// silica_rt_is_registry_acb(X0 = ACB) -> X0 = 1 when it is one of the three runtime registries'
+// silica_rt_is_registry_acb(X0 = ACB) -> X0 = 1 when it is one of the two runtime registries'
 // control blocks (they never end: remove_actor and kill_abnormal refuse them), else 0. Leaf, x9-x10.
 	.globl	silica_rt_is_registry_acb
 	.p2align	2
@@ -11125,10 +10965,6 @@ silica_rt_is_registry_acb:
 	b.eq	Lira_yes
 	adrp	x9, silica_dangerous_pid_registry_ref
 	ldr	x9, [x9, :lo12:silica_dangerous_pid_registry_ref]
-	cmp	x9, x0
-	b.eq	Lira_yes
-	adrp	x9, silica_device_pid_registry_ref
-	ldr	x9, [x9, :lo12:silica_device_pid_registry_ref]
 	cmp	x9, x0
 	b.eq	Lira_yes
 Lira_no:
@@ -13714,6 +13550,13 @@ silica_rt_zva_block_bytes:
 	.zero	8
 	.data
 	.p2align	3
+// The stack size a :dangerous actor's thread is created with (pthread_attr_setstacksize in
+// silica_rt_actor_spawn and silica_rt_actor_spawn_linked): 128 KB for the thread itself plus what glibc
+// carves out of a thread's stack, the program's static TLS, the thread control block and the guard page.
+// Measured once by silica_rt_stack_runtime_init; 128 KB until then.
+	.globl	silica_rt_dangerous_thread_stack
+silica_rt_dangerous_thread_stack:
+	.quad	0x20000
 	.globl	silica_rt_reservation_exceeded_atom
 silica_rt_reservation_exceeded_atom:
 	.quad	100
@@ -13747,7 +13590,8 @@ silica_rt_stack_runtime_init:
 // Read the platform page and the default reservation (physical memory + swap) once; then the carrier
 // count, the machine's core counts, the :release_when_idle period and the idle-stack budget (header).
 // _SC_PAGESIZE = 30, _SC_PHYS_PAGES = 85; struct sysinfo: totalswap @64, mem_unit (u32) @104 (the
-// struct sits at SP+48 .. SP+160; X21 is kept at SP+160).
+// struct sits at SP+48 .. SP+160; X21 is kept at SP+160; SP+168 is the static TLS total
+// silica_rt_tls_phdr_cb adds up).
 	stp	x29, x30, [sp, #-176]!
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -13990,12 +13834,70 @@ Lsri_ffi_have:
 	add	x21, x21, x9
 	bic	x21, x21, x9
 	str	x21, [x8]
+// The stack of a :dangerous actor's thread (silica_rt_dangerous_thread_stack). glibc places the static
+// TLS of every object loaded at start-up, its own surplus, the thread control block and the guard page
+// inside the stack a thread is created with, and refuses the thread (EINVAL) when they do not fit. So
+// the size is 128 KB plus the sum over the loaded objects of their PT_TLS p_memsz rounded up to p_align
+// (dl_iterate_phdr, silica_rt_tls_phdr_cb), plus 16 KB for the surplus and the control block, plus one
+// page for the guard, that addition rounded up to whole pages: the thread keeps its 128 KB whatever the
+// program's static TLS. X20 no longer holds the page here, so it is read back.
+	str	xzr, [sp, #168]
+	adrp	x0, silica_rt_tls_phdr_cb
+	add	x0, x0, :lo12:silica_rt_tls_phdr_cb
+	add	x1, sp, #168
+	bl	silica_rt_nc_dl_iterate_phdr
+	adrp	x10, silica_rt_stack_page
+	ldr	x10, [x10, :lo12:silica_rt_stack_page]
+	ldr	x9, [sp, #168]
+	add	x9, x9, x10
+	add	x9, x9, #4, lsl #12
+	sub	x10, x10, #1
+	add	x9, x9, x10
+	bic	x9, x9, x10
+	add	x9, x9, #32, lsl #12
+	adrp	x8, silica_rt_dangerous_thread_stack
+	add	x8, x8, :lo12:silica_rt_dangerous_thread_stack
+	str	x9, [x8]
 	mov	x8, #1
 	str	x8, [x19]
 Lsri_done:
 	ldr	x21, [sp, #160]
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp], #176
+	ret
+	.globl	silica_rt_tls_phdr_cb
+	.p2align	2
+silica_rt_tls_phdr_cb:
+// The dl_iterate_phdr callback of silica_rt_stack_runtime_init, called by the C library once per loaded
+// object: X0 = struct dl_phdr_info * (dlpi_phdr @16, dlpi_phnum (u16) @24), X1 = its size, X2 = the u64
+// total; W0 = 0 goes on to the next object. Every PT_TLS (p_type 7) program header's p_memsz, rounded
+// up to its p_align (a power of two; 0 and 1 mean none), is added to the total. Elf64_Phdr (56 B):
+// p_type (u32) @0, p_memsz @40, p_align @48. Leaf: no frame, X9-X14 only.
+	ldr	x9, [x0, #16]
+	ldrh	w10, [x0, #24]
+	cbz	x9, Ltpc_done
+Ltpc_next:
+	cbz	w10, Ltpc_done
+	ldr	w11, [x9]
+	cmp	w11, #7
+	b.ne	Ltpc_step
+	ldr	x12, [x9, #40]
+	ldr	x13, [x9, #48]
+	cmp	x13, #1
+	b.ls	Ltpc_add
+	sub	x13, x13, #1
+	add	x12, x12, x13
+	bic	x12, x12, x13
+Ltpc_add:
+	ldr	x14, [x2]
+	add	x14, x14, x12
+	str	x14, [x2]
+Ltpc_step:
+	add	x9, x9, #56
+	sub	w10, w10, #1
+	b	Ltpc_next
+Ltpc_done:
+	mov	w0, #0
 	ret
 	.globl	silica_rt_stack_now_ns
 	.p2align	2
@@ -15101,6 +15003,17 @@ silica_rt_nc_dladdr:
 	bl	dladdr
 	b	silica_rt_nc_out
 1:	b	dladdr
+	.globl	silica_rt_nc_dl_iterate_phdr
+	.p2align	2
+silica_rt_nc_dl_iterate_phdr:
+	mov	x16, x30
+	bl	silica_rt_nc_probe
+	mov	x30, x16
+	cbz	x17, 1f
+	bl	silica_rt_nc_in
+	bl	dl_iterate_phdr
+	b	silica_rt_nc_out
+1:	b	dl_iterate_phdr
 	.globl	silica_rt_nc_exit
 	.p2align	2
 silica_rt_nc_exit:
@@ -15656,13 +15569,35 @@ Lcmf_digit:
 // +8 span of the current chunk (the entry check), +16 the current chunk's header, +24 the native SP
 // (0: already on the native stack), +32 the first chunk of the chain (0: this thread is not on chunks, and
 // every helper takes its contiguous path), +40 the bytes held, +48 the cap (0: none), +56 the deepest
-// chain index this message reached, +64 the ACB (0: none), +72 the most bytes held.
+// chain index this message reached, +64 the ACB (0: none), +72 the most bytes held. An actor's context is
+// followed by the chain's 64-byte anchor (+80) and then by the write log's words (prims_memory L_wl_write):
+// +144 the log head (0: empty; cleared when a dispatch starts), +152 the owner frame, +160 the walk flag,
+// +168 and +176 link registers, +184 D0, +192..+216 L_wl_write's saved registers: 224 bytes in all, and this
+// one has the same words at the same offsets with no anchor between.
 // This one is the context of a thread that is not on chunks (main, and any thread while it is on its own stack):
 // top = span = ~0, so no SP fails the entry check (§10), and no first chunk.
 	.globl	silica_rt_stack_ctx_unbounded
 silica_rt_stack_ctx_unbounded:
 	.quad	-1
 	.quad	-1
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
+	.quad	0
 	.quad	0
 	.quad	0
 	.quad	0
@@ -15798,6 +15733,65 @@ Lfcs_done:
 	stp	xzr, xzr, [sp, #48]
 	add	sp, sp, #64
 	ret
+	.globl	silica_rt_frame_holds
+	.p2align	2
+silica_rt_frame_holds:
+// X16 = an address -> X16 = 1 when it lies in the frame [SP, X29) of the emitted code that called (SP as it
+// is here: what the caller pushed lies under its frame, where no value is), else 0. For a thread on
+// chunks, where the frame may run through several chunks (it took its dynamic part or adopted a callee
+// in a deeper chunk) and the two addresses then say nothing about what lies between them: the frame is
+// [SP, the stack top of SP's chunk), each older chunk's stack part from its low word, and in X29's chunk
+// up to X29, the parts silica_rt_frame_clear_span clears and the range an evacuation takes for the
+// frame's own (prims_memory Lw_in_chunks). An SP that is in no chunk of the context answers 0. The test
+// of L_list_prepend_bytes (prims_list) when SP and X29 are not in one chunk. Every register but X16 is
+// kept; the flags change; the routine's own save area below SP is cleared before it returns.
+	sub	sp, sp, #48
+	stp	x10, x11, [sp]
+	stp	x12, x17, [sp, #16]
+	stp	x30, x16, [sp, #32]
+	add	x10, sp, #48
+	mov	x16, x10
+	bl	silica_rt_stack_chunk_of
+	mov	x11, x16
+	ldr	x16, [sp, #40]
+	cbz	x11, Lfh_no
+Lfh_chunk:
+	ldr	x12, [x11, #48]
+	cmp	x29, x12
+	b.lo	Lfh_older
+	ldr	x12, [x11, #32]
+	cmp	x29, x12
+	b.ls	Lfh_last
+Lfh_older:
+	cmp	x16, x10
+	b.lo	Lfh_next
+	ldr	x12, [x11, #32]
+	cmp	x16, x12
+	b.lo	Lfh_yes
+Lfh_next:
+	ldr	x11, [x11, #8]
+	cbz	x11, Lfh_no
+	ldr	x10, [x11, #48]
+	b	Lfh_chunk
+Lfh_last:
+	cmp	x16, x10
+	b.lo	Lfh_no
+	cmp	x16, x29
+	b.hs	Lfh_no
+Lfh_yes:
+	mov	x16, #1
+	b	Lfh_out
+Lfh_no:
+	mov	x16, xzr
+Lfh_out:
+	ldp	x10, x11, [sp]
+	ldp	x12, x17, [sp, #16]
+	ldr	x30, [sp, #32]
+	stp	xzr, xzr, [sp]
+	stp	xzr, xzr, [sp, #16]
+	stp	xzr, xzr, [sp, #32]
+	add	sp, sp, #48
+	ret
 	.data
 	.p2align	3
 // The reserve of a mapped chunk: the bytes under its limit for what runs below a checked function's
@@ -15884,6 +15878,7 @@ Lsds_enter:
 	str	x13, [x10]
 	str	x14, [x10, #8]
 	str	x12, [x10, #16]
+	str	xzr, [x10, #144]
 	ldr	x14, [x10, #56]
 	cbnz	x14, Lsds_reached
 	mov	x14, #1
@@ -15908,7 +15903,7 @@ Lsds_slow:
 	ldr	x0, [x19, #624]
 	cbnz	x0, Lsds_have_ctx
 	mov	w0, #1
-	mov	w1, #144
+	mov	w1, #224
 	bl	silica_rt_nc_calloc
 	cbz	x0, Lsds_no_ctx
 	add	x9, x0, #80
@@ -15920,6 +15915,7 @@ Lsds_slow:
 	str	x0, [x9, #56]
 	str	x0, [x19, #624]
 Lsds_have_ctx:
+	str	xzr, [x0, #144]
 	add	x1, x0, #80
 	mov	x2, xzr
 	cbnz	x20, Lsds_try
@@ -19269,6 +19265,14 @@ silica_rt_state_dispatch_end:
 	cbz	x9, Lsde_copy_all
 	ldr	x9, [x19, #584]
 	cbnz	x9, Lsde_copy_all
+// The write log (prims_memory L_wl_write): this dispatch stored a pointer into a ref cell older than the
+// storing frame, which may be a cell of the old state naming a new node. The evacuation does not look
+// into old nodes, so the whole live state is copied instead, as for an unproven behaviour.
+	ldr	x9, [x19, #624]
+	cbz	x9, Lsde_no_wlog
+	ldr	x9, [x9, #144]
+	cbnz	x9, Lsde_copy_all
+Lsde_no_wlog:
 // Proven, no compaction asked for: evacuate the new nodes, then free the old root shell when the root
 // changed (a by-value record or tuple root is a node of the area that nothing in the new state can reach
 // once another root replaced it: packing the old state into the new one is an alias the proof rejects),

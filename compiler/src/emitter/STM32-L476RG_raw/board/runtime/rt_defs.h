@@ -44,6 +44,7 @@
 #define VRG_FLOOR        140
 #define VRG_CCB          144
 #define VRG_FFI          148    /* 1 while a foreign call runs (rt_ffi.S): a fault in an actor is :foreign_fault */
+#define VRG_WLOG         152    /* the write log's head entry (rt_frame.S "The write log"), 0: empty; saved with SP at a context switch (ACB_CTX_WLOG) */
 
 /* Actor control block (rt_actors.S of the ESP32-S3 port, "Layouts"). */
 #define ACB_STATE        0
@@ -103,7 +104,8 @@
 #define ACB_SBYTES       196
 #define ACB_SPOLICY      200
 #define ACB_CTX_FLOOR    204
-#define ACB_SIZE         208
+#define ACB_CTX_WLOG     208    /* the context's write log head (VRG_WLOG) while it is switched out */
+#define ACB_SIZE         216
 
 #define KIND_ACTOR       0
 #define KIND_MAIN        1

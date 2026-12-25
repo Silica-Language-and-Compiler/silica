@@ -113,7 +113,9 @@ Lsp0_no_sb:
 	mov	rdi, rsp
 	call	silica_rt_nc_pthread_attr_init
 	mov	rdi, rsp
-	mov	esi, 0x20000
+# 128 KB plus the program's static TLS and the thread's own overhead (silica_rt_stack_runtime_init,
+# which silica_rt_actor_stack_reserve ran above).
+	mov	rsi, QWORD PTR [rip + silica_rt_dangerous_thread_stack]
 	call	silica_rt_nc_pthread_attr_setstacksize
 	lea	rdx, [rip + actor_thread_main]
 	mov	rcx, QWORD PTR [rbp - 8]
@@ -411,7 +413,9 @@ Lslp_policy:
 	mov	rdi, rsp
 	call	silica_rt_nc_pthread_attr_init
 	mov	rdi, rsp
-	mov	esi, 0x20000
+# 128 KB plus the program's static TLS and the thread's own overhead (silica_rt_stack_runtime_init,
+# which silica_rt_actor_stack_reserve ran above).
+	mov	rsi, QWORD PTR [rip + silica_rt_dangerous_thread_stack]
 	call	silica_rt_nc_pthread_attr_setstacksize
 	lea	rdx, [rip + actor_thread_main]
 	mov	rcx, QWORD PTR [rbp - 8]
@@ -2237,32 +2241,6 @@ silica_rt_actor_cast_dangerous_registered: # @silica_rt_actor_cast_dangerous_reg
 LBB3dr_not_found:
 	jmp	silica_rt_actor_not_found
                                         # -- End function
-	.globl	silica_rt_actor_cast_device_registered # -- Begin function silica_rt_actor_cast_device_registered
-	.p2align	2
-silica_rt_actor_cast_device_registered: # @silica_rt_actor_cast_device_registered
-# X0=atom registry key, X1=message. Resolve through the device PID registry, then tail-call actor_cast.
-	mov	r12, rdi
-	mov	r13, rsi
-	mov	rbx, QWORD PTR [rip + silica_device_pid_registry_ref]
-	test	rbx, rbx
-	jz	LBB3dv_not_found
-	mov	r10, QWORD PTR [rbx]
-	test	r10, r10
-	jz	LBB3dv_not_found
-	cmp	r12, 0
-	jl	LBB3dv_not_found
-	mov	r9, QWORD PTR [rip + silica_registry_slots]
-	cmp	r12, r9
-	jge	LBB3dv_not_found
-	mov	r11, QWORD PTR [r10 + r12*8]
-	test	r11, r11
-	jz	LBB3dv_not_found
-	lea	rdi, [r11 - 1]
-	mov	rsi, r13
-	jmp	silica_rt_actor_cast_or_raise
-LBB3dv_not_found:
-	jmp	silica_rt_actor_not_found
-                                        # -- End function
 	.globl	silica_rt_actor_self # -- Begin function silica_rt_actor_self
 	.p2align	2
 silica_rt_actor_self: # @silica_rt_actor_self
@@ -2971,65 +2949,6 @@ Lreg_danger_named_done:
 	leave
 	ret
 Lreg_danger_named_taken:
-	mov	edi, 1
-	leave
-	ret
-                                        # -- End function
-	.globl	silica_rt_register_device_actor_named # -- Begin function silica_rt_register_device_actor_named
-	.p2align	2
-silica_rt_register_device_actor_named:
-# rdi = reference, rsi = atom registry key -> rdi = 0 stored (or the actor already holds this name, or
-# it has ended: an ended actor is never named), 1 the name is held by a live actor or supervisor and
-# nothing was stored (§20.3.1). The slots hold identities (§15.1.4); liveness is the identity table's.
-	push	rbp
-	mov	rbp, rsp
-	sub	rsp, 80
-	mov	QWORD PTR [rbp - 8], rdi
-	mov	QWORD PTR [rbp - 16], rsi
-	call	silica_rt_ref_alive
-	test	rdi, rdi
-	jz	Lreg_device_named_done
-	mov	rbx, QWORD PTR [rip + silica_device_pid_registry_ref]
-	test	rbx, rbx
-	jz	Lreg_device_named_done
-	mov	r10, QWORD PTR [rbx]
-	test	r10, r10
-	jz	Lreg_device_named_done
-	mov	rax, QWORD PTR [rbp - 16]
-	cmp	rax, 0
-	jl	Lreg_device_named_taken
-	mov	r9, QWORD PTR [rip + silica_registry_slots]
-	cmp	rax, r9
-	jge	Lreg_device_named_taken
-# The slot word is the holder's identity + 1 (0 = free), changed only by compare-and-swap, so a
-# reader's one load never sees a half-written slot and two registrations of one name cannot both win.
-# [rbp - 24] = the slot's address, [rbp - 32] = the word the store is conditional on.
-	lea	r8, [r10 + rax*8]
-	mov	QWORD PTR [rbp - 24], r8
-Lreg_device_named_load:
-	mov	r8, QWORD PTR [rbp - 24]
-	mov	rax, QWORD PTR [r8]
-	mov	QWORD PTR [rbp - 32], rax
-	test	rax, rax
-	jz	Lreg_device_named_store
-	lea	rdi, [rax - 1]
-	cmp	rdi, QWORD PTR [rbp - 8]
-	je	Lreg_device_named_done
-	call	silica_rt_ref_alive
-	test	rdi, rdi
-	jnz	Lreg_device_named_taken
-Lreg_device_named_store:
-	mov	r8, QWORD PTR [rbp - 24]
-	mov	rax, QWORD PTR [rbp - 32]
-	mov	rcx, QWORD PTR [rbp - 8]
-	add	rcx, 1
-	lock cmpxchg	QWORD PTR [r8], rcx
-	jne	Lreg_device_named_load
-Lreg_device_named_done:
-	xor	edi, edi
-	leave
-	ret
-Lreg_device_named_taken:
 	mov	edi, 1
 	leave
 	ret
@@ -8784,9 +8703,6 @@ Lsrs_bad:
 # Global slot for the dangerous PID registry actor_ref (written by silica_rt_register_dangerous_actor_named).
 .globl	silica_dangerous_pid_registry_ref
 .comm	silica_dangerous_pid_registry_ref,8,8
-# Global slot for the device PID registry actor_ref (written by silica_rt_register_device_actor_named).
-.globl	silica_device_pid_registry_ref
-.comm	silica_device_pid_registry_ref,8,8
 	.text
 
 # The registry slot count of this image: one slot per atom of the build (atoms/atom_table.silica
@@ -9143,7 +9059,7 @@ Lrtf_next:
 	jmp	Lrtf_loop
 Lrtf_done:
 	ret
-# silica_rt_registry_forget_actor(rdi = actor_ref): removes the actor's names from the three
+# silica_rt_registry_forget_actor(rdi = actor_ref): removes the actor's names from the two
 # registries. Runs on every exit path before the exit reaches the supervisor (§20.3.1, removal when
 # an actor ends), so a restarted child finds its own name free and a recycled control block address
 # never answers to an old name. Keeps rdi.
@@ -9166,15 +9082,6 @@ silica_rt_registry_forget_actor:
 	call	silica_rt_registry_table_forget
 Lrfa_dangerous:
 	mov	rax, QWORD PTR [rip + silica_dangerous_pid_registry_ref]
-	test	rax, rax
-	jz	Lrfa_device
-	mov	rdi, QWORD PTR [rax]
-	test	rdi, rdi
-	jz	Lrfa_device
-	mov	rsi, QWORD PTR [rbx + 408]
-	call	silica_rt_registry_table_forget
-Lrfa_device:
-	mov	rax, QWORD PTR [rip + silica_device_pid_registry_ref]
 	test	rax, rax
 	jz	Lrfa_done
 	mov	rdi, QWORD PTR [rax]
@@ -9224,8 +9131,8 @@ silica_rt_registry_name_held:
 	mov	rsi, rdi
 	mov	rdi, QWORD PTR [rip + silica_pid_registry_ref]
 	jmp	silica_rt_registry_held_in
-# silica_rt_registry_require_free{,_dangerous,_device}(X0 = atom): the pre-spawn check of
-# spawn_registered, spawn_dangerous_registered, spawn_device_registered and
+# silica_rt_registry_require_free{,_dangerous}(X0 = atom): the pre-spawn check of
+# spawn_registered, spawn_dangerous_registered and
 # spawn_registered_supervisor (§20.3.1): when a live actor holds the name no actor is spawned and the
 # caller fails with :language_error (silica_rt_registry_name_taken, which does not return).
 	.globl	silica_rt_registry_require_free
@@ -9258,22 +9165,6 @@ silica_rt_registry_require_free_dangerous:
 	pop	rbp
 	ret
 Lrrfd_taken:
-	pop	rbp
-	jmp	silica_rt_registry_name_taken
-	.globl	silica_rt_registry_require_free_device
-	.p2align	2
-silica_rt_registry_require_free_device:
-	push	rbp
-	mov	rbp, rsp
-	mov	rsi, rdi
-	mov	rdi, QWORD PTR [rip + silica_device_pid_registry_ref]
-	call	silica_rt_registry_held_in
-	test	rax, rax
-	jnz	Lrrfv_taken
-	xor	edi, edi
-	pop	rbp
-	ret
-Lrrfv_taken:
 	pop	rbp
 	jmp	silica_rt_registry_name_taken
 
@@ -9351,44 +9242,6 @@ silica_dangerous_pid_registry_init:
 	mov	rbp, rsp
 	call	silica_rt_dangerous_pid_registry_init_spawn
 	lea	rax, [rip + silica_dangerous_pid_registry_ref]
-	mov	QWORD PTR [rax], rdi
-	xor	edi, edi
-	leave
-	ret
-# Spawn path for the global device PID registry primitive actor.
-	.globl	silica_rt_device_pid_registry_init_spawn
-	.p2align	2
-silica_rt_device_pid_registry_init_spawn:
-	push	rbp
-	mov	rbp, rsp
-	mov	edi, 1
-	mov	rsi, QWORD PTR [rip + silica_registry_slots]
-	shl	rsi, 4
-	call	silica_rt_nc_calloc
-	mov	rdi, rax
-	lea	rsi, [rip + silica_rt_pid_registry_beh]
-	xor	edx, edx
-	xor	ecx, ecx
-	xor	r8d, r8d
-	xor	r14d, r14d
-	lea	rax, [rip + silica_rt_runtime_spawner]
-	mov	QWORD PTR [rip + silica_rt_spawn_rec_override], rax
-	call	silica_rt_actor_spawn
-	mov	QWORD PTR [rip + silica_rt_spawn_rec_override], 0
-# The registries never end (remove_actor and kill_abnormal refuse them, silica_rt_is_registry_acb),
-# and the runtime keeps a hold on each for good, so their ACBs are never freed.
-	call	silica_rt_ref_hold
-	leave
-	ret
-# silica_device_pid_registry_init: called once at program start from emitter-injected main prologue.
-# Stores the spawned device registry actor_ref in silica_device_pid_registry_ref.
-	.globl	silica_device_pid_registry_init
-	.p2align	2
-silica_device_pid_registry_init:
-	push	rbp
-	mov	rbp, rsp
-	call	silica_rt_device_pid_registry_init_spawn
-	lea	rax, [rip + silica_device_pid_registry_ref]
 	mov	QWORD PTR [rax], rdi
 	xor	edi, edi
 	leave
@@ -11204,7 +11057,7 @@ silica_rt_acb_hold:
 	lock add	QWORD PTR [rdi + 392], 1
 Lacbh_ret:
 	ret
-# silica_rt_is_registry_acb(rdi = ACB) -> rax = 1 when it is one of the three runtime registries'
+# silica_rt_is_registry_acb(rdi = ACB) -> rax = 1 when it is one of the two runtime registries'
 # control blocks (they never end: remove_actor and kill_abnormal refuse them), else 0. Leaf; rdi kept.
 	.globl	silica_rt_is_registry_acb
 	.p2align	2
@@ -11215,8 +11068,6 @@ silica_rt_is_registry_acb:
 	cmp	rdi, QWORD PTR [rip + silica_pid_registry_ref]
 	je	Lira_yes
 	cmp	rdi, QWORD PTR [rip + silica_dangerous_pid_registry_ref]
-	je	Lira_yes
-	cmp	rdi, QWORD PTR [rip + silica_device_pid_registry_ref]
 	jne	Lira_ret
 Lira_yes:
 	mov	eax, 1
@@ -13793,6 +13644,13 @@ silica_rt_max_map_count:
 	.zero	8
 	.data
 	.p2align	3
+# The stack size a :dangerous actor's thread is created with (pthread_attr_setstacksize in
+# silica_rt_actor_spawn and silica_rt_actor_spawn_linked): 128 KB for the thread itself plus what glibc
+# carves out of a thread's stack, the program's static TLS, the thread control block and the guard page.
+# Measured once by silica_rt_stack_runtime_init; 128 KB until then.
+	.globl	silica_rt_dangerous_thread_stack
+silica_rt_dangerous_thread_stack:
+	.quad	0x20000
 	.globl	silica_rt_reservation_exceeded_atom
 silica_rt_reservation_exceeded_atom:
 	.quad	98
@@ -13827,6 +13685,7 @@ silica_rt_stack_runtime_init:
 # count, the machine's core counts, the :release_when_idle period and the idle-stack budget (header).
 # _SC_PAGESIZE = 30, _SC_PHYS_PAGES = 85; struct sysinfo (112 B): totalswap @64, mem_unit (u32) @104.
 # Frame: [rbp - 8] = &silica_rt_stack_init_done (x19), [rbp - 16] = page (x20);
+# [rbp - 24] = the static TLS total silica_rt_tls_phdr_cb adds up;
 # [rsp + 32] = pages * page, [rsp + 48 .. 160) = struct sysinfo. The Apple module's x21 (the value
 # being parsed) is r10 here: each parse loop and what it stores run between calls, nothing crosses one.
 	push	rbp
@@ -14058,10 +13917,63 @@ Lsri_ffi_have:
 	neg	rcx
 	and	r10, rcx
 	mov	QWORD PTR [rip + silica_rt_ffi_stack_bytes], r10
+# The stack of a :dangerous actor's thread (silica_rt_dangerous_thread_stack). glibc places the static
+# TLS of every object loaded at start-up, its own surplus, the thread control block and the guard page
+# inside the stack a thread is created with, and refuses the thread (EINVAL) when they do not fit. So
+# the size is 128 KB plus the sum over the loaded objects of their PT_TLS p_memsz rounded up to p_align
+# (dl_iterate_phdr, silica_rt_tls_phdr_cb), plus 16 KB for the surplus and the control block, plus one
+# page for the guard, that addition rounded up to whole pages: the thread keeps its 128 KB whatever the
+# program's static TLS.
+	mov	QWORD PTR [rbp - 24], 0
+	lea	rdi, [rip + silica_rt_tls_phdr_cb]
+	lea	rsi, [rbp - 24]
+	call	silica_rt_nc_dl_iterate_phdr
+	mov	rcx, QWORD PTR [rbp - 16]
+	mov	rax, QWORD PTR [rbp - 24]
+	lea	rax, [rax + rcx + 0x4000]
+	lea	rax, [rax + rcx - 1]
+	neg	rcx
+	and	rax, rcx
+	add	rax, 0x20000
+	mov	QWORD PTR [rip + silica_rt_dangerous_thread_stack], rax
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax], 1
 Lsri_done:
 	leave
+	ret
+	.globl	silica_rt_tls_phdr_cb
+	.p2align	2
+silica_rt_tls_phdr_cb:
+# The dl_iterate_phdr callback of silica_rt_stack_runtime_init, called by the C library once per loaded
+# object, so it follows the C convention and not the runtime's: rdi = struct dl_phdr_info * (dlpi_phdr
+# @16, dlpi_phnum (u16) @24), rsi = its size, rdx = the u64 total; eax = 0 goes on to the next object.
+# Every PT_TLS (p_type 7) program header's p_memsz, rounded up to its p_align (a power of two; 0 and 1
+# mean none), is added to the total. Elf64_Phdr (56 B): p_type (u32) @0, p_memsz @40, p_align @48.
+# Leaf: no frame, caller-saved registers only.
+	mov	rax, QWORD PTR [rdi + 16]
+	movzx	ecx, WORD PTR [rdi + 24]
+	test	rax, rax
+	jz	Ltpc_done
+Ltpc_next:
+	test	ecx, ecx
+	jz	Ltpc_done
+	cmp	DWORD PTR [rax], 7
+	jne	Ltpc_step
+	mov	r8, QWORD PTR [rax + 40]
+	mov	r9, QWORD PTR [rax + 48]
+	cmp	r9, 1
+	jbe	Ltpc_add
+	lea	r8, [r8 + r9 - 1]
+	neg	r9
+	and	r8, r9
+Ltpc_add:
+	add	QWORD PTR [rdx], r8
+Ltpc_step:
+	add	rax, 56
+	dec	ecx
+	jmp	Ltpc_next
+Ltpc_done:
+	xor	eax, eax
 	ret
 	.globl	silica_rt_stack_now_ns
 	.p2align	2
@@ -14344,6 +14256,7 @@ Lsaf_done:
 	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rcx
 	xor	ecx, ecx
 	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, rcx
+	mov	QWORD PTR fs:silica_rt_wl_any@tpoff, 1
 Lsaf_no_ctx:
 	mov	rax, QWORD PTR [rbp - 8]
 	mov	QWORD PTR [rax + 320], 0
@@ -15262,6 +15175,16 @@ silica_rt_nc_dladdr:
 	call	dladdr
 	jmp	silica_rt_nc_out
 1:	jmp	dladdr
+	.globl	silica_rt_nc_dl_iterate_phdr
+	.p2align	4
+silica_rt_nc_dl_iterate_phdr:
+	call	silica_rt_nc_probe
+	test	r11, r11
+	jz	1f
+	call	silica_rt_nc_in
+	call	dl_iterate_phdr
+	jmp	silica_rt_nc_out
+1:	jmp	dl_iterate_phdr
 	.globl	silica_rt_nc_exit
 	.p2align	4
 silica_rt_nc_exit:
@@ -15852,7 +15775,10 @@ Lcmf_digit:
 # contiguous path. The block (ACB #624: 80 bytes, the first chunk's header behind it) is laid out as on
 # AArch64: +0 top, +8 span, +16 the current chunk's header, +24 the native SP (unused yet), +32 the first
 # chunk, +40 the bytes held in mapped chunks, +48 the cap (0: none), +56 the deepest chain index this
-# message reached, +64 the ACB, +72 the most bytes held. The block's top and span are the master copy:
+# message reached, +64 the ACB, +72 the most bytes held; the chain's 64-byte anchor follows (+80) and then
+# the write log's words (prims_memory L_wl_write): +144 the log head (0: empty; cleared when a dispatch
+# starts), +152 the owner frame, +168 and +176 return addresses, +184 xmm0, +192..+216 saved registers:
+# 224 bytes in all. The block's top and span are the master copy:
 # whoever re-points the running context writes the block and the two words here, and a parked actor's
 # words are reloaded from its block when it is resumed (prims_actors_carrier_asm silica_rt_ctx_resume).
 # A stale top or span can only fail an entry check (it compares with both ends of the chunk); the block
@@ -15871,6 +15797,24 @@ silica_rt_stack_span:
 	.type	silica_rt_stack_ctx, @tls_object
 	.size	silica_rt_stack_ctx, 8
 silica_rt_stack_ctx:
+	.quad	0
+# The write log's words of a thread that has no stack context (main, a thread on its own stack;
+# prims_memory L_wl_write): 224 bytes read at the offsets of a context block, +144 the log head,
+# +152 the owner frame, +168 and +176 return addresses, +184 xmm0, +192..+216 saved registers.
+	.globl	silica_rt_wl_tls
+	.type	silica_rt_wl_tls, @tls_object
+	.size	silica_rt_wl_tls, 224
+silica_rt_wl_tls:
+	.zero	224
+# Not 0 whenever the write log of the code this thread runs may hold an entry (the context block's log,
+# or the block above for a thread with no context): what a scalar call site and a clearing epilogue test.
+# A logging write sets it (prims_memory L_wl_write); every change of the context word sets it
+# (silica_rt_stack_ctx_load: the log head of the block it chose; a resume and an actor's release: 1);
+# L_wl_scalar_return clears it when it finds the log empty.
+	.globl	silica_rt_wl_any
+	.type	silica_rt_wl_any, @tls_object
+	.size	silica_rt_wl_any, 8
+silica_rt_wl_any:
 	.quad	0
 	.data
 	.p2align	3
@@ -16042,6 +15986,62 @@ Lfcs_done:
 	mov	QWORD PTR [rsp + 40], rax
 	add	rsp, 48
 	jmp	r12
+	.globl	silica_rt_frame_holds
+	.p2align	4
+silica_rt_frame_holds:
+# rax = an address -> ZF set when it lies in the frame [rsp, rbp) of the emitted code that called (rsp as
+# it is here: the return addresses under the frame hold no value), ZF clear when it does not. For a
+# thread on chunks, where the frame may run through several chunks (it took its dynamic part or adopted a
+# callee in a deeper chunk) and the two addresses then say nothing about what lies between them: the
+# frame is [rsp, the stack top of rsp's chunk), each older chunk's stack part from its low word, and in
+# rbp's chunk up to rbp, the parts silica_rt_frame_clear_span clears and the range an evacuation takes
+# for the frame's own (prims_memory Lw_in_chunks). An rsp that is in no chunk of the context answers no.
+# The test of L_list_prepend_bytes (prims_list) when rsp and rbp are not in one chunk. Every register but
+# rax is kept; the flags are the answer; the words this routine used below rsp are cleared.
+	push	r11
+	push	rbx
+	push	rax
+	lea	rax, [rsp + 24]
+	call	silica_rt_stack_chunk_of
+	mov	rbx, rax
+	pop	rax
+	lea	r11, [rsp + 16]
+	test	rbx, rbx
+	jz	Lfh_no
+Lfh_chunk:
+	cmp	rbp, QWORD PTR [rbx + 48]
+	jb	Lfh_older
+	cmp	rbp, QWORD PTR [rbx + 32]
+	jbe	Lfh_last
+Lfh_older:
+	cmp	rax, r11
+	jb	Lfh_next
+	cmp	rax, QWORD PTR [rbx + 32]
+	jb	Lfh_yes
+Lfh_next:
+	mov	rbx, QWORD PTR [rbx + 8]
+	test	rbx, rbx
+	jz	Lfh_no
+	mov	r11, QWORD PTR [rbx + 48]
+	jmp	Lfh_chunk
+Lfh_last:
+	cmp	rax, r11
+	jb	Lfh_no
+	cmp	rax, rbp
+	jae	Lfh_no
+Lfh_yes:
+	xor	eax, eax
+	jmp	Lfh_out
+Lfh_no:
+	mov	eax, 1
+Lfh_out:
+	pop	rbx
+	pop	r11
+	mov	QWORD PTR [rsp - 8], 0
+	mov	QWORD PTR [rsp - 16], 0
+	mov	QWORD PTR [rsp - 24], 0
+	test	eax, eax
+	ret
 	.globl	silica_rt_stack_ctx_load
 	.p2align	4
 silica_rt_stack_ctx_load:
@@ -16084,6 +16084,15 @@ silica_rt_stack_ctx_load:
 	mov	QWORD PTR fs:silica_rt_stack_span@tpoff, rcx
 	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, r8
 Lscl_ret:
+# The write log's word of this thread (silica_rt_wl_any): the log head of the block chosen above.
+	mov	rax, QWORD PTR fs:silica_rt_stack_ctx@tpoff
+	test	rax, rax
+	jnz	Lscl_wl
+	mov	rax, QWORD PTR fs:0
+	lea	rax, [rax + silica_rt_wl_tls@tpoff]
+Lscl_wl:
+	mov	rax, QWORD PTR [rax + 144]
+	mov	QWORD PTR fs:silica_rt_wl_any@tpoff, rax
 	mov	rdx, QWORD PTR [rbp - 24]
 	mov	rcx, QWORD PTR [rbp - 32]
 	mov	r8, QWORD PTR [rbp - 40]
@@ -16135,6 +16144,7 @@ Lsds_enter:
 	mov	rdi, QWORD PTR [rax + 624]
 	test	rdi, rdi
 	jz	Lsds_ctx
+	mov	QWORD PTR [rdi + 144], 0
 	mov	rcx, QWORD PTR [rdi + 80]
 	test	rcx, rcx
 	jz	Lsds_map
@@ -16150,7 +16160,7 @@ Lsds_enter:
 	jmp	Lsds_out
 Lsds_ctx:
 	mov	edi, 1
-	mov	esi, 144
+	mov	esi, 224
 	call	silica_rt_nc_calloc
 	test	rax, rax
 	jz	Lsds_no_ctx
@@ -20771,6 +20781,16 @@ silica_rt_state_dispatch_end:
 	mov	r10, QWORD PTR [rax + 584]
 	cmp	r10, 0
 	jne	Lsde_copy_all
+# The write log (prims_memory L_wl_write): this dispatch stored a pointer into a ref cell older than the
+# storing frame, which may be a cell of the old state naming a new node. The evacuation does not look
+# into old nodes, so the whole live state is copied instead, as for an unproven behaviour.
+	mov	rax, QWORD PTR [rbp - 56]
+	mov	r10, QWORD PTR [rax + 624]
+	test	r10, r10
+	jz	Lsde_no_wlog
+	cmp	QWORD PTR [r10 + 144], 0
+	jne	Lsde_copy_all
+Lsde_no_wlog:
 # Proven, no compaction asked for: evacuate the new nodes, then free the old root shell when the root
 # changed (a by-value record or tuple root is a node of the area that nothing in the new state can reach
 # once another root replaced it: packing the old state into the new one is an alias the proof rejects),
@@ -23137,6 +23157,9 @@ silica_rt_ctx_resume:
 # words of a thread that is not on chunks.
 	mov	rax, QWORD PTR [rsp + 112]
 	mov	QWORD PTR fs:silica_rt_stack_ctx@tpoff, rax
+# The write log's word of this thread (prims_actors_stack_asm silica_rt_wl_any): the resumed code's log
+# may hold entries; the first scalar call site that looks clears the word when it does not.
+	mov	QWORD PTR fs:silica_rt_wl_any@tpoff, 1
 	mov	r10, -1
 	mov	r11, -1
 	test	rax, rax

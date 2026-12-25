@@ -2283,11 +2283,14 @@ fn tco_home_asm(param_types: string, n: int64, home_bytes: int64, spill: int64) 
 // nodes are still where the turn left them; such a loop does not keep its dynamic part.
 // `reclaim`: the loop-reclaim sequence of a keeping loop whose parameters the descriptors follow
 // (lr_vr_reclaims), run once SP is back at the floor and before the parameter moves; "" for none.
+// A loop that does not keep its dynamic part asks the write log first (xt_frame wl_loop_drop_asm).
 fn tco_restart_stub(entry_label: string, param_moves: string, keep_dynamic: boolean, homes: string, reclaim: string) -> string {
     head: string <- concat(concat(concat("L_tco_", entry_label), ":\n"), homes);
     reset: string <- case keep_dynamic of {
         true -> concat(xt_frame@sp_to_floor_asm(), reclaim);
-        false -> concat(xt_isa@xt_mov("SP", "X18"), xt_frame@floor_reset_asm())
+        // The write log (xt_frame wl_loop_drop_asm; board/runtime/rt_frame.S "The write log"): a turn
+        // that logged a write_ref into an older cell, or took over a callee's log, keeps its dynamic part.
+        false -> xt_frame@wl_loop_drop_asm(concat(xt_isa@xt_mov("SP", "X18"), xt_frame@floor_reset_asm()))
     };
     concat(concat(head, reset), concat(param_moves, xt_isa@xt_b(concat("L_tcob_", entry_label))))
 }
@@ -2321,6 +2324,10 @@ fn body_may_hold_frame_nodes(nodes: List[{ kind: int64, type_name: string, value
 // around them. No result names that memory: a scalar is in X0, a float in the register block, an sret
 // tuple has been copied to the caller's buffer, and every make of a function whose result is a node is
 // built in the dynamic part (`_dynagg`, emit_sir_function).
+// A frame the write log needs (board/runtime/rt_frame.S "The write log": this function, or a callee whose
+// frame it kept, stored a pointer to one of its nodes into an older ref cell) is left uncleared by
+// silica_rt_frame_clear itself: the caller copies those nodes out right after the return
+// (xt_frame postcall_sp_restore_asm, silica_rt_wl_return) and the evacuation clears the rest.
 fn frame_clear_on_return_asm(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> string {
     clears: boolean <- fs_is_program_main_name(fn_val.name) == false and reg_conventions@is_frame_free_scalar_type(fn_val.return_type) and body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1);
     case clears of {

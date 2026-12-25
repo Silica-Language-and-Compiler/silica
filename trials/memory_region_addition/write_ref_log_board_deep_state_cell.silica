@@ -1,0 +1,101 @@
+// write_ref_log_board_deep_state_cell
+// Board-sized form of write_ref_log_chunks_deep_state_cell (hosted size: 20,000 levels; the board's heap ends near 800).
+// The cell lives in the actor's state; message 1 writes a young record into it 400 calls deep, message 2 reads it back
+// after a scrub. Pass prints 400, 7, then 0 (exit status).
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn rep(report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn first_of(c_pair: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec))))) -> int64 {
+    (_: region(L, normal), c: ref(L, normal, (int64, ref?(L, normal, rec)))) <- c_pair;
+    sequence proc[mem(normal)]
+        w: (int64, ref?(L, normal, rec)) <- read_ref(c);
+        (v: int64, _: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- w
+    produces
+        pure v
+    end
+}
+
+fn scrub(n: int64) -> int64 {
+    sequence proc[mem(normal)]
+        L2: lifetime <- fresh_lifetime();
+        c: ref(L2, normal, int64) <- alloc_ref(999 + n);
+        v: int64 <- read_ref(c);
+        rest: int64 <- case n == 0 of { true -> 0; false -> scrub(n - 1) }
+    produces
+        pure v + rest
+    end
+}
+
+fn write_young(state_pair: (region(L, normal), { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 })) -> int64 {
+    (_: region(L, normal), state: { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 }) <- state_pair;
+    sequence proc[mem(normal)]
+        nothing: ref?(L, normal, (int64, ref?(L, normal, rec))) <- :none;
+        young: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec((7, nothing));
+        _: atom <- write_ref(state.cell, (1, young))
+    produces
+        pure 0
+    end
+}
+
+fn deep(n: int64, state_pair: (region(L, normal), { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 })) -> int64 {
+    case n == 0 of {
+        true -> write_young(state_pair);
+        false -> {
+            r: int64 <- deep(n - 1, state_pair);
+            r + 1
+        }
+    }
+}
+
+fn do_attach(state_pair: (region(L, normal), { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 })) -> int64 {
+    d: int64 <- deep(400, state_pair);
+    noise: int64 <- scrub(400);
+    case d == 400 of { true -> d; false -> 0 - 1 }
+}
+
+fn do_follow(state_pair: (region(L, normal), { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 })) -> int64 {
+    (state_region: region(L, normal), state: { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 }) <- state_pair;
+    sequence proc[mem(normal)]
+        noise: int64 <- scrub(400);
+        w: (int64, ref?(L, normal, rec)) <- read_ref(state.cell);
+        (_: int64, next_ref: ref?(L, normal, (int64, ref?(L, normal, rec)))) <- w;
+        out: int64 <- case next_ref of {
+            :none -> 0 - 1;
+            y: ref(L, normal, (int64, ref?(L, normal, rec))) -> first_of((state_region, y))
+        }
+    produces
+        pure out
+    end
+}
+
+fn beh(msg: int64, state_pair: (region(L, normal), { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 })) -> (:reply, int64, (region(L, normal), { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 })) {
+    v: int64 <- case msg == 1 of { true -> do_attach(state_pair); false -> do_follow(state_pair) };
+    (:reply, v, state_pair)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io, mem(normal)]
+        r: actor_ref <- spawn(0, rep, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(r);
+        L: lifetime <- fresh_lifetime();
+        reg: region(L, normal) <- alloc_region(normal);
+        nothing: ref?(L, normal, (int64, ref?(L, normal, rec))) <- :none;
+        cell: ref(L, normal, (int64, ref?(L, normal, rec))) <- alloc_rec(reg, (0, nothing));
+        init: { cell: ref(L, normal, (int64, ref?(L, normal, rec))), tag: int64 } <- { cell: cell, tag: 5 };
+        a: actor_ref <- spawn((reg, init), beh, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        x1: int64 <- call(a, 1 impl ActorMessage {});
+        x2: int64 <- call(a, 2 impl ActorMessage {});
+        print_int64(x1);
+        println("");
+        print_int64(x2);
+        println("")
+    produces
+        pure 0
+    end
+}

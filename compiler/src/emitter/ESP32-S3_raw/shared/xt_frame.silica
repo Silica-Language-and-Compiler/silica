@@ -76,6 +76,8 @@ export loop_reclaim_vr_asm/3;
 export loop_home_copy_in_asm/3;
 export loop_home_move_asm/4;
 export loop_home_point_asm/2;
+export wl_site_args_asm/1;
+export wl_loop_drop_asm/1;
 
 fn ins(op: string, args: string) -> string {
     xt_vr@xt_ins(op, args)
@@ -101,6 +103,17 @@ fn arg_off_s() -> string {
 
 fn floor_off_s() -> string {
     xt_vr@xt_itos(vrg_floor_off())
+}
+
+// The write log (board/runtime/rt_frame.S "The write log"; compiler/design_documents/
+// write_ref_write_log.md): THREADPTR offsets of the running context's first log entry (VRG_WLHEAD, 0
+// when the log is empty) and of the second argument word of a write site (VRG_WLARG).
+fn wl_head_off_s() -> string {
+    "152"
+}
+
+fn wl_arg_off_s() -> string {
+    "160"
 }
 
 // Prologue, after the argument moves (a2-a7 dead): [X29, #0] = SP, [X29, #4] = the caller's floor, and
@@ -147,8 +160,42 @@ fn precall_sp_save_asm() -> string {
 }
 
 // SP = [X29, #8]: after a call whose result names nothing in the callee's frame (a scalar).
+// The write log: a callee that stored a pointer to one of its own nodes into an older ref cell left an
+// entry, and those nodes are copied before the callee's frame is dropped. With an empty log (the word at
+// THREADPTR + 152 is 0: three instructions) SP is restored as before; otherwise silica_rt_wl_return
+// (VRG_ARG = the pre-call SP) walks the log when its owner lies in the callee's range and settles SP
+// itself. X0 (the result, in a10:a11) passes through it; X1, X2 and the register block's X3-X8 are kept.
+// Local labels 6 and 7 are used by no other emitted sequence (vr_put uses 1 and 2, dyn_release_asm 3).
 fn postcall_sp_restore_asm() -> string {
-    concat(ins("XL32", "a9, SFP+8"), xt_vr@vr_put("SP", "a9", "a9"))
+    test: string <- concat(xt_vr@tp_load("a8"), concat(ins("l32i", concat("a9, a8, ", wl_head_off_s())), ins("beqz", "a9, 6f")));
+    walk: string <- concat(ins("XL32", "a9, SFP+8"), concat(ins("s32i", concat("a9, a8, ", arg_off_s())), concat(ins("call8", "silica_rt_wl_return"), ins("j", "7f"))));
+    restore: string <- concat(ins("XL32", "a9, SFP+8"), xt_vr@vr_put("SP", "a9", "a9"));
+    concat(concat(test, walk), concat("6:\n", concat(restore, "7:\n")))
+}
+
+// A write_ref site's arguments for silica_rt_wl_write / silica_rt_wl_write_tuple (rt_frame.S), after the
+// store, with the cell still in X1 (a12, which the runtime reads through the window): VRG_ARG = a8, the
+// descriptor of the words written, which `load_desc` leaves in a8 (0 or 1 when the descriptors cannot
+// follow the type); VRG_WLARG = [X29, #0], the frame's SP at entry. The site's CALL8 follows
+// (term_message_copy wl_write_site_asm). a8 and a9 only; X0-X2 in a10-a15 and the register block's
+// X3-X8 survive.
+fn wl_site_args_asm(load_desc: string) -> string {
+    pass: string <- concat(xt_vr@tp_load("a9"), ins("s32i", concat("a8, a9, ", arg_off_s())));
+    entry_sp: string <- concat(ins("XL32", "a8, SFP"), ins("s32i", concat("a8, a9, ", wl_arg_off_s())));
+    concat(load_desc, concat(pass, entry_sp))
+}
+
+// The restart of a self-tail-call loop that does not keep its dynamic part (emitter_core
+// tco_restart_stub): `drop` puts SP and the floor back to the loop floor (X18). With a write log whose
+// owner lies below the loop floor (silica_rt_wl_keep, VRG_ARG = the loop floor: the turn logged a write,
+// or took over a callee's log, so the part about to go holds log entries or nodes an older cell names)
+// the dynamic part stays instead and only the transient pushes go (sp_to_floor_asm). An empty log costs
+// three instructions. a8 and a9 only.
+fn wl_loop_drop_asm(drop: string) -> string {
+    test: string <- concat(xt_vr@tp_load("a8"), concat(ins("l32i", concat("a9, a8, ", wl_head_off_s())), ins("beqz", "a9, 6f")));
+    ask: string <- concat(xt_vr@vr_lo_load("X18", "a9"), concat(ins("s32i", concat(xt_vr@vr_lo_reg("X18", "a9"), concat(", a8, ", arg_off_s()))), concat(ins("call8", "silica_rt_wl_keep"), concat(xt_vr@tp_load("a8"), concat(ins("l32i", concat("a9, a8, ", arg_off_s())), ins("beqz", "a9, 6f"))))));
+    keep: string <- concat(sp_to_floor_asm(), ins("j", "7f"));
+    concat(concat(test, ask), concat(keep, concat("6:\n", concat(drop, "7:\n"))))
 }
 
 // Adopt [SP, [X29, #8]) into this frame's dynamic part.
@@ -167,10 +214,17 @@ fn adopt_asm() -> string {
 // (timers_addition/cancelled_timers_release_messages: 1000 levels on main's fixed auxiliary stack).
 // a8 and a9 only; X0-X2 in a10-a15 survive (silica_rt_aux_release keeps them). Local label 3 is not
 // used by vr_put (1 and 2).
+// The write log (rt_frame.S "The write log"): the liveness argument above does not see a write_ref that
+// stored a pointer to a node of this dynamic part into an older ref cell, and the log's own entries lie
+// in the dynamic part too. With a log that is not empty the runtime is asked (silica_rt_wl_keep,
+// VRG_ARG = the frame's entry SP): an owner below the entry SP keeps the dynamic part. Three more
+// instructions when the log is empty. Local label 6.
 fn dyn_release_asm() -> string {
     test: string <- concat(xt_vr@tp_load("a8"), concat(ins("l32i", concat("a9, a8, ", floor_off_s())), concat(ins("l32i", concat("a8, a8, ", vsp_off_s())), ins("bne", "a8, a9, 3f"))));
+    log_test: string <- concat(xt_vr@tp_load("a8"), concat(ins("l32i", concat("a9, a8, ", wl_head_off_s())), ins("beqz", "a9, 6f")));
+    log_ask: string <- concat(ins("XL32", "a9, SFP"), concat(ins("s32i", concat("a9, a8, ", arg_off_s())), concat(ins("call8", "silica_rt_wl_keep"), concat(xt_vr@tp_load("a8"), concat(ins("l32i", concat("a9, a8, ", arg_off_s())), ins("bnez", "a9, 3f"))))));
     reset: string <- concat(ins("XL32", "a9, SFP"), concat(xt_vr@tp_load("a8"), concat(ins("s32i", concat("a9, a8, ", floor_off_s())), xt_vr@vr_put("SP", "a9", "a9"))));
-    concat(test, concat(reset, "3:\n"))
+    concat(concat(test, concat(log_test, log_ask)), concat("6:\n", concat(reset, "3:\n")))
 }
 
 // Memory is cleared when it is released (emitter_core frame_clear_on_return_asm): VRG_ARG = [X29, #0],

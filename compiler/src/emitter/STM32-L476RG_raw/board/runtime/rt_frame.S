@@ -37,7 +37,8 @@
 //                          becomes the bottom of this frame's dynamic part (design §3.3 (a)); the
 //                          transient part [p, FLOOR) moves below SP. Nothing left (SP == p): SP stays.
 //   silica_rt_ev_frame     X0 = value, X1 = KIND, X2 = AUX of its root descriptor entry, X3 (TP + 0) =
-//                          the pre-call SP p -> X0 = the value with every node of it that lies in the
+//                          the pre-call SP p, X3's high word (TP + 4) = the calling frame's entry SP (0:
+//                          not given; the write log's pruning) -> X0 = the value with every node of it that lies in the
 //                          callee's frames ([C0 limit, p) of p's chunk C0, or a chunk above C0) copied
 //                          below this frame's floor (design §3.3 (b), §3.5): in place -- into scratch
 //                          below the callee's SP and then moved up to [p - total, p) -- in main (one
@@ -56,7 +57,10 @@
 //                          (memory is cleared when it is released; see the routine).
 //   silica_rt_machine_frame_clear  r12 = SFRAME - 16: the caller's sp frame below its saved lr is cleared
 //                          (the machine part of the same rule; see the routine).
-// Internal (AAPCS): silica_rt_frame_alloc(r0 = bytes) -> r0 zeroed block in the running frame's dynamic
+//   silica_rt_wl_write, silica_rt_wl_frame_drop, silica_rt_wl_frame_quiet: the write log (below, "The
+//                          write log").
+// Internal (AAPCS): silica_rt_frame_new(r0 = ptr, r1 = e) -> r0 0/1 (ptr in the frame entered at e or deeper);
+// silica_rt_frame_alloc(r0 = bytes) -> r0 zeroed block in the running frame's dynamic
 // part; silica_rt_in_aux_chain(r0 = ptr) -> r0 0/1; silica_rt_aux_chunk_append(r0 = acb, r1 = after,
 // r2 = bytes, r3 = the SP a restore to pops it) -> r0 chunk, 0 (heap exhausted) or -1 (reservation);
 // silica_rt_aux_publish_chunk(r0 = chunk).
@@ -416,9 +420,21 @@ silica_rt_ev_frame:
     push    {r7}                            // C0, the fifth argument
     bl      silica_rt_frame_measure
     add     sp, #4
-    str     r0, [sp, #0]                    // total (a multiple of 16), 0: nothing new
+    adds    r1, r0, #1
+    bne.w   31f
+    // -1: the write log names an older cell the descriptors cannot follow ("The write log"), so the
+    // callee's frames are kept whole instead, as an adopting site keeps them (the entries stay where
+    // they are); the soft form answers "not done"
+    ldr     r0, [sp, #8]
+    cmp     r0, #1
+    beq.w   81f
+    str     r4, [r9, #VRG_ARG]
+    bl      silica_rt_adopt
+    b.w     9f
+31: str     r0, [sp, #0]                    // total (a multiple of 16), 0: nothing new
     cmp     r0, #0
     bne.w   4f
+    bl      silica_rt_wl_skip_new           // the log's entries in the callee's frames die with them
     // nothing new: the callee's frames are dead. They are cleared as a frame is at its release
     // (memory is cleared when it is released: silica_rt_frame_clear, VRG_ARG = p, every byte of the
     // auxiliary stack between SP and p, across chunks; main as an actor; r4-r8 are kept), then SP goes
@@ -741,10 +757,21 @@ silica_rt_ev_frame:
 // that chunk was entered from (silica_rt_aux_grow, silica_rt_aux_chunk_append). A lo outside its chunk
 // stops the walk. Nothing below a chunk's limit (its header and band) is written; SP, the floor and the
 // chunk chain are not changed. Every register but r10, r11, lr is kept (the result in r0:r1 among them).
+// A frame the write log needs is left as it is (below).
     FUNC silica_rt_frame_clear
     ENTRY_SAVE
     ldr     r4, [r9, #VRG_ARG]              // r4 = e
-    ldr     r5, [r9, #VRG_VSP]              // r5 = lo
+    // The write log ("The write log"): an entry in this frame means an older ref cell names a node of
+    // it. The caller copies those nodes out right after the return and clears the rest itself
+    // (silica_rt_ev_frame), so nothing is cleared here.
+    ldr     r0, [r9, #VRG_WLOG]
+    cmp     r0, #0
+    beq.w   0f
+    mov     r1, r4
+    bl      silica_rt_frame_new
+    cmp     r0, #0
+    bne.w   9f
+0:  ldr     r5, [r9, #VRG_VSP]              // r5 = lo
     ldr     r6, [r9, #VRG_ACHUNK]           // r6 = the chunk lo is in
 1:  cmp     r6, #0
     beq.w   9f
@@ -774,6 +801,200 @@ silica_rt_ev_frame:
     b.w     1b
 9:  ENTRY_RET
     .size   silica_rt_frame_clear, . - silica_rt_frame_clear
+
+// ---- The write log (write_ref of a value that may be younger than the cell) ------------------------------
+// (compiler/design_documents/write_ref_write_log.md; the hosted emitters' L_wl_write, re-expressed for this
+// runtime's two-pass copier.) An evacuation starts at a call's result, so a node of the callee's frames
+// that only an OLDER ref cell names was never found: the cell kept the address of a dead frame. The log
+// closes that. An entry is 16 bytes of the writing frame's dynamic part: [0] A, the address of the words
+// written (the cell of a one-word ref, the payload of a tuple ref), [4] D, their descriptor (N at +0,
+// N entries from +16; 0: one word the descriptors cannot follow, 1: such a payload), [8] the next
+// entry, [12] 0. VRG_WLOG is the head (0: empty), kept per context (ACB_CTX_WLOG at a context switch,
+// rt_actors.S) and emptied when a dispatch starts (silica_rt_run_behaviour) and ends
+// (rt_state.S silica_rt_state_dispatch_end, which copies the whole live state when the log is not empty).
+//
+// The list is ordered newest frame first: a write puts its entry at the head, in the running frame, and
+// an entry is only ever moved to the frame that called its own. So "this frame holds entries" is one
+// test on the head (silica_rt_frame_new), and the entries of a callee's frames are a prefix of the list.
+//   silica_rt_wl_write        r10 = A, r11 = D, VRG_ARG = e (the writing frame's entry SP, [X29, #0]); after
+//                             the store. Nothing is logged when the cell lies in the writing frame (it
+//                             dies with the value), or when a one-word cell now holds a word that is no
+//                             pointer (below 65536). A value of an older frame is logged too: it may
+//                             still be younger than the cell (a caller's node handed down), and the walk
+//                             at that caller's return copies it. A cell that has an entry keeps one entry: in
+//                             this frame already, nothing more; in an older frame, it is unlinked there
+//                             (16 dead bytes of that frame) and a fresh entry goes to the head.
+//   the walk                  silica_rt_ev_frame (rt_state.S "the write log in an evacuation"): the cells
+//                             of the callee's entries are roots like the result; an entry whose cell is
+//                             older than the calling frame moves into it with the copies. A site whose
+//                             result is a scalar calls silica_rt_ev_frame_scalar when the log is not
+//                             empty (shared/arm_frame.silica postcall_scalar_asm): with nothing to copy
+//                             that is the plain SP restore. What the caller does not copy is cleared by
+//                             the evacuation as it always was ([scratch, SP) in place, [the callee's low
+//                             end, p) and the heap's clear of the freed chunks on the chunk path,
+//                             silica_rt_frame_clear when nothing is new), which is why the callee's own
+//                             clear may be skipped (silica_rt_frame_clear).
+//   silica_rt_wl_frame_drop   VRG_ARG = e: every entry of the frame entered at e leaves the list. For a
+//                             self-tail-call loop that drops its dynamic part and has no parameter that
+//                             can carry a pointer (emitter_core tco_restart_stub): such a frame reaches
+//                             no older cell, so its entries (left by a callee whose frame it adopted)
+//                             name its own cells only.
+//   silica_rt_wl_frame_quiet  VRG_ARG = e -> VRG_ARG = 1 and the frame's entries unlinked when none of
+//                             them names a cell older than the frame; 0 and nothing changed otherwise.
+//                             Before a call that drops the frame's dynamic part (arm_frame
+//                             dyn_release_call_asm): 0 means an older cell names a node of it, and the
+//                             site keeps it.
+// Every entry keeps every register but r10, r11, lr.
+
+// silica_rt_frame_new(r0 = ptr, r1 = e) -> r0 = 1 when ptr lies in the frame whose entry SP is e or in a
+// deeper one: in [the limit of e's chunk, e) or in a chunk after e's (the frame rule of rt_state.S
+// rt_is_old with p = e); 0 otherwise, and when e lies in no chunk at or below the current one. Leaf;
+// clobbers r1-r3, r12.
+    FUNC silica_rt_frame_new
+    ldr     r2, [r9, #VRG_ACHUNK]
+1:  cmp     r2, #0
+    beq.w   8f
+    ldr     r3, [r2, #CH_LIMIT]
+    ldr     r12, [r2, #CH_TOP]
+    cmp     r1, r3
+    blo.w   2f
+    cmp     r12, r1
+    bhs.w   3f
+2:  ldr     r2, [r2, #CH_PREV]
+    b.w     1b
+3:  cmp     r0, r3                          // e's chunk: [limit, e)
+    blo.w   4f
+    cmp     r0, r1
+    blo.w   7f
+4:  ldr     r2, [r2, #CH_NEXT]              // the chunks after it
+    cmp     r2, #0
+    beq.w   8f
+    ldr     r3, [r2, #CH_LIMIT]
+    ldr     r12, [r2, #CH_TOP]
+    cmp     r0, r3
+    blo.w   4b
+    cmp     r0, r12
+    bhs.w   4b
+7:  movw    r0, #1
+    bx      lr
+8:  movw    r0, #0
+    bx      lr
+    .size   silica_rt_frame_new, . - silica_rt_frame_new
+
+// silica_rt_ev_frame_scalar: r10 = the pre-call SP, r11 = the calling frame's entry SP, r0:r1 = a scalar
+// result. The site of a call whose result is a scalar, when the write log is not empty: silica_rt_ev_frame
+// with KIND 0, so only the log's cells are roots; X0 comes back as it went in. X1 (r2:r3) and X3 are
+// written (dead after a call). No frame of its own: the evacuation returns to the site.
+    FUNC silica_rt_ev_frame_scalar
+    movw    r2, #0
+    movw    r3, #0
+    str     r10, [r9, #0]
+    str     r11, [r9, #4]
+    b.w     silica_rt_ev_frame
+    .size   silica_rt_ev_frame_scalar, . - silica_rt_ev_frame_scalar
+
+// silica_rt_wl_write: see "The write log". r4 = A, r5 = D, r6 = e, r7 = the link word that names the
+// entry looked at, r8 = that entry.
+    FUNC silica_rt_wl_write
+    ENTRY_SAVE
+    mov     r4, r10
+    mov     r5, r11
+    ldr     r6, [r9, #VRG_ARG]
+    mov     r0, r4
+    mov     r1, r6
+    bl      silica_rt_frame_new
+    cmp     r0, #0
+    bne.w   9f                              // a cell of the writing frame
+    cmp     r5, #1
+    beq.w   2f                              // a payload the descriptors cannot follow: always logged
+    cmp     r5, #0
+    beq.w   1f
+    ldr     r0, [r5, #0]
+    cmp     r0, #1
+    bne.w   2f                              // a payload of several words: always logged
+1:  ldr     r0, [r4, #0]                    // one word: logged only when it can be a pointer
+    cmp     r0, #65536
+    blo.w   9f
+2:  add     r7, r9, #VRG_WLOG
+    ldr     r8, [r7]
+3:  cmp     r8, #0
+    beq.w   5f
+    ldr     r0, [r8, #0]
+    cmp     r0, r4
+    beq.w   4f
+    add     r7, r8, #8
+    ldr     r8, [r7]
+    b.w     3b
+4:  cmp     r5, #65536                      // the cell has an entry; the weaker description stays
+    it      lo
+    strlo   r5, [r8, #4]
+    ldr     r5, [r8, #4]
+    mov     r0, r8
+    mov     r1, r6
+    bl      silica_rt_frame_new
+    cmp     r0, #0
+    bne.w   9f                              // in this frame already
+    ldr     r0, [r8, #8]                    // in an older frame: unlinked there, entered here
+    str     r0, [r7]
+5:  movw    r0, #16
+    str     r0, [r9, #VRG_ARG]
+    bl      silica_rt_dyn_alloc
+    ldr     r0, [r9, #VRG_ARG]
+    str     r4, [r0, #0]
+    str     r5, [r0, #4]
+    ldr     r1, [r9, #VRG_WLOG]
+    str     r1, [r0, #8]
+    movw    r1, #0
+    str     r1, [r0, #12]
+    str     r0, [r9, #VRG_WLOG]
+9:  ENTRY_RET
+    .size   silica_rt_wl_write, . - silica_rt_wl_write
+
+// silica_rt_wl_frame_drop: see "The write log". r4 = e, r5 = the head.
+    FUNC silica_rt_wl_frame_drop
+    ENTRY_SAVE
+    ldr     r4, [r9, #VRG_ARG]
+1:  ldr     r5, [r9, #VRG_WLOG]
+    cmp     r5, #0
+    beq.w   9f
+    mov     r0, r5
+    mov     r1, r4
+    bl      silica_rt_frame_new
+    cmp     r0, #0
+    beq.w   9f
+    ldr     r0, [r5, #8]
+    str     r0, [r9, #VRG_WLOG]
+    b.w     1b
+9:  ENTRY_RET
+    .size   silica_rt_wl_frame_drop, . - silica_rt_wl_frame_drop
+
+// silica_rt_wl_frame_quiet: see "The write log". r4 = e, r5 = the entry looked at.
+    FUNC silica_rt_wl_frame_quiet
+    ENTRY_SAVE
+    ldr     r4, [r9, #VRG_ARG]
+    ldr     r5, [r9, #VRG_WLOG]
+1:  cmp     r5, #0
+    beq.w   2f
+    mov     r0, r5
+    mov     r1, r4
+    bl      silica_rt_frame_new
+    cmp     r0, #0
+    beq.w   2f                              // the first entry of an older frame
+    ldr     r0, [r5, #0]
+    mov     r1, r4
+    bl      silica_rt_frame_new
+    cmp     r0, #0
+    beq.w   8f                              // an older cell names a node of this frame
+    ldr     r5, [r5, #8]
+    b.w     1b
+2:  str     r5, [r9, #VRG_WLOG]
+    movw    r0, #1
+    str     r0, [r9, #VRG_ARG]
+    ENTRY_RET
+8:  movw    r0, #0
+    str     r0, [r9, #VRG_ARG]
+    ENTRY_RET
+    .size   silica_rt_wl_frame_quiet, . - silica_rt_wl_frame_quiet
 
 // silica_rt_machine_frame_clear: the machine part of the same rule, called from the epilogue of every
 // emitted function whose frame is cleared (shared/arm_frame.silica machine_frame_clear_asm), after the

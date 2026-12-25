@@ -2356,6 +2356,27 @@ fn body_may_hold_frame_nodes(nodes: List[{ kind: int64, type_name: string, value
     }
 }
 
+// True when the body holds a write_ref. Such a function may store a pointer to one of its own nodes into
+// an older ref cell (the write log, board/runtime/rt_frame.S "The write log"), and the evacuation that
+// then copies the node for the cell's owner follows the auxiliary stack only: every make of the function
+// is therefore built in the dynamic part (`_dynagg`), not in a region of the machine frame, and a scalar
+// result clears the frame as it returns (frame_clears_on_return). fn_reaches_ref_cells adds the functions
+// that can hand a make of theirs to a callee together with an older cell: a parameter type that spells a
+// ref (types are structural, so a cell reachable through a parameter shows in its type).
+fn body_has_write_ref(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case nodes.head.kind == 6 and nodes.head.name == "write_ref" of {
+            true -> true;
+            false -> body_has_write_ref(nodes.tail)
+        }
+    }
+}
+
+fn fn_reaches_ref_cells(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
+    body_has_write_ref(fn_val.body.nodes) or contains(fn_val.param_types, "ref(") or contains(fn_val.param_types, "ref?(")
+}
+
 // Frames are cleared when they are released (the hosted emitters' frame_clear_on_return_asm). A function
 // that is not main, returns a frame-free scalar and may hold nodes in its frame (body_may_hold_frame_nodes:
 // an allocating primitive's result, alloc_buf's buffer among them, or a user call's result the frame
@@ -2368,7 +2389,7 @@ fn body_may_hold_frame_nodes(nodes: List[{ kind: int64, type_name: string, value
 // float in the register block, an sret tuple has been copied to the caller's buffer, and every make of a
 // function whose result is a node is built in the dynamic part (`_dynagg`, emit_sir_function).
 fn frame_clears_on_return(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
-    fs_is_program_main_name(fn_val.name) == false and reg_conventions@is_frame_free_scalar_type(fn_val.return_type) and body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1)
+    fs_is_program_main_name(fn_val.name) == false and reg_conventions@is_frame_free_scalar_type(fn_val.return_type) and (body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1) or fn_reaches_ref_cells(fn_val))
 }
 
 fn frame_allocating_prim(name: string) -> boolean {
@@ -3651,7 +3672,8 @@ fn emit_native_function(fn_val: { name: string, return_type: string, effects: st
             // self-tail-call loop's parameters can carry pointers.
             params_frame_free: boolean <- tco_params_frame_free(fn_val.param_types, fs_count_params(fn_val.param_names), 0);
             result_node: boolean <- length_bytes(fn_val.return_type) > 0 and term_message_copy@ev_type_has_node_root(fn_val.return_type);
-            dyn_makes: boolean <- result_node or (length_bytes(tco_nodes) > 0 and params_frame_free == false);
+            // (and when a make may be stored into an older ref cell: fn_reaches_ref_cells)
+            dyn_makes: boolean <- result_node or (length_bytes(tco_nodes) > 0 and params_frame_free == false) or fn_reaches_ref_cells(fn_val);
             // the loop reclaim of a loop with string, list or other described pointer parameters
             // (lr_native_marker; native_emitter lr_block)
             lr_marker: string <- lr_native_marker(fn_val, entry_label, tco_nodes);
@@ -4005,7 +4027,8 @@ fn emit_sir_function_vr(fn_val: { name: string, return_type: string, effects: st
         result_node: boolean <- length_bytes(fn_val.return_type) > 0 and term_message_copy@ev_type_has_node_root(fn_val.return_type);
         // A loop with homes builds its literals in frame regions: nothing of a turn but the argument nodes,
         // which its restart copies home, is read by the next turn.
-        dyn_outer: string <- case result_node or tco_keeps_dynamic of {
+        // A make that may be stored into an older ref cell, here or in a callee (fn_reaches_ref_cells).
+        dyn_outer: string <- case result_node or tco_keeps_dynamic or fn_reaches_ref_cells(fn_val) of {
             true -> "|_dynagg=1";
             false -> ""
         };

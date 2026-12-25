@@ -1920,7 +1920,11 @@ fn tco_restart_stub(entry_label: string, param_moves: string, keeps_pointers: bo
     head: string <- concat(concat(concat("L_tco_", entry_label), ":\n"), homes);
     sp_reset: string <- case keep_dynamic of {
         true -> "    mov rsp, QWORD PTR [rbp - 8]\n";
-        false -> concat(x86_isa@x86_mov("SP", "X18"), frame_floor_init_asm())
+        // The write log (prims_memory "The write log"): entries that lie in the dynamic part this restart
+        // drops are taken off the log first (L_wl_frame_drop; rax, r12, r13, xmm8 and the flags only), or the
+        // log head would name dropped memory. They can only be entries for cells of this frame that a callee
+        // logged and whose frame this one then kept. The site tests the thread's word silica_rt_wl_any.
+        false -> concat("    cmp QWORD PTR fs:silica_rt_wl_any@tpoff, 0\n    je 78f\n    call L_wl_frame_drop\n78:\n", concat(x86_isa@x86_mov("SP", "X18"), frame_floor_init_asm()))
     };
     concat(concat(head, sp_reset), concat(param_moves, x86_isa@x86_b(concat("L_tcob_", entry_label))))
 }
@@ -1956,10 +1960,17 @@ fn body_may_hold_frame_nodes(nodes: List[{ kind: int64, type_name: string, value
 // stores), and one last 8-byte store when a word is left under rbp; an empty frame stores nothing.
 // A thread on stack chunks (its context word, silica_rt_stack_ctx, is not 0) leaves the clear to
 // silica_rt_frame_clear_span: the frame may run through several chunks there. Main never clears.
+// A frame that the write log names as its owner, or that holds a deeper owner's frame (prims_memory
+// L_wl_write: this function, or a callee whose frame it adopted, stored a pointer to one of its own nodes
+// into an older ref cell), is not cleared here: the caller copies those nodes out of it right after the
+// return (call@call_post_sp_asm, L_wl_scalar_return), the log's entries lie in it too, and that walk
+// clears what it does not copy (design_documents/write_ref_write_log.md). The log's block is the stack
+// context, or the thread's own block (silica_rt_wl_tls) when it has none; the thread's word
+// silica_rt_wl_any is 0 when that log is empty, which is the only test a frame pays then.
 fn frame_clear_on_return_asm(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> string {
     clears: boolean <- fs_is_program_main_name(fn_val.name) == false and reg_conventions@is_frame_free_scalar_type(fn_val.return_type) and body_may_hold_frame_nodes(fn_val.body.nodes, fn_val.body.root, sir_term_nodes_len(fn_val.body.nodes) - 1);
     case clears of {
-        true -> concat(concat("    mov rax, QWORD PTR fs:silica_rt_stack_ctx@tpoff\n    test rax, rax\n    jz 6f\n    call silica_rt_frame_clear_span\n    jmp 5f\n6:\n    mov rax, rsp\n    xor r13d, r13d\n    cmp rax, rbp\n    jae 5f\n    test al, 8\n    jz 1f\n    mov QWORD PTR [rax], r13\n    add rax, 8\n1:\n    pxor xmm15, xmm15\n    mov r12, rbp\n    sub r12, rax\n    test r12b, 16\n    jz 2f\n    movdqa XMMWORD PTR [rax], xmm15\n    add rax, 16\n2:\n", "    test r12b, 32\n    jz 3f\n    movdqa XMMWORD PTR [rax], xmm15\n    movdqa XMMWORD PTR [rax + 16], xmm15\n    add rax, 32\n3:\n    and r12, -64\n    jz 7f\n    add r12, rax\n4:\n"), "    movdqa XMMWORD PTR [rax], xmm15\n    movdqa XMMWORD PTR [rax + 16], xmm15\n    movdqa XMMWORD PTR [rax + 32], xmm15\n    movdqa XMMWORD PTR [rax + 48], xmm15\n    add rax, 64\n    cmp rax, r12\n    jb 4b\n7:\n    cmp rax, rbp\n    jae 5f\n    mov QWORD PTR [rax], r13\n5:\n");
+        true -> concat(concat("    cmp QWORD PTR fs:silica_rt_wl_any@tpoff, 0\n    je 9f\n    mov rax, QWORD PTR fs:silica_rt_stack_ctx@tpoff\n    test rax, rax\n    jnz 8f\n    mov rax, QWORD PTR fs:0\n    lea rax, [rax + silica_rt_wl_tls@tpoff]\n8:\n    cmp QWORD PTR [rax + 144], 0\n    je 9f\n    cmp QWORD PTR [rax + 152], rbp\n    je 5f\n    call L_wl_deeper\n    mov QWORD PTR [rsp - 8], 0\n    test r12, r12\n    jnz 5f\n9:\n    mov rax, QWORD PTR fs:silica_rt_stack_ctx@tpoff\n    test rax, rax\n    jz 6f\n    call silica_rt_frame_clear_span\n    jmp 5f\n6:\n    mov rax, rsp\n    xor r13d, r13d\n    cmp rax, rbp\n    jae 5f\n    test al, 8\n    jz 1f\n    mov QWORD PTR [rax], r13\n    add rax, 8\n1:\n    pxor xmm15, xmm15\n    mov r12, rbp\n    sub r12, rax\n    test r12b, 16\n    jz 2f\n    movdqa XMMWORD PTR [rax], xmm15\n    add rax, 16\n2:\n", "    test r12b, 32\n    jz 3f\n    movdqa XMMWORD PTR [rax], xmm15\n    movdqa XMMWORD PTR [rax + 16], xmm15\n    add rax, 32\n3:\n    and r12, -64\n    jz 7f\n    add r12, rax\n4:\n"), "    movdqa XMMWORD PTR [rax], xmm15\n    movdqa XMMWORD PTR [rax + 16], xmm15\n    movdqa XMMWORD PTR [rax + 32], xmm15\n    movdqa XMMWORD PTR [rax + 48], xmm15\n    add rax, 64\n    cmp rax, r12\n    jb 4b\n7:\n    cmp rax, rbp\n    jae 5f\n    mov QWORD PTR [rax], r13\n5:\n");
         false -> ""
     }
 }
