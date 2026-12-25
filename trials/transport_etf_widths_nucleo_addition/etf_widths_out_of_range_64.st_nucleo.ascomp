@@ -1,0 +1,7116 @@
+.bss
+.balign 8
+.lcomm _silica_frame_depth, 8
+.lcomm _silica_frame_max, 8
+.lcomm _silica_fuel, 8
+.lcomm _silica_saved_pc, 8
+
+    .syntax unified
+    .cpu cortex-m4
+    .fpu fpv4-sp-d16
+    .thumb
+.macro MOVI32 r, v
+.if ((\v) >= 0) && ((\v) <= 65535)
+movw \r, #(\v)
+.else
+movw \r, #((\v) & 0xffff)
+movt \r, #(((\v) >> 16) & 0xffff)
+.endif
+.endm
+.macro XADDR r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+add \r, sp, #(\off)
+.else
+MOVI32 \r, \off
+add \r, \r, sp
+.endif
+.endm
+.macro XL32 r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldr \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldr \r, [sp, \r]
+.endif
+.endm
+.macro XS32 r, off, t
+.if ((\off) >= 0) && ((\off) <= 4095)
+str \r, [sp, #(\off)]
+.else
+MOVI32 \t, \off
+str \r, [sp, \t]
+.endif
+.endm
+.macro XL16U r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrh \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrh \r, [sp, \r]
+.endif
+.endm
+.macro XL16S r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrsh \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrsh \r, [sp, \r]
+.endif
+.endm
+.macro XS16 r, off, t
+.if ((\off) >= 0) && ((\off) <= 4095)
+strh \r, [sp, #(\off)]
+.else
+MOVI32 \t, \off
+strh \r, [sp, \t]
+.endif
+.endm
+.macro XL8U r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrb \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrb \r, [sp, \r]
+.endif
+.endm
+.macro XS8 r, off, t
+.if ((\off) >= 0) && ((\off) <= 4095)
+strb \r, [sp, #(\off)]
+.else
+MOVI32 \t, \off
+strb \r, [sp, \t]
+.endif
+.endm
+.macro XL8S r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrsb \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrsb \r, [sp, \r]
+.endif
+.endm
+.macro FRAME_ENTER n
+.if (\n) <= 4095
+subw r10, sp, #(\n)
+.else
+MOVI32 r10, \n
+sub r10, sp, r10
+.endif
+ldr r11, [r9, #116]
+cmp r10, r11
+bhs.w 1f
+mov r11, lr
+MOVI32 r10, \n
+bl silica_rt_stack_grow
+mov lr, r11
+b.w 2f
+1:
+mov sp, r10
+2:
+.if ((\n) - 4) <= 4095
+str lr, [sp, #((\n) - 4)]
+.else
+MOVI32 r10, (\n) - 4
+str lr, [sp, r10]
+.endif
+.endm
+.macro FRAME_LEAVE n
+.if ((\n) - 4) <= 4095
+ldr lr, [sp, #((\n) - 4)]
+.else
+MOVI32 r10, (\n) - 4
+ldr lr, [sp, r10]
+.endif
+.if (\n) <= 4095
+addw sp, sp, #(\n)
+.else
+MOVI32 r10, \n
+add sp, sp, r10
+.endif
+bx lr
+.endm
+    .text
+    # use wire_etf, trial_support_int64
+.global main
+
+    # --- recursion phases (recursion_implementation.jsonld) ---
+    # p1: explicit frame fields; p2: push/dispatch/pop; p3: fuel on back-edges
+    # p4: PC/source map hooks; p5: tail BR (see emit_tail_call_body); p6: trampoline fallback
+
+    # p4 observability: frame -> (fn id, source id) map; filter trampoline frames
+
+    # p6 trampoline fallback (optional):
+    # _silica_trampoline_dispatch: load target from frame / BR X8
+    # never rely on unbounded native recursion for general calls
+
+
+
+.macro NPOST4
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+    movw r2, #8
+    movw r3, #0
+    bl silica_rt_tr_bytes_of
+
+.endm
+.macro NISL3
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.macro NISL10
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+    # effects [device_io]
+    bl L_pa_helper
+    movw r0, #2
+    movw r1, #0
+
+.endm
+.set SFRAME, 64
+.set SFP, 32
+.set SVR_X28, 24
+    .section .text.etf_widths_out_of_range_64_dec_int64,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type etf_widths_out_of_range_64_dec_int64, %function
+etf_widths_out_of_range_64_dec_int64:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    # NS4; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    XS32 r0, 4, r10
+    # NS8; NB0;
+    XL32 r0, 4
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL3
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    NPOST4
+    XS32 r0, 8, r10
+    # NS12; NB0;
+    XL32 r0, 8
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln13n_etf_widths_out_of_range_64_dec_int64
+    ldr r12, [r0, #8]
+    ldr r8, [r0, #12]
+    XS32 r12, 12, r10
+    XS32 r8, 16, r10
+    # NS20; NB0;
+    XL32 r0, 12
+    XL32 r1, 16
+    bl silica_rt_print_i64
+    movs r0, #2
+    b .Ln14d_etf_widths_out_of_range_64_dec_int64
+.Ln13n_etf_widths_out_of_range_64_dec_int64:
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln12n_etf_widths_out_of_range_64_dec_int64
+    ldr r12, [r0, #8]
+    XS32 r12, 12, r10
+    # NS16; NB0;
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL10
+    b .Ln14d_etf_widths_out_of_range_64_dec_int64
+.Ln12n_etf_widths_out_of_range_64_dec_int64:
+    bl silica_rt_case_clause
+.Ln14d_etf_widths_out_of_range_64_dec_int64:
+    movs r0, #10
+    movs r1, #0
+    bl silica_rt_putc
+    movs r4, #2
+    mov r0, r4
+    movs r1, #0
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, etf_widths_out_of_range_64_dec_int64
+    .p2align 2
+    .word etf_widths_out_of_range_64_dec_int64
+    .word L_fname_etf_widths_out_of_range_64_dec_int64
+L_fname_etf_widths_out_of_range_64_dec_int64:
+    .asciz "etf_widths_out_of_range_64_dec_int64"
+    .text
+.purgem NPOST4
+.purgem NISL1
+.purgem NISL3
+.purgem NISL10
+
+
+.macro NPOST4
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+    movw r2, #8
+    movw r3, #0
+    bl silica_rt_tr_bytes_of
+
+.endm
+.macro NISL3
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.macro NISL10
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+    # effects [device_io]
+    bl L_pa_helper
+    movw r0, #2
+    movw r1, #0
+
+.endm
+.set SFRAME, 64
+.set SFP, 32
+.set SVR_X28, 24
+    .section .text.etf_widths_out_of_range_64_dec_uint64,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type etf_widths_out_of_range_64_dec_uint64, %function
+etf_widths_out_of_range_64_dec_uint64:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    # NS4; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    XS32 r0, 4, r10
+    # NS8; NB0;
+    XL32 r0, 4
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL3
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    NPOST4
+    XS32 r0, 8, r10
+    # NS12; NB0;
+    XL32 r0, 8
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln13n_etf_widths_out_of_range_64_dec_uint64
+    ldr r12, [r0, #8]
+    ldr r8, [r0, #12]
+    XS32 r12, 12, r10
+    XS32 r8, 16, r10
+    # NS20; NB0;
+    XL32 r0, 12
+    XL32 r1, 16
+    bl silica_rt_print_u64
+    movs r0, #2
+    b .Ln14d_etf_widths_out_of_range_64_dec_uint64
+.Ln13n_etf_widths_out_of_range_64_dec_uint64:
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln12n_etf_widths_out_of_range_64_dec_uint64
+    ldr r12, [r0, #8]
+    XS32 r12, 12, r10
+    # NS16; NB0;
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL10
+    b .Ln14d_etf_widths_out_of_range_64_dec_uint64
+.Ln12n_etf_widths_out_of_range_64_dec_uint64:
+    bl silica_rt_case_clause
+.Ln14d_etf_widths_out_of_range_64_dec_uint64:
+    movs r0, #10
+    movs r1, #0
+    bl silica_rt_putc
+    movs r4, #2
+    mov r0, r4
+    movs r1, #0
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, etf_widths_out_of_range_64_dec_uint64
+    .p2align 2
+    .word etf_widths_out_of_range_64_dec_uint64
+    .word L_fname_etf_widths_out_of_range_64_dec_uint64
+L_fname_etf_widths_out_of_range_64_dec_uint64:
+    .asciz "etf_widths_out_of_range_64_dec_uint64"
+    .text
+.purgem NPOST4
+.purgem NISL1
+.purgem NISL3
+.purgem NISL10
+
+
+.macro NPOST0
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.endm
+.macro NISL3
+    bl silica_rt_wait_for_exit
+
+.endm
+.set SFRAME, 32
+.set SFP, 0
+    .section .text.main,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type main, %function
+main:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    bl silica_pid_registry_init
+    bl silica_dangerous_pid_registry_init
+    bl silica_device_pid_registry_init
+    # native
+    # NS0; NB0;
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 76f
+    XL32 r10, SFP
+    str r10, [r9, #136]
+    bl silica_rt_wl_frame_quiet
+    ldr r10, [r9, #136]
+    cmp r10, #0
+    beq.w 3f
+76:
+    ldr r11, [r9, #140]
+    ldr r10, [r9, #112]
+    cmp r10, r11
+    bne.w 3f
+    XL32 r11, SFP
+    str r11, [r9, #140]
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+3:
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl trial_support_int64_start
+    NPOST0
+    movw r0, #:lower16:etf_widths_out_of_range_64.__lam0
+    movt r0, #:upper16:etf_widths_out_of_range_64.__lam0
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl trial_support_int64_run
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL3
+    movs r0, #0
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, main
+    .p2align 2
+    .word main
+    .word L_fname_main
+L_fname_main:
+    .asciz "main"
+    .text
+.purgem NPOST0
+.purgem NISL3
+
+
+.macro NISL13
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL14
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #128
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL15
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL16
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL17
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL18
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL19
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL20
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL21
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL22
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL23
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #8
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL24
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL25
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL41
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL42
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #128
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL43
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL44
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL45
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL46
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL47
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL48
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL49
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL50
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL51
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #8
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL52
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL53
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL69
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL70
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #128
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL71
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL72
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL73
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL74
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL75
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL76
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL77
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL78
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL79
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #8
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL80
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL81
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL97
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL98
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #127
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL99
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL100
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL101
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL102
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL103
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL104
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL105
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL106
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL107
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #8
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL108
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL109
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL126
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL127
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL128
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL129
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL130
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL131
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL132
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL133
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL134
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL135
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL136
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL137
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #9
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL138
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL139
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL149
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL150
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL151
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL152
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL153
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL154
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #98
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL155
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL172
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL173
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL174
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL175
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL176
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL177
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL178
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL179
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL180
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL181
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL182
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL183
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #9
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL184
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL185
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL201
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL202
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL203
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL204
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL205
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL206
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL207
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL208
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL209
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #255
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL210
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL211
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #8
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL212
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL213
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL229
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL230
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #128
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL231
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL232
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL233
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL234
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL235
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL236
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL237
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL238
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL239
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #8
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL240
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL241
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL250
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL251
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #0
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL252
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL253
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #1
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL254
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #110
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL255
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    movw r2, #131
+    movw r3, #0
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.set SFRAME, 80
+.set SFP, 48
+.set SVR_X28, 40
+    .section .text.etf_widths_out_of_range_64.__lam0,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type etf_widths_out_of_range_64.__lam0, %function
+etf_widths_out_of_range_64.__lam0:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    # NS0; NB0;
+    NISL13
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL14
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL15
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL16
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL17
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL18
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL19
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL20
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL21
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL22
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL23
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL24
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL25
+    mov r2, r0
+    XS32 r2, 0, r10
+    # NS4; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_int64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL41
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL42
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL43
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL44
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL45
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL46
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL47
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL48
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL49
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL50
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL51
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL52
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL53
+    mov r2, r0
+    XS32 r2, 4, r10
+    # NS8; NB0;
+    XL32 r0, 4
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_int64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL69
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL70
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL71
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL72
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL73
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL74
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL75
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL76
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL77
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL78
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL79
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL80
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL81
+    mov r2, r0
+    XS32 r2, 8, r10
+    # NS12; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_int64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL97
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL98
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL99
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL100
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL101
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL102
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL103
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL104
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL105
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL106
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL107
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL108
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL109
+    mov r2, r0
+    XS32 r2, 12, r10
+    # NS16; NB0;
+    XL32 r0, 12
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_int64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL126
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL127
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL128
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL129
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL130
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL131
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL132
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL133
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL134
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL135
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL136
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL137
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL138
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL139
+    mov r2, r0
+    XS32 r2, 16, r10
+    # NS20; NB0;
+    XL32 r0, 16
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_int64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL149
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL150
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL151
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL152
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL153
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL154
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL155
+    mov r2, r0
+    XS32 r2, 20, r10
+    # NS24; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_uint64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL172
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL173
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL174
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL175
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL176
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL177
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL178
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL179
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL180
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL181
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL182
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL183
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL184
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL185
+    mov r2, r0
+    XS32 r2, 24, r10
+    # NS28; NB0;
+    XL32 r0, 24
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_uint64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL201
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL202
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL203
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL204
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL205
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL206
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL207
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL208
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL209
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL210
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL211
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL212
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL213
+    mov r2, r0
+    XS32 r2, 28, r10
+    # NS32; NB0;
+    XL32 r0, 28
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_uint64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL229
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL230
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL231
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL232
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL233
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL234
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL235
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL236
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL237
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL238
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL239
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL240
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL241
+    mov r2, r0
+    XS32 r2, 32, r10
+    # NS36; NB0;
+    XL32 r0, 32
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_uint64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL250
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL251
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL252
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL253
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL254
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL255
+    mov r2, r0
+    XS32 r2, 36, r10
+    # NS40; NB0;
+    XL32 r0, 36
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64_dec_uint64
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    movw r0, #:lower16:L_str_2_d
+    movt r0, #:upper16:L_str_2_d
+    movs r1, #0
+    movs r2, #4
+    movs r3, #0
+    bl silica_rt_write
+    movs r0, #10
+    movs r1, #0
+    bl silica_rt_putc
+    movs r4, #2
+    movs r0, #0
+    movs r1, #0
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, etf_widths_out_of_range_64.__lam0
+    .p2align 2
+    .word etf_widths_out_of_range_64.__lam0
+    .word L_fname_etf_widths_out_of_range_64.__lam0
+L_fname_etf_widths_out_of_range_64.__lam0:
+    .asciz "etf_widths_out_of_range_64.__lam0"
+    .text
+.purgem NISL13
+.purgem NISL14
+.purgem NISL15
+.purgem NISL16
+.purgem NISL17
+.purgem NISL18
+.purgem NISL19
+.purgem NISL20
+.purgem NISL21
+.purgem NISL22
+.purgem NISL23
+.purgem NISL24
+.purgem NISL25
+.purgem NISL41
+.purgem NISL42
+.purgem NISL43
+.purgem NISL44
+.purgem NISL45
+.purgem NISL46
+.purgem NISL47
+.purgem NISL48
+.purgem NISL49
+.purgem NISL50
+.purgem NISL51
+.purgem NISL52
+.purgem NISL53
+.purgem NISL69
+.purgem NISL70
+.purgem NISL71
+.purgem NISL72
+.purgem NISL73
+.purgem NISL74
+.purgem NISL75
+.purgem NISL76
+.purgem NISL77
+.purgem NISL78
+.purgem NISL79
+.purgem NISL80
+.purgem NISL81
+.purgem NISL97
+.purgem NISL98
+.purgem NISL99
+.purgem NISL100
+.purgem NISL101
+.purgem NISL102
+.purgem NISL103
+.purgem NISL104
+.purgem NISL105
+.purgem NISL106
+.purgem NISL107
+.purgem NISL108
+.purgem NISL109
+.purgem NISL126
+.purgem NISL127
+.purgem NISL128
+.purgem NISL129
+.purgem NISL130
+.purgem NISL131
+.purgem NISL132
+.purgem NISL133
+.purgem NISL134
+.purgem NISL135
+.purgem NISL136
+.purgem NISL137
+.purgem NISL138
+.purgem NISL139
+.purgem NISL149
+.purgem NISL150
+.purgem NISL151
+.purgem NISL152
+.purgem NISL153
+.purgem NISL154
+.purgem NISL155
+.purgem NISL172
+.purgem NISL173
+.purgem NISL174
+.purgem NISL175
+.purgem NISL176
+.purgem NISL177
+.purgem NISL178
+.purgem NISL179
+.purgem NISL180
+.purgem NISL181
+.purgem NISL182
+.purgem NISL183
+.purgem NISL184
+.purgem NISL185
+.purgem NISL201
+.purgem NISL202
+.purgem NISL203
+.purgem NISL204
+.purgem NISL205
+.purgem NISL206
+.purgem NISL207
+.purgem NISL208
+.purgem NISL209
+.purgem NISL210
+.purgem NISL211
+.purgem NISL212
+.purgem NISL213
+.purgem NISL229
+.purgem NISL230
+.purgem NISL231
+.purgem NISL232
+.purgem NISL233
+.purgem NISL234
+.purgem NISL235
+.purgem NISL236
+.purgem NISL237
+.purgem NISL238
+.purgem NISL239
+.purgem NISL240
+.purgem NISL241
+.purgem NISL250
+.purgem NISL251
+.purgem NISL252
+.purgem NISL253
+.purgem NISL254
+.purgem NISL255
+
+
+.macro NPOST11
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NPOST21
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NPOST29
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r0, [r11, #0]
+    str r1, [r11, #4]
+    bl silica_rt_string_length_bytes
+    XS32 r0, SVR_X12, r11
+    XS32 r1, SVR_X12+4, r11
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r0, r8
+    mov r1, r12
+    XL32 r10, SVR_X12
+    XL32 r11, SVR_X12+4
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.set SFRAME, 80
+.set SFP, 48
+.set SVR_X12, 32
+.set SVR_X28, 40
+    .section .text.etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0, %function
+etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    # NS4; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    movw r10, #0
+    movt r10, #16
+    movw r11, #0
+    subs r10, r10, r0
+    sbcs r10, r11, r1
+    bge .Ln52e_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 4, r10
+    # NS8; NB0;
+    movs r0, #30
+    XL32 r12, 4
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    movs r0, #49
+    XL32 r12, 4
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 4
+    b .Ln52d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+.Ln52e_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    XL32 r0, 0
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl wire_etf_dec_prefix
+    NPOST11
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln47n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    ldr r4, [r0, #8]
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 4, r10
+    # NS8; NB0;
+    movs r0, #30
+    XL32 r12, 4
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    mov r0, r4
+    XL32 r12, 4
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 4
+    b .Ln48d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+.Ln47n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln46n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    ldr r12, [r0, #8]
+    ldr r8, [r0, #12]
+    XS32 r12, 4, r10
+    XS32 r8, 8, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    movs r4, #64
+    movs r5, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0
+    NPOST21
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln43n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    ldr r4, [r0, #8]
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 12, r10
+    # NS16; NB0;
+    movs r0, #30
+    XL32 r12, 12
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    mov r0, r4
+    XL32 r12, 12
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 12
+    b .Ln44d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+.Ln43n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln42n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    ldr r12, [r0, #8]
+    ldr r8, [r0, #12]
+    XS32 r12, 12, r10
+    XS32 r8, 16, r10
+    # NS20; NB0;
+    ldr r12, [r0, #16]
+    ldr r8, [r0, #20]
+    XS32 r12, 20, r10
+    XS32 r8, 24, r10
+    # NS28; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 20
+    XL32 r3, 24
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl wire_etf_dec_end
+    NPOST29
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln39n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    ldr r4, [r0, #8]
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 28, r10
+    # NS32; NB0;
+    movs r0, #30
+    XL32 r12, 28
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    mov r0, r4
+    XL32 r12, 28
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 28
+    b .Ln40d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+.Ln39n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln38n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 28, r10
+    # NS32; NB0;
+    movs r0, #2
+    XL32 r12, 28
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    XL32 r0, 12
+    XL32 r1, 16
+    XL32 r12, 28
+    str r0, [r12, #8]
+    str r1, [r12, #12]
+    XL32 r0, 28
+    b .Ln40d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+.Ln38n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    bl silica_rt_case_clause
+.Ln40d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    b .Ln44d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+.Ln42n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    bl silica_rt_case_clause
+.Ln44d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    b .Ln48d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+.Ln46n_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    bl silica_rt_case_clause
+.Ln48d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+.Ln52d_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    .p2align 2
+    .word etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+    .word L_fname_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0
+L_fname_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0:
+    .asciz "etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0"
+    .text
+.purgem NPOST11
+.purgem NPOST21
+.purgem NPOST29
+.purgem NISL1
+
+
+.macro NPOST3
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 64
+.set SFP, 32
+    .section .text.etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0, %function
+etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl wire_etf_dec_uint64
+    NPOST3
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0
+    .p2align 2
+    .word etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0
+    .word L_fname_etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0
+L_fname_etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0:
+    .asciz "etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0"
+    .text
+.purgem NPOST3
+
+
+.macro NPOST11
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NPOST21
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NPOST29
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r0, r10
+    mov r1, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r0, [r11, #0]
+    str r1, [r11, #4]
+    bl silica_rt_string_length_bytes
+    XS32 r0, SVR_X12, r11
+    XS32 r1, SVR_X12+4, r11
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r0, r8
+    mov r1, r12
+    XL32 r10, SVR_X12
+    XL32 r11, SVR_X12+4
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.set SFRAME, 80
+.set SFP, 48
+.set SVR_X12, 32
+.set SVR_X28, 40
+    .section .text.etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0, %function
+etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    # NS4; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    movw r10, #0
+    movt r10, #16
+    movw r11, #0
+    subs r10, r10, r0
+    sbcs r10, r11, r1
+    bge .Ln52e_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 4, r10
+    # NS8; NB0;
+    movs r0, #30
+    XL32 r12, 4
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    movs r0, #49
+    XL32 r12, 4
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 4
+    b .Ln52d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+.Ln52e_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    XL32 r0, 0
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl wire_etf_dec_prefix
+    NPOST11
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln47n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    ldr r4, [r0, #8]
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 4, r10
+    # NS8; NB0;
+    movs r0, #30
+    XL32 r12, 4
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    mov r0, r4
+    XL32 r12, 4
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 4
+    b .Ln48d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+.Ln47n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln46n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    ldr r12, [r0, #8]
+    ldr r8, [r0, #12]
+    XS32 r12, 4, r10
+    XS32 r8, 8, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    movs r4, #64
+    movs r5, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0
+    NPOST21
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln43n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    ldr r4, [r0, #8]
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 12, r10
+    # NS16; NB0;
+    movs r0, #30
+    XL32 r12, 12
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    mov r0, r4
+    XL32 r12, 12
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 12
+    b .Ln44d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+.Ln43n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln42n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    ldr r12, [r0, #8]
+    ldr r8, [r0, #12]
+    XS32 r12, 12, r10
+    XS32 r8, 16, r10
+    # NS20; NB0;
+    ldr r12, [r0, #16]
+    ldr r8, [r0, #20]
+    XS32 r12, 20, r10
+    XS32 r8, 24, r10
+    # NS28; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 20
+    XL32 r3, 24
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl wire_etf_dec_end
+    NPOST29
+    ldr r12, [r0, #0]
+    cmp r12, #30
+    bne .Ln39n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    ldr r4, [r0, #8]
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 28, r10
+    # NS32; NB0;
+    movs r0, #30
+    XL32 r12, 28
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    mov r0, r4
+    XL32 r12, 28
+    str r0, [r12, #8]
+    movw r8, #0
+    str r8, [r12, #12]
+    XL32 r0, 28
+    b .Ln40d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+.Ln39n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    ldr r12, [r0, #0]
+    cmp r12, #2
+    bne .Ln38n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r0, [r9, #136]
+    XS32 r0, 28, r10
+    # NS32; NB0;
+    movs r0, #2
+    XL32 r12, 28
+    str r0, [r12, #0]
+    movw r8, #0
+    str r8, [r12, #4]
+    XL32 r0, 12
+    XL32 r1, 16
+    XL32 r12, 28
+    str r0, [r12, #8]
+    str r1, [r12, #12]
+    XL32 r0, 28
+    b .Ln40d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+.Ln38n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    bl silica_rt_case_clause
+.Ln40d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    b .Ln44d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+.Ln42n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    bl silica_rt_case_clause
+.Ln44d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    b .Ln48d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+.Ln46n_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    bl silica_rt_case_clause
+.Ln48d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+.Ln52d_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    .p2align 2
+    .word etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+    .word L_fname_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0
+L_fname_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0:
+    .asciz "etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0"
+    .text
+.purgem NPOST11
+.purgem NPOST21
+.purgem NPOST29
+.purgem NISL1
+
+
+.macro NPOST3
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 64
+.set SFP, 32
+    .section .text.etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0, %function
+etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl wire_etf_dec_int64
+    NPOST3
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0
+    .p2align 2
+    .word etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0
+    .word L_fname_etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0
+L_fname_etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0:
+    .asciz "etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0"
+    .text
+.purgem NPOST3
+
+
+
+    .align 2
+    .thumb_func
+L_pa_helper:
+    push {lr}
+    cmp r1, #0
+    bne.w L_pa_oob
+    MOVI32 r10, 50
+    cmp r0, r10
+    bhs.w L_pa_oob
+    movw r10, #:lower16:L_pa_table
+    movt r10, #:upper16:L_pa_table
+    add r10, r10, r0, lsl #4
+    ldr r0, [r10, #0]
+    movw r1, #0
+    ldr r2, [r10, #8]
+    movw r3, #0
+    bl silica_rt_write
+L_pa_oob:
+    movw r0, #0
+    movw r1, #0
+    pop {pc}
+
+
+
+    .section .rodata
+    .p2align 3
+L_td_etf_widths_out_of_range_64_0_0:
+    .quad -3
+    .quad 2
+    .word L_td_etf_widths_out_of_range_64_0_1, 0
+    .quad 30
+    .word L_td_etf_widths_out_of_range_64_0_2, 0
+L_td_etf_widths_out_of_range_64_0_1:
+    .quad 2, -1
+    .quad 0, 0
+    .quad 0, 0
+L_td_etf_widths_out_of_range_64_0_2:
+    .quad 2, -1
+    .quad 0, 0
+    .quad 0, 0
+L_td_etf_widths_out_of_range_64_1_0:
+    .quad -3
+    .quad 2
+    .word L_td_etf_widths_out_of_range_64_1_1, 0
+    .quad 30
+    .word L_td_etf_widths_out_of_range_64_1_2, 0
+L_td_etf_widths_out_of_range_64_1_1:
+    .quad 3, -1
+    .quad 0, 0
+    .quad 0, 0
+    .quad 0, 0
+L_td_etf_widths_out_of_range_64_1_2:
+    .quad 2, -1
+    .quad 0, 0
+    .quad 0, 0
+L_td_etf_widths_out_of_range_64_2_0:
+    .quad -3
+    .quad 2
+    .word L_td_etf_widths_out_of_range_64_2_1, 0
+    .quad 30
+    .word L_td_etf_widths_out_of_range_64_2_2, 0
+L_td_etf_widths_out_of_range_64_2_1:
+    .quad 2, -1
+    .quad 0, 0
+    .quad 0, 0
+L_td_etf_widths_out_of_range_64_2_2:
+    .quad 2, -1
+    .quad 0, 0
+    .quad 0, 0
+L_td_etf_widths_out_of_range_64_3_0:
+    .quad -3
+    .quad 2
+    .word L_td_etf_widths_out_of_range_64_3_1, 0
+    .quad 30
+    .word L_td_etf_widths_out_of_range_64_3_2, 0
+L_td_etf_widths_out_of_range_64_3_1:
+    .quad 3, -1
+    .quad 0, 0
+    .quad 0, 0
+    .quad 0, 0
+L_td_etf_widths_out_of_range_64_3_2:
+    .quad 2, -1
+    .quad 0, 0
+    .quad 0, 0
+    .previous
+.set L_td_etf_widths_out_of_range_64___tr_decode_etf_uint64_6_118320334_l1048576_64_1048576_0, L_td_etf_widths_out_of_range_64_0_0
+.set L_td_etf_widths_out_of_range_64___tr_dec_etf_uint64_6_118320334_l1048576_64_1048576_0_0, L_td_etf_widths_out_of_range_64_1_0
+.set L_td_etf_widths_out_of_range_64___tr_decode_etf_int64_5_218694992_l1048576_64_1048576_0, L_td_etf_widths_out_of_range_64_2_0
+.set L_td_etf_widths_out_of_range_64___tr_dec_etf_int64_5_218694992_l1048576_64_1048576_0_0, L_td_etf_widths_out_of_range_64_3_0
+
+
+    .section .rodata
+    .p2align 3
+atom_0:
+    .byte  0x3a, 0x65, 0x66, 0x66, 0x69, 0x63, 0x69, 0x65, 0x6e, 0x63, 0x79, 0
+atom_1:
+    .byte  0x3a, 0x70, 0x65, 0x72, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x6e, 0x63, 0x65, 0
+atom_2:
+    .byte  0x3a, 0x6f, 0x6b, 0
+atom_3:
+    .byte  0x3a, 0x6e, 0x6f, 0x72, 0x6d, 0x61, 0x6c, 0
+atom_4:
+    .byte  0x3a, 0x6c, 0x61, 0x6e, 0x67, 0x75, 0x61, 0x67, 0x65, 0x5f, 0x65, 0x72, 0x72, 0x6f, 0x72, 0
+atom_5:
+    .byte  0x3a, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x5f, 0x66, 0x61, 0x75, 0x6c, 0x74, 0
+atom_6:
+    .byte  0x3a, 0x65, 0x78, 0x70, 0x6c, 0x69, 0x63, 0x69, 0x74, 0
+atom_7:
+    .byte  0x3a, 0x75, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e, 0
+atom_8:
+    .byte  0x3a, 0x6e, 0x6f, 0x70, 0x72, 0x6f, 0x63, 0
+atom_9:
+    .byte  0x3a, 0x70, 0x65, 0x72, 0x6d, 0x61, 0x6e, 0x65, 0x6e, 0x74, 0
+atom_10:
+    .byte  0x3a, 0x74, 0x72, 0x61, 0x6e, 0x73, 0x69, 0x65, 0x6e, 0x74, 0
+atom_11:
+    .byte  0x3a, 0x74, 0x65, 0x6d, 0x70, 0x6f, 0x72, 0x61, 0x72, 0x79, 0
+atom_12:
+    .byte  0x3a, 0x6f, 0x6e, 0x65, 0x5f, 0x66, 0x6f, 0x72, 0x5f, 0x6f, 0x6e, 0x65, 0
+atom_13:
+    .byte  0x3a, 0x6f, 0x6e, 0x65, 0x5f, 0x66, 0x6f, 0x72, 0x5f, 0x61, 0x6c, 0x6c, 0
+atom_14:
+    .byte  0x3a, 0x72, 0x65, 0x73, 0x74, 0x5f, 0x66, 0x6f, 0x72, 0x5f, 0x6f, 0x6e, 0x65, 0
+atom_15:
+    .byte  0x3a, 0x69, 0x6e, 0x73, 0x65, 0x72, 0x74, 0
+atom_16:
+    .byte  0x3a, 0x6c, 0x6f, 0x6f, 0x6b, 0x75, 0x70, 0
+atom_17:
+    .byte  0x3a, 0x64, 0x65, 0x6c, 0x65, 0x74, 0x65, 0
+atom_18:
+    .byte  0x3a, 0x66, 0x6f, 0x75, 0x6e, 0x64, 0
+atom_19:
+    .byte  0x3a, 0x6e, 0x6f, 0x74, 0x5f, 0x66, 0x6f, 0x75, 0x6e, 0x64, 0
+atom_20:
+    .byte  0x3a, 0x75, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e, 0x5f, 0x6f, 0x70, 0
+atom_21:
+    .byte  0x3a, 0x70, 0x6c, 0x61, 0x69, 0x6e, 0
+atom_22:
+    .byte  0x3a, 0x64, 0x61, 0x6e, 0x67, 0x65, 0x72, 0x6f, 0x75, 0x73, 0
+atom_23:
+    .byte  0x3a, 0x6e, 0x6f, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x79, 0
+atom_24:
+    .byte  0x3a, 0x74, 0x72, 0x69, 0x61, 0x6c, 0x5f, 0x77, 0x6f, 0x72, 0x6b, 0x65, 0x72, 0
+atom_25:
+    .byte  0x3a, 0x77, 0x6f, 0x72, 0x6b, 0x65, 0x72, 0
+atom_26:
+    .byte  0x3a, 0x6b, 0x65, 0x65, 0x70, 0x5f, 0x73, 0x74, 0x61, 0x74, 0x65, 0x5f, 0x61, 0x72, 0x65, 0x61, 0
+atom_27:
+    .byte  0x3a, 0x74, 0x72, 0x69, 0x61, 0x6c, 0x5f, 0x73, 0x75, 0x70, 0x65, 0x72, 0x76, 0x69, 0x73, 0x6f, 0x72, 0
+atom_28:
+    .byte  0x3a, 0x6b, 0x65, 0x65, 0x70, 0x5f, 0x6c, 0x61, 0x73, 0x74, 0x5f, 0x6d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0
+atom_29:
+    .byte  0x3a, 0x73, 0x75, 0x70, 0x65, 0x72, 0x76, 0x69, 0x73, 0x6f, 0x72, 0
+atom_30:
+    .byte  0x3a, 0x72, 0x65, 0x6a, 0x65, 0x63, 0x74, 0x65, 0x64, 0
+atom_31:
+    .byte  0x3a, 0x74, 0x72, 0x75, 0x6e, 0x63, 0x61, 0x74, 0x65, 0x64, 0
+atom_32:
+    .byte  0x3a, 0x62, 0x61, 0x64, 0x5f, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0
+atom_33:
+    .byte  0x3a, 0x6f, 0x75, 0x74, 0x5f, 0x6f, 0x66, 0x5f, 0x72, 0x61, 0x6e, 0x67, 0x65, 0
+atom_34:
+    .byte  0x3a, 0x75, 0x6e, 0x73, 0x75, 0x70, 0x70, 0x6f, 0x72, 0x74, 0x65, 0x64, 0
+atom_35:
+    .byte  0x3a, 0x62, 0x61, 0x64, 0x5f, 0x74, 0x61, 0x67, 0
+atom_36:
+    .byte  0x3a, 0x74, 0x6f, 0x6f, 0x5f, 0x6c, 0x6f, 0x6e, 0x67, 0
+atom_37:
+    .byte  0x3a, 0x75, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e, 0x5f, 0x66, 0x69, 0x65, 0x6c, 0x64, 0
+atom_38:
+    .byte  0x3a, 0x66, 0x6f, 0x72, 0x65, 0x69, 0x67, 0x6e, 0x5f, 0x61, 0x63, 0x74, 0x6f, 0x72, 0
+atom_39:
+    .byte  0x3a, 0x62, 0x61, 0x64, 0
+atom_40:
+    .byte  0x3a, 0x69, 0x6e, 0x74, 0x65, 0x67, 0x65, 0x72, 0
+atom_41:
+    .byte  0x3a, 0x66, 0x6c, 0x6f, 0x61, 0x74, 0
+atom_42:
+    .byte  0x3a, 0x62, 0x69, 0x6e, 0x61, 0x72, 0x79, 0
+atom_43:
+    .byte  0x3a, 0x6c, 0x69, 0x73, 0x74, 0
+atom_44:
+    .byte  0x3a, 0x74, 0x75, 0x70, 0x6c, 0x65, 0
+atom_45:
+    .byte  0x3a, 0x6d, 0x61, 0x70, 0
+atom_46:
+    .byte  0x3a, 0x61, 0x74, 0x6f, 0x6d, 0
+atom_47:
+    .byte  0x3a, 0x70, 0x69, 0x64, 0
+atom_48:
+    .byte  0x3a, 0x74, 0x72, 0x61, 0x69, 0x6c, 0x69, 0x6e, 0x67, 0x5f, 0x62, 0x79, 0x74, 0x65, 0x73, 0
+atom_49:
+    .byte  0x3a, 0x74, 0x6f, 0x6f, 0x5f, 0x6c, 0x61, 0x72, 0x67, 0x65, 0
+    .section .rodata
+    .p2align 3
+L_pa_table:
+    .word atom_0, 0
+    .word 11, 0
+    .word atom_1, 0
+    .word 12, 0
+    .word atom_2, 0
+    .word 3, 0
+    .word atom_3, 0
+    .word 7, 0
+    .word atom_4, 0
+    .word 15, 0
+    .word atom_5, 0
+    .word 13, 0
+    .word atom_6, 0
+    .word 9, 0
+    .word atom_7, 0
+    .word 8, 0
+    .word atom_8, 0
+    .word 7, 0
+    .word atom_9, 0
+    .word 10, 0
+    .word atom_10, 0
+    .word 10, 0
+    .word atom_11, 0
+    .word 10, 0
+    .word atom_12, 0
+    .word 12, 0
+    .word atom_13, 0
+    .word 12, 0
+    .word atom_14, 0
+    .word 13, 0
+    .word atom_15, 0
+    .word 7, 0
+    .word atom_16, 0
+    .word 7, 0
+    .word atom_17, 0
+    .word 7, 0
+    .word atom_18, 0
+    .word 6, 0
+    .word atom_19, 0
+    .word 10, 0
+    .word atom_20, 0
+    .word 11, 0
+    .word atom_21, 0
+    .word 6, 0
+    .word atom_22, 0
+    .word 10, 0
+    .word atom_23, 0
+    .word 9, 0
+    .word atom_24, 0
+    .word 13, 0
+    .word atom_25, 0
+    .word 7, 0
+    .word atom_26, 0
+    .word 16, 0
+    .word atom_27, 0
+    .word 17, 0
+    .word atom_28, 0
+    .word 18, 0
+    .word atom_29, 0
+    .word 11, 0
+    .word atom_30, 0
+    .word 9, 0
+    .word atom_31, 0
+    .word 10, 0
+    .word atom_32, 0
+    .word 12, 0
+    .word atom_33, 0
+    .word 13, 0
+    .word atom_34, 0
+    .word 12, 0
+    .word atom_35, 0
+    .word 8, 0
+    .word atom_36, 0
+    .word 9, 0
+    .word atom_37, 0
+    .word 14, 0
+    .word atom_38, 0
+    .word 14, 0
+    .word atom_39, 0
+    .word 4, 0
+    .word atom_40, 0
+    .word 8, 0
+    .word atom_41, 0
+    .word 6, 0
+    .word atom_42, 0
+    .word 7, 0
+    .word atom_43, 0
+    .word 5, 0
+    .word atom_44, 0
+    .word 6, 0
+    .word atom_45, 0
+    .word 4, 0
+    .word atom_46, 0
+    .word 5, 0
+    .word atom_47, 0
+    .word 4, 0
+    .word atom_48, 0
+    .word 15, 0
+    .word atom_49, 0
+    .word 10, 0
+
+
+    .section .rodata
+    .p2align 3
+L_i64_0:
+    .quad 1048576
+
+    .section .rodata
+    .p2align 3
+    .p2align 3
+L_str_0:
+    .word -1, -1
+    .word L_str_0_d, 0
+    .word 0, 0
+L_str_0_d:
+    .ascii ""
+    .byte 0
+    .p2align 3
+L_str_1:
+    .word -1, -1
+    .word L_str_1_d, 0
+    .word 1, 0
+L_str_1_d:
+    .ascii "\n"
+    .byte 0
+    .p2align 3
+L_str_2:
+    .word -1, -1
+    .word L_str_2_d, 0
+    .word 4, 0
+L_str_2_d:
+    .ascii "done"
+    .byte 0
+
+
