@@ -45,6 +45,17 @@
 //                         SP -> X0 = the value with every node of it that lies in the callee's frames
 //                         copied below this frame's floor (design §3.3 (b), §3.5; one pass on the board
 //                         when the copies fit this chunk, else a fresh chunk); the callee's chunks go back.
+//                         X3's high word = this frame's entry SP ([X29, #0]), for the write log.
+// The write log (rt_frame.S "The write log"; design_documents/write_ref_write_log.md): the word at
+// TP + 152 (VRG_WLOG) is the head of the list of ref cells that a write_ref stored a possibly younger
+// pointer into. The sites here read it and do their plain work when it is 0:
+//   wl_write_asm          after a write_ref's store: the cell is entered (silica_rt_wl_write)
+//   postcall_scalar_asm   after a call with a scalar result: the callee's entries are walked by
+//                         silica_rt_ev_frame_scalar before its frames are dropped
+//   dyn_release_call_asm  the release before a call is skipped while an older cell names a node of the
+//                         dynamic part (silica_rt_wl_frame_quiet)
+//   floor_reset_asm, wl_frame_drop_asm   a loop restart that drops the dynamic part unlinks the
+//                         frame's entries (silica_rt_wl_frame_drop)
 // Scratch: r10, r11 (and r8 as the store temp of the XS32 macro in the prologue, where r8 is dead).
 
 use arm_vr;
@@ -59,6 +70,10 @@ export epilogue_sp_restore/0;
 export dyn_alloc_asm/2;
 export precall_sp_save_asm/0;
 export postcall_sp_restore_asm/0;
+export postcall_scalar_asm/1;
+export dyn_release_call_asm/0;
+export wl_write_asm/2;
+export wl_frame_drop_asm/0;
 export adopt_asm/0;
 export ev_frame_asm/1;
 export floor_reset_asm/0;
@@ -103,6 +118,16 @@ fn arg_off_s() -> string {
 
 fn floor_off_s() -> string {
     arm_vr@xt_itos(vrg_floor_off())
+}
+
+// TP offset of the write log's head (rt_defs.h VRG_WLOG).
+fn wlog_off_s() -> string {
+    "152"
+}
+
+// r10 = the write log's head, and the branch to `label` when the log is empty.
+fn wlog_empty_branch(label: string) -> string {
+    concat(tp_ld("r10", wlog_off_s()), concat(ins("cmp", "r10, #0"), ins("beq.w", label)))
 }
 
 // ldr/str of a register block word through TP.
@@ -161,6 +186,46 @@ fn postcall_sp_restore_asm() -> string {
     concat(ins("XL32", "r11, SFP+8"), arm_vr@vr_put("SP", "r11", "r11"))
 }
 
+// After a call whose result is a frame-free scalar. With an empty write log: the plain restore above.
+// Otherwise the callee, or a frame it adopted, may have stored a pointer to one of its nodes into an
+// older ref cell: silica_rt_ev_frame_scalar (r10 = the pre-call SP, r11 = this frame's entry SP) runs
+// the evacuation with KIND 0 (the result in r0:r1 is a word it does not follow and answers as it came; a
+// float result is in the register block). It copies what the log's cells name under this frame's floor
+// and settles SP and the floor, or, with nothing to copy, clears the callee's frames and puts SP back to
+// the pre-call SP. X1 and X3 are written; they are dead after a call. `own_entry`: the frame never moves the auxiliary SP itself (a native
+// frame without frame allocations, native_machine nm_call_user), so its pre-call SP is its entry SP
+// [X29, #0]; that word then follows SP, so the next call's restore keeps what was copied. Local labels
+// 77 and 78 (vr_put uses 1 and 2).
+fn postcall_scalar_asm(own_entry: boolean) -> string {
+    p_word: string <- case own_entry of {
+        true -> "r10, SFP";
+        false -> "r10, SFP+8"
+    };
+    args: string <- concat(ins("XL32", p_word), ins("XL32", "r11, SFP"));
+    follow: string <- case own_entry of {
+        true -> concat(tp_ld("r11", vsp_off_s()), ins("XS32", "r11, SFP, r10"));
+        false -> ""
+    };
+    plain: string <- concat(ins("XL32", concat("r11, ", case own_entry of { true -> "SFP"; false -> "SFP+8" })), arm_vr@vr_put("SP", "r11", "r11"));
+    concat(concat(wlog_empty_branch("77f"), concat(args, concat(ins("bl", "silica_rt_ev_frame_scalar"), follow))), concat(ins("b.w", "78f"), concat("77:\n", concat(plain, "78:\n"))))
+}
+
+// After a write_ref's store (terms/term_message_copy wl_write_site_asm): r10 = the address of the words
+// written (`addr`: the instruction that puts it there, the cell or its payload), r11 = their descriptor
+// (`desc`: the instructions that load it, or 0 / 1), VRG_ARG = this frame's entry SP. Every register but
+// r10, r11 and lr is kept; the entry is a block of the frame's dynamic part, so the transient pushes
+// move down with SP (they are addressed relative to SP only).
+fn wl_write_asm(desc: string, addr: string) -> string {
+    concat(concat(ins("XL32", "r10, SFP"), tp_st("r10", arg_off_s())), concat(concat(desc, addr), ins("bl", "silica_rt_wl_write")))
+}
+
+// The frame's entries leave the write log (silica_rt_wl_frame_drop: VRG_ARG = the entry SP): at a loop
+// restart that drops the dynamic part of a frame whose parameters can carry no pointer. Nothing when the
+// log is empty. r10, r11 and lr only. Local label 79.
+fn wl_frame_drop_asm() -> string {
+    concat(wlog_empty_branch("79f"), concat(concat(ins("XL32", "r10, SFP"), tp_st("r10", arg_off_s())), concat(ins("bl", "silica_rt_wl_frame_drop"), "79:\n")))
+}
+
 // Adopt [SP, [X29, #8]) into this frame's dynamic part.
 fn adopt_asm() -> string {
     concat(ins("XL32", "r11, SFP+8"), concat(tp_st("r11", arg_off_s()), ins("bl", "silica_rt_adopt")))
@@ -181,6 +246,16 @@ fn dyn_release_asm() -> string {
     test: string <- concat(tp_ld("r11", floor_off_s()), concat(tp_ld("r10", vsp_off_s()), concat(ins("cmp", "r10, r11"), ins("bne.w", "3f"))));
     reset: string <- concat(ins("XL32", "r11, SFP"), concat(tp_st("r11", floor_off_s()), arm_vr@vr_put("SP", "r11", "r11")));
     concat(test, concat(reset, "3:\n"))
+}
+
+// The release above at a call site (`_dyr`). The rule that lists the call looks at names only; a node of
+// the dynamic part may still be named by an older ref cell a write_ref stored it into, here or in a
+// callee. With a write log that is not empty the runtime decides (silica_rt_wl_frame_quiet, VRG_ARG =
+// the entry SP -> 1 / 0): 0 means such a cell exists and the dynamic part is kept; 1 means the frame's
+// entries named its own cells only and are gone from the list. Local label 76; 3 is the release's end.
+fn dyn_release_call_asm() -> string {
+    ask: string <- concat(concat(ins("XL32", "r10, SFP"), tp_st("r10", arg_off_s())), concat(ins("bl", "silica_rt_wl_frame_quiet"), concat(tp_ld("r10", arg_off_s()), concat(ins("cmp", "r10, #0"), ins("beq.w", "3f")))));
+    concat(wlog_empty_branch("76f"), concat(ask, concat("76:\n", dyn_release_asm())))
 }
 
 // Memory is cleared when it is released (emitter_core frame_clear_on_return_asm). The auxiliary part:
@@ -215,13 +290,15 @@ fn machine_frame_clear_if_slots_asm() -> string {
 // pre-call SP; the runtime answers X0 = the value with its new nodes copied under this frame's floor.
 fn ev_frame_asm(label: string) -> string {
     desc: string <- concat(arm_vr@movsym("r10", concat(label, "_0")), concat(ins("ldr", "r2, [r10, #16]"), concat(ins("ldr", "r3, [r10, #20]"), concat(ins("ldr", "r4, [r10, #24]"), ins("ldr", "r5, [r10, #28]")))));
-    x3: string <- concat(ins("XL32", "r10, SFP+8"), concat(tp_st("r10", "0"), concat(ins("movw", "r10, #0"), tp_st("r10", "4"))));
+    // X3's high word: this frame's entry SP (the write log's pruning, rt_state.S rt_wl_keep)
+    x3: string <- concat(ins("XL32", "r10, SFP+8"), concat(tp_st("r10", "0"), concat(ins("XL32", "r10, SFP"), tp_st("r10", "4"))));
     concat(desc, concat(x3, ins("bl", "silica_rt_ev_frame")))
 }
 
-// The floor goes back to SP (a TCO restart that drops the iteration's dynamic part with its slabs).
+// The floor goes back to SP (a TCO restart that drops the iteration's dynamic part with its slabs). The
+// frame's write log entries go with it (wl_frame_drop_asm): they lay in what is dropped.
 fn floor_reset_asm() -> string {
-    concat(tp_ld("r11", vsp_off_s()), tp_st("r11", floor_off_s()))
+    concat(concat(tp_ld("r11", vsp_off_s()), tp_st("r11", floor_off_s())), wl_frame_drop_asm())
 }
 
 // SP = the floor (a TCO restart that keeps the dynamic part: only the transient pushes go).

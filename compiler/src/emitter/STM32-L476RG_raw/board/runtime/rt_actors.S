@@ -785,6 +785,8 @@ rt_publish_context:
     str     r1, [r9, #VRG_VSP]
     ldr     r1, [r0, #ACB_CTX_FLOOR]
     str     r1, [r9, #VRG_FLOOR]
+    ldr     r1, [r0, #ACB_CTX_WLOG]         // the context's write log (rt_frame.S "The write log")
+    str     r1, [r9, #VRG_WLOG]
     ldr     r1, [r0, #ACB_MCUR]
     cmp     r1, #0
     beq.w   9f
@@ -822,6 +824,8 @@ rt_publish_context:
     str     r2, [r0, #ACB_CTX_VSP]
     ldr     r2, [r9, #VRG_FLOOR]
     str     r2, [r0, #ACB_CTX_FLOOR]
+    ldr     r2, [r9, #VRG_WLOG]
+    str     r2, [r0, #ACB_CTX_WLOG]
     MOV32   r2, silica_rt_cores
     str     r1, [r2, #CORE_CURRENT]
     mov     r4, r1
@@ -1825,6 +1829,8 @@ rt_publish_context:
     ldr     r1, [r0, #CH_TOP]
     str     r1, [r4, #ACB_CTX_VSP]
     str     r1, [r4, #ACB_CTX_FLOOR]
+    movw    r1, #0                          // a fresh context has an empty write log
+    str     r1, [r4, #ACB_CTX_WLOG]
     mov     r0, r4
     MOV32   r1, silica_rt_actor_landing
     ldr     r2, [r4, #ACB_MCUR]
@@ -2023,6 +2029,7 @@ rt_publish_context:
     str     r0, [r4, #ACB_RSLOT + 4]
     str     r0, [r4, #ACB_SDESC]
     str     r0, [r4, #ACB_SDESC + 4]
+    str     r0, [r9, #VRG_WLOG]             // a dispatch starts with an empty write log (rt_frame.S "The write log")
     ldr     r0, [r9, #VRG_VSP]
     str     r0, [sp, #0]
     ldr     r0, [r5, #MSG_PAYLOAD]
