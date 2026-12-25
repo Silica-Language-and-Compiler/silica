@@ -22,18 +22,23 @@
 //
 // Silica has no generic functions, and a call spells its types, so the call is expanded here, on
 // the tokens, before parsing: `map[T, U, S]` becomes the name of a function made for those three
-// types, and the functions (five small ones, below) are added at the end of the unit, once for
-// each distinct (T, U, S) the unit uses. Every later stage sees ordinary functions and an ordinary
-// call, so map needs nothing from the type checker, the SIR generator or any emitter, and works on
-// every target.
+// types, and the functions (two, below) are added at the end of the unit, once for each distinct
+// (T, U, S) the unit uses. Every later stage sees ordinary functions and an ordinary call.
 //
-//     __silica_map_K(xs, f)             the call: run, then rev
-//     __silica_map_K_run(xs, f, acc)    f on each element, results prepended: the mapped list reversed
-//     __silica_map_K_rev(ys, acc)       reverses it
-//     __silica_map_K_nil()              empty[U, S]()
-//     __silica_map_K_cons(y, rest)      prepend[U, S](y, rest)
+//     __silica_map_K(xs, f)             the call: the loop, started with no result yet
+//     __silica_map_K_run(st, f, out)    the loop, a tail call to itself for each element
 //
-// Both walks are tail calls, so the stack does not grow with the list. A unit that does not call
+// The loop is made of six builtins that only these functions can name (type_checker_lists
+// is_map_internal_name: their names hold a '%', which is not a character of an identifier). On its
+// first turn the loop makes the result list, with room for every element in one block and no element
+// in it yet (map%new), and a private copy of the source list's handle (map%begin). Each turn calls f on
+// the first element of that copy, stores the result as the result list's next element (map%put), and
+// steps the copy to its tail in place (map%next). So the whole map allocates the result once and
+// nothing for each element, and applies f first element first. Both the result and the copy are
+// made inside the loop function's own frame: an element that is a pointer is then never stored into a
+// chunk of an older frame.
+//
+// The loop is a tail call, so the stack does not grow with the list. A unit that does not call
 // map gets its tokens back untouched. `map` after `@` or `.` (another module's function, a field)
 // and `map` that is not followed by `[ ... ] (` are left alone.
 
@@ -193,19 +198,32 @@ fn walk(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: 
     }
 }
 
-// The five functions for one (t, u, s), as source text.
+// The two functions for one (t, u, s), as source text. The names map_nil, map_count, map_begin, map_next,
+// map_new and map_put stand for the pieces: push_helper turns each into the builtin's real name, which
+// has a '%' where the '_' is (same length, so the offsets of the tokens after it still hold).
 fn helper_text(number: int64, t: string, u: string, s: string) -> string {
     name: string <- concat("__silica_map_", int_text(number));
     list_t: string <- concat(concat(concat(concat("List[", t), ", "), s), "]");
     list_u: string <- concat(concat(concat(concat("List[", u), ", "), s), "]");
     fn_t: string <- concat(concat(concat("fn(", t), ") -> "), u);
-    targs: string <- concat(concat(concat(concat("[", u), ", "), s), "]");
-    nil_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_nil() -> "), list_u), " {\n    sequence proc["), s), "]\n        r: "), list_u), " <- empty"), targs), "()\n    produces\n        pure r\n    end\n}\n");
-    cons_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_cons(y: "), u), ", rest: "), list_u), ") -> "), list_u), " {\n    sequence proc["), s), "]\n        r: "), list_u), " <- prepend"), targs), "(y, rest)\n    produces\n        pure r\n    end\n}\n");
-    run_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_run(xs: "), list_t), ", f: "), fn_t), ", acc: "), list_u), ") -> "), list_u), " {\n    case xs.is_nil of {\n        true -> acc;\n        false -> {\n            y: "), u), " <- f(xs.head);\n            "), name), "_run(xs.tail, f, "), name), "_cons(y, acc))\n        }\n    }\n}\n");
-    rev_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_rev(ys: "), list_u), ", acc: "), list_u), ") -> "), list_u), " {\n    case ys.is_nil of {\n        true -> acc;\n        false -> "), name), "_rev(ys.tail, "), name), "_cons(ys.head, acc))\n    }\n}\n");
-    top_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "(xs: "), list_t), ", f: "), fn_t), ") -> "), list_u), " {\n    reversed: "), list_u), " <- "), name), "_run(xs, f, "), name), "_nil());\n    "), name), "_rev(reversed, "), name), "_nil())\n}\n");
-    concat(concat(concat(concat(nil_fn, cons_fn), run_fn), rev_fn), top_fn)
+    targs: string <- concat(concat(concat(concat("[", t), ", "), s), "]");
+    uargs: string <- concat(concat(concat(concat("[", u), ", "), s), "]");
+    run_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_run(st: "), list_t), ", f: "), fn_t), ", out: "), list_u), ") -> "), list_u), " {\n    case st.is_nil of {\n        true -> out;\n        false -> {\n            o: "), list_u), " <- case out.is_nil of {\n                true -> map_new"), uargs), "(map_count"), targs), "(st));\n                false -> out\n            };\n            s: "), list_t), " <- case out.is_nil of {\n                true -> map_begin"), targs), "(st);\n                false -> st\n            };\n            y: "), u), " <- f(s.head);\n            "), name), "_run(map_next"), targs), "(s), f, map_put"), uargs), "(y, o))\n        }\n    }\n}\n");
+    top_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "(xs: "), list_t), ", f: "), fn_t), ") -> "), list_u), " {\n    "), name), "_run(xs, f, map_nil"), uargs), "())\n}\n");
+    concat(run_fn, top_fn)
+}
+
+// A piece's stand-in name in the helper text -> the builtin's name; any other lexeme is itself.
+fn piece_lexeme(lexeme: string) -> string {
+    case lexeme of {
+        "map_nil" -> "map%nil";
+        "map_count" -> "map%count";
+        "map_begin" -> "map%begin";
+        "map_next" -> "map%next";
+        "map_new" -> "map%new";
+        "map_put" -> "map%put";
+        _: string -> lexeme
+    }
 }
 
 // toks: a tokenized helper text as the lexer leaves it, last token first with eof (or a lexical
@@ -218,7 +236,7 @@ fn push_helper(toks: List[{ kind: int64, lexeme: string, location: { file: strin
         true -> out;
         false -> case toks.head.kind == lexer_token_kind@token_kind_eof() of {
             true -> push_helper(toks.tail, location, base, out);
-            false -> lexer_runner@cons_token(lexer_core@make_token(toks.head.kind, toks.head.lexeme, { file: location.file, line: location.line, column: location.column, offset: base + toks.head.location.offset }), push_helper(toks.tail, location, base, out))
+            false -> lexer_runner@cons_token(lexer_core@make_token(toks.head.kind, case toks.head.kind == lexer_token_kind@token_kind_identifier() of { true -> piece_lexeme(toks.head.lexeme); false -> toks.head.lexeme }, { file: location.file, line: location.line, column: location.column, offset: base + toks.head.location.offset }), push_helper(toks.tail, location, base, out))
         }
     }
 }

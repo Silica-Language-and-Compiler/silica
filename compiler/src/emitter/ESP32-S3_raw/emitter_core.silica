@@ -994,7 +994,7 @@ fn body_has_bl_producing_prim(term: { nodes: List[{ kind: int64, type_name: stri
         true -> false;
         false -> case sir_term_root_node(term).kind of {
             4 -> true;
-            6 -> case prims_actors@is_actor_prim(sir_term_root_node(term).name) or prims_memory@is_memory_prim(sir_term_root_node(term).name) or sir_term_root_node(term).name == "list_length" or sir_term_root_node(term).name == "list_cons" or record_make_link_promotes_field(term) of {
+            6 -> case prims_actors@is_actor_prim(sir_term_root_node(term).name) or prims_memory@is_memory_prim(sir_term_root_node(term).name) or sir_term_root_node(term).name == "list_length" or sir_term_root_node(term).name == "list_cons" or sir_term_root_node(term).name == "list_map" or record_make_link_promotes_field(term) of {
                 true -> true;
                 false -> case body_has_bl_producing_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
                     true -> true;
@@ -1490,7 +1490,7 @@ fn fs_subtree_has_user_call(t: { nodes: List[{ kind: int64, type_name: string, v
             2 -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) };
             3 -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) };
             5 -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) };
-            6 -> case sir_term_root_node(t).name == "list_cons" or sir_term_root_node(t).name == "string_concat" of {
+            6 -> case sir_term_root_node(t).name == "list_cons" or sir_term_root_node(t).name == "list_map" or sir_term_root_node(t).name == "string_concat" of {
                 true -> true;
                 false -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) }
             };
@@ -2111,12 +2111,27 @@ fn lr_vr_regs(param_types: string, idx: int64, n: int64) -> string {
     }
 }
 
+// A loop that fills a list in place (map: parser/list_map_expand, the map_put piece of prims_list) keeps
+// its dynamic part and is never reclaimed. Its result list is one block made on the loop's first turn,
+// with room for every element, and each turn stores the next element at an address worked out from the
+// block's start. The reclaim would evacuate that list as the descriptors see it, the elements stored so
+// far and nothing after them, and the next turn would then store past the copy.
+fn lr_fills_list_in_place(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case nodes.head.kind == 6 and nodes.head.name == "list_cons" and nodes.head.value == "map_put" of {
+            true -> true;
+            false -> lr_fills_list_in_place(nodes.tail)
+        }
+    }
+}
+
 // Whether a VR-path TCO loop reclaims: it keeps its dynamic part, its parameter list holds exactly one
 // type a parameter (tco_param_pieces; a sum spelled without spaces over-splits and keeps the old
 // behaviour) and every general-register parameter's type is described.
 fn lr_vr_reclaims(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, tco_on: boolean) -> boolean {
     n: int64 <- fs_count_params(fn_val.param_names);
-    case tco_on and n > 0 and tco_param_pieces(fn_val.param_types, 0) == n and tco_params_frame_free(fn_val.param_types, n, 0) == false of {
+    case tco_on and n > 0 and tco_param_pieces(fn_val.param_types, 0) == n and tco_params_frame_free(fn_val.param_types, n, 0) == false and lr_fills_list_in_place(fn_val.body.nodes) == false of {
         false -> false;
         true -> lr_types_described(lr_vr_types(fn_val.param_types, 0, n), 0)
     }
@@ -2316,7 +2331,7 @@ fn frame_clear_on_return_asm(fn_val: { name: string, return_type: string, effect
 
 fn frame_allocating_prim(name: string) -> boolean {
     name == "alloc_ref" or name == "alloc_rec" or name == "alloc_buf" or name == "string_concat" or name == "string_substring" or name == "string_substring_until_char"
-        or name == "list_cons" or name == "list_remove_head"
+        or name == "list_cons" or name == "list_remove_head" or name == "list_map"
         // The transport prims whose runtime routine builds a string in the frame's dynamic part
         // (board/runtime/rt_transport.S through silica_rt_frame_alloc; terms/prims/prims_transport).
         or name == "tr_byte_slice" or name == "tr_bytes_of" or name == "tr_join_bytes" or name == "tr_atom_name"
@@ -3110,7 +3125,7 @@ fn function_needs_callee_saved_x19_x20_frame(fn_val: { name: string, return_type
 // are deliberately absent: they hand back existing memory rather than making any.
 fn prim_allocates(name: string) -> boolean {
     name == "string_concat" or name == "string_substring" or name == "string_substring_until_char"
-        or name == "list_cons" or name == "tuple_make" or name == "record_make"
+        or name == "list_cons" or name == "list_map" or name == "tuple_make" or name == "record_make"
         or name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "alloc_buf" or name == "build"
         or prims_actors@is_actor_prim(name)
 }
@@ -3707,12 +3722,20 @@ fn main_returns_float16(name: string, return_type: string) -> boolean {
 // (terms/prims/prims_transport.silica over board/runtime/rt_transport.S); file io has no filesystem
 // on bare metal.
 fn unsupported_prim_reason(prim_name: string) -> string {
+    // fast_map: sir_target_verify asks a second time with "list_map:<element type>;<kernel>", and the
+    // chip's vector instructions decide (prims_list list_map_pie_reason).
+    case starts_with(prim_name, "list_map:") of {
+        true -> prims_list@list_map_pie_reason(substring(prim_name, 9, length_bytes(prim_name)));
+        false -> unsupported_prim_reason_by_name(prim_name)
+    }
+}
+
+fn unsupported_prim_reason_by_name(prim_name: string) -> string {
     case prim_name of {
         "main.read_lines" -> "ESP32-S3: file io is not supported on this target (no filesystem on bare metal)";
         "main.file_exists" -> "ESP32-S3: file io is not supported on this target (no filesystem on bare metal)";
         "main.delete_file" -> "ESP32-S3: file io is not supported on this target (no filesystem on bare metal)";
         "main.append_file" -> "ESP32-S3: file io is not supported on this target (no filesystem on bare metal)";
-        "list_map" -> "ESP32-S3: fast_map runs its function on the processor's vector unit, and this target's processor has none: use map, which applies the function to one element at a time";
         _: string -> ""
     }
 }

@@ -50,6 +50,7 @@ export chunk_elem_slot_bytes_from_list_t/1;
 export list_elem_type_from_list_t/1;
 export chunk_data_bytes_from_list_t/1;
 export list_elem_is_inline_aggregate/1;
+export emit_list_map_piece/4;
 
 
 // Local SIRTerm arena helpers (sir_ast node accessors are not exported).
@@ -498,7 +499,10 @@ fn emit_list_cons(term: { nodes: List[{ kind: int64, type_name: string, value: s
         true -> "";
         false -> concat(concat("    MOV ", dest), ", X0\n")
     };
-    concat(box_asm, concat(concat(concat(concat(concat(concat(ptr_flag, mov_cd), frame), mov_es), agg_flag), bl), mov_d))
+    case sir_term_root_node(term).value == "map_put" of {
+        true -> concat(box_asm, emit_list_map_put(et, dest));
+        false -> concat(box_asm, concat(concat(concat(concat(concat(concat(ptr_flag, mov_cd), frame), mov_es), agg_flag), bl), mov_d))
+    }
 }
 
 // X9 = list handle pointer.  Dereference handle → chunk → cursor → element.
@@ -587,7 +591,12 @@ fn emit_list_remove_head(term: { nodes: List[{ kind: int64, type_name: string, v
         true -> "";
         false -> concat(concat("    MOV ", dest), ", X0\n")
     };
-    concat(concat(setup, bl), mov_d)
+    case sir_term_root_node(term).value of {
+        "map_begin" -> emit_list_map_piece("map_begin", dest, es, cd);
+        "map_next" -> emit_list_map_piece("map_next", dest, es, cd);
+        "map_new" -> emit_list_map_piece("map_new", dest, chunk_elem_slot_bytes_from_list_t(sir_term_root_node(term).type_name), chunk_data_bytes_from_list_t(sir_term_root_node(term).type_name));
+        _: string -> concat(concat(setup, bl), mov_d)
+    }
 }
 
 // X9 = list handle.  Length is memoized at handle[0].  O(1).
@@ -854,6 +863,65 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
             concat(concat(concat(concat(pre, handle), hoist), concat(concat("71:\n    LDR Q31, [X2]\n", body), post)), mov_d)
         }
     }
+}
+
+// ---- map: the pieces of parser/list_map_expand --------------------------------------------------------
+//
+// map[T, U, S](xs, f) is a loop written in Silica (list_map_expand) over four prims, which reach this
+// emitter as list_remove_head with the value map_begin, map_next or map_new, and list_cons with the
+// value map_put, so that every pass treats them as the list prims they resemble:
+//   map_begin  X9 = a list            -> a private copy of its handle (32 bytes), or 0 for the empty list
+//   map_next   X9 = that copy         -> the copy stepped to its tail in place, or 0 at the end
+//   map_new    X9 = n (> 0)           -> a handle and the chunks for n elements in one frame block
+//                                        (as fast_map makes), holding no element yet: length 0
+//   map_put    X1 = element, X2 = it  -> the element stored as the next one, the length one more
+// The result list is filled from its first element to its last, so at every step it is a well-formed
+// list of the elements stored so far: element k is at byte cursor + k * slot of the chunk run, and a
+// chunk is linked to the one before it when its first slot is written.
+// Local labels 61-66 are this code's own.
+
+fn lmp_dest(dest: string, src: string) -> string {
+    case dest == src of {
+        true -> "";
+        false -> concat(concat(concat(concat("    MOV ", dest), ", "), src), "\n")
+    }
+}
+
+fn emit_list_map_piece(what: string, dest: string, es: int64, cd: int64) -> string {
+    es_s: string <- atom_table@int64_to_decimal_string(es);
+    cd_s: string <- atom_table@int64_to_decimal_string(cd);
+    case what of {
+        "map_begin" -> concat("    CBZ X9, 61f\n    MOV X16, #32\n    BL L_dyn_alloc\n    LDP X10, X11, [X9]\n    STP X10, X11, [X16]\n    LDR X10, [X9, #16]\n    STP X10, XZR, [X16, #16]\n    MOV X9, X16\n61:\n", lmp_dest(dest, "X9"));
+        "map_next" -> concat(concat(concat(concat(concat(concat("    CBZ X9, 62f\n    LDP X10, X11, [X9]\n    SUBS X10, X10, #1\n    B.EQ 63f\n    STR X10, [X9]\n    LDR X10, [X9, #16]\n    ADD X10, X10, #", es_s), "\n    CMP X10, #"), cd_s), "\n    B.LO 64f\n    LDR X11, [X11, #"), cd_s), concat("]\n    STR X11, [X9, #8]\n    MOV X10, #0\n64:\n    STR X10, [X9, #16]\n    B 62f\n63:\n    MOV X9, #0\n62:\n", lmp_dest(dest, "X9")));
+        _: string -> case cd == 16 of {
+            // X10 = the bytes of all elements, X11 = chunks, then the cursor of the first chunk.
+            true -> concat(concat(concat("    MOV X11, #", es_s), "\n    MUL X10, X9, X11\n    ADD X11, X10, #15\n    LSR X11, X11, #4\n    LSL X16, X11, #5\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n    LSL X11, X11, #4\n    SUB X11, X11, X10\n    ADD X10, X16, #32\n    STR XZR, [X16]\n    STR X10, [X16, #8]\n    STP X11, XZR, [X16, #16]\n    STR XZR, [X10, #16]\n    STR X11, [X10, #24]\n"), lmp_dest(dest, "X16"));
+            // One element a chunk: n chunks of cd + 16 bytes, the block rounded to 16.
+            false -> concat(concat(concat(concat(var@mov_imm_wide("X10", cd + 16), "    MUL X16, X9, X10\n    ADD X16, X16, #47\n    AND X16, X16, #0xFFFFFFFFFFFFFFF0\n    BL L_dyn_alloc\n    ADD X10, X16, #32\n    STR XZR, [X16]\n    STR X10, [X16, #8]\n    STP XZR, XZR, [X16, #16]\n    ADD X11, X10, #"), cd_s), "\n    STP XZR, XZR, [X11]\n"), lmp_dest(dest, "X16"))
+        }
+    }
+}
+
+// X1 = the element (a word, or the address of an element kept inline), X2 = the list map_new made.
+fn emit_list_map_put(et: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(et);
+    cd: int64 <- chunk_data_bytes(et);
+    es_s: string <- atom_table@int64_to_decimal_string(es);
+    // X3 = elements so far, X4 = the slot. A chunk's first slot links it to the chunk before.
+    slot: string <- case cd == 16 of {
+        true -> concat(concat("    LDP X3, X4, [X2]\n    LDR X5, [X2, #16]\n    MOV X6, #", es_s), "\n    MADD X5, X3, X6, X5\n    LSR X6, X5, #4\n    AND X5, X5, #15\n    ADD X4, X4, X6, LSL #5\n    ADD X4, X4, X5\n    CBNZ X5, 65f\n    CBZ X6, 65f\n    SUB X7, X4, #16\n    STR X4, [X7]\n    STP XZR, XZR, [X4, #16]\n65:\n");
+        false -> concat(concat(concat(concat("    LDP X3, X4, [X2]\n", var@mov_imm_wide("X6", cd + 16)), "    MADD X4, X3, X6, X4\n    ADD X7, X4, #"), atom_table@int64_to_decimal_string(cd)), "\n    STP XZR, XZR, [X7]\n    CBZ X3, 65f\n    SUB X7, X4, #16\n    STR X4, [X7]\n65:\n")
+    };
+    store: string <- case list_elem_is_inline_aggregate(et) of {
+        true -> concat(concat("    MOV X5, #0\n66:\n    LDR X6, [X1, X5]\n    STR X6, [X4, X5]\n    ADD X5, X5, #8\n    CMP X5, #", es_s), "\n    B.LO 66b\n");
+        false -> case es of {
+            1 -> "    STRB W1, [X4]\n";
+            2 -> "    STRH W1, [X4]\n";
+            4 -> "    STR W1, [X4]\n";
+            _: int64 -> "    STR X1, [X4]\n"
+        }
+    };
+    concat(concat(concat(slot, store), "    ADD X3, X3, #1\n    STR X3, [X2]\n"), lmp_dest(dest, "X2"))
 }
 
 fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
