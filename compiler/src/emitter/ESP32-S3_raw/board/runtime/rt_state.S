@@ -53,7 +53,7 @@
 //   silica_rt_reply_place(X0 value, X1 desc) -> X0 the copy's root in the blocked caller's auxiliary chain
 //   silica_rt_state_install(acb, value lo, value hi, desc) -> 0 (the root stored at ACB_STATE)
 //   silica_rt_state_dispatch_end(acb, new lo, new hi) -> a2:a3 the root for ACB_STATE
-//   silica_rt_frame_measure(value, kind, aux, p, C0) -> bytes (rounded to 16)   (rt_frame.S)
+//   silica_rt_frame_measure(value, kind, aux, p, C0, log) -> bytes (rounded to 16), the log's state   (rt_frame.S)
 //   silica_rt_frame_copy(value lo, hi, kind, aux, dest, p) -> a2:a3 the root        (rt_frame.S)
 
 #define VRG_VSP          112
@@ -62,6 +62,8 @@
 #define VRG_ACHUNK       132
 #define VRG_FLOOR        140
 #define VRG_CCB          144
+#define VRG_WLHEAD       152     // the write log of the running context (rt_frame.S "The write log")
+#define VRG_WLOWNER      156
 #define VRG_BLOCK_SIZE   192
 
 #define CH_NEXT          0
@@ -136,6 +138,9 @@
 #define CCB_NODES        44
 #define CCB_PASS         48
 #define CCB_BLOCK        52      // the heap block a bump copy fills (a mailbox buffer), 0 none: rt_copy_fail frees it
+#define CCB_WL           56      // a frame evacuation's write-log walk (silica_rt_frame_measure sets it at every call;
+                                 //   rt_frame.S "The write log"): 0 none, 1 the entries are roots too, 2 an entry the
+                                 //   descriptors cannot follow was met
 #define CCB_SIZE         64
 
 #define TAB_CAP          0
@@ -1889,8 +1894,20 @@ rt_frame_root_desc:
     retw
     .size   rt_frame_root_desc, . - rt_frame_root_desc
 
-// silica_rt_frame_measure(a2 = value, a3 = kind, a4 = aux, a5 = p, a6 = C0) -> a2 = bytes rounded to 16.
+// silica_rt_frame_measure(a2 = value, a3 = kind, a4 = aux, a5 = p, a6 = C0, a7 = 1 when the write log is
+// walked too, else 0) -> a2 = bytes rounded to 16, a3 = the log's state (CCB_WL: 0 not walked or empty
+// now, 1 walked, 2 an entry the descriptors cannot follow was met: the caller keeps the callee's frame).
 // An old aggregate root is not a node to copy, but its words are followed (rt_frame_root_desc).
+// The write log (rt_frame.S "The write log"; a7 = 1): after the root, every entry of the running
+// context's log (VRG_WLHEAD; an entry is four words: the address of the words a write_ref wrote, their
+// descriptor, the next entry, a spare word). An entry whose words lie in the callee's range (new under
+// the frame rule) is unlinked: the cell dies with the callee, or is copied with the result and its value
+// with it. Any other entry's words are followed exactly as an old aggregate root's are, with the same
+// table, so a node the result and a cell share is one copy; and an entry that itself lies in the callee's
+// range adds its 16 bytes: the copy pass moves it with the nodes. Frame registers a5-a7 are free once the
+// control block holds p and C0. An entry whose words ARE the result root that was followed in place
+// (frame local [12]) is not followed again: a second visit would find the first one's copies, which
+// are new under the frame rule too, and copy them once more than the measure counted.
     .align  4
     .global silica_rt_frame_measure
     .type   silica_rt_frame_measure, @function
@@ -1906,6 +1923,9 @@ silica_rt_frame_measure:
     call8   rt_ccb_reset
     s32i    a5, a10, CCB_P
     s32i    a6, a10, CCB_C0
+    s32i    a7, a10, CCB_WL
+    movi    a8, 0
+    s32i    a8, a1, 12                  // [12] the root when its words are followed in place, else 0
     l32i    a10, a1, 0
     l32i    a11, a1, 4
     l32i    a12, a1, 8
@@ -1913,18 +1933,57 @@ silica_rt_frame_measure:
     beqz    a10, 1f
     mov     a11, a10
     l32i    a10, a1, 0
+    s32i    a10, a1, 12
     call8   rt_sm_fields                // an old aggregate root: its words
     j       2f
 1:  l32i    a10, a1, 0
     l32i    a11, a1, 4
     l32i    a12, a1, 8
     call8   rt_sm_val
-2:  call8   rt_tab_drop
+2:  call8   rt_ccb
+    mov     a7, a10                     // a7 = the control block
+    l32i    a8, a7, CCB_WL
+    beqz    a8, 29f
+    rur     a8, threadptr
+    movi    a6, VRG_WLHEAD
+    add     a6, a6, a8                  // a6 = the word that names the entry (the head, then a next word)
+21: l32i    a5, a6, 0                   // a5 = the entry
+    beqz    a5, 27f
+    l32i    a10, a5, 0
+    call8   rt_is_old
+    bnez    a10, 22f
+    l32i    a8, a5, 8                   // its words are in the callee's range: the entry is unlinked
+    s32i    a8, a6, 0
+    j       21b
+22: l32i    a4, a5, 4                   // the descriptor of the words (0 or 1: none)
+    bgeui   a4, 2, 23f
+    movi    a8, 2
+    s32i    a8, a7, CCB_WL
+    j       24f
+23: l32i    a10, a5, 0
+    l32i    a8, a1, 12
+    beq     a10, a8, 25f                // the result root's own words: followed above, once
+    mov     a11, a4
+    call8   rt_sm_fields                // the cell's words, as an old aggregate root's
+25: mov     a10, a5
+    call8   rt_is_old
+    bnez    a10, 24f
+    movi    a10, 16                     // the entry lies in the callee's range: it moves with the nodes
+    call8   rt_sm_add
+24: addi    a6, a5, 8
+    j       21b
+27: rur     a8, threadptr
+    l32i    a9, a8, VRG_WLHEAD
+    bnez    a9, 29f
+    s32i    a9, a8, VRG_WLOWNER         // every entry went: no log and no owner
+    s32i    a9, a7, CCB_WL
+29: call8   rt_tab_drop
     call8   rt_ccb
     l32i    a2, a10, CCB_TOTAL
     addi    a2, a2, 15
     movi    a8, -16
     and     a2, a2, a8
+    l32i    a3, a10, CCB_WL
     retw
     .size   silica_rt_frame_measure, . - silica_rt_frame_measure
 
@@ -1944,6 +2003,12 @@ silica_rt_frame_copy_delta:
     .size   silica_rt_frame_copy_delta, . - silica_rt_frame_copy_delta
 
 // silica_rt_frame_copy(a2:a3 = value, a4 = kind, a5 = aux, a6 = dest low, a7 = p) -> a2:a3 the root.
+// The write log, when the measure walked it (CCB_WL 1, cleared here): after the root, each entry in the
+// measure's order. The words it names are copied back in place (rt_sc_fields with the source as the
+// destination: the cell stays, the callee's nodes its words name are placed with the result's), and the
+// list is rebuilt: an entry in the callee's range is placed like a node (16 bytes) and linked by the
+// address it will have, any other is linked where it is. a2:a3 hold the root across the loop; a4-a7 are
+// its registers (the next entry is read before the entry's link word is written).
     .align  4
     .global silica_rt_frame_copy
     .type   silica_rt_frame_copy, @function
@@ -1974,6 +2039,7 @@ silica_rt_frame_copy:
     call8   rt_sc_fields
     l32i    a2, a1, 0
     l32i    a3, a1, 4
+    s32i    a2, a1, 8                   // [8] from here: the root whose words were copied in place, else 0
     j       2f
 1:  l32i    a10, a1, 0
     l32i    a11, a1, 4
@@ -1982,7 +2048,47 @@ silica_rt_frame_copy:
     call8   rt_sc_val
     mov     a2, a10
     mov     a3, a11
-2:  call8   rt_tab_drop
+    movi    a8, 0
+    s32i    a8, a1, 8
+2:  call8   rt_ccb
+    l32i    a8, a10, CCB_WL
+    bnei    a8, 1, 39f
+    movi    a8, 0
+    s32i    a8, a10, CCB_WL
+    rur     a8, threadptr
+    movi    a6, VRG_WLHEAD
+    add     a6, a6, a8                  // a6 = the link word being filled (the head first)
+    l32i    a5, a6, 0                   // a5 = the entry
+31: beqz    a5, 38f
+    l32i    a7, a5, 8                   // a7 = the next entry
+    l32i    a10, a5, 0
+    l32i    a8, a1, 8
+    beq     a10, a8, 34f                // the result root's own words: copied above, once
+    mov     a11, a10
+    l32i    a12, a5, 4
+    call8   rt_sc_fields                // the cell's words: each copy stored back in place
+34: mov     a10, a5
+    call8   rt_is_old
+    bnez    a10, 32f
+    movi    a10, 16                     // the entry is in the callee's range: it is placed with the nodes
+    call8   rt_place
+    l32i    a8, a5, 0
+    s32i    a8, a10, 0
+    l32i    a8, a5, 4
+    s32i    a8, a10, 4
+    movi    a8, 0
+    s32i    a8, a10, 8
+    s32i    a8, a10, 12
+    s32i    a11, a6, 0                  // linked by its final address
+    addi    a6, a10, 8
+    j       33f
+32: s32i    a5, a6, 0                   // an entry of an older frame stays where it is
+    addi    a6, a5, 8
+33: mov     a5, a7
+    j       31b
+38: movi    a8, 0
+    s32i    a8, a6, 0                   // the end of the list
+39: call8   rt_tab_drop
     retw
     .size   silica_rt_frame_copy, . - silica_rt_frame_copy
 
@@ -2059,6 +2165,13 @@ silica_rt_state_dispatch_end:
     beqz    a6, 5f
     l32i    a8, a2, ACB_SPOLICY
     bbsi    a8, 8, 5f
+    // The write log is not empty (rt_frame.S "The write log"): during this dispatch a write_ref stored a
+    // pointer to a frame node into an older cell, which may be a node of the state chain. The proven path
+    // keeps chain nodes without following them, so that pointer would outlive the frame: the whole live
+    // state is copied instead, as for an unproven behaviour.
+    rur     a8, threadptr
+    l32i    a8, a8, VRG_WLHEAD
+    bnez    a8, 5f
     // the proven path: evacuate the new nodes into the chain
     mov     a10, a2
     call8   silica_rt_state_chain_init
