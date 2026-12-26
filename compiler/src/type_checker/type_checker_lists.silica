@@ -30,6 +30,8 @@ export is_reduce_element_type/1;
 export is_map_element_type/1;
 export format_list_type_from_parts/2;
 export parse_generic_ts/1;
+export fast_map_generic_parts/1;
+export is_map_result_type/1;
 export parse_list_type_params/1;
 export list_types_compatible/2;
 export list_element_type_from_list_type/1;
@@ -560,6 +562,18 @@ fn parse_generic_ts(value: string) -> (string, string) {
     }
 }
 
+// fast_map[T, U, S](xs, f): the three type arguments (T the element type of xs, U the element type of the
+// result, S the memory space). U is "" for the two-type form fast_map[T, S], whose result has the element
+// type T.
+fn fast_map_generic_parts(value: string) -> (string, string, string) {
+    (elem: string, rest: string) <- parse_generic_ts(value);
+    comma_pos: int64 <- find_first_comma_depth0_list(rest, 0, 0);
+    case comma_pos >= length_bytes(rest) of {
+        true -> (elem, "", rest);
+        false -> (elem, strip_spaces_list(substring(rest, 0, comma_pos)), strip_leading_comma_spaces(substring(rest, comma_pos + 1, length_bytes(rest))))
+    }
+}
+
 // Find first space at depth 0; depth increases for (, [, {; decreases for ), ], }.
 fn find_first_space_depth0_list(s: string, i: int64, depth: int64) -> int64 {
     case i >= length_bytes(s) of {
@@ -621,6 +635,12 @@ fn is_map_element_type(elem: string) -> boolean {
     }
 }
 
+// The element types a fast_map[T, U, S] result may have: the types with vector lanes, and boolean (a
+// comparison's lanes; a List[boolean] element is one 8-byte word holding 0 or 1).
+fn is_map_result_type(elem: string) -> boolean {
+    is_map_element_type(elem) or elem == "boolean"
+}
+
 // fast_reduce[T, S](xs, init, f) combines the elements on the vector unit in an order that is not first
 // to last, so only the integer types qualify: integer addition and multiplication wrap and give the same
 // result in any order, float addition and multiplication do not.
@@ -656,7 +676,18 @@ fn infer_list_primitive_return(expr: { nodes: List[{ kind: int64, value: string,
     case node.kind == 4 of {
         false -> "";
         true -> {
-            (elem: string, space: string) <- parse_generic_ts(node.value);
+            (elem0: string, space0: string) <- parse_generic_ts(node.value);
+            // fast_map[T, U, S] answers a List[U, S].
+            (_: string, map_u: string, map_s: string) <- fast_map_generic_parts(node.value);
+            is_typed_map: boolean <- node.name == "fast_map" and length_bytes(map_u) > 0;
+            elem: string <- case is_typed_map of {
+                true -> map_u;
+                false -> elem0
+            };
+            space: string <- case is_typed_map of {
+                true -> map_s;
+                false -> space0
+            };
             list_t: string <- format_list_type_from_parts(elem, space);
             case node.name == "list_at" of {
                     true -> elem;

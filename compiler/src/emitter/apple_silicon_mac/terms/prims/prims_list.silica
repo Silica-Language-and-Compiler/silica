@@ -878,6 +878,284 @@ fn lmap_keep_at(k: string) -> int64 {
     }
 }
 
+// ---- fast_map[T, U, S]: a result of another element type (typed kernels) -------------------------------
+//
+// prim(list_map) with value "<T>;<kernel> to:<U>" (sir_inline, typed map kernels). The kernel is a
+// fast_map kernel in which a token that works on values of U carries the type (c1.5:float32,
+// add:float32, lt:float32); a token without one works on T, and and/or/not/sel/bxor/bnot work on whole
+// lanes. `mcv` turns the boolean on top of the stack from T's lane width into U's, and `to:bool` means
+// the kernel leaves a boolean, stored as the word 0 or 1 (a List[boolean] element is 8 bytes).
+// The registers are those of fast_map above.
+//   U as wide as T: the result has the source's shape chunk for chunk, the loop is fast_map's.
+//   U wider (r = 2, 4 or 8 times): a source chunk gives r result chunks. The kernel runs r times on the
+//     chunk, once for each part; `mcv` widens that part of the boolean (SSHLL / SSHLL2 by 0, a step
+//     for each doubling). The result block has r chunks for each source chunk, written in order; the
+//     first element is at byte r * cursor of them, so the handle names the chunk that byte is in (the
+//     chunks before it are not part of the list) and the rest as the cursor. The chunk holding the
+//     last element gets the next pointer 0, whatever follows it in the block.
+//   U narrower (r times): r source chunks give one result chunk. `mcv` narrows the boolean (XTN), the
+//     kernel leaves 16 / r bytes, and they are stored after the bytes of the source chunk before. The
+//     result's cursor is the source's divided by r.
+// In both cases element i of the result is at (U's size / T's size) * the position of element i of the
+// source, so a source filled from the front (filter) gives a result filled from the front, and one
+// filled to the end (prepend) a result filled to the end; the handle's length drives every walker.
+// Local labels 71, 72, 75, 78, 79; 76 and 77 are the kernel's constants.
+
+fn lmapt_colon(tok: string, i: int64) -> int64 {
+    case i < 0 of {
+        true -> -1;
+        false -> case substring(tok, i, i + 1) == ":" of {
+            true -> i;
+            false -> lmapt_colon(tok, i - 1)
+        }
+    }
+}
+
+// A token without its type: add:float32 -> add, c1.5:float32 -> c1.5.
+fn lmapt_base(tok: string) -> string {
+    c: int64 <- lmapt_colon(tok, length_bytes(tok) - 1);
+    case c < 0 of {
+        true -> tok;
+        false -> substring(tok, 0, c)
+    }
+}
+
+// The type a token works on: the one it names, or the element type.
+fn lmapt_lane(tok: string, lane: string) -> string {
+    c: int64 <- lmapt_colon(tok, length_bytes(tok) - 1);
+    case c < 0 of {
+        true -> lane;
+        false -> substring(tok, c + 1, length_bytes(tok))
+    }
+}
+
+fn lmapt_last_blank(k: string, i: int64) -> int64 {
+    case i < 0 of {
+        true -> -1;
+        false -> case substring(k, i, i + 1) == " " of {
+            true -> i;
+            false -> lmapt_last_blank(k, i - 1)
+        }
+    }
+}
+
+// Where the blank before the kernel's last token is when that token is `to:<U>`; -1 for any other kernel.
+fn lmapt_to_at(k: string) -> int64 {
+    s: int64 <- lmapt_last_blank(k, length_bytes(k) - 1);
+    case s < 0 or s + 4 > length_bytes(k) of {
+        true -> -1;
+        false -> case substring(k, s + 1, s + 4) == "to:" of {
+            true -> s;
+            false -> -1
+        }
+    }
+}
+
+fn lmapt_delta(tok: string) -> int64 {
+    base: string <- lmapt_base(tok);
+    case base == "mcv" of {
+        true -> 0;
+        false -> lmap_delta(base)
+    }
+}
+
+fn lmapt_max_depth(k: string, i: int64, depth: int64, deepest: int64) -> int64 {
+    case i >= length_bytes(k) of {
+        true -> deepest;
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            d2: int64 <- depth + lmapt_delta(substring(k, i, e));
+            case d2 > deepest of {
+                true -> lmapt_max_depth(k, e + 1, d2, d2);
+                false -> lmapt_max_depth(k, e + 1, d2, deepest)
+            }
+        }
+    }
+}
+
+fn lmapt_log2(r: int64) -> string {
+    case r of {
+        2 -> "1";
+        4 -> "2";
+        _: int64 -> "3"
+    }
+}
+
+fn lmapt_width(t: string) -> int64 {
+    case lmap_arr(t) of {
+        "16B" -> 8;
+        "8H" -> 16;
+        "4S" -> 32;
+        _: string -> 64
+    }
+}
+
+// The boolean in V<r> from lanes of `from` bits to lanes of `to` bits. Wider: the lanes of part number
+// `part` of the to / from parts (each step sign-extends the lower or the upper half, an all ones lane
+// stays all ones). Narrower: every lane cut down, into the low bytes of V<r>.
+fn lmapt_mcv(r: int64, from: int64, to: int64, part: int64) -> string {
+    v: string <- lmap_v(r);
+    case from == to of {
+        true -> "";
+        false -> case from < to of {
+            true -> {
+                left: int64 <- to / (from * 2);
+                upper: boolean <- part / left >= 1;
+                wide_arr: string <- case from of {
+                    8 -> ".8H";
+                    16 -> ".4S";
+                    _: int64 -> ".2D"
+                };
+                half_arr: string <- case from of {
+                    8 -> case upper of { true -> ".16B"; false -> ".8B" };
+                    16 -> case upper of { true -> ".8H"; false -> ".4H" };
+                    _: int64 -> case upper of { true -> ".4S"; false -> ".2S" }
+                };
+                op: string <- case upper of {
+                    true -> "    SSHLL2 ";
+                    false -> "    SSHLL "
+                };
+                concat(concat(concat(concat(concat(concat(concat(op, v), wide_arr), ", "), v), half_arr), ", #0\n"), lmapt_mcv(r, from * 2, to, part % left))
+            };
+            false -> {
+                arrs: string <- case from of {
+                    64 -> concat(concat(concat(v, ".2S, "), v), ".2D\n");
+                    32 -> concat(concat(concat(v, ".4H, "), v), ".4S\n");
+                    _: int64 -> concat(concat(concat(v, ".8B, "), v), ".8H\n")
+                };
+                concat(concat("    XTN ", arrs), lmapt_mcv(r, from / 2, to, part))
+            }
+        }
+    }
+}
+
+// The first five constants into V26-V30, each in the lanes of its own type.
+fn lmapt_hoist(k: string, i: int64, cidx: int64, lane: string) -> string {
+    case i >= length_bytes(k) or cidx >= 5 of {
+        true -> "";
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            tok: string <- substring(k, i, e);
+            base: string <- lmapt_base(tok);
+            case lmap_is_const_tok(base) of {
+                true -> concat(lmap_const_into(substring(base, 1, length_bytes(base)), 26 + cidx, lmapt_lane(tok, lane)), lmapt_hoist(k, e + 1, cidx + 1, lane));
+                false -> lmapt_hoist(k, e + 1, cidx, lane)
+            }
+        }
+    }
+}
+
+fn lmapt_body(k: string, i: int64, depth: int64, cidx: int64, lane: string, out: string, part: int64) -> string {
+    case i >= length_bytes(k) of {
+        true -> "";
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            tok: string <- substring(k, i, e);
+            base: string <- lmapt_base(tok);
+            is_c: boolean <- lmap_is_const_tok(base);
+            code: string <- case is_c of {
+                true -> case cidx < 5 of {
+                    true -> lmap_ins2("MOV", 16 + depth, 26 + cidx, "16B");
+                    false -> lmap_const_into(substring(base, 1, length_bytes(base)), 16 + depth, lmapt_lane(tok, lane))
+                };
+                false -> case base == "mcv" of {
+                    true -> lmapt_mcv(16 + depth - 1, lmapt_width(lane), lmapt_width(out), part);
+                    false -> lmap_op(base, depth, lmapt_lane(tok, lane))
+                }
+            };
+            next_c: int64 <- case is_c of {
+                true -> cidx + 1;
+                false -> cidx
+            };
+            concat(code, lmapt_body(k, e + 1, depth + lmapt_delta(tok), next_c, lane, out, part))
+        }
+    }
+}
+
+// A boolean result: all ones becomes the word 1.
+fn lmapt_to_bool(out: string) -> string {
+    case out == "bool" of {
+        true -> "    USHR V16.2D, V16.2D, #63\n";
+        false -> ""
+    }
+}
+
+// U wider: the kernel for each part of the chunk in V31, each part stored as the next result chunk
+// (X5) and linked to the one after it.
+fn lmapt_parts(k: string, lane: string, out: string, part: int64, parts: int64) -> string {
+    case part >= parts of {
+        true -> "";
+        false -> concat(concat(concat(lmapt_body(k, 0, 0, 0, lane, out, part), lmapt_to_bool(out)), "    STR Q16, [X5]\n    ADD X6, X5, #32\n    STP X6, XZR, [X5, #16]\n    MOV X5, X6\n"), lmapt_parts(k, lane, out, part + 1, parts))
+    }
+}
+
+// U wider than T by r. X1 = length, X2 = source chunk, X3 = cursor, X4 = source chunks left,
+// X5 = the result chunk being written, X0 = the result; X6 a temporary.
+fn lmapt_widen(lane: string, out: string, k: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(lane);
+    us: int64 <- chunk_elem_slot_bytes(out);
+    r: int64 <- us / es;
+    es_s: string <- atom_table@int64_to_decimal_string(es);
+    us_s: string <- atom_table@int64_to_decimal_string(us);
+    lg_s: string <- lmapt_log2(r);
+    sh_s: string <- case r of {
+        2 -> "6";
+        4 -> "7";
+        _: int64 -> "8"
+    };
+    hoist: string <- lmapt_hoist(k, 0, 0, lane);
+    mov_d: string <- case dest == "X0" of {
+        true -> "";
+        false -> concat(concat("    MOV ", dest), ", X0\n")
+    };
+    concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("    CBZ X9, 79f\n    LDR X1, [X9]\n    LDR X2, [X9, #8]\n    LDR X3, [X9, #16]\n    MOV X4, #", es_s), "\n    MADD X4, X1, X4, X3\n    ADD X4, X4, #15\n    LSR X4, X4, #4\n    LSL X16, X4, #"), sh_s), "\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n    MOV X0, X16\n    ADD X5, X16, #32\n"), hoist), "71:\n    LDR Q31, [X2]\n"), lmapt_parts(k, lane, out, 0, r)), "    LDR X2, [X2, #16]\n    SUBS X4, X4, #1\n    B.NE 71b\n    LSL X3, X3, #"), lg_s), "\n    LSR X6, X3, #4\n    ADD X5, X0, X6, LSL #5\n    ADD X5, X5, #32\n    AND X3, X3, #15\n    STP X1, X5, [X0]\n    STP X3, XZR, [X0, #16]\n    STR X3, [X5, #24]\n    MOV X6, #"), us_s), "\n    MADD X6, X1, X6, X3\n    ADD X6, X6, #15\n    LSR X6, X6, #4\n    ADD X6, X5, X6, LSL #5\n    STUR XZR, [X6, #-16]\n    B 78f\n79:\n    MOV X0, #0\n78:\n"), mov_d)
+}
+
+// U narrower than T by r. X6 = the byte of the result chunk (X5) the next 16 / r bytes go to; X7 a temporary.
+fn lmapt_narrow(lane: string, out: string, k: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(lane);
+    us: int64 <- chunk_elem_slot_bytes(out);
+    r: int64 <- es / us;
+    es_s: string <- atom_table@int64_to_decimal_string(es);
+    us_s: string <- atom_table@int64_to_decimal_string(us);
+    lg_s: string <- lmapt_log2(r);
+    rm1_s: string <- atom_table@int64_to_decimal_string(r - 1);
+    pb_s: string <- atom_table@int64_to_decimal_string(16 / r);
+    hoist: string <- lmapt_hoist(k, 0, 0, lane);
+    store: string <- case r of {
+        2 -> "    STR D16, [X5, X6]\n";
+        4 -> "    STR S16, [X5, X6]\n";
+        _: int64 -> "    STR H16, [X5, X6]\n"
+    };
+    mov_d: string <- case dest == "X0" of {
+        true -> "";
+        false -> concat(concat("    MOV ", dest), ", X0\n")
+    };
+    concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("    CBZ X9, 79f\n    LDR X1, [X9]\n    LDR X2, [X9, #8]\n    LDR X3, [X9, #16]\n    MOV X4, #", es_s), "\n    MADD X4, X1, X4, X3\n    ADD X4, X4, #15\n    LSR X4, X4, #4\n    ADD X16, X4, #"), rm1_s), "\n    LSR X16, X16, #"), lg_s), "\n    LSL X16, X16, #5\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n    MOV X0, X16\n    ADD X5, X16, #32\n    MOV X6, #0\n"), hoist), "71:\n    LDR Q31, [X2]\n"), lmapt_body(k, 0, 0, 0, lane, out, 0)), lmapt_to_bool(out)), store), "    ADD X6, X6, #"), pb_s), "\n    AND X7, X6, #16\n    ADD X5, X5, X7, LSL #1\n    AND X6, X6, #15\n    LDR X2, [X2, #16]\n    SUBS X4, X4, #1\n    B.NE 71b\n    LSR X3, X3, #"), lg_s), "\n    ADD X5, X0, #32\n    STP X1, X5, [X0]\n    STP X3, XZR, [X0, #16]\n    STR X3, [X5, #24]\n    MOV X6, #"), us_s), "\n    MADD X6, X1, X6, X3\n    ADD X6, X6, #15\n    LSR X6, X6, #4\n72:\n    SUBS X6, X6, #1\n    B.EQ 75f\n    ADD X7, X5, #32\n    STR X7, [X5, #16]\n    MOV X5, X7\n    STR XZR, [X5, #24]\n    B 72b\n75:\n    STR XZR, [X5, #16]\n    B 78f\n79:\n    MOV X0, #0\n78:\n"), mov_d)
+}
+
+// X9 = the list of T. -> dest = the list of U (0 for the empty list). k is the kernel without its
+// `to:<U>` token.
+fn emit_list_map_typed(lane: string, out: string, k: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(lane);
+    us: int64 <- chunk_elem_slot_bytes(out);
+    case us > es of {
+        true -> lmapt_widen(lane, out, k, dest);
+        false -> case us < es of {
+            true -> lmapt_narrow(lane, out, k, dest);
+            false -> {
+                es_s: string <- atom_table@int64_to_decimal_string(es);
+                hoist: string <- lmapt_hoist(k, 0, 0, lane);
+                mov_d: string <- case dest == "X0" of {
+        true -> "";
+        false -> concat(concat("    MOV ", dest), ", X0\n")
+    };
+                concat(concat(concat(concat(concat(concat(concat(concat("    CBZ X9, 79f\n    LDR X1, [X9]\n    LDR X2, [X9, #8]\n    LDR X3, [X9, #16]\n    MOV X4, #", es_s), "\n    MADD X4, X1, X4, X3\n    ADD X4, X4, #15\n    LSR X4, X4, #4\n    LSL X16, X4, #5\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n    STR X1, [X16]\n    ADD X5, X16, #32\n    STR X5, [X16, #8]\n    STR X3, [X16, #16]\n    STR XZR, [X16, #24]\n    MOV X0, X16\n    MOV X6, X3\n"), hoist), "71:\n    LDR Q31, [X2]\n"), lmapt_body(k, 0, 0, 0, lane, out, 0)), lmapt_to_bool(out)), "    STR Q16, [X5]\n    STR X6, [X5, #24]\n    MOV X6, #0\n    LDR X2, [X2, #16]\n    SUBS X4, X4, #1\n    B.EQ 72f\n    ADD X7, X5, #32\n    STR X7, [X5, #16]\n    MOV X5, X7\n    B 71b\n72:\n    STR XZR, [X5, #16]\n    B 78f\n79:\n    MOV X0, #0\n78:\n"), mov_d)
+            }
+        }
+    }
+}
+
 // X9 = the list. -> dest = the mapped list (0 for the empty list).
 fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
     v: string <- sir_term_root_node(term).value;
@@ -892,7 +1170,10 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
     };
     case substring(k, 0, 1) == "@" or chunk_data_bytes(lane) != 16 or chunk_elem_slot_bytes(lane) > 8 of {
         true -> ".error \"list_map without a kernel (sir_inline map kernels did not run)\"\n";
-        false -> case lmap_keep_at(k) >= 0 of {
+        false -> case lmapt_to_at(k) >= 0 of {
+          // fast_map[T, U, S]: the kernel ends with `to:<U>`.
+          true -> emit_list_map_typed(lane, substring(k, lmapt_to_at(k) + 4, length_bytes(k)), substring(k, 0, lmapt_to_at(k)), dest);
+          false -> case lmap_keep_at(k) >= 0 of {
           true -> emit_list_filter(lane, substring(k, 0, lmap_keep_at(k)), dest);
           false -> {
             es_s: string <- atom_table@int64_to_decimal_string(chunk_elem_slot_bytes(lane));
@@ -909,6 +1190,7 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
                 false -> concat(concat("    MOV ", dest), ", X0\n")
             };
             concat(concat(concat(concat(pre, handle), hoist), concat(concat("71:\n    LDR Q31, [X2]\n", body), post)), mov_d)
+          }
           }
         }
     }
