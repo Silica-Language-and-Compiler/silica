@@ -409,7 +409,9 @@ process-fatal reports of §1 to §5. Checked against the hosted and board runtim
 - **The root supervisor's report ends the program.** A reporter recognises it (null `supervisor_acb`, frame
   `#0  <unknown behavior>`) and calls `cast_exit`; the compiler's reporter uses status 76 or 1
   (`main.silica`), the trial-support reporters 70. The runtime separately writes
-  `[silica] root actor exited (no supervisor)` synchronously for a root actor's death; the note is not part
+  `[silica] root actor exited (no supervisor)` synchronously when a root actor is ended by `stop_self`,
+  `remove_actor` or `kill_abnormal`, or a root supervisor ends on a restart-intensity breach or a duplicate
+  child name, never for a root actor that fails where it stands (spec §15.1.3); the note is not part
   of the report, which is why ordered `.scout` comparison cannot see their relative order (§5).
 - **Drained at exit (hosted).** Reports already handed to the reporter are not lost when the process ends:
   an `atexit` handler (`_silica_rt_report_drain_at_exit`) waits up to two seconds, in one-millisecond steps,

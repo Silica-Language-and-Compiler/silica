@@ -2931,13 +2931,20 @@ silica_rt_identity_exhausted_msg:
 
 // register_actor_named(X0 reference, X1 atom) -> 0 stored, 1 the name is held by a live actor and
 // nothing was stored (§20.3.1).
-.macro REGISTER_NAMED name, table
+// With device=1 (spawn_device_registered) the actor is also marked as a device actor, as
+// silica_rt_actor_mark_device does for plain spawn_device, so its failure report carries the hardware
+// fault details. The mark is set before the name lookup: it holds even when the name is refused.
+.macro REGISTER_NAMED name, table, device=0
     FUNC \name
     ENTRY_SAVE
     bl      silica_rt_ref_acb
     cmp     r0, #0
     beq.w   8f
     mov     r4, r0
+    .if \device
+    movw    r1, #1
+    strb    r1, [r4, #ACB_DEVICE]
+    .endif
     REG_TABLE r0, \table
     mov     r1, r2
     bl      rt_registry_lookup
@@ -2959,7 +2966,7 @@ silica_rt_identity_exhausted_msg:
 .endm
     REGISTER_NAMED silica_rt_register_actor_named, silica_pid_registry_ref
     REGISTER_NAMED silica_rt_register_dangerous_actor_named, silica_dangerous_pid_registry_ref
-    REGISTER_NAMED silica_rt_register_device_actor_named, silica_device_pid_registry_ref
+    REGISTER_NAMED silica_rt_register_device_actor_named, silica_device_pid_registry_ref, 1
 
 // registry_require_free(X0 atom): when a live actor holds the name no actor is spawned and the caller
 // fails (silica_rt_registry_name_taken, which does not return).
