@@ -58,6 +58,7 @@ export chunk_data_bytes/1;
 export chunk_elem_slot_bytes_from_list_t/1;
 export chunk_data_bytes_from_list_t/1;
 export list_elem_is_inline_aggregate/1;
+export emit_list_map_piece/4;
 
 
 // Local SIRTerm arena helpers (sir_ast node accessors are not exported).
@@ -486,7 +487,10 @@ fn emit_list_cons(term: { nodes: List[{ kind: int64, type_name: string, value: s
     agg: int64 <- case inline_agg of { true -> 1; false -> 0 };
     packed: string <- arm_isa@xt_movi("X0", es + cd * 65536 + agg * 4294967296);
     bl: string <- arm_isa@xt_call("silica_rt_list_prepend");
-    concat(box_asm, concat(concat(packed, bl), arm_isa@xt_mov(dest, "X0")))
+    case sir_term_root_node(term).value == "map_put" of {
+        true -> concat(box_asm, emit_list_map_put(et, dest));
+        false -> concat(box_asm, concat(concat(packed, bl), arm_isa@xt_mov(dest, "X0")))
+    }
 }
 
 // X9 = list handle pointer.  Dereference handle → chunk → cursor → element.
@@ -571,7 +575,12 @@ fn emit_list_remove_head(term: { nodes: List[{ kind: int64, type_name: string, v
     cd_s: string <- atom_table@int64_to_decimal_string(cd);
     setup: string <- concat(arm_isa@xt_mov("X0", "X9"), concat("\n", concat(arm_isa@xt_mov("X1", concat("#", es_s)), arm_isa@xt_mov("X2", concat("#", cd_s)))));
     bl: string <- arm_isa@xt_call("silica_rt_list_tail");
-    concat(concat(setup, bl), arm_isa@xt_mov(dest, "X0"))
+    case sir_term_root_node(term).value of {
+        "map_begin" -> emit_list_map_piece("map_begin", dest, es, cd);
+        "map_next" -> emit_list_map_piece("map_next", dest, es, cd);
+        "map_new" -> emit_list_map_piece("map_new", dest, chunk_elem_slot_bytes_from_list_t(sir_term_root_node(term).type_name), chunk_data_bytes_from_list_t(sir_term_root_node(term).type_name));
+        _: string -> concat(concat(setup, bl), arm_isa@xt_mov(dest, "X0"))
+    }
 }
 
 // X9 = list handle.  Length is memoized at handle[0].  O(1).
@@ -586,6 +595,84 @@ fn emit_list_length(term: { nodes: List[{ kind: int64, type_name: string, value:
 // so no helper body is emitted into the module. The functions stay so emitter_core's calls resolve.
 fn emit_list_length_helper() -> string {
     ""
+}
+
+// ---- map: the pieces of parser/list_map_expand --------------------------------------------------------
+//
+// map[T, U, S](xs, f) is a loop written in Silica (list_map_expand) over four prims, which reach this
+// emitter as list_remove_head with the value map_begin, map_next or map_new, and list_cons with the
+// value map_put, so that every pass treats them as the list prims they resemble:
+//   map_begin  X9 = a list            -> a private copy of its handle, or 0 for the empty list
+//   map_next   X9 = that copy         -> the copy stepped to its tail in place, or 0 at the end
+//   map_new    X9 = n (> 0)           -> a handle and the chunks for n elements in one frame block,
+//                                        holding no element yet: length 0
+//   map_put    X1 = element, X2 = it  -> the element stored as the next one, the length one more
+// The result list is filled from its first element to its last, so at every step it is a well-formed
+// list of the elements stored so far: element k is at byte cursor + k * slot of the chunk run, and a
+// chunk is linked to the one before it when its first slot is written. The layout is the runtime's
+// (board/runtime/rt_list.S): 8-byte fields, a chunk is [data][next chunk][claim].
+// Registers: X0-X2 and X9-X11 for the first three (X0-X2 and X9 across the frame allocation), X0 and
+// X3-X7 for map_put. Local labels 61-66 are this code's own.
+
+fn lmp_c(a: string, b: string) -> string {
+    concat(a, b)
+}
+
+fn lmp_off(base: string, off: int64) -> string {
+    concat(concat(concat(concat("[", base), ", #"), atom_table@int64_to_decimal_string(off)), "]")
+}
+
+fn emit_list_map_piece(what: string, dest: string, es: int64, cd: int64) -> string {
+    case what of {
+        "map_begin" -> lmp_c(arm_isa@xt_cbz("X9", "61f"), lmp_c(arm_frame@dyn_alloc_asm("#32", "X0"), lmp_c(arm_mem@xt_ldr("X1", "[X9]"), lmp_c(arm_mem@xt_str("X1", "[X0]"), lmp_c(arm_mem@xt_ldr("X1", "[X9, #8]"), lmp_c(arm_mem@xt_str("X1", "[X0, #8]"), lmp_c(arm_mem@xt_ldr("X1", "[X9, #16]"), lmp_c(arm_mem@xt_str("X1", "[X0, #16]"), lmp_c(arm_isa@xt_mov("X9", "X0"), lmp_c("61:\n", arm_isa@xt_mov(dest, "X9")))))))))));
+        "map_next" -> {
+            first_part: string <- lmp_c(arm_isa@xt_cbz("X9", "62f"), lmp_c(arm_mem@xt_ldr("X0", "[X9]"), lmp_c(arm_isa@xt_movi("X1", 1), lmp_c(arm_isa@xt_sub("X0", "X0", "X1"), lmp_c(arm_isa@xt_cbz("X0", "63f"), arm_mem@xt_str("X0", "[X9]"))))));
+            mid_part: string <- lmp_c(arm_mem@xt_ldr("X0", "[X9, #16]"), lmp_c(arm_isa@xt_movi("X1", es), lmp_c(arm_isa@xt_add("X0", "X0", "X1"), lmp_c(arm_isa@xt_cmp_branch("LO", "X0", concat("#", atom_table@int64_to_decimal_string(cd)), "64f"), lmp_c(arm_mem@xt_ldr("X1", "[X9, #8]"), lmp_c(arm_mem@xt_ldr("X1", lmp_off("X1", cd)), lmp_c(arm_mem@xt_str("X1", "[X9, #8]"), arm_isa@xt_movi("X0", 0))))))));
+            last_part: string <- lmp_c("64:\n", lmp_c(arm_mem@xt_str("X0", "[X9, #16]"), lmp_c(arm_isa@xt_b("62f"), lmp_c("63:\n", lmp_c(arm_isa@xt_movi("X9", 0), lmp_c("62:\n", arm_isa@xt_mov(dest, "X9")))))));
+            lmp_c(first_part, lmp_c(mid_part, last_part))
+        };
+        _: string -> case cd == 16 of {
+            // X1 = the bytes of all elements, X2 = chunks, then the cursor of the first chunk.
+            true -> {
+                size: string <- lmp_c(arm_isa@xt_movi("X1", es), lmp_c(arm_isa@xt_mul("X1", "X9", "X1"), lmp_c(arm_isa@xt_movi("X2", 15), lmp_c(arm_isa@xt_add("X2", "X1", "X2"), lmp_c(arm_isa@xt_lsr("X2", "X2", "#4"), lmp_c(arm_isa@xt_lsl("X10", "X2", "#5"), lmp_c(arm_isa@xt_movi("X11", 32), arm_isa@xt_add("X10", "X10", "X11"))))))));
+                made: string <- lmp_c(arm_frame@dyn_alloc_asm("X10", "X0"), lmp_c(arm_isa@xt_lsl("X2", "X2", "#4"), lmp_c(arm_isa@xt_sub("X2", "X2", "X1"), lmp_c(arm_isa@xt_movi("X11", 32), lmp_c(arm_isa@xt_add("X1", "X0", "X11"), arm_isa@xt_movi("X11", 0))))));
+                fill: string <- lmp_c(arm_mem@xt_str("X11", "[X0]"), lmp_c(arm_mem@xt_str("X1", "[X0, #8]"), lmp_c(arm_mem@xt_str("X2", "[X0, #16]"), lmp_c(arm_mem@xt_str("X11", "[X1, #16]"), lmp_c(arm_mem@xt_str("X2", "[X1, #24]"), arm_isa@xt_mov(dest, "X0"))))));
+                lmp_c(size, lmp_c(made, fill))
+            };
+            // One element a chunk: n chunks of cd + 16 bytes, the block rounded to 16.
+            false -> {
+                size: string <- lmp_c(arm_isa@xt_movi("X1", cd + 16), lmp_c(arm_isa@xt_mul("X10", "X9", "X1"), lmp_c(arm_isa@xt_movi("X11", 47), lmp_c(arm_isa@xt_add("X10", "X10", "X11"), lmp_c(arm_isa@xt_lsr("X10", "X10", "#4"), arm_isa@xt_lsl("X10", "X10", "#4"))))));
+                made: string <- lmp_c(arm_frame@dyn_alloc_asm("X10", "X0"), lmp_c(arm_isa@xt_movi("X11", 32), lmp_c(arm_isa@xt_add("X1", "X0", "X11"), arm_isa@xt_movi("X11", 0))));
+                fill: string <- lmp_c(arm_mem@xt_str("X11", "[X0]"), lmp_c(arm_mem@xt_str("X1", "[X0, #8]"), lmp_c(arm_mem@xt_str("X11", "[X0, #16]"), lmp_c(arm_mem@xt_str("X11", lmp_off("X1", cd)), lmp_c(arm_mem@xt_str("X11", lmp_off("X1", cd + 8)), arm_isa@xt_mov(dest, "X0"))))));
+                lmp_c(size, lmp_c(made, fill))
+            }
+        }
+    }
+}
+
+// X1 = the element (a word, or the address of an element kept inline), X2 = the list map_new made.
+fn emit_list_map_put(et: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(et);
+    cd: int64 <- chunk_data_bytes(et);
+    // X3 = elements so far, X4 = the slot. A chunk's first slot links it to the chunk before.
+    slot: string <- case cd == 16 of {
+        true -> {
+            pos: string <- lmp_c(arm_mem@xt_ldr("X3", "[X2]"), lmp_c(arm_mem@xt_ldr("X4", "[X2, #8]"), lmp_c(arm_mem@xt_ldr("X5", "[X2, #16]"), lmp_c(arm_isa@xt_movi("X6", es), lmp_c(arm_isa@xt_mul("X6", "X3", "X6"), lmp_c(arm_isa@xt_add("X5", "X5", "X6"), lmp_c(arm_isa@xt_lsr("X6", "X5", "#4"), lmp_c(arm_isa@xt_movi("X7", 15), lmp_c(arm_isa@xt_and("X5", "X5", "X7"), lmp_c(arm_isa@xt_lsl("X7", "X6", "#5"), arm_isa@xt_add("X4", "X4", "X7")))))))))));
+            chain: string <- lmp_c(arm_isa@xt_cbnz("X5", "65f"), lmp_c(arm_isa@xt_cbz("X6", "65f"), lmp_c(arm_isa@xt_movi("X7", 16), lmp_c(arm_isa@xt_sub("X7", "X4", "X7"), lmp_c(arm_mem@xt_str("X4", "[X7]"), lmp_c(arm_isa@xt_movi("X7", 0), lmp_c(arm_mem@xt_str("X7", "[X4, #16]"), lmp_c(arm_mem@xt_str("X7", "[X4, #24]"), lmp_c("65:\n", arm_isa@xt_add("X4", "X4", "X5"))))))))));
+            lmp_c(pos, chain)
+        };
+        false -> lmp_c(arm_mem@xt_ldr("X3", "[X2]"), lmp_c(arm_mem@xt_ldr("X4", "[X2, #8]"), lmp_c(arm_isa@xt_movi("X6", cd + 16), lmp_c(arm_isa@xt_mul("X6", "X3", "X6"), lmp_c(arm_isa@xt_add("X4", "X4", "X6"), lmp_c(arm_isa@xt_movi("X7", 0), lmp_c(arm_mem@xt_str("X7", lmp_off("X4", cd)), lmp_c(arm_mem@xt_str("X7", lmp_off("X4", cd + 8)), lmp_c(arm_isa@xt_cbz("X3", "65f"), lmp_c(arm_isa@xt_movi("X7", 16), lmp_c(arm_isa@xt_sub("X7", "X4", "X7"), lmp_c(arm_mem@xt_str("X4", "[X7]"), "65:\n"))))))))))))
+    };
+    store: string <- case list_elem_is_inline_aggregate(et) of {
+        true -> lmp_c(arm_isa@xt_movi("X5", 0), lmp_c("66:\n", lmp_c(arm_isa@xt_add("X6", "X1", "X5"), lmp_c(arm_mem@xt_ldr("X7", "[X6]"), lmp_c(arm_isa@xt_add("X6", "X4", "X5"), lmp_c(arm_mem@xt_str("X7", "[X6]"), lmp_c(arm_isa@xt_movi("X6", 8), lmp_c(arm_isa@xt_add("X5", "X5", "X6"), arm_isa@xt_cmp_branch("LO", "X5", concat("#", atom_table@int64_to_decimal_string(es)), "66b")))))))));
+        false -> case es of {
+            1 -> arm_mem@xt_strb("X1", "[X4]");
+            2 -> arm_mem@xt_strh("X1", "[X4]");
+            4 -> arm_mem@xt_str("W1", "[X4]");
+            _: int64 -> arm_mem@xt_str("X1", "[X4]")
+        }
+    };
+    lmp_c(slot, lmp_c(store, lmp_c(arm_isa@xt_movi("X7", 1), lmp_c(arm_isa@xt_add("X3", "X3", "X7"), lmp_c(arm_mem@xt_str("X3", "[X2]"), arm_isa@xt_mov(dest, "X2"))))))
 }
 
 fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {

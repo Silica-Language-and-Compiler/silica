@@ -315,6 +315,33 @@ Recursive tuples are only for building non-naive data structures of the kind the
 
 Tuples: `[tuples_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/tuples_addition)` (`int64_pair.silica`, `decompose_from_literal.silica`). Records: `[records_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/records_addition)`. Lists: `[list_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_addition)` (`list_int64_prepend.silica`, `list_int64_recursive_sum.silica`). Atoms: `[atoms_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/atoms_addition)`.
 
+### Mapping a list: `fast_map` and `map`
+
+Two builtins apply a function to every element and return a new list; the source list is unchanged. `fast_map` runs the function on the processor's vector unit (NEON on Apple Silicon and AArch64, SSE2 on x86-64, the vector instructions of the ESP32-S3). It maps a `List[T, S]` to a `List[T, S]`, so it allocates and is used inside `sequence proc[mem(Space)]`:
+
+```silica
+xs: List[int32, mem(normal)] <- [0, 1, 2, 3];
+ys: List[int32, mem(normal)] <- fast_map[int32, mem(normal)](xs, fn(x: int32) -> int32 { x * 3 + 1 })   // [1, 4, 7, 10]
+```
+
+`map` calls the function once per element, so the function can be anything and the result type can differ:
+
+```silica
+flags: List[boolean, mem(normal)] <- map[int64, boolean, mem(normal)](xs, fn(x: int64) -> boolean { x > 2 })
+```
+
+**Use `fast_map` when the function qualifies, and give the list the narrowest integer type that holds every value the computation produces.** A vector holds 16 bytes of elements, so `fast_map` does 2 `int64` elements per instruction, 4 `int32`, 8 `int16` or 16 `int8`. `map` costs about the same for every type. On an Apple silicon Mac `fast_map` was about 3 to 4 times faster than `map` for 64-bit elements (`int64`, `float64`), about 5 to 6 times for `int32`, about 8 to 11 times for `int16` and roughly 14 to 23 times for `int8`, for kernels such as `x + 1`, `x * 3 + 7` and a select. One machine, under load, and part of every time is allocating the result, so read the ratios as a guide; the method and the caveats are in the [benchmark](https://github.com/Silica-Language-and-Compiler/silica/blob/main/benchmarking/list_map/README.md).
+
+![Time per element of fast_map and map for int8, int16, int32, int64 and float64](https://raw.githubusercontent.com/Silica-Language-and-Compiler/silica/main/benchmarking/list_map/fast_map_vs_map.svg)
+
+The limits:
+
+- The type has to hold every intermediate result, not only the inputs and the outputs. `x * 3 + 7` on an `int8` list needs room for `x * 3` as well as the sum. Choose the type from the largest value any step produces; a value that does not fit the type is a wrong program, not a faster one. On the ESP32-S3 a signed result that does not fit is clamped to the type's largest or smallest value (the `int8` element from `100 + 100` is 127 there and -56 elsewhere), one more reason to choose a type that holds every value. Elsewhere, and in `map`, an element is stored at its type's width, so a result past the range of an 8- or 16-bit type is cut to that width when stored (a `uint8` `200 + 100` is stored as 44). Unsigned types give the same stored elements on every target. Specification section 5.6.4.
+- `fast_map` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for 64-bit or float lists and not for a 32-bit multiply; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit) and `x86_64-pc_uefi` (no lowering yet). Use `map` wherever it is rejected.
+- `fast_map` maps a list to a list of the same element type with a straight-line function: arithmetic (negation is `negate_<type>(x)`, for signed and float types only), comparisons, `case` on a boolean and calls to other such functions. The function must be visible at the call (a function literal, a function of the same module or an `inline_fn`). Anything else (another result type, a call to a builtin, integer `/` or `%`, recursion) needs `map`. An element type that is not an integer or a float is E2022 and a function that does not qualify is E4059.
+
+Working programs: `[list_fast_map_int32_mul_add.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_int32_mul_add.silica)`, `[list_fast_map_select.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_select.silica)`, `[list_map_int64_to_boolean.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_addition/list_map_int64_to_boolean.silica)`, `[list_map_chained_with_fast_map.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_map_chained_with_fast_map.silica)`. Rules: specification sections 5.6.4 and 5.6.5.
+
 ## 7. Recursion only
 
 There is no `for`, `while`, or `loop`. You walk data by recursion. There is no Python `for x in xs`, no `while`, and no comprehension. The mailbox “infinite loop” is inside the runtime. Your actor behavior returns.

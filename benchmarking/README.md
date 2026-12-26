@@ -125,6 +125,18 @@ cd x86_zeroing_methods
 ./record.sh [note]    # writes data/<UTC>_linux_x86_64_zeroing_methods.txt
 ```
 
+## list_map/ (Silica): `fast_map` against `map`
+
+Times the two list builtins that apply a function to every element: `fast_map`, which runs the function on the processor's vector unit, and `map`, which calls it once per element. Element types `int8`, `int16`, `int32`, `int64` and `float64`, three kernels for `int64` and two for the narrower integers, lists of 1,000, 100,000 and 1,000,000 elements. For each case a baseline program with no mapping is timed too and subtracted. On one Apple silicon Mac `fast_map` took about 2 ns per element for 64-bit elements against 6 to 8 ns for `map` (3.3 to 3.8 times), and the gap grows as the element gets narrower, to about 14 to 23 times for `int8`. Two of the 30 cases have no `fast_map` figure because the machine was too noisy for them. One machine, one run, under load; timings are the mean of the runs left after dropping outliers; the README has the method, the full table, the chart and the caveats.
+
+```sh
+cd list_map
+./run.sh                       # generate, compile, link, time, analyze, chart (into work/)
+python3 chart.py               # redraw fast_map_vs_map.svg from data/table.tsv (no compiler needed)
+```
+
+The compiler is `binaries/silica-compiler` (override with `SILICA_COMPILER`). Details: [list_map/README.md](list_map/README.md).
+
 ## measure.sh: time and RAM
 
 `./measure.sh` runs both 1000 x 1000 apps under `/usr/bin/time -l` and prints wall time, maximum resident set size and peak memory footprint. The Silica app spawns its workers with the `:keep_last_message` stack-release policy (stacks keep what the last message used).

@@ -58,6 +58,8 @@ export chunk_data_bytes/1;
 export chunk_elem_slot_bytes_from_list_t/1;
 export chunk_data_bytes_from_list_t/1;
 export list_elem_is_inline_aggregate/1;
+export emit_list_map_piece/4;
+export list_map_pie_reason/1;
 
 
 // Local SIRTerm arena helpers (sir_ast node accessors are not exported).
@@ -109,7 +111,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_list_prim(name: string) -> boolean {
-    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at"
+    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at" or name == "list_map"
 }
 
 fn term_has_list_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
@@ -486,7 +488,10 @@ fn emit_list_cons(term: { nodes: List[{ kind: int64, type_name: string, value: s
     agg: int64 <- case inline_agg of { true -> 1; false -> 0 };
     packed: string <- xt_isa@xt_movi("X0", es + cd * 65536 + agg * 4294967296);
     bl: string <- xt_isa@xt_call("silica_rt_list_prepend");
-    concat(box_asm, concat(concat(packed, bl), xt_isa@xt_mov(dest, "X0")))
+    case sir_term_root_node(term).value == "map_put" of {
+        true -> concat(box_asm, emit_list_map_put(et, dest));
+        false -> concat(box_asm, concat(concat(packed, bl), xt_isa@xt_mov(dest, "X0")))
+    }
 }
 
 // X9 = list handle pointer.  Dereference handle → chunk → cursor → element.
@@ -571,7 +576,12 @@ fn emit_list_remove_head(term: { nodes: List[{ kind: int64, type_name: string, v
     cd_s: string <- atom_table@int64_to_decimal_string(cd);
     setup: string <- concat(xt_isa@xt_mov("X0", "X9"), concat("\n", concat(xt_isa@xt_mov("X1", concat("#", es_s)), xt_isa@xt_mov("X2", concat("#", cd_s)))));
     bl: string <- xt_isa@xt_call("silica_rt_list_tail");
-    concat(concat(setup, bl), xt_isa@xt_mov(dest, "X0"))
+    case sir_term_root_node(term).value of {
+        "map_begin" -> emit_list_map_piece("map_begin", dest, es, cd);
+        "map_next" -> emit_list_map_piece("map_next", dest, es, cd);
+        "map_new" -> emit_list_map_piece("map_new", dest, chunk_elem_slot_bytes_from_list_t(sir_term_root_node(term).type_name), chunk_data_bytes_from_list_t(sir_term_root_node(term).type_name));
+        _: string -> concat(concat(setup, bl), xt_isa@xt_mov(dest, "X0"))
+    }
 }
 
 // X9 = list handle.  Length is memoized at handle[0].  O(1).
@@ -588,6 +598,379 @@ fn emit_list_length_helper() -> string {
     ""
 }
 
+// ---- fast_map (list_map): the function's kernel on the ESP32-S3's vector instructions (PIE) -----------
+//
+// prim(list_map) with value "<element type>;<kernel>" (sir_inline, map kernels): the list is in X9
+// (a4:a5), the function is the kernel. As on the hosted targets the result list has the source list's
+// shape, chunk for chunk, in one frame block (handle 32 bytes, each chunk 16 data bytes + next + claim),
+// and each chunk is one 128-bit load, the kernel on all its lanes, and one 128-bit store.
+//
+// What the chip has (ESP32-S3 Technical Reference Manual, chapter "Processor Instruction Extensions"):
+// eight 128-bit registers q0-q7 with 8-, 16- or 32-bit lanes; no 64-bit lanes and no floating-point
+// arithmetic; add and subtract only as SIGNED SATURATING (ee.vadds / ee.vsubs); multiply for 8- and 16-bit
+// lanes only (ee.vmul, the product shifted right by SAR, so SAR is 0 here and the low bits are kept);
+// signed compares that give all ones or zero; and / or / xor / not; and 128-bit loads and stores that
+// force the address down to a 16-byte boundary. list_map_pie_reason says which element types and
+// kernels are therefore rejected for this target (sir_target_verify, E2220).
+//
+// Arithmetic:
+//   signed lanes    ee.vadds / ee.vsubs as they are. A result that does not fit the type is clamped to
+//                   the type's largest or smallest value, where the other targets wrap around: a stated
+//                   difference of this target (specification, fast_map).
+//   unsigned lanes  the chip's saturating add is signed, so it is wrong for ordinary unsigned values
+//                   (uint8 100 + 100 = 200 would clamp to 127). Add, subtract and negate are built from
+//                   the saturating ones on the low bits and xor on the top bit, and wrap exactly as on
+//                   the other targets. M = every lane's bits below the top one (q7), S = the top bit:
+//                     a - b = vsubs(a & M, b & M) ^ ((a ^ b) & S)
+//                     a + b = (vsubs(a & M, (b & M) ^ M) - 1) ^ ~((a ^ b) | M)
+//                   (a & M) - (b & M) and (a & M) + (b & M) - M - 1 both fit a signed lane, so nothing
+//                   saturates. An unsigned order compare flips the top bit of both sides first.
+//
+// The source chunk is loaded with the unaligned sequence (ee.ld.128.usar.ip, ee.vld.128.ip, ee.src.q):
+// a chunk of a list that was copied into an actor's state or a message need not sit on a 16-byte
+// boundary. The second load reads the 16 bytes after the first, which are inside the chunk (its next
+// and claim words) or the block that holds it. The result block is 16-byte aligned (rt_frame.S).
+//
+// Registers: a4 = source chunk, a5 = the claim of the chunk being written, a6 = chunks left,
+// a7 = result chunk, a2 a3 a8 a9 = scratch, X0 (a10:a11) = the result, X1 (a12:a13) = the block's size.
+// q0 = the source chunk, q1-q4 = the kernel's stack (at most four deep on this target), q5 q6 = scratch,
+// q7 = M. Local labels 70-79 are this code's own.
+
+fn lmap_semicolon(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> -1;
+        false -> case substring(s, i, i + 1) == ";" of {
+            true -> i;
+            false -> lmap_semicolon(s, i + 1)
+        }
+    }
+}
+
+fn lmap_tok_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == " " of {
+            true -> i;
+            false -> lmap_tok_end(s, i + 1)
+        }
+    }
+}
+
+fn lmap_is_const_tok(tok: string) -> boolean {
+    length_bytes(tok) > 1 and substring(tok, 0, 1) == "c"
+}
+
+fn lmap_delta(tok: string) -> int64 {
+    case lmap_is_const_tok(tok) of {
+        true -> 1;
+        false -> case tok of {
+            "x" -> 1; "t" -> 1; "f" -> 1;
+            "neg" -> 0; "bnot" -> 0; "not" -> 0;
+            "sel" -> -2;
+            _: string -> -1
+        }
+    }
+}
+
+// The deepest the kernel's stack gets.
+fn lmap_max_depth(k: string, i: int64, depth: int64, best: int64) -> int64 {
+    case i >= length_bytes(k) of {
+        true -> best;
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            d: int64 <- depth + lmap_delta(substring(k, i, e));
+            lmap_max_depth(k, e + 1, d, case d > best of { true -> d; false -> best })
+        }
+    }
+}
+
+fn lmap_has_tok(k: string, i: int64, want: string) -> boolean {
+    case i >= length_bytes(k) of {
+        true -> false;
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            case substring(k, i, e) == want of {
+                true -> true;
+                false -> lmap_has_tok(k, e + 1, want)
+            }
+        }
+    }
+}
+
+// The lane width in bits of an element type the PIE handles; 0 for any other type.
+fn pie_width(lane: string) -> int64 {
+    case lane of {
+        "int8" -> 8; "uint8" -> 8;
+        "int16" -> 16; "uint16" -> 16;
+        "int32" -> 32; "uint32" -> 32;
+        _: string -> 0
+    }
+}
+
+fn pie_unsigned(lane: string) -> boolean {
+    lane == "uint8" or lane == "uint16" or lane == "uint32"
+}
+
+// Why this target cannot compile a fast_map of value "<element type>;<kernel>"; "" when it can.
+fn list_map_pie_reason(v: string) -> string {
+    p: int64 <- lmap_semicolon(v, 0);
+    lane: string <- case p < 0 of {
+        true -> v;
+        false -> substring(v, 0, p)
+    };
+    k: string <- case p < 0 of {
+        true -> "";
+        false -> substring(v, p + 1, length_bytes(v))
+    };
+    w: int64 <- pie_width(lane);
+    case w == 0 of {
+        true -> concat(concat("ESP32-S3: fast_map over ", lane), " elements: this chip's vector instructions work on 8-, 16- and 32-bit integers only, with no 64-bit and no floating-point lanes: use map, which applies the function to one element at a time");
+        false -> case w == 32 and lmap_has_tok(k, 0, "mul") of {
+            true -> concat(concat("ESP32-S3: fast_map with a multiplication over ", lane), " elements: this chip's vector instructions multiply 8- and 16-bit integers only: use map, which applies the function to one element at a time");
+            false -> case lmap_max_depth(k, 0, 0, 0) > 4 of {
+                true -> "ESP32-S3: this fast_map function needs more vector registers than this chip's eight: use map, which applies the function to one element at a time";
+                false -> ""
+            }
+        }
+    }
+}
+
+fn pie_q(n: int64) -> string {
+    concat("q", atom_table@int64_to_decimal_string(n))
+}
+
+fn pie_i1(op: string, a: int64) -> string {
+    concat(concat(concat("    ", op), " "), concat(pie_q(a), "\n"))
+}
+
+fn pie_i2(op: string, a: int64, b: int64) -> string {
+    concat(concat(concat(concat("    ", op), " "), pie_q(a)), concat(concat(", ", pie_q(b)), "\n"))
+}
+
+fn pie_i3(op: string, a: int64, b: int64, c: int64) -> string {
+    concat(concat(concat(concat("    ", op), " "), pie_q(a)), concat(concat(concat(", ", pie_q(b)), concat(", ", pie_q(c))), "\n"))
+}
+
+// The width suffix of a lane instruction: ee.vadds.s8, .s16, .s32.
+fn pie_w(op: string, w: int64) -> string {
+    concat(concat(op, ".s"), atom_table@int64_to_decimal_string(w))
+}
+
+// a8 = one lane value repeated over a 32-bit word (the value is in a8, already cut to the lane).
+fn pie_repeat_a8(w: int64) -> string {
+    case w of {
+        8 -> "    slli a9, a8, 8\n    or a8, a8, a9\n    slli a9, a8, 16\n    or a8, a8, a9\n";
+        16 -> "    slli a9, a8, 16\n    or a8, a8, a9\n";
+        _: int64 -> ""
+    }
+}
+
+// q<r> = the 32-bit word in a8 in all four words.
+fn pie_spread_a8(r: int64) -> string {
+    concat(concat(concat(concat(concat("    ee.movi.32.q ", pie_q(r)), ", a8, 0\n    ee.movi.32.q "), pie_q(r)), ", a8, 1\n    ee.movi.32.q "), concat(concat(concat(pie_q(r), ", a8, 2\n    ee.movi.32.q "), pie_q(r)), ", a8, 3\n"))
+}
+
+// q<r> = the constant `lex` in every lane.
+fn pie_const_into(lex: string, r: int64, w: int64) -> string {
+    load: string <- case w of {
+        8 -> concat(concat("    movi a8, (", lex), ") & 0xff\n");
+        16 -> concat(concat("    movi a8, (", lex), ") & 0xffff\n");
+        _: int64 -> concat(concat("    movi a8, ", lex), "\n")
+    };
+    concat(concat(load, pie_repeat_a8(w)), pie_spread_a8(r))
+}
+
+// q7 = M: every lane's bits below its top bit.
+fn pie_mask_load(w: int64) -> string {
+    load: string <- case w of {
+        8 -> "    movi a8, 0x7f\n";
+        16 -> "    movi a8, 0x7fff\n";
+        _: int64 -> "    movi a8, 0x7fffffff\n"
+    };
+    concat(concat(load, pie_repeat_a8(w)), pie_spread_a8(7))
+}
+
+// An unsigned order compare: both sides with their top bit flipped (S = ~M, built in q5), then the
+// signed compare. a and b are left as they were until the result is written to a.
+fn pie_unsigned_cmp(op: string, a: int64, b: int64, w: int64) -> string {
+    concat(concat(concat(concat(concat(pie_i1("ee.zero.q", 5), pie_i2("ee.notq", 5, 5)), pie_i3("ee.xorq", 5, 5, 7)), pie_i3("ee.xorq", 6, a, 5)), pie_i3("ee.xorq", 5, b, 5)), pie_i3(pie_w(op, w), a, 6, 5))
+}
+
+fn pie_cmp(op: string, a: int64, b: int64, w: int64, uns: boolean) -> string {
+    case uns of {
+        true -> pie_unsigned_cmp(op, a, b, w);
+        false -> pie_i3(pie_w(op, w), a, a, b)
+    }
+}
+
+// One kernel operation on the stack: a = the slot below the top, b = the top; the result replaces a.
+fn pie_op(tok: string, depth: int64, w: int64, uns: boolean) -> string {
+    a: int64 <- depth - 1;
+    b: int64 <- depth;
+    case tok of {
+        "x" -> pie_i3("ee.orq", depth + 1, 0, 0);
+        "t" -> concat(pie_i1("ee.zero.q", depth + 1), pie_i2("ee.notq", depth + 1, depth + 1));
+        "f" -> pie_i1("ee.zero.q", depth + 1);
+        "add" -> case uns of {
+            false -> pie_i3(pie_w("ee.vadds", w), a, a, b);
+            true -> concat(concat(concat(concat(concat(concat(pie_i3("ee.andq", 5, a, 7), pie_i3("ee.andq", 6, b, 7)), pie_i3("ee.xorq", 6, 6, 7)), pie_i3(pie_w("ee.vsubs", w), 5, 5, 6)), concat(pie_i1("ee.zero.q", 6), pie_i2("ee.notq", 6, 6))), concat(pie_i3(pie_w("ee.vadds", w), 5, 5, 6), pie_i3("ee.xorq", 5, 5, 6))), concat(concat(pie_i3("ee.xorq", 6, a, b), pie_i3("ee.orq", 6, 6, 7)), pie_i3("ee.xorq", a, 5, 6)))
+        };
+        "sub" -> case uns of {
+            false -> pie_i3(pie_w("ee.vsubs", w), a, a, b);
+            true -> concat(concat(concat(concat(concat(concat(pie_i3("ee.andq", 5, a, 7), pie_i3("ee.andq", 6, b, 7)), pie_i3(pie_w("ee.vsubs", w), 5, 5, 6)), pie_i3("ee.xorq", 6, a, b)), pie_i3("ee.orq", 6, 6, 7)), pie_i3("ee.xorq", 6, 6, 7)), pie_i3("ee.xorq", a, 5, 6))
+        };
+        "neg" -> case uns of {
+            false -> concat(pie_i1("ee.zero.q", 5), pie_i3(pie_w("ee.vsubs", w), b, 5, b));
+            true -> concat(concat(concat(concat(concat(pie_i1("ee.zero.q", 5), pie_i3("ee.andq", 6, b, 7)), pie_i3(pie_w("ee.vsubs", w), 5, 5, 6)), pie_i3("ee.orq", 6, b, 7)), pie_i3("ee.xorq", 6, 6, 7)), pie_i3("ee.xorq", b, 5, 6))
+        };
+        "mul" -> pie_i3(pie_w("ee.vmul", w), a, a, b);
+        "band" -> pie_i3("ee.andq", a, a, b);
+        "bor" -> pie_i3("ee.orq", a, a, b);
+        "bxor" -> pie_i3("ee.xorq", a, a, b);
+        "bnot" -> pie_i2("ee.notq", b, b);
+        "and" -> pie_i3("ee.andq", a, a, b);
+        "or" -> pie_i3("ee.orq", a, a, b);
+        "not" -> pie_i2("ee.notq", b, b);
+        "eq" -> pie_i3(pie_w("ee.vcmp.eq", w), a, a, b);
+        "nq" -> concat(pie_i3(pie_w("ee.vcmp.eq", w), a, a, b), pie_i2("ee.notq", a, a));
+        "gt" -> pie_cmp("ee.vcmp.gt", a, b, w, uns);
+        "lt" -> pie_cmp("ee.vcmp.lt", a, b, w, uns);
+        "ge" -> concat(pie_cmp("ee.vcmp.lt", a, b, w, uns), pie_i2("ee.notq", a, a));
+        "le" -> concat(pie_cmp("ee.vcmp.gt", a, b, w, uns), pie_i2("ee.notq", a, a));
+        // condition, then, else: the then-lane where the condition lane is all ones.
+        "sel" -> concat(concat(concat(pie_i3("ee.andq", 5, depth - 1, depth - 2), pie_i2("ee.notq", 6, depth - 2)), pie_i3("ee.andq", 6, depth, 6)), pie_i3("ee.orq", depth - 2, 5, 6));
+        _: string -> concat(concat(".error \"unknown map kernel operation: ", tok), "\"\n")
+    }
+}
+
+fn pie_body(k: string, i: int64, depth: int64, w: int64, uns: boolean) -> string {
+    case i >= length_bytes(k) of {
+        true -> "";
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            tok: string <- substring(k, i, e);
+            code: string <- case lmap_is_const_tok(tok) of {
+                true -> pie_const_into(substring(tok, 1, length_bytes(tok)), depth + 1, w);
+                false -> pie_op(tok, depth, w, uns)
+            };
+            concat(code, pie_body(k, e + 1, depth + lmap_delta(tok), w, uns))
+        }
+    }
+}
+
+// X9 = the list. -> dest = the mapped list (0 for the empty list).
+fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    v: string <- sir_term_root_node(term).value;
+    p: int64 <- lmap_semicolon(v, 0);
+    lane: string <- case p < 0 of {
+        true -> "";
+        false -> substring(v, 0, p)
+    };
+    k: string <- case p < 0 of {
+        true -> "@";
+        false -> substring(v, p + 1, length_bytes(v))
+    };
+    w: int64 <- pie_width(lane);
+    case substring(k, 0, 1) == "@" or length_bytes(list_map_pie_reason(v)) > 0 of {
+        true -> ".error \"list_map this target cannot lower (sir_target_verify did not run, or the kernel is missing)\"\n";
+        false -> {
+            // a2 = length, a5 = cursor, a4 = source chunk, a6 = chunks = (cursor + length * slot + 15) / 16.
+            scale: string <- case w of {
+                8 -> "    mov a6, a2\n";
+                16 -> "    slli a6, a2, 1\n";
+                _: int64 -> "    slli a6, a2, 2\n"
+            };
+            head_asm: string <- concat(concat("    bnez a4, 70f\n    j 79f\n70:\n    l32i a2, a4, 0\n    l32i a5, a4, 16\n    l32i a4, a4, 8\n", scale), "    add a6, a6, a5\n    addi a6, a6, 15\n    srli a6, a6, 4\n    slli a12, a6, 5\n    addi a12, a12, 32\n    movi a13, 0\n");
+            alloc: string <- xt_frame@dyn_alloc_asm("X1", "X0");
+            // The handle: length, first chunk (a7), cursor; each field's high word 0.
+            handle: string <- "    movi a3, 0\n    s32i a2, a10, 0\n    s32i a3, a10, 4\n    addi a7, a10, 32\n    s32i a7, a10, 8\n    s32i a3, a10, 12\n    s32i a5, a10, 16\n    s32i a3, a10, 20\n    ssai 0\n";
+            body: string <- pie_body(k, 0, 0, w, pie_unsigned(lane));
+            load: string <- "71:\n    ee.ld.128.usar.ip q5, a4, 16\n    ee.vld.128.ip q6, a4, -16\n    ee.src.q q0, q5, q6\n";
+            // Store the chunk and its claim; link the next result chunk unless this was the last.
+            post: string <- "    ee.vst.128.ip q1, a7, 0\n    movi a3, 0\n    s32i a5, a7, 24\n    s32i a3, a7, 28\n    movi a5, 0\n    l32i a4, a4, 16\n    addi a6, a6, -1\n    beqz a6, 72f\n    addi a2, a7, 32\n    s32i a2, a7, 16\n    s32i a3, a7, 20\n    mov a7, a2\n    j 71b\n72:\n    s32i a3, a7, 16\n    s32i a3, a7, 20\n    j 78f\n79:\n    movi a10, 0\n    movi a11, 0\n78:\n";
+            concat(concat(concat(concat(head_asm, alloc), concat(handle, pie_mask_load(w))), concat(concat(load, body), post)), xt_isa@xt_mov(dest, "X0"))
+        }
+    }
+}
+
+// ---- map: the pieces of parser/list_map_expand --------------------------------------------------------
+//
+// map[T, U, S](xs, f) is a loop written in Silica (list_map_expand) over four prims, which reach this
+// emitter as list_remove_head with the value map_begin, map_next or map_new, and list_cons with the
+// value map_put, so that every pass treats them as the list prims they resemble:
+//   map_begin  X9 = a list            -> a private copy of its handle, or 0 for the empty list
+//   map_next   X9 = that copy         -> the copy stepped to its tail in place, or 0 at the end
+//   map_new    X9 = n (> 0)           -> a handle and the chunks for n elements in one frame block,
+//                                        holding no element yet: length 0
+//   map_put    X1 = element, X2 = it  -> the element stored as the next one, the length one more
+// The result list is filled from its first element to its last, so at every step it is a well-formed
+// list of the elements stored so far: element k is at byte cursor + k * slot of the chunk run, and a
+// chunk is linked to the one before it when its first slot is written. The layout is the runtime's
+// (board/runtime/rt_list.S): 8-byte fields, a chunk is [data][next chunk][claim].
+// Registers: X0-X2 and X9-X11 for the first three (X0-X2 and X9 across the frame allocation), X0 and
+// X3-X7 for map_put. Local labels 61-66 are this code's own.
+
+fn lmp_c(a: string, b: string) -> string {
+    concat(a, b)
+}
+
+fn lmp_off(base: string, off: int64) -> string {
+    concat(concat(concat(concat("[", base), ", #"), atom_table@int64_to_decimal_string(off)), "]")
+}
+
+fn emit_list_map_piece(what: string, dest: string, es: int64, cd: int64) -> string {
+    case what of {
+        "map_begin" -> lmp_c(xt_isa@xt_cbz("X9", "61f"), lmp_c(xt_frame@dyn_alloc_asm("#32", "X0"), lmp_c(xt_mem@xt_ldr("X1", "[X9]"), lmp_c(xt_mem@xt_str("X1", "[X0]"), lmp_c(xt_mem@xt_ldr("X1", "[X9, #8]"), lmp_c(xt_mem@xt_str("X1", "[X0, #8]"), lmp_c(xt_mem@xt_ldr("X1", "[X9, #16]"), lmp_c(xt_mem@xt_str("X1", "[X0, #16]"), lmp_c(xt_isa@xt_mov("X9", "X0"), lmp_c("61:\n", xt_isa@xt_mov(dest, "X9")))))))))));
+        "map_next" -> {
+            first_part: string <- lmp_c(xt_isa@xt_cbz("X9", "62f"), lmp_c(xt_mem@xt_ldr("X0", "[X9]"), lmp_c(xt_isa@xt_movi("X1", 1), lmp_c(xt_isa@xt_sub("X0", "X0", "X1"), lmp_c(xt_isa@xt_cbz("X0", "63f"), xt_mem@xt_str("X0", "[X9]"))))));
+            mid_part: string <- lmp_c(xt_mem@xt_ldr("X0", "[X9, #16]"), lmp_c(xt_isa@xt_movi("X1", es), lmp_c(xt_isa@xt_add("X0", "X0", "X1"), lmp_c(xt_isa@xt_cmp_branch("LO", "X0", concat("#", atom_table@int64_to_decimal_string(cd)), "64f"), lmp_c(xt_mem@xt_ldr("X1", "[X9, #8]"), lmp_c(xt_mem@xt_ldr("X1", lmp_off("X1", cd)), lmp_c(xt_mem@xt_str("X1", "[X9, #8]"), xt_isa@xt_movi("X0", 0))))))));
+            last_part: string <- lmp_c("64:\n", lmp_c(xt_mem@xt_str("X0", "[X9, #16]"), lmp_c(xt_isa@xt_b("62f"), lmp_c("63:\n", lmp_c(xt_isa@xt_movi("X9", 0), lmp_c("62:\n", xt_isa@xt_mov(dest, "X9")))))));
+            lmp_c(first_part, lmp_c(mid_part, last_part))
+        };
+        _: string -> case cd == 16 of {
+            // X1 = the bytes of all elements, X2 = chunks, then the cursor of the first chunk.
+            true -> {
+                size: string <- lmp_c(xt_isa@xt_movi("X1", es), lmp_c(xt_isa@xt_mul("X1", "X9", "X1"), lmp_c(xt_isa@xt_movi("X2", 15), lmp_c(xt_isa@xt_add("X2", "X1", "X2"), lmp_c(xt_isa@xt_lsr("X2", "X2", "#4"), lmp_c(xt_isa@xt_lsl("X10", "X2", "#5"), lmp_c(xt_isa@xt_movi("X11", 32), xt_isa@xt_add("X10", "X10", "X11"))))))));
+                made: string <- lmp_c(xt_frame@dyn_alloc_asm("X10", "X0"), lmp_c(xt_isa@xt_lsl("X2", "X2", "#4"), lmp_c(xt_isa@xt_sub("X2", "X2", "X1"), lmp_c(xt_isa@xt_movi("X11", 32), lmp_c(xt_isa@xt_add("X1", "X0", "X11"), xt_isa@xt_movi("X11", 0))))));
+                fill: string <- lmp_c(xt_mem@xt_str("X11", "[X0]"), lmp_c(xt_mem@xt_str("X1", "[X0, #8]"), lmp_c(xt_mem@xt_str("X2", "[X0, #16]"), lmp_c(xt_mem@xt_str("X11", "[X1, #16]"), lmp_c(xt_mem@xt_str("X2", "[X1, #24]"), xt_isa@xt_mov(dest, "X0"))))));
+                lmp_c(size, lmp_c(made, fill))
+            };
+            // One element a chunk: n chunks of cd + 16 bytes, the block rounded to 16.
+            false -> {
+                size: string <- lmp_c(xt_isa@xt_movi("X1", cd + 16), lmp_c(xt_isa@xt_mul("X10", "X9", "X1"), lmp_c(xt_isa@xt_movi("X11", 47), lmp_c(xt_isa@xt_add("X10", "X10", "X11"), lmp_c(xt_isa@xt_lsr("X10", "X10", "#4"), xt_isa@xt_lsl("X10", "X10", "#4"))))));
+                made: string <- lmp_c(xt_frame@dyn_alloc_asm("X10", "X0"), lmp_c(xt_isa@xt_movi("X11", 32), lmp_c(xt_isa@xt_add("X1", "X0", "X11"), xt_isa@xt_movi("X11", 0))));
+                fill: string <- lmp_c(xt_mem@xt_str("X11", "[X0]"), lmp_c(xt_mem@xt_str("X1", "[X0, #8]"), lmp_c(xt_mem@xt_str("X11", "[X0, #16]"), lmp_c(xt_mem@xt_str("X11", lmp_off("X1", cd)), lmp_c(xt_mem@xt_str("X11", lmp_off("X1", cd + 8)), xt_isa@xt_mov(dest, "X0"))))));
+                lmp_c(size, lmp_c(made, fill))
+            }
+        }
+    }
+}
+
+// X1 = the element (a word, or the address of an element kept inline), X2 = the list map_new made.
+fn emit_list_map_put(et: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(et);
+    cd: int64 <- chunk_data_bytes(et);
+    // X3 = elements so far, X4 = the slot. A chunk's first slot links it to the chunk before.
+    slot: string <- case cd == 16 of {
+        true -> {
+            pos: string <- lmp_c(xt_mem@xt_ldr("X3", "[X2]"), lmp_c(xt_mem@xt_ldr("X4", "[X2, #8]"), lmp_c(xt_mem@xt_ldr("X5", "[X2, #16]"), lmp_c(xt_isa@xt_movi("X6", es), lmp_c(xt_isa@xt_mul("X6", "X3", "X6"), lmp_c(xt_isa@xt_add("X5", "X5", "X6"), lmp_c(xt_isa@xt_lsr("X6", "X5", "#4"), lmp_c(xt_isa@xt_movi("X7", 15), lmp_c(xt_isa@xt_and("X5", "X5", "X7"), lmp_c(xt_isa@xt_lsl("X7", "X6", "#5"), xt_isa@xt_add("X4", "X4", "X7")))))))))));
+            chain: string <- lmp_c(xt_isa@xt_cbnz("X5", "65f"), lmp_c(xt_isa@xt_cbz("X6", "65f"), lmp_c(xt_isa@xt_movi("X7", 16), lmp_c(xt_isa@xt_sub("X7", "X4", "X7"), lmp_c(xt_mem@xt_str("X4", "[X7]"), lmp_c(xt_isa@xt_movi("X7", 0), lmp_c(xt_mem@xt_str("X7", "[X4, #16]"), lmp_c(xt_mem@xt_str("X7", "[X4, #24]"), lmp_c("65:\n", xt_isa@xt_add("X4", "X4", "X5"))))))))));
+            lmp_c(pos, chain)
+        };
+        false -> lmp_c(xt_mem@xt_ldr("X3", "[X2]"), lmp_c(xt_mem@xt_ldr("X4", "[X2, #8]"), lmp_c(xt_isa@xt_movi("X6", cd + 16), lmp_c(xt_isa@xt_mul("X6", "X3", "X6"), lmp_c(xt_isa@xt_add("X4", "X4", "X6"), lmp_c(xt_isa@xt_movi("X7", 0), lmp_c(xt_mem@xt_str("X7", lmp_off("X4", cd)), lmp_c(xt_mem@xt_str("X7", lmp_off("X4", cd + 8)), lmp_c(xt_isa@xt_cbz("X3", "65f"), lmp_c(xt_isa@xt_movi("X7", 16), lmp_c(xt_isa@xt_sub("X7", "X4", "X7"), lmp_c(xt_mem@xt_str("X4", "[X7]"), "65:\n"))))))))))))
+    };
+    store: string <- case list_elem_is_inline_aggregate(et) of {
+        true -> lmp_c(xt_isa@xt_movi("X5", 0), lmp_c("66:\n", lmp_c(xt_isa@xt_add("X6", "X1", "X5"), lmp_c(xt_mem@xt_ldr("X7", "[X6]"), lmp_c(xt_isa@xt_add("X6", "X4", "X5"), lmp_c(xt_mem@xt_str("X7", "[X6]"), lmp_c(xt_isa@xt_movi("X6", 8), lmp_c(xt_isa@xt_add("X5", "X5", "X6"), xt_isa@xt_cmp_branch("LO", "X5", concat("#", atom_table@int64_to_decimal_string(es)), "66b")))))))));
+        false -> case es of {
+            1 -> xt_mem@xt_strb("X1", "[X4]");
+            2 -> xt_mem@xt_strh("X1", "[X4]");
+            4 -> xt_mem@xt_str("W1", "[X4]");
+            _: int64 -> xt_mem@xt_str("X1", "[X4]")
+        }
+    };
+    lmp_c(slot, lmp_c(store, lmp_c(xt_isa@xt_movi("X7", 1), lmp_c(xt_isa@xt_add("X3", "X3", "X7"), lmp_c(xt_mem@xt_str("X3", "[X2]"), xt_isa@xt_mov(dest, "X2"))))))
+}
+
 fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
     case sir_term_root_node(term).name of {
         "list_nil" -> emit_list_nil(dest);
@@ -596,6 +979,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "list_at" -> emit_list_at(term, dest);
         "list_head" -> emit_list_head(term, dest);
         "list_remove_head" -> emit_list_remove_head(term, dest);
+        "list_map" -> emit_list_map(term, dest);
         _: string -> concat(".error \"unsupported list prim: ", concat(sir_term_root_node(term).name, "\"\n"))
     }
 }

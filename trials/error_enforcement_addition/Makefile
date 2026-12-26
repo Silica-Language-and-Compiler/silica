@@ -43,6 +43,9 @@ SUB_TRIALS      := ffi_addition module_duplicate_name_trial module_nonexported_c
 	link_interface_listen_any_trial link_loopback_listen_any_trial link_loopback_listen_ip_trial link_udp_loopback_any_trial link_udp_loopback_ip_trial link_udp_interface_any_trial link_hosted_sd_blocks_e2412_trial link_hosted_flash_region_e2412_trial link_loopback_listen_ipv6_any_trial link_interface_listen_ipv6_any_trial link_loopback_listen_ipv6_global_trial link_in_main_trial link_in_plain_function_trial link_supervisor_ref_trial unlink_in_main_trial region_use_after_move_trial sub_supervisor_dangerous_row_plain_id_trial sub_supervisor_dangerous_row_reply_behavior_trial \
 	$(if $(filter apple_silicon_mac linux_aarch64 linux_x86_64,$(SILICA_EMIT_TARGET)),normal_build_trial_hook_rejected_trial)
 
+# fast_map / map failure trials of the list builtins (each a directory of single-file failure trials with its own Makefile).
+SUB_TRIALS += list_fast_map_errors_trial list_map_errors_trial fast_map_unsupported_target_trial
+
 # Single-file trial sources: every *.silica directly in this directory. $(wildcard)
 # rather than $(shell find): the tree holds ~20k files and this file is parsed several times.
 SILICA_FILES := $(sort $(notdir $(wildcard $(THIS_DIR)*.silica)))

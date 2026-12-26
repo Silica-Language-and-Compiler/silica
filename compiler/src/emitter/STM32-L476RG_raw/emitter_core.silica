@@ -2097,7 +2097,7 @@ fn lr_native_types(ptl: string, i: int64) -> string {
 
 // The marker the native emitter reads ("|rcl=<label>|rcm=<indices>"), "" when the loop does not reclaim.
 fn lr_native_marker(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, entry_label: string, tco_nodes: string) -> string {
-    case length_bytes(tco_nodes) == 0 of {
+    case length_bytes(tco_nodes) == 0 or lr_fills_list_in_place(fn_val.body.nodes) of {
         true -> "";
         false -> {
             ptl: string <- native_emitter@param_type_list(fn_val.param_names, fn_val.param_types, fn_val.body.nodes);
@@ -2158,12 +2158,27 @@ fn lr_vr_regs(param_types: string, idx: int64, n: int64) -> string {
     }
 }
 
+// A loop that fills a list in place (map: parser/list_map_expand, the map_put piece of prims_list) keeps
+// its dynamic part and is never reclaimed. Its result list is one block made on the loop's first turn,
+// with room for every element, and each turn stores the next element at an address worked out from the
+// block's start. The reclaim would evacuate that list as the descriptors see it, the elements stored so
+// far and nothing after them, and the next turn would then store past the copy.
+fn lr_fills_list_in_place(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case nodes.head.kind == 6 and nodes.head.name == "list_cons" and nodes.head.value == "map_put" of {
+            true -> true;
+            false -> lr_fills_list_in_place(nodes.tail)
+        }
+    }
+}
+
 // Whether a VR-path TCO loop reclaims: it keeps its dynamic part, its parameter list holds exactly one
 // type a parameter (tco_param_pieces; a sum spelled without spaces over-splits and keeps the old
 // behaviour) and every general-register parameter's type is described.
 fn lr_vr_reclaims(fn_val: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, tco_on: boolean) -> boolean {
     n: int64 <- fs_count_params(fn_val.param_names);
-    case tco_on and n > 0 and tco_param_pieces(fn_val.param_types, 0) == n and tco_params_frame_free(fn_val.param_types, n, 0) == false of {
+    case tco_on and n > 0 and tco_param_pieces(fn_val.param_types, 0) == n and tco_params_frame_free(fn_val.param_types, n, 0) == false and lr_fills_list_in_place(fn_val.body.nodes) == false of {
         false -> false;
         true -> lr_types_described(lr_vr_types(fn_val.param_types, 0, n), 0)
     }
@@ -4258,6 +4273,7 @@ fn unsupported_prim_reason(prim_name: string) -> string {
         "main.file_exists" -> "STM32-L476RG: file io is not supported on this target (no filesystem on bare metal)";
         "main.delete_file" -> "STM32-L476RG: file io is not supported on this target (no filesystem on bare metal)";
         "main.append_file" -> "STM32-L476RG: file io is not supported on this target (no filesystem on bare metal)";
+        "list_map" -> "STM32-L476RG: fast_map runs its function on the processor's vector unit, and this target's processor has none: use map, which applies the function to one element at a time";
         _: string -> ""
     }
 }

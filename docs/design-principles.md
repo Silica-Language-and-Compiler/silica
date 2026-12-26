@@ -64,7 +64,7 @@ Constructing a region, a reference, a buffer, or a growing list is not an invisi
 
 First-class support for what current hardware actually exposes.
 
-Silica is designed for the chips you can buy and program today — AArch64, RISC-V, x86-64, and the boards that follow — not for a portable 1970s machine model. Memory spaces, vector units, hardware memory tagging, and pointer integrity are part of the language story wherever the core provides them, not after-the-fact backends bolted onto a lowest-common-denominator ISA. AArch64’s NEON/SVE, MTE, and PAC are examples of that class of feature, not the limit of the model.
+Silica is designed for the chips you can buy and program today — AArch64, RISC-V, x86-64, and the boards that follow — not for a portable 1970s machine model. Memory spaces, vector units, hardware memory tagging, and pointer integrity are part of the language story wherever the core provides them, not after-the-fact backends bolted onto a lowest-common-denominator ISA. AArch64’s NEON/SVE, MTE, and PAC are examples of that class of feature, not the limit of the model. The list builtin `fast_map` is one example: it runs a function over a list on the vector unit (NEON, or SSE2 on x86-64), and the narrower the element type, the more elements each instruction handles.
 
 **Benefit:** What you write can use the hardware you actually have, instead of a lowest-common-denominator machine model.
 
