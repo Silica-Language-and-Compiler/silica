@@ -214,7 +214,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
 | E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
-| E4059 | List `fast_map`: the function is not visible or not lane-pure | §5.6.4 |
+| E4059 | List `fast_map` and `fast_filter`: the function is not visible or not lane-pure | §5.6.4, §5.6.6 |
 | E2000 to E2022 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
 | E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
 | E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
@@ -224,7 +224,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2110 to E2114 | Foreign declaration types and adapters | §26.3.6 |
 | E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
 | E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
-| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target, file I/O on a target without a file system, and `fast_map` on a target without a lowering, or on the ESP32-S3 for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values (§5.6.4) | §9.2.2.5, §9.2.2, §5.2 |
+| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target, file I/O on a target without a file system, and `fast_map` or `fast_filter` on a target without a lowering, or on the ESP32-S3 for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values (§5.6.4, §5.6.6) | §9.2.2.5, §9.2.2, §5.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
 | E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
@@ -4143,7 +4143,7 @@ fn example() -> List[int64, mem(normal)] {
 | E4059 | The function is not visible where `fast_map` is called, or it is not lane-pure: `function '<enclosing fn>': the function passed to fast_map, '<name>', <reason>. fast_map runs its function on the processor's vector unit, so the function must be visible where fast_map is called and lane-pure: ...`. |
 | E2220 | The target has no `fast_map` lowering: `the prim 'fast_map' cannot be compiled for <target>: <reason>`. The reason says whether the processor has no vector unit or the compiler does not lower to it yet, and ends with `use map, which applies the function to one element at a time`. |
 
-**Implementation status.** Implemented with NEON on macOS Apple Silicon and Linux AArch64, and with SSE2 on Linux x86-64. SSE2 has no 64-bit compare, no 8-, 32- or 64-bit multiply and no unsigned compare; the Linux x86-64 lowering builds each of them from SSE2 instructions. On that target the kernel's working registers `xmm0` to `xmm7` are also where float values live, so the ones a kernel uses are saved and restored around the loop, in a save area at the end of the result's frame block. The result list has the source's shape chunk for chunk; each chunk is one vector load, the kernel and one vector store. On ESP32-S3_raw `fast_map` is implemented on the chip's vector instructions for 8-, 16- and 32-bit integer elements: each chunk is one 128-bit load, the kernel on all its lanes and one 128-bit store, and the rules above (element types, multiplication, depth, overflow) are checked before any code is emitted. The ESP32-S3 lowering passes its trials on the physical ESP32-S3 boards: the integer element types give the same results as the hosts, the signed clamping is as described above, and the four rejection programs (64-bit elements, float elements, a multiplication over 32-bit elements) are rejected with E2220 on the ESP32-S3, the STM32 Nucleo and UEFI, each with its target's own message. A `fast_map` call for STM32-L476RG_raw or x86_64-pc_uefi, or for ESP32-S3_raw in a case its table row rejects, is rejected with **E2220** before any assembly is written, by the same pre-emit target check that rejects device constructs on a hosted target (the reason is the target's own, as the table above gives). `filter` and `reduce` are not implemented. Design and mechanism: `list_implementation_design.md`.
+**Implementation status.** Implemented with NEON on macOS Apple Silicon and Linux AArch64, and with SSE2 on Linux x86-64. SSE2 has no 64-bit compare, no 8-, 32- or 64-bit multiply and no unsigned compare; the Linux x86-64 lowering builds each of them from SSE2 instructions. On that target the kernel's working registers `xmm0` to `xmm7` are also where float values live, so the ones a kernel uses are saved and restored around the loop, in a save area at the end of the result's frame block. The result list has the source's shape chunk for chunk; each chunk is one vector load, the kernel and one vector store. On ESP32-S3_raw `fast_map` is implemented on the chip's vector instructions for 8-, 16- and 32-bit integer elements: each chunk is one 128-bit load, the kernel on all its lanes and one 128-bit store, and the rules above (element types, multiplication, depth, overflow) are checked before any code is emitted. The ESP32-S3 lowering passes its trials on the physical ESP32-S3 boards: the integer element types give the same results as the hosts, the signed clamping is as described above, and the four rejection programs (64-bit elements, float elements, a multiplication over 32-bit elements) are rejected with E2220 on the ESP32-S3, the STM32 Nucleo and UEFI, each with its target's own message. A `fast_map` call for STM32-L476RG_raw or x86_64-pc_uefi, or for ESP32-S3_raw in a case its table row rejects, is rejected with **E2220** before any assembly is written, by the same pre-emit target check that rejects device constructs on a hosted target (the reason is the target's own, as the table above gives). `reduce` is not implemented; `fast_filter` is §5.6.6. Design and mechanism: `list_implementation_design.md`.
 
 #### 5.6.5 List `map`
 
@@ -4188,7 +4188,76 @@ fn example() -> List[int64, mem(normal)] {
 
 **Expansion and errors.** The compiler expands `map` before parsing (`parser/list_map_expand.silica`, called from `parser/parser_runner.silica`): each distinct `map[T, U, S]` in a unit becomes a call to a generated function `__silica_map_K` for that (T, U, S), and the generated functions are added to the unit. The generated function is one loop, a tail call to itself for each element. On its first turn it makes the result list, with room for every element in one block, and a private copy of the source list's handle; each turn calls `f` on the next source element, stores the result as the result list's next element in place, and steps the copy to its tail in place. The operations it uses are builtins that only a generated function can name. A type error in a `map` call is therefore an ordinary call error that names `__silica_map_K` and is reported at the location of the `map` call: a wrong argument count is **E2005**, and an argument or result of the wrong type is **E2003** (trial `trials/error_enforcement_addition/list_map_errors_trial`). `map` after `@` or `.` (another module's function named `map`, or a field) is left alone, and so is a call `map(...)` without type arguments.
 
-**Implementation status.** Implemented on every target, hosted and boards, because the expansion happens before any target-specific stage. The trials are `trials/list_addition/list_map_*` and `trials/error_enforcement_addition/list_map_errors_trial/`. `filter` and `reduce` are not implemented. Design and mechanism: `list_implementation_design.md`.
+**Implementation status.** Implemented on every target, hosted and boards, because the expansion happens before any target-specific stage. The trials are `trials/list_addition/list_map_*` and `trials/error_enforcement_addition/list_map_errors_trial/`. `reduce` is not implemented; `filter` is §5.6.6. Design and mechanism: `list_implementation_design.md`.
+
+#### 5.6.6 List `filter` and `fast_filter`
+
+```silica
+// Keep, in order, the elements for which f returns true; the result is a new list.
+fn filter[ElementType, Space](list: List[ElementType, Space], f: fn(ElementType) -> boolean) -> List[ElementType, Space]
+fn fast_filter[ElementType, Space](list: List[ElementType, Space], f: fn(ElementType) -> boolean) -> List[ElementType, Space]
+```
+
+`filter[T, S](xs, f)` returns a new `List[T, S]` holding, in their original order, the elements of `xs` for which `f` returns `true`. The source list is unchanged. An empty source, or a source in which `f` is true for no element, gives the empty list. `fast_filter[T, S](xs, f)` gives the same result as `filter`, computed on the processor's vector unit. They are the filtering counterparts of `map` (§5.6.5) and `fast_map` (§5.6.4), and the same split applies: `filter` takes any function and any element type on every target, `fast_filter` takes only a lane-pure, visible function over a numeric element type on a target with a lowering.
+
+**`filter`.** `f` is any function value of type `fn(T) -> boolean`: a function literal, a named function, `module@name`, or a function value held in a binding or received as a parameter. It may call builtins, call other functions, recurse, use integer `/` and `%`, and allocate. `T` is any type a list can hold. `filter` works on every target. The compiler generates it as an in-place scalar loop over the list's chunks, one element at a time, first element first, like `map`; the result is allocated once, with room for every element of the source, and a kept element is stored as the result's next element. A captured name follows the rule for `map` (§3.10, E1072). A `filter` call is an ordinary function call for the effect checker, as `map` is (§5.6.5). A type error in a `filter` call is an ordinary call error: a wrong argument count is **E2005**, and an argument or a result of the wrong type is **E2003**.
+
+**`fast_filter`.** For each 16-byte chunk of the source the function is evaluated for all the lanes at once, which gives a mask, and the kept lanes are copied to the next free slots of the result. The requirements are those of `fast_map` (§5.6.4):
+
+- **Element type.** `T` is one of `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`, `float32`, `float64`. Any other type is **E2022**.
+- **Argument count.** Two arguments, the list and the function; another count is **E2005**.
+- **Visible function.** `f` must be visible where `fast_filter` is called: a function literal written as the argument, a named function of the same module, or an `inline_fn` of another module (`module@name`). A function value held in a binding, a parameter or a record field is not visible.
+- **Lane-pure function.** The body of `f` has the form allowed for `fast_map` (§5.6.4: straight-line arithmetic, comparison and selection on the element, with constants and bindings, and calls to other visible lane-pure functions; no calls to builtins, allocation or message sends), and it must produce its boolean from comparisons of elements; `and`, `or` and `not` may combine comparisons. A function that takes other than one parameter is rejected. A function that is not visible or not lane-pure is **E4059**, with a message that names `fast_filter` and suggests `filter`.
+- **Type errors.** Type problems are reported as for `fast_map`: **E2003**, **E2005**, **E2022**.
+- **Allocation.** The result block is sized for the whole source: the handle plus as many chunks as the source has. It is allocated once, and nothing is allocated per element. An empty result is the empty list (handle 0).
+- **Effects.** `fast_filter` allocates like `fast_map`: it is used inside a `sequence proc[mem(<space>)]` block.
+
+There is no scalar fallback: on a target where `fast_filter` is rejected, use `filter`.
+
+| Target | `fast_filter` |
+| --- | --- |
+| `apple_silicon_mac`, `linux_aarch64` | compiled (NEON) |
+| `linux_x86_64` | compiled (SSE2) |
+| `ESP32-S3_raw` | compiled for 8-, 16- and 32-bit integer element types; rejected with **E2220** for 64-bit and floating-point element types, for a multiplication over 32-bit elements, and for a kernel deeper than four values; signed overflow differs as for `fast_map` |
+| `STM32-L476RG_raw` | rejected, **E2220** (the Cortex-M4 has no vector registers) |
+| `x86_64-pc_uefi` | rejected, **E2220** |
+
+The E2220 message reads `the prim 'fast_filter' cannot be compiled for <target>: <reason>` and ends with a pointer to `filter`. The ESP32-S3 rejection is by element type and by kernel, as in §5.6.4. The kernel arithmetic on `ESP32-S3_raw` is the same lowering as `fast_map`'s, so the rule "Overflow on the ESP32-S3" (§5.6.4) applies to arithmetic inside the function of a `fast_filter` over a signed element type: add, subtract and negate clamp there, and wrap or are cut to the width elsewhere.
+
+**Why `fast_filter` is faster than `filter`.** `filter` calls `f` once for every element and decides for each element whether to keep it. `fast_filter` evaluates the test for a whole chunk of elements per step, with no call per element and, on `apple_silicon_mac`, `linux_aarch64` and `linux_x86_64`, no branch per element. The gain is smaller than `fast_map`'s, because the kept elements are still copied lane by lane into the result. Measurements are not yet recorded.
+
+**Layout of the result.** A list built by `filter` or `fast_filter` is filled from the front of its storage, so its last chunk may be partly filled. (A list built by `prepend` has a partly filled first chunk, located by the cursor field.) Every list operation is driven by the length field, so both shapes are valid and the result is used like any other list.
+
+```silica
+fn is_even(x: int32) -> boolean {
+    (x % 2) == 0
+}
+
+fn example() -> List[int32, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int32, mem(normal)] <- [1, 2, 3, 4, 5, 6];
+        a: List[int32, mem(normal)] <- filter[int32, mem(normal)](xs, is_even);
+        b: List[int32, mem(normal)] <- fast_filter[int32, mem(normal)](xs, fn(x: int32) -> boolean { (x > 2) and (x < 6) })
+    produces
+        pure b
+    end
+}
+// a is [2, 4, 6]; b is [3, 4, 5]; xs is unchanged.
+```
+
+**Which one to use.** `fast_filter` for a lane-pure test on a numeric list where the target has a lowering; `filter` for everything else, and on every target.
+
+**Error codes.**
+
+| Code | Meaning |
+| --- | --- |
+| E2003 | An argument or a result of the wrong type. |
+| E2005 | A wrong number of arguments. |
+| E2022 | `fast_filter` over an element type that has no vector lanes. |
+| E4059 | The function passed to `fast_filter` is not visible where it is called, or is not lane-pure; the message names `fast_filter` and suggests `filter`. |
+| E2220 | The target has no `fast_filter` lowering, or the ESP32-S3 cannot compile the element type or kernel. |
+
+**Implementation status.** `filter` is implemented on every target. `fast_filter` is implemented with NEON on macOS Apple Silicon and Linux AArch64, with SSE2 on Linux x86-64, and on ESP32-S3_raw for 8-, 16- and 32-bit integer elements; `STM32-L476RG_raw` and `x86_64-pc_uefi` reject it with E2220. The trials are `trials/list_addition/list_filter_*`, `trials/list_fast_filter_addition`, `trials/list_fast_filter_narrow_addition`, `trials/error_enforcement_addition/list_fast_filter_errors_trial` and `trials/error_enforcement_addition/fast_filter_unsupported_target_trial`. `reduce` is not implemented. Design and mechanism: `list_implementation_design.md`.
 
 ### 5.7 Checked Integer Arithmetic
 
@@ -6572,6 +6641,7 @@ Variable x is not in scope
 - **E2020.** A call is ambiguous because the name is both a built-in and a function of this module. Call the module's function as `module@name(...)` (§19.3.3).
 - **E2021.** An untyped float literal (or arithmetic on only such literals, in parentheses) is the first argument of a module-qualified trait call whose implementations cover two or more float widths: `ambiguous float width: ScaledBothFloats@twice has float32 and float64 implementations; give the argument a typed binding`. Bind the value to a typed name (`y: float64 <- 1.5`) and pass the name (§3.4.12).
 - **E2022.** `fast_map` is applied to a list whose element type is not an integer type, `float32` or `float64`: `fast_map over a List whose elements are boolean: fast_map runs its function on the processor's vector unit, and only the integer types, float32 and float64 have vector lanes`. Use `fast_map` on a list of numbers (§5.6.4).
+- **E2022 for `fast_filter`.** `fast_filter` is applied to a list whose element type is not an integer type, `float32` or `float64`. Use `filter` (§5.6.6).
 
 #### 10.3.4 Arity Mismatch
 ```
@@ -13503,6 +13573,7 @@ The standard collection modules (ordered sets, ordered maps, heaps and graphs) a
 - **`list_at(list, index)` and `list_nth`.** They take two arguments, the list and an `int64` index, and return the element type. A call with another argument count is **E2005** (`list_at expects 2 arguments`); a result bound to a type other than the element type is **E2003** (`list_at yields <type>`). An out-of-range index ends the actor with `(:explicit, :list_index)` (§12.3.3).
 - **`fast_map(list, function)`.** It takes two arguments, the list and a function of type `fn(T) -> T`, and returns a list of the same type. A call with another argument count is **E2005** (`fast_map expects 2 arguments (list, function)`); an element type other than the integer types, `float32` and `float64` is **E2022**. The SIR stage checks that the function is visible and lane-pure (**E4059**). A target that has no vector lowering (STM32-L476RG_raw, x86_64-pc_uefi), or ESP32-S3_raw for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values, rejects the call with **E2220**; `map` works on every target. On ESP32-S3_raw a signed add, subtract or negate in `fast_map` clamps instead of being cut to the type's width (§5.6.4, "Overflow on the ESP32-S3"). The element types, the target conditions and the comparison with `map` are in §5.6.4.
 - **`map[T, U, S](list, function)` and `map[T, S](list, function)`.** They take two arguments, the list and a function of type `fn(T) -> U` (`fn(T) -> T` in the short form), and return a `List[U, S]`. The compiler expands each call before parsing into a call to a generated function `__silica_map_K`, so an argument count, argument type or result type error is an ordinary call error that names `__silica_map_K`. The loop in the generated function allocates the result once and nothing per element. There is no restriction on the function or the element types, and it works on every target. The rules are in §5.6.5; the comparison with `fast_map` is in §5.6.4.
+- **`filter[T, S](list, function)` and `fast_filter[T, S](list, function)`.** They take two arguments, the list and a function of type `fn(T) -> boolean`, and return a `List[T, S]` of the elements for which the function is true, in order. A call with another argument count is **E2005**; a wrong argument or result type is **E2003**. `filter` has no restriction on the function or the element types and works on every target. `fast_filter` has the rules of `fast_map`: an element type other than the integer types, `float32` and `float64` is **E2022**; the SIR stage checks that the function is visible and lane-pure (**E4059**); a target without a vector lowering (STM32-L476RG_raw, x86_64-pc_uefi), or ESP32-S3_raw for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values, rejects it with **E2220**. The rules are in §5.6.6.
 - **List operations on `List[Collectable, Space]`.** A list operation whose element type is the placeholder `Collectable` needs a concrete `List` type in context, from a typed binding, a parameter or a return type; if there is none, the operation is **E2016** (`cannot resolve List[Collectable, Space] for length without a concrete List type in context`).
 - **Collection declarations.** `OrderedSet[ItemType, mem(Space)]` and `OrderedMap[KeyType, ValueType, mem(Space)]` are written with exactly those bracket arguments; another count, or a last argument that is not `mem(Space)`, is **E2015** where the type is written (`OrderedSet type must be written ...`, `OrderedSet requires mem(Space): ...`). The collection's constructor record has exactly the fields its declaration names, and its comparison function's type witnesses the item type; a lookup returns the status atoms `:not_found | :found`. A violation is **E2017** (`constructor record has unexpected field extra_field`, `collection lookup status must be :not_found | :found`, `module <m> does not match collection binding type <t>`).
 - **Comparator results.** `comparator_result_validate(r: atom) -> atom` and `comparator_result_valid(r: atom) -> boolean` check the atom a comparison function returns. The argument is an atom. A result position of another type is **E2003** (`comparator_result_valid returns boolean, got <type>`), and any other name in this family is **E2005** (`unknown collection result built-in`).
