@@ -1118,7 +1118,7 @@ fn kern_semicolon(s: string, i: int64) -> int64 {
 }
 
 fn kern_is_pending_map(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
-    case n.kind == 6 and n.name == "list_map" of {
+    case n.kind == 6 and (n.name == "list_map" or n.name == "list_reduce") of {
         false -> false;
         true -> {
             p: int64 <- kern_semicolon(n.value, 0);
@@ -1182,9 +1182,307 @@ fn kern_contains(s: string, part: string, i: int64) -> boolean {
 
 // The builtin a reason is about: every reason names it.
 fn kern_why_builtin(why: string) -> string {
-    case kern_contains(why, "fast_filter", 0) of {
-        true -> "fast_filter";
-        false -> "fast_map"
+    case kern_contains(why, "fast_reduce", 0) of {
+        true -> "fast_reduce";
+        false -> case kern_contains(why, "fast_filter", 0) of {
+            true -> "fast_filter";
+            false -> "fast_map"
+        }
+    }
+}
+
+// ---- fast_reduce ---------------------------------------------------------------------------------
+//
+// fast_reduce[T, S](xs, init, f) is prim(list_reduce): inner the list, right_expr the initial value,
+// value "<element type>;@<function name>" (list_terms@build_list_reduce_prim). f is fn(T, T) -> T, the
+// value so far first and the element second. The vector unit combines the elements lane by lane and
+// the lanes at the end, which is not the order first to last, so f must be one operation that gives
+// the same result in any order, applied to the value so far and to something made from the element
+// alone. The body is read as a kernel with the value so far as the token `a`, and must be one of:
+//     a G add | G a add   (and mul, band, bor, bxor);   a G sub
+//     a selection of the smaller, or of the larger, of a and G:   <a cmp G> a G sel   and its mirrors
+//     <C> <a op G1> a sel   and its mirrors, C without a: the element contributes only when C holds
+// where G is a fast_map kernel of the element alone. The value becomes "<element type>;<op>;<G>", op
+// one of add sub mul band bor bxor min max; a conditional contribution is folded into G, which then
+// selects the operation's identity for an element that does not contribute. sub is init minus the
+// sum of G. Anything else is E4059.
+
+fn kern_tok_arity(tok: string) -> int64 {
+    case tok of {
+        "add" -> 2; "sub" -> 2; "mul" -> 2; "div" -> 2; "band" -> 2; "bor" -> 2; "bxor" -> 2;
+        "eq" -> 2; "nq" -> 2; "lt" -> 2; "le" -> 2; "gt" -> 2; "ge" -> 2;
+        "and" -> 2; "or" -> 2;
+        "neg" -> 1; "bnot" -> 1; "not" -> 1;
+        "sel" -> 3;
+        _: string -> 0
+    }
+}
+
+// The index of the last blank of s before position i, -1 when there is none.
+fn kern_blank_before(s: string, i: int64) -> int64 {
+    case i <= 0 of {
+        true -> -1;
+        false -> case substring(s, i - 1, i) == " " of {
+            true -> i - 1;
+            false -> kern_blank_before(s, i - 1)
+        }
+    }
+}
+
+// The index of the first blank of s at or after position i, the length of s when there is none.
+fn kern_blank_from(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> length_bytes(s);
+        false -> case substring(s, i, i + 1) == " " of {
+            true -> i;
+            false -> kern_blank_from(s, i + 1)
+        }
+    }
+}
+
+// s[0, stop) is whole kernels one after another: where the last `need` of them start. Read from the
+// last token back: a token completes one value and needs as many before it as it has operands.
+fn kern_operand_start(s: string, stop: int64, need: int64) -> int64 {
+    case stop <= 0 of {
+        true -> 0;
+        false -> {
+            p: int64 <- kern_blank_before(s, stop);
+            left: int64 <- need - 1 + kern_tok_arity(substring(s, p + 1, stop));
+            case left <= 0 or p < 0 of {
+                true -> p + 1;
+                false -> kern_operand_start(s, p, left)
+            }
+        }
+    }
+}
+
+// The last token of a kernel: the operation that makes its value.
+fn kern_root_tok(s: string) -> string {
+    substring(s, kern_blank_before(s, length_bytes(s)) + 1, length_bytes(s))
+}
+
+// The kernel without its last token: that token's operands, one after another.
+fn kern_root_rest(s: string) -> string {
+    p: int64 <- kern_blank_before(s, length_bytes(s));
+    case p < 0 of {
+        true -> "";
+        false -> substring(s, 0, p)
+    }
+}
+
+// Two kernels one after another -> the first and the second.
+fn kern_split2(rest: string) -> (string, string) {
+    b: int64 <- kern_operand_start(rest, length_bytes(rest), 1);
+    case b <= 0 of {
+        true -> ("", rest);
+        false -> (substring(rest, 0, b - 1), substring(rest, b, length_bytes(rest)))
+    }
+}
+
+fn kern_split3(rest: string) -> (string, string, string) {
+    (front: string, third: string) <- kern_split2(rest);
+    (first: string, second: string) <- kern_split2(front);
+    (first, second, third)
+}
+
+// True when the kernel reads the value so far (the token `a`).
+fn kern_has_acc(s: string) -> boolean {
+    n: int64 <- length_bytes(s);
+    case n < 2 of {
+        true -> s == "a";
+        false -> substring(s, 0, 2) == "a " or substring(s, n - 2, n) == " a" or kern_contains(s, " a ", 0)
+    }
+}
+
+// A kernel of the element alone.
+fn kern_is_elem_only(s: string) -> boolean {
+    length_bytes(s) > 0 and kern_has_acc(s) == false
+}
+
+// The most values the kernel holds at once.
+fn kern_text_depth(s: string, i: int64, depth: int64, peak: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> peak;
+        false -> {
+            j: int64 <- kern_blank_from(s, i);
+            d: int64 <- depth + 1 - kern_tok_arity(substring(s, i, j));
+            kern_text_depth(s, j + 1, d, kern_max(peak, d))
+        }
+    }
+}
+
+// The kernel of the value that changes nothing when combined with op: 0, 1 for mul, all ones for band.
+fn kern_fold_identity(op: string) -> string {
+    case op of {
+        "mul" -> "c1";
+        "band" -> "c0 bnot";
+        _: string -> "c0"
+    }
+}
+
+// `a op G` with G of the element alone -> (true, op, G). sub only as `a G sub`.
+fn kern_reduce_binary(text: string) -> (boolean, string, string) {
+    op: string <- kern_root_tok(text);
+    (l: string, r: string) <- kern_split2(kern_root_rest(text));
+    case op of {
+        "sub" -> (l == "a" and kern_is_elem_only(r), op, r);
+        _: string -> case op == "add" or op == "mul" or op == "band" or op == "bor" or op == "bxor" of {
+            false -> (false, "", "");
+            true -> case l == "a" and kern_is_elem_only(r) of {
+                true -> (true, op, r);
+                false -> (r == "a" and kern_is_elem_only(l), op, l)
+            }
+        }
+    }
+}
+
+// A selection of the smaller or of the larger of a and G -> (true, "min" or "max", G): the condition
+// compares a and G with lt, le, gt or ge in either order, and the two values are a and that same G.
+fn kern_reduce_minmax(text: string) -> (boolean, string, string) {
+    case kern_root_tok(text) == "sel" of {
+        false -> (false, "", "");
+        true -> {
+            (c: string, t: string, e: string) <- kern_split3(kern_root_rest(text));
+            cmp: string <- kern_root_tok(c);
+            (p: string, q: string) <- kern_split2(kern_root_rest(c));
+            less: boolean <- cmp == "lt" or cmp == "le";
+            case less or cmp == "gt" or cmp == "ge" of {
+                false -> (false, "", "");
+                true -> {
+                    g: string <- case p == "a" of {
+                        true -> q;
+                        false -> p
+                    };
+                    shape_ok: boolean <- (p == "a" or q == "a") and kern_is_elem_only(g) and ((t == "a" and e == g) or (t == g and e == "a"));
+                    // The condition holds when a is the smaller one: a first with lt/le, or a second with gt/ge.
+                    acc_smaller: boolean <- (p == "a") == less;
+                    case (t == "a") == acc_smaller of {
+                        true -> (shape_ok, "min", g);
+                        false -> (shape_ok, "max", g)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One value of a conditional contribution: `a` -> (true, "", ""), `a op G` -> (true, op, G).
+fn kern_reduce_arm(arm: string) -> (boolean, string, string) {
+    case arm == "a" of {
+        true -> (true, "", "");
+        false -> kern_reduce_binary(arm)
+    }
+}
+
+// `C (a op G1) a sel`, `C a (a op G1) sel`, `C (a op G1) (a op G2) sel`, C of the element alone
+// -> (true, op, G) with G selecting what the element contributes: G1, G2 or the identity of op.
+fn kern_reduce_conditional(text: string) -> (boolean, string, string) {
+    case kern_root_tok(text) == "sel" of {
+        false -> (false, "", "");
+        true -> {
+            (c: string, t: string, e: string) <- kern_split3(kern_root_rest(text));
+            (ok_t: boolean, op_t: string, g_t: string) <- kern_reduce_arm(t);
+            (ok_e: boolean, op_e: string, g_e: string) <- kern_reduce_arm(e);
+            case ok_t and ok_e and kern_is_elem_only(c) of {
+                false -> (false, "", "");
+                true -> case length_bytes(op_t) == 0 of {
+                    true -> case length_bytes(op_e) == 0 of {
+                        true -> (false, "", "");
+                        false -> (true, op_e, concat(concat(concat(concat(concat(c, " "), kern_fold_identity(op_e)), " "), g_e), " sel"))
+                    };
+                    false -> case length_bytes(op_e) == 0 of {
+                        true -> (true, op_t, concat(concat(concat(concat(concat(c, " "), g_t), " "), kern_fold_identity(op_t)), " sel"));
+                        false -> (op_t == op_e, op_t, concat(concat(concat(concat(concat(c, " "), g_t), " "), g_e), " sel"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The body of fast_reduce's function as a kernel with the value so far as `a` -> (ok, op, G).
+fn kern_reduce_shape(text: string) -> (boolean, string, string) {
+    (ok_b: boolean, op_b: string, g_b: string) <- kern_reduce_binary(text);
+    case ok_b of {
+        true -> (true, op_b, g_b);
+        false -> {
+            (ok_m: boolean, op_m: string, g_m: string) <- kern_reduce_minmax(text);
+            case ok_m of {
+                true -> (true, op_m, g_m);
+                false -> kern_reduce_conditional(text)
+            }
+        }
+    }
+}
+
+// One vector register holds the value so far, so G has one fewer than fast_map's kernel.
+fn kern_reduce_depth_limit() -> int64 {
+    7
+}
+
+// "<op>;<G>" for the function named callee_name over elements of type lane: (ok, that or what is in the way).
+fn kern_reduce_of_function(callee_name: string, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], lane: string) -> (boolean, string) {
+    (found_u: boolean, f_u: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_fn(units, callee_name);
+    (found_i: boolean, f_i: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) <- find_fn(imported, callee_name);
+    case found_u or found_i of {
+        false -> (false, "cannot be seen from here: pass a function literal, a function of this module or an inline_fn of another module (a function value held in a binding, a parameter or a record cannot be looked into)");
+        true -> {
+            f: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } <- case found_u of {
+                true -> f_u;
+                false -> f_i
+            };
+            names: List[string, mem(normal)] <- split_names(f.param_names);
+            case count_strings(names, 0) == 2 of {
+                false -> (false, "does not take exactly two parameters, the value so far and the element");
+                true -> {
+                    (ok: boolean, text: string, info: int64) <- kern_term(f.body.nodes, count_nodes(f.body.nodes, 0), f.body.root, units, imported, kern_env_cons({ name: concat("%", names.head), text: "a", info: 2 }, kern_env_cons({ name: concat("%", names.tail.head), text: "x", info: 2 }, kern_env_nil())), lane, 16);
+                    case ok of {
+                        false -> (false, text);
+                        true -> case kern_is_mask(info) of {
+                            true -> (false, "produces a boolean, not a value of the element type");
+                            false -> case length_bytes(text) > kern_text_limit() of {
+                                true -> (false, "is too large to run on the vector unit");
+                                false -> {
+                                    (ok_s: boolean, op: string, g: string) <- kern_reduce_shape(text);
+                                    case ok_s of {
+                                        false -> (false, "uses the accumulator other than as one operand of +, -, *, band, bor, bxor or a minimum or maximum selection: fast_reduce combines the elements in a different order than first to last, so only an operation that gives the same result in any order can be used");
+                                        true -> case kern_text_depth(g, 0, 0, 0) > kern_reduce_depth_limit() of {
+                                            true -> (false, "is nested too deeply to run on the vector unit (what it makes from the element needs more than 7 values at once): bind the inner parts to names in simpler steps or simplify it");
+                                            false -> (true, concat(concat(op, ";"), g))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kern_reduce_lane_allowed(t: string) -> boolean {
+    case t of {
+        "int8" -> true; "int16" -> true; "int32" -> true; "int64" -> true;
+        "uint8" -> true; "uint16" -> true; "uint32" -> true; "uint64" -> true;
+        _: string -> false
+    }
+}
+
+// (ok, what is in the way, the list_reduce node with its operation and kernel in place).
+fn kern_reduce_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> (boolean, string, { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) {
+    p: int64 <- kern_semicolon(n.value, 0);
+    lane: string <- substring(n.value, 0, p);
+    callee: string <- kern_strip_percent(substring(n.value, p + 2, length_bytes(n.value)));
+    case kern_reduce_lane_allowed(lane) of {
+        false -> (false, concat(concat("fast_reduce over elements of type ", lane), ": only the integer types can be combined on the vector unit in any order"), n);
+        true -> {
+            (ok: boolean, text: string) <- kern_reduce_of_function(callee, units, imported, lane);
+            case ok of {
+                false -> (false, concat(kern_callee_label(callee, "fast_reduce"), text), n);
+                true -> (true, "", { kind: n.kind, type_name: n.type_name, value: concat(concat(lane, ";"), text), name: n.name, inner: n.inner, right_expr: n.right_expr })
+            }
+        }
     }
 }
 
@@ -1192,7 +1490,9 @@ fn kern_why_builtin(why: string) -> string {
 fn kern_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, units: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)], imported: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> (boolean, string, { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) {
     case kern_is_pending_map(n) of {
         false -> (true, "", n);
-        true -> {
+        true -> case n.name == "list_reduce" of {
+        true -> kern_reduce_node(n, units, imported);
+        false -> {
             p: int64 <- kern_semicolon(n.value, 0);
             lane: string <- substring(n.value, 0, p);
             is_filter: boolean <- starts_with_text(substring(n.value, p + 2, length_bytes(n.value)), "?");
@@ -1217,6 +1517,7 @@ fn kern_node(n: { kind: int64, type_name: string, value: string, name: string, i
                     }
                 }
             }
+        }
         }
     }
 }
