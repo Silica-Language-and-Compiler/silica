@@ -66,11 +66,13 @@ The Operator button is the **callback**. The guest never needs a directory of th
 We evaluate a toy arithmetic expression tree. Kinds:
 
 - `0` — integer literal (`value` holds the number as a string we parse simply)
-- `1` — addition: `inner` and `right_expr` are child indices (same shape as the compiler’s arena idea, but miniaturized)
+- `1` — addition: `left` and `right` are the child references (`:none` when absent)
 
 
 
 ### Facade: dispatch + recursion root
+
+A node is a tuple `(kind, value, left, right)` whose children are `ref?(L, normal, rec)`: `rec` is legal only directly inside `ref?(…)` or `ref(…)` and refers to the enclosing tuple, and Silica has no named types, so each signature spells the node type out. A reference never travels without its region (spec §12.1.4, E2319), so every parameter, including the callback's, is the pair `(region(L, normal), ref(L, normal, node))`; a callee that reads a child rebuilds the pair as `(r, child)`.
 
 ```silica
 // eval_facade.silica
@@ -78,12 +80,18 @@ use eval_add;
 
 export eval/1;
 
-fn eval(e: { kind: int64, value: string, left: { kind: int64, value: string, left: rec, right: rec } | :none, right: { kind: int64, value: string, left: rec, right: rec } | :none }) -> int64 {
-    case e.kind of {
-        0 -> string_to_int64(e.value);
-        1 -> eval_add@eval_add_node(e, eval);
-        _: int64 -> 0
-    }
+fn eval(p: (region(L, normal), ref(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec))))) -> int64 {
+    sequence proc[mem(normal)]
+        (_: region(L, normal), e: ref(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec)))) <- p;
+        w: (int64, string, ref?(L, normal, rec), ref?(L, normal, rec)) <- read_ref(e);
+        (kind: int64, value: string, _: ref?(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec))), _: ref?(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec)))) <- w
+    produces
+        pure case kind of {
+            0 -> string_to_int64(value);
+            1 -> eval_add@eval_add_node(p, eval);
+            _: int64 -> 0
+        }
+    end
 }
 
 fn string_to_int64(s: string) -> int64 {
@@ -115,17 +123,23 @@ fn string_to_int64(s: string) -> int64 {
 export eval_add_node/2;
 
 fn eval_add_node(
-    e: { kind: int64, value: string, left: { kind: int64, value: string, left: rec, right: rec } | :none, right: { kind: int64, value: string, left: rec, right: rec } | :none },
-    eval_child: fn({ kind: int64, value: string, left: { kind: int64, value: string, left: rec, right: rec } | :none, right: { kind: int64, value: string, left: rec, right: rec } | :none }) -> int64
+    p: (region(L, normal), ref(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec)))),
+    eval_child: fn((region(L, normal), ref(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec))))) -> int64
 ) -> int64 {
-    case e.left of {
-        :none -> 0;
-        left_e: { kind: int64, value: string, left: { kind: int64, value: string, left: rec, right: rec } | :none, right: { kind: int64, value: string, left: rec, right: rec } | :none } -> case e.right of {
+    sequence proc[mem(normal)]
+        (r: region(L, normal), e: ref(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec)))) <- p;
+        w: (int64, string, ref?(L, normal, rec), ref?(L, normal, rec)) <- read_ref(e);
+        (_: int64, _: string, left: ref?(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec))), right: ref?(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec)))) <- w
+    produces
+        pure case left of {
             :none -> 0;
-            right_e: { kind: int64, value: string, left: { kind: int64, value: string, left: rec, right: rec } | :none, right: { kind: int64, value: string, left: rec, right: rec } | :none } ->
-                eval_child(left_e) + eval_child(right_e)
+            left_e: ref(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec))) -> case right of {
+                :none -> 0;
+                right_e: ref(L, normal, (int64, string, ref?(L, normal, rec), ref?(L, normal, rec))) ->
+                    eval_child((r, left_e)) + eval_child((r, right_e))
+            }
         }
-    }
+    end
 }
 ```
 

@@ -24,7 +24,7 @@ MSG_PREFIX := $(TRIAL_DIR)/
 # Compile-only checks over the ESP32-S3 board apps (compiler/src/emitter/ESP32-S3_raw/board/apps).
 # These board-specific device trials run only on the board targets: not on Apple (2026-11-06) and
 # not on either Linux (Lee 2026-12-11).
-DEVICE_APP_TRIALS := device_uart_hello_trial device_discarded_peek_trial device_cast_registered_trial device_client_result_trial device_fault_lines_trial device_fault_lines_registered_trial device_gpio_button_trial device_window_param_survives_let_trial device_led_row_constant_heap_trial
+DEVICE_APP_TRIALS := device_uart_hello_trial device_discarded_peek_trial device_cast_registered_trial device_client_result_trial device_fault_lines_trial device_fault_lines_registered_trial device_gpio_button_trial device_window_param_survives_let_trial device_led_row_constant_heap_trial device_region_window_moved_once_trial
 
 # Single-file trials compiled by the NORMAL compiler ($(SILICA_NORMAL_COMPILER), silica_compiler.mk) instead of
 # $(SILICA_COMPILER): they expect E2007 for runtime-internal names that only a TRIAL_BUILD compiler (the one every

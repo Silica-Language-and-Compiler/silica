@@ -4,7 +4,7 @@ Design: `chunk15_stack_memory_design.md` §6 (§6.1 the pass and what it compute
 §11.1 row 6; `region_memory_safety_design.md` §4, §6, §10, §11 (decision 16: lifetimes and isolation
 only, no ownership state); `Phase3_notes.md` §10.8.4 (the parser skips an unknown top-level token, so
 `strict …;` needs a declaration tag). Stage 6a is the pass skeleton and the analysis in report mode;
-6b onwards add the diagnostics (E2301, E2302, E2300 narrowed, E2242). **Status (2026-11-14 check):** E2301 done (6b gate: phase 6 landed `bf2f8c4630` 2026-11-01, E2301 emitted at `region_checker_core.silica:301`, trial `error_enforcement_addition/region_use_after_move_trial`); E2302 and E2300 narrowed done (`55040488fc` 2026-11-01; `silica-specification.md` §1.6 lines 147-149); E2242 still open (named only in a comment at `region_checker_core.silica:27`, not in `silica-specification.md` §1.6). Nothing here was built or run
+6b onwards add the diagnostics (E2301, E2302, E2300 narrowed, E2242). **Status 2026-12-23: E2242 is built (`region_checker_core.silica`, `strict region_check;` only) and registered in `silica-specification.md` §1.6.** **Status (2026-11-14 check):** E2301 done (6b gate: phase 6 landed `bf2f8c4630` 2026-11-01, E2301 emitted at `region_checker_core.silica:301`, trial `error_enforcement_addition/region_use_after_move_trial`); E2302 and E2300 narrowed done (`55040488fc` 2026-11-01; `silica-specification.md` §1.6 lines 147-149); E2242 still open (named only in a comment at `region_checker_core.silica:27`, not in `silica-specification.md` §1.6). Nothing here was built or run
 (Haiku builds). The Linux twins, the ESP32-S3 tree and src_selfhost are untouched.
 
 ## 1. Stage 6a: the pass, the analysis, `strict region_check;` (written 2026-10-31, not built)

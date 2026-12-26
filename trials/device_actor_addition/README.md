@@ -18,12 +18,13 @@ together), the programs at the top level `use` them.
 | `device_led_row_constant_heap` | the board's WS2813B LED-row worker (`device_ws2813b`, with its RMT and GPIO drivers and the board pack, named by the Makefile) costs no heap per `:set_all` / `:set` / `:show` / `:hold` once the message-node pool is warm: a paced script prints the heap growth of each round-2 batch, all 0; the row stays dark (colour 0) |
 | `device_fault_lines` | a device worker that ends on a CPU exception (head of an empty list: LoadProhibited at 8) reports `exccause` / `epc` / `excvaddr` after `reason_tag`; plain `spawn_device` flags the ACB through `silica_rt_actor_mark_device` right after the spawn |
 | `device_fault_lines_registered` | the same through `spawn_device_registered` (the registry entry flags the ACB itself) |
+| `device_region_window_moved_once` | under `strict region_check;` each `device_window` is moved once on every path (`spawn_device`, `cast_device`, one move per case arm); none of the functions is called, so the program prints 7, then 0 |
 
 `refusals/` holds the two programs the ESP32-S3 emitter refuses at assembly time (see its README).
 
 ## Goldens and targets
 
-- The nine device trials carry `<stem>.ESP32-S3_raw.scout` only: on a hosted target the shared
+- The ten device trials carry `<stem>.ESP32-S3_raw.scout` only: on a hosted target the shared
   compiler accepts them and the emitter rejects the prims with E2220. The host side is covered by the
   error trials `<stem>_trial` under `error_enforcement_addition`, which reference these same sources by
   symlink (so one edit covers both) and pin the real E2220 diagnostic per platform. The hosted compile

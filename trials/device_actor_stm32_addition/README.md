@@ -18,6 +18,7 @@ board pack's hand-written modules in `compiler/src/emitter/STM32-L476RG_raw/boar
 | `device_fault_lines` | a device worker that ends on a CPU exception (head of an empty list: the MPU null guard makes it a MemManage fault at 8) reports `exccause` / `epc` / `excvaddr` after `reason_tag` |
 | `device_fault_lines_registered` | the same through `spawn_device_registered` |
 | `device_map_computed_outside_window` | a computed `map_device` base outside every window: the runtime abort `illegal device map`, status 71 |
+| `device_region_window_moved_once` | `strict region_check;` accepts each `device_window(L, (:stm32l4_usart2))` moved exactly once on every path (spawn_device, cast_device, one case arm or the other, forwarded away); none is called, so it prints `7` and ends with 0 |
 
 `refusals/` holds the two programs the emitter refuses at assembly time (see its README).
 `device_led_row_constant_heap` has no twin: the NUCLEO has no LED row.

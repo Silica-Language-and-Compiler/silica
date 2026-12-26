@@ -181,11 +181,11 @@ The caller allocates the region and passes `r`. The function returns the handle 
 When a function allocates a region and wants to return references into it, you must return **both** the region handle and the references. Otherwise the region would be freed at scope exit, leaving dangling references:
 
 ```silica
-fn build_list() -> (region(L1, normal), ref(L1, normal, (int64, ref?(L1, normal, (int64, rec))))) proc[mem(normal)] {
+fn build_list() -> (region(L1, normal), ref(L1, normal, (int64, ref?(L1, normal, rec)))) proc[mem(normal)] {
     sequence proc[mem(normal)]
         L1: lifetime <- fresh_lifetime();
         r: region(L1, normal) <- alloc_region(normal);
-        head: ref(L1, (int64, ref?(L1, normal, (int64, rec)))) <- alloc_rec(r, (42, :none));
+        head: ref(L1, normal, (int64, ref?(L1, normal, rec))) <- alloc_rec(r, (42, :none));
     produces
         pure (r, head)   // Return both so the region stays alive
     end
@@ -209,6 +209,8 @@ fn bad() -> ref(R, normal, int64) proc[mem(normal)] {
 
 Returning only the reference is a compile-time error: the region would be freed when the sequence exits, leaving a dangling reference.
 
+The same holds when a reference is passed or sent: it travels with its region in one value (a tuple, a record, or the data structure that holds both). A parameter that holds a reference without its region is E2319, a message or initial state that does is E2320, and a result is E2100. A separate region parameter beside a reference parameter is not enough.
+
 ---
 
 ## Building Linked Structures
@@ -221,12 +223,12 @@ Linked lists and trees use region references for the "next" or "child" pointers.
 fn map(
     r: region(R, normal),
     f: fn(int64) -> int64,
-    xs: ref(R, (int64, ref?(R, normal, (int64, rec))))
-) -> (region(R, normal), ref(R, (int64, ref?(R, normal, (int64, rec))))) proc[mem(normal)] {
-    (value: int64, next: ref?(R, normal, (int64, rec))) <- read_ref(xs);
+    xs: ref(R, normal, (int64, ref?(R, normal, rec)))
+) -> (region(R, normal), ref(R, normal, (int64, ref?(R, normal, rec)))) proc[mem(normal)] {
+    (value: int64, next: ref?(R, normal, (int64, ref?(R, normal, rec)))) <- read_ref(xs);
     case next of {
         :none -> (r, alloc_rec(r, (f(value), :none)));
-        next_ref: ref(R, normal, (int64, rec)) -> do
+        next_ref: ref(R, normal, (int64, ref?(R, normal, rec))) -> do
             (r2, mapped_next) <- map(r, f, next_ref);
             (r2, alloc_rec(r2, (f(value), mapped_next)))
         end

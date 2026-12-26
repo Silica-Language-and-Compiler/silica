@@ -4,7 +4,7 @@ This guide shows how to write Silica with proof metadata: the inference rules th
 
 Every Silica compiler does this: the Mac (Apple Silicon), Linux x86-64 and Linux AArch64 compilers, and the ESP32-S3 and NUCLEO-L476RG board compilers. A rule proved for one target is proved for all of them, because the proof is made before any code is generated.
 
-The notation is still a draft. The exact symbol set and where a rule sits relative to its code are open design decisions, so the examples show the intended shape, not final syntax.
+The notation is a draft, but its main points are decided: a rule is written between `rule` and `end`, directly before the function, behaviour or message it describes; every function has a rule, including every function literal (lambda); a recursive function states a termination measure; and there is no way to assume a rule without proving it. Details that are still open are marked as such. The examples show the intended shape.
 
 ## Who writes what
 
@@ -17,19 +17,23 @@ Nobody types the Unicode symbols by hand. The LLM writes them, so the rules use 
 ## Reading a rule
 
 ```
-  premise₁    premise₂    ...
+rule
+  Γ ⊢ premise₁    Γ ⊢ premise₂    ...
 ─────────────────────────────── rule_name
-  conclusion
+  Γ ⊢ conclusion
+end
 ```
 
 - **Premises** (above the line) are what must hold before the code runs. A caller must establish them, and the code may rely on them.
 - **The conclusion** (below the line) is what holds afterwards. The code must establish it, and a caller may rely on it.
 - **`Γ ⊢ e : T`** reads "in the current context Γ, `e` has type `T`". **`Γ ⊢ P`** reads "in Γ, the proposition `P` holds".
-- **The rule name** after the line ties the rule to the function, behaviour or state it describes.
+- **The rule name** after the line ties the rule to the function, behaviour or message it describes. The rule sits **directly before** that declaration, never after it.
+- **Every judgment, above and below the line, begins with `Γ ⊢`.** A rule may extend the context, as in `Γ, x < 0 ⊢ ⊥`.
+- **Every function has a rule**, including a function literal. A recursive function also states a termination measure (see Example 6), so the proof says the function returns as well as what it returns.
 
 ## Symbols
 
-This is every symbol a rule may use. The set is a draft, like the rest of the notation. Each symbol's example is a single line that could appear above or below a rule line.
+This is every symbol a rule may use. `rec` and `[x ↦ e]` are not part of the set: they belong to the compiler's own specification, not to the rules of a program. Each symbol's example is a single line that could appear above or below a rule line.
 
 Typing the symbols: editor input methods for VS Code, Emacs and Vim are in `proof_symbol_input/` (the README has loading instructions for macOS, Windows and Linux). Type a backslash abbreviation such as `\vdash` to get `⊢`.
 
@@ -44,10 +48,11 @@ Silica is functional: there are no objects, methods or mutable fields. A rule ta
 
 | Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
 |---|---|---|---|---|
+| `rule` … `end` | Opens and closes a rule. The only ASCII words in a rule; the rule goes directly before the function it describes | `rule` … `end` | ASCII | ASCII |
 | `─────` (rule line) | Separates premises (above) from the conclusion (below) | `Γ ⊢ n : int64` above the line, `Γ ⊢ double(n) : int64` below it | `\rule` | AltGr/Option+H |
 | `name` after the line | The rule's name: the function or behaviour it describes | `───── double` | ASCII | ASCII |
 | (space between premises) | "and": every premise must hold | `Γ ⊢ a : int64    Γ ⊢ b : int64` | ASCII | ASCII |
-| `Γ` | The context: the bindings and facts known at this point | `Γ ⊢ x : int64` | `\Gamma` | AltGr/Option+G |
+| `Γ` | The context: the bindings and facts known at this point. Every judgment starts with it | `Γ ⊢ x : int64` | `\Gamma` | AltGr/Option+G |
 | `⊢` | "proves": what is on the right holds in the context on the left | `Γ ⊢ x ≥ 0` | `\vdash` | AltGr/Option+Backslash |
 | `:` | "has type", with the type written in Silica syntax | `Γ ⊢ xs : List[int64, mem(normal)]` | ASCII | ASCII |
 | `,` (in Γ) | Extends the context with one more binding or fact | `Γ, x : int64 ⊢ x + 1 : int64` | ASCII | ASCII |
@@ -78,9 +83,9 @@ Silica is functional: there are no objects, methods or mutable fields. A rule ta
 |---|---|---|---|---|
 | `∧` | And, inside one proposition | `Γ ⊢ 0 ≤ i ∧ i < length(xs)` | `\and` | AltGr/Option+A |
 | `∨` | Or | `Γ ⊢ r = :ok ∨ r = :timeout` | `\or` | AltGr/Option+O |
-| `¬` | Not | `Γ ⊢ ¬ xs.is_nil` | `\neg` | AltGr/Option+Shift+1 |
+| `¬` | Not | `Γ ⊢ ¬ (r = :refused)` | `\neg` | AltGr/Option+Shift+1 |
 | `⇒` | Implies | `Γ ⊢ x ≥ 0 ⇒ abs(x) = x` | `\Rightarrow` | AltGr/Option+Equals |
-| `⇔` | If and only if | `Γ ⊢ xs.is_nil ⇔ length(xs) = 0` | `\Leftrightarrow` | AltGr/Option+Shift+Equals |
+| `⇔` | If and only if | `Γ ⊢ ok(r) ⇔ r = :ok` | `\Leftrightarrow` | AltGr/Option+Shift+Equals |
 | `⊤` | True: always holds | `Γ ⊢ ⊤` (a rule with no real premise) | `\top` | AltGr/Option+T |
 | `⊥` | False: never holds | `Γ, x < 0, x ≥ 0 ⊢ ⊥` (the case cannot happen) | `\bot` | AltGr/Option+Shift+T |
 
@@ -94,6 +99,8 @@ Only bounded forms are allowed, over an integer range or the elements of a list,
 | `∃` | There is at least one | `Γ ⊢ ∃ i ∈ [0, length(xs)) . list_at(xs, i) = key` | `\exists` | AltGr/Option+X |
 | `.` (after a quantifier) | Separates the quantifier's variable from its body. A `.` followed by a field name is Silica field access | `∀ y ∈ ys . y > 0` | ASCII | ASCII |
 
+Over a list, `list_at` and `∀ y ∈ xs` are accepted today only for a list whose length is known (a list literal); over any list they come with the sequence layer of the prover.
+
 ### Membership and ranges
 
 | Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
@@ -104,14 +111,11 @@ Only bounded forms are allowed, over an integer range or the elements of a list,
 | `[a, b)` | Integer range including a, excluding b | `Γ ⊢ i ∈ [0, length(xs))` | ASCII | ASCII |
 | `{ … }` | A set of atoms | `Γ ⊢ msg ∈ { :start, :stop }` | ASCII | ASCII |
 
-### Recursive types and substitution
+### Termination
 
-These come from the formal-verification specification, where the compiler states its own rules with them.
-
-| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
-|---|---|---|---|---|
-| `rec` | The enclosing recursive tuple type (Silica's `rec`) | `Γ ⊢ node : (int64, ref?(L, normal, rec), ref?(L, normal, rec))` | ASCII | ASCII |
-| `[x ↦ e]` | Substitution: every `x` replaced by `e` | `T₂[rec ↦ (T₁, rec, rec)]` | `\mapsto` | AltGr/Option+Shift+Backslash |
+| Symbol | Meaning | Example |
+|---|---|---|
+| `decreases` | The termination measure of a recursive function: an integer that is `≥ 0` on entry and smaller at every recursive call (spelling provisional) | `Γ ⊢ decreases n` |
 
 ## Silica terms inside a rule
 
@@ -120,10 +124,11 @@ These are not new symbols. They are Silica expressions, and a rule may use them 
 - **Values:** literals, atoms (`:ok`), bindings and parameters by name.
 - **Records:** field access, as in Silica: `s.count`.
 - **Tuples and sums:** named through a pattern with `=`, never by position: `Γ ⊢ r = (:some, v)`, `Γ ⊢ r = :none`.
-- **Lists:** `length(xs)`, `list_at(xs, i)`, `xs.head`, `xs.tail`, `xs.is_nil`.
-- **Function calls:** any function, because functions in Silica have no effects (effects belong to `sequence proc[...]` blocks). A rule may not call a builtin that needs an effect, such as `monotonic_time` or `cast`.
+- **Lists:** `length(xs)`, `list_at(xs, i)`, `xs.head`, `xs.tail`. A Silica list is never nil: it is empty when `length(xs) = 0` (the `[]` pattern in code) and not empty when `length(xs) > 0`. When `length(xs) > 0`, `length(xs.tail) = length(xs) − 1`.
+- **Function calls:** any function, because functions in Silica have no effects (effects belong to `sequence proc[...]` blocks). A call gives its rule's conclusion; every function has a rule. A rule may not call a builtin that needs an effect, such as `monotonic_time` or `cast`. A pure function with a rule can also be used as a named predicate inside other rules.
 - **Regions and references:** types are written as in Silica, `region(L, normal)`, `ref(L, normal, T)`, `ref?(L, normal, T)`, `buf(L, normal, T, n)`. A rule reads through a reference with `read_ref(c)` and a buffer's size with `buffer_length(b)`. Lifetimes stay the compiler's job: a rule does not restate them.
-- **Actors:** `actor_ref` is a type like any other. Messages are atoms, so a behaviour's accepted messages are an atom set: `Γ ⊢ msg ∈ { :increment, :reset }`.
+- **Actors:** `actor_ref` is a type like any other. A message that is an atom is accepted as an atom set: `Γ ⊢ msg ∈ { :increment, :reset }`. A message tuple has its own rule, bound to the message type (Example 3).
+
 
 ## Example 1: a function
 
@@ -132,12 +137,17 @@ The engineer's request is: "clamp a value into a range; the range must be valid,
 **Step 1. Write the rule (engineer and LLM):**
 
 ```
+rule
   Γ ⊢ lo : int64    Γ ⊢ hi : int64    Γ ⊢ lo ≤ hi
 ─────────────────────────────────────────────────── clamp
-  Γ ⊢ clamp(x, lo, hi) : int64    lo ≤ clamp(x, lo, hi) ≤ hi
+  Γ ⊢ clamp(x, lo, hi) : int64
+  Γ ⊢ lo ≤ clamp(x, lo, hi) ≤ hi
+end
 ```
 
-**Step 2. Generate the code from the rule (LLM):**
+The type judgments for the parameters are optional; the compiler checks them against the signature.
+
+**Step 2. Generate the code from the rule (LLM).** The rule sits directly before the function:
 
 ```
 fn clamp(x: int64, lo: int64, hi: int64) -> int64 {
@@ -157,6 +167,8 @@ fn clamp(x: int64, lo: int64, hi: int64) -> int64 {
 - The `hi` arm: `hi ≤ hi`, and `lo ≤ hi` holds by the premise.
 - The `x` arm: `x < lo` and `x > hi` are both false, so `lo ≤ x ≤ hi`.
 
+There is no arithmetic here, so there is nothing to check for overflow. The function does not recurse, so it needs no termination measure.
+
 **At a call site:**
 
 ```
@@ -170,14 +182,16 @@ The error for the second call names rule `clamp`, its third premise `lo ≤ hi`,
 
 The engineer's request is: "a counter actor whose count never goes below zero or above its limit."
 
-A behaviour is a function from a message and the old state to a reply and the new state. The rule says: if the old state is in range, the new state is in range. The pattern on the right of `=` names the new state `t`.
+A behaviour is a function from a message and the old state to a reply and the new state. The rule says: if the old state is in range, the new state is in range. The pattern on the right of `=` names the new state `t`. The messages here are atoms, so the rule states the accepted atoms as a premise.
 
 **The rule (engineer and LLM):**
 
 ```
+rule
   Γ ⊢ msg ∈ { :increment, :reset }    Γ ⊢ s : { count: int64, limit: int64 }    Γ ⊢ 0 ≤ s.count ≤ s.limit
 ────────────────────────────────────────────────────────────────────────────────────────────────────────── counter
   Γ ⊢ counter(msg, s) = (:no_reply, t)    Γ ⊢ 0 ≤ t.count ≤ t.limit    Γ ⊢ t.limit = s.limit
+end
 ```
 
 **The code (LLM):**
@@ -197,8 +211,9 @@ fn counter(msg: atom, s: { count: int64, limit: int64 }) -> (:no_reply, { count:
 **What the compiler checks:**
 
 - Each arm of `counter` gives a `t` that keeps `0 ≤ t.count ≤ t.limit` and the same `limit`.
+- `s.count + 1` cannot overflow: the test `s.count < s.limit` puts it at most at `s.limit`, which is an `int64`.
 - The state passed to `spawn` meets the premise `0 ≤ s.count ≤ s.limit`. A `spawn` with `{ count: 5, limit: 3 }` fails to compile.
-- Every `cast` or `call` to the actor sends an atom in `{ :increment, :reset }`.
+- The invariant holds at every dispatch boundary: at spawn, between dispatches and after a restart. The compiler claims nothing inside one dispatch.
 
 An `:increment` arm that adds 1 without the `s.count < s.limit` test fails to compile. The error names rule `counter` and the conclusion `t.count ≤ t.limit`.
 
@@ -206,22 +221,32 @@ An `:increment` arm that adds 1 without the `s.count < s.limit` test fails to co
 
 The engineer's request is: "a bank-balance actor. A withdrawal is answered `:ok` or `:refused`, and the balance never goes negative. A client may only withdraw a positive amount."
 
-Messages are tuples whose first element is an atom, marked as messages with `impl ActorMessage`. A call-only behaviour returns `(:reply, Reply, State)`. The rule covers both sides of the exchange: what a sender must send, and what the reply and the new state guarantee.
+Messages are tuples whose first element is an atom, marked as messages with `impl ActorMessage`. A call-only behaviour returns `(:reply, Reply, State)`. Two rules cover the exchange. The **message rule** is bound to the message type: it says what any sender must establish, and it is checked at every `cast`, `call` and `send_after` of that message, whichever actor receives it. The **behaviour rule** covers the state and the reply. The behaviour may assume the message rule of the message it accepts. (How a message type is named for its rule is an open detail; the tag atom is used here.)
 
-**The rule:**
+**The rules:**
 
 ```
-  Γ ⊢ msg = (:withdraw, amount)    Γ ⊢ amount > 0    Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
-────────────────────────────────────────────────────────────────────────────────────────────────────── account
+rule
+  Γ ⊢ msg = (:withdraw, amount)
+──────────────────────────────── withdraw
+  Γ ⊢ amount > 0
+end
+
+rule
+  Γ ⊢ msg = (:withdraw, amount)    Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
+─────────────────────────────────────────────────────────────────────────────────── account
   Γ ⊢ account(msg, s) = (:reply, r, t)    Γ ⊢ r ∈ { :ok, :refused }    Γ ⊢ t.balance ≥ 0
   Γ ⊢ r = :ok ⇒ t.balance = s.balance − amount    Γ ⊢ r = :refused ⇒ t.balance = s.balance
+end
 ```
 
-**The code:**
+**The code.** Each rule sits directly before the declaration it describes:
 
 ```
+rule … withdraw … end
 impl (:withdraw, int64);
 
+rule … account … end
 fn account(msg: (:withdraw, int64), s: { balance: int64 }) -> (:reply, atom, { balance: int64 }) {
     case msg of {
         (:withdraw, amount: int64) -> case amount <= s.balance of {
@@ -231,6 +256,8 @@ fn account(msg: (:withdraw, int64), s: { balance: int64 }) -> (:reply, atom, { b
     }
 }
 ```
+
+`s.balance - amount` cannot overflow: `amount > 0` comes from the message rule, and `amount ≤ s.balance` from the test.
 
 **At the sender:**
 
@@ -250,16 +277,19 @@ A supervisor module uses the `Supervisor` trait. Its `init` returns the flags an
 **The rule:**
 
 ```
+rule
   Γ ⊢ st : { opening_balance: int64 }    Γ ⊢ st.opening_balance ≥ 0
 ─────────────────────────────────────────────────────────────────── bank_supervisor
   Γ ⊢ init(st) = (flags, children)
   Γ ⊢ flags.strategy = :one_for_one    Γ ⊢ flags.allowed_restart_count ≤ 3    Γ ⊢ flags.restarts_time_frame = 10
   Γ ⊢ ∀ c ∈ children . c.restart ∈ { :permanent, :transient } ∧ c.initial_state.balance ≥ 0
+end
 ```
 
 **The code:**
 
 ```
+rule … bank_supervisor … end
 fn init(st: { opening_balance: int64 }) -> (supervisor_flags, List[child_spec, mem(normal)]) {
     sequence proc[mem(normal)]
         flags: supervisor_flags <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 10 };
@@ -275,7 +305,7 @@ fn init(st: { opening_balance: int64 }) -> (supervisor_flags, List[child_spec, m
 
 **What the compiler checks:**
 
-- The flags and every child spec meet the conclusion.
+- The flags and every child spec meet the conclusion. The `∀` is over a list written out in the code, whose length is known; over a list built at run time it needs the sequence layer.
 - Each child's `initial_state` meets the premise of the child's own behaviour rule. Here that means `balance ≥ 0` for `account`, so a restarted account always starts valid.
 - A `spawn_registered_supervisor(bank_supervisor, { opening_balance: -5 }, ...)` fails to compile: the premise `st.opening_balance ≥ 0` is not met.
 
@@ -283,21 +313,9 @@ fn init(st: { opening_balance: int64 }) -> (supervisor_flags, List[child_spec, m
 
 The engineer's request is: "every shape has a non-negative area, and `is_larger_than` agrees with the areas."
 
-A rule on a `required` method binds every `impl fn` of it. A rule on a `provided` method is proved once, from the required method's rule, and holds for every type that implements the trait.
+A rule on a `required` method is the trait's rule. Every `impl fn` of it states its own full rule, directly before it. The implementation may **not add premises** (a caller that holds only a `Shape` cannot know which `impl` it calls, so it can only establish the trait's premises), and its conclusion must **imply** the trait's. It may be stronger. A caller that knows the concrete type sees the implementation's rule; a caller that holds only the trait sees the trait's. A rule on a `provided` method is proved once, from the required method's rule, and holds for every type that implements the trait.
 
-**The rules:**
-
-```
-  Γ ⊢ s : Shape
-──────────────── area
-  Γ ⊢ shape@area(s) ≥ 0
-
-  Γ ⊢ s : Shape    Γ ⊢ other : Shape
-───────────────────────────────────────────────────────── is_larger_than
-  Γ ⊢ shape@is_larger_than(s, other) ⇔ shape@area(s) > shape@area(other)
-```
-
-**The code:**
+**The rules and code:**
 
 ```
 // shape.silica
@@ -306,52 +324,111 @@ export area/1;
 export is_larger_than/2;
 
 required {
+    rule
+      Γ ⊢ s : Shape
+    ──────────────── area
+      Γ ⊢ shape@area(s) ≥ 0
+    end
     fn area(s: Shape) -> int64;
 }
 
 provided {
+    rule
+      Γ ⊢ s : Shape    Γ ⊢ other : Shape
+    ───────────────────────────────────────────────────────── is_larger_than
+      Γ ⊢ shape@is_larger_than(s, other) ⇔ shape@area(s) > shape@area(other)
+    end
     fn is_larger_than(s: Shape, other: Shape) -> boolean {
         shape@area(s) > shape@area(other)
     }
 }
 
-impl fn area(r: { width: int64, height: int64 }) -> int64 {
-    r.width * r.height
+rule
+  Γ ⊢ r : { length: int64 }
+─────────────────────────── area
+  Γ ⊢ 0 ≤ area(r) ≤ 3000000
+end
+impl fn area(r: { length: int64 }) -> int64 {
+    case r.length < 0 of {
+        true -> 0;
+        false -> case r.length > 1000000 of {
+            true -> 3000000;
+            false -> r.length * 3
+        }
+    }
 }
 ```
 
 **What the compiler checks:**
 
 - `is_larger_than` meets its rule for every implementing type. The body is the conclusion itself, so this is proved once.
-- Each `impl fn area` must meet `area ≥ 0`. The rectangle `impl` above fails: `r.width * r.height` can be negative. It also multiplies two variables, which is outside linear arithmetic. One fix keeps the trait's rule unchanged: the implementation clamps its inputs, so the result is non-negative for every rectangle:
+- The `impl fn area` for a strip three units wide meets its own rule, and its conclusion `0 ≤ area(r) ≤ 3000000` implies the trait's `area ≥ 0`. It adds no premise. The clamp keeps `r.length * 3` inside `int64`, so there is no overflow obligation left, and since an `impl` cannot add premises, the code has to be written so that none is needed.
+- A caller that knows the type is a strip sees the bound `3000000`; a caller of `shape@area(s)` sees only `≥ 0`.
+
+A rectangle `r.width * r.height` multiplies two variables, which the prover does not decide yet: it is rejected as outside the logic. A later addition lets a product of two values proved `≥ 0` be `≥ 0`; until then the rule uses constants only.
+
+## Example 6: recursion and a function literal
+
+The engineer's request is: "count down to zero, and triple a bounded number with a function literal."
+
+A recursive function states a termination measure in its rule: `Γ ⊢ decreases n`. The compiler proves that the measure is `≥ 0` on entry and smaller at every recursive call, so the function always returns. A function literal is a function, so it carries its own rule, directly before it. It has no name, so its rule uses a label.
 
 ```
-impl fn area(r: { width: int64, height: int64 }) -> int64 {
-    case r.width < 0 or r.height < 0 of {
+rule
+  Γ ⊢ n ≥ 0
+──────────────── countdown
+  Γ ⊢ countdown(n) = 0
+  Γ ⊢ decreases n
+end
+fn countdown(n: int64) -> int64 {
+    case n <= 0 of {
         true -> 0;
-        false -> r.width * r.height
+        false -> countdown(n - 1)
     }
+}
+
+rule
+  Γ ⊢ 0 ≤ n ≤ 1000
+──────────────────── scaled
+  Γ ⊢ scaled(n) = 3 · n
+end
+fn scaled(n: int64) -> int64 {
+    triple: fn(int64) -> int64 <-
+        rule
+          Γ ⊢ 0 ≤ x ≤ 1000
+        ──────────────────── triple
+          Γ ⊢ triple(x) = 3 · x
+        end
+        fn(x: int64) -> int64 { x * 3 };
+    triple(n)
 }
 ```
 
-The product of two non-negative values still needs non-linear reasoning. Whether the prover handles that case (a product of two values both proved `≥ 0` is `≥ 0`) is one of the open decisions on what the compiler can decide.
+**What the compiler checks:**
 
-An `impl` may not add premises of its own: a caller that holds only a `Shape` cannot know which `impl` it calls, so it can only establish the trait's premises.
+- In `countdown`, the recursive call uses the function's own rule: the premise `n − 1 ≥ 0` holds because `n > 0` on that arm, and the measure `n − 1` is smaller than `n`. `n - 1` cannot overflow for the same reason.
+- A `countdown` without the `decreases` line, or one that calls `countdown(n)` again with the same `n`, fails to compile.
+- In `scaled`, the call `triple(n)` owes the premise `0 ≤ n ≤ 1000`, which is a premise of `scaled`; the result is `3 · n` by the literal's rule.
+- A call through a function value that the compiler cannot name (a parameter of type `fn(int64) -> int64`) needs a rule carried by that value. How a function type carries a rule is an open detail.
 
 ## What the compiler can prove
 
-The prover is part of the compiler, so it has no external solver. It decides:
+The prover is part of the compiler, so it has no external solver. It is built in layers, each decidable, and a rule that needs a layer that does not exist yet is rejected. The first layer decides:
 
-- linear integer arithmetic over the signed and unsigned widths;
-- equality on atoms and records;
-- list lengths;
-- booleans.
+- linear integer arithmetic over the signed and unsigned widths, with every `+`, `−` and `·` checked for overflow unless a premise rules it out;
+- equality on atoms;
+- list lengths, and `list_at` and `∀` over a list of known length;
+- booleans;
+- calls: the callee's conclusion, and equal arguments giving equal results.
 
-A rule that needs more than this is rejected as not provable, rather than accepted unchecked. When that happens, restate the rule within these limits, or split the code so that each part's rule can be proved.
+Later layers add records, tuples and sums, then lists and strings as sequences (length, index, concatenation, slice, `∀` over the elements), then facts about regions and references. Named predicates (pure functions with rules) and lemmas (functions that return proofs, which give induction) are added with them. There is no `assume`: a lemma that is not proved is a compile error.
+
+A rule that needs more than the layers decide is rejected as not provable, rather than accepted unchecked. When that happens, restate the rule within these limits, or split the code so that each part's rule can be proved. If a proof is too big, the compiler says so and does not guess: split the rule or the function.
 
 ## Tips for writing rules with an LLM
 
 - **State the guarantee, not the algorithm.** `lo ≤ result ≤ hi` is a good conclusion. "Compares x with lo first" is not.
-- **Make premises the caller's job.** Anything that must be true of the inputs goes above the line, not into a run-time check.
-- **Keep one rule per function, behaviour or state.** The rule name links them.
-- **When a compile fails, read which premise or conclusion is named.** Then decide whether the code is wrong (regenerate it) or the rule is wrong (fix it with the engineer).
+- **Make the rule a real specification.** For new code, write at least one claim that is not true of the types alone, such as a range of the result or how the new state relates to the old. A rule that only says `⊤` is rejected. As the prover gains layers, say more: the result against the inputs, the new state against the old.
+- **Make premises the caller's job.** Anything that must be true of the inputs goes above the line, not into a run-time check. Premises that keep `+`, `−` and `·` inside their width go there too.
+- **Keep one rule per function, behaviour, message or function literal.** The rule name links them, and the rule goes directly before the declaration.
+- **When a compile fails, read which premise, conclusion or measure is named.** Then decide whether the code is wrong (regenerate it) or the rule is wrong (fix it with the engineer).

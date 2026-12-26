@@ -35,6 +35,15 @@ export validate_rec_bound/2;
 export unfold_outer_rec/2;
 export validate_alloc_rec_element_type/2;
 export case_pattern_matches_ref_optional/2;
+export type_names_rec/1;
+export rec_equality_error/3;
+export product_intro_shape_error/2;
+export product_intro_count_error/2;
+export product_intro_call_error/4;
+export product_intro_element_error/2;
+export product_elim_shape_error/2;
+export product_elim_mismatch_error/3;
+export rec_elim_read_ref_error/2;
 
 // Every helper below starts from trim_type, so this is the module's hot path, and a spelled node
 // type (Q19, 2026-10-24) made its operands long: the run-by-run strip copied the whole accumulated
@@ -619,46 +628,6 @@ fn equal_record_fields(ca: string, ia: int64, cb: string, ib: int64, root_a: str
     }
 }
 
-fn has_non_rec_base_in_ref_params(type_str: string) -> boolean {
-    (ok_q: boolean, params_q: string) <- parse_ref_q_type(type_str);
-    case ok_q of {
-        true -> has_non_rec_base(third_param_type(params_q));
-        false -> {
-            (ok_r: boolean, params_r: string) <- parse_ref_type(type_str);
-            case ok_r of {
-                true -> has_non_rec_base(third_param_type(params_r));
-                false -> true
-            }
-        }
-    }
-}
-
-fn has_non_rec_base(type_str: string) -> boolean {
-    t: string <- trim_type(type_str);
-    case t == "rec" of {
-        true -> false;
-        false -> case is_tuple_type(t) of {
-            true -> tuple_has_non_rec_base(tuple_inner(t));
-            false -> has_non_rec_base_in_ref_params(t)
-        }
-    }
-}
-
-fn tuple_has_non_rec_base(inner: string) -> boolean {
-    n: int64 <- top_level_param_count(inner);
-    tuple_has_non_rec_base_idx(inner, 0, n)
-}
-
-fn tuple_has_non_rec_base_idx(inner: string, idx: int64, n: int64) -> boolean {
-    case idx >= n of {
-        true -> false;
-        false -> case has_non_rec_base(nth_top_level_param(inner, idx)) of {
-            true -> true;
-            false -> tuple_has_non_rec_base_idx(inner, idx + 1, n)
-        }
-    }
-}
-
 fn recursive_type_subject(type_str: string) -> string {
     t: string <- trim_type(type_str);
     (ok_ref: boolean, ref_params: string) <- parse_ref_type(t);
@@ -667,7 +636,7 @@ fn recursive_type_subject(type_str: string) -> string {
         // ref?(L, S, T) as a binding annotation (§4.2.2) is checked on its element like ref(L, S, T), so
         // the spelled form ref?(L, S, (..., ref?(L, S, rec))) is accepted. A bare `rec` element keeps the
         // whole type as subject: outside a tuple type `rec` has no enclosing tuple to name (§4.2.2
-        // "rec is valid only inside a tuple type"), so the binding is rejected with E2010.
+        // "rec is valid only inside a tuple type"), so the binding is rejected with E2024.
         false -> {
             (ok_q: boolean, q_params: string) <- parse_ref_q_type(t);
             case ok_q and trim_type(nth_top_level_param(q_params, 2)) != "rec" of {
@@ -692,12 +661,13 @@ fn validate_recursive_type_declaration(type_str: string, location: { file: strin
                 true -> validate_ref_q_type(subject, location);
                 false -> type_checker_core@type_check_ok()
             };
+            // Formation (formal verification spec §5.1, E2024). The base-case check that stood here
+            // ("unguarded recursive tuple type lacks a non-recursive base") is gone (Lee 2026-12-24): a
+            // `rec` is legal only as the element of a ref?(...) or ref(...) (validate_rec_bound, which
+            // every declared type reaches first), so every recursive position is a reference or :none.
             true -> case is_tuple_type(subject) of {
-                false -> type_checker_core@type_check_err("E2010", location, concat("rec is valid only inside tuple types, got ", type_str), "sect4.2.2");
-                true -> case has_non_rec_base(subject) of {
-                    false -> type_checker_core@type_check_err("E2010", location, concat("unguarded recursive tuple type lacks a non-recursive base: ", type_str), "sect4.2.2");
-                    true -> validate_ref_q_in_type(subject, location)
-                }
+                false -> type_checker_core@type_check_err("E2024", location, type_checker_core@rule_message("recursive type formation", concat("rec is valid only inside tuple types, got ", type_str), "5.1", "4.2.2"), "sect4.2.2");
+                true -> validate_ref_q_in_type(subject, location)
             }
         }
     }
@@ -745,7 +715,7 @@ fn validate_ref_q_type(type_str: string, location: { file: string, line: int64, 
 
 fn validate_alloc_rec_element_type(elem_type: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     case tuple_type_contains_rec(elem_type) of {
-        false -> type_checker_core@type_check_err("E2010", location, concat("alloc_rec element type must be a recursive tuple, got ", elem_type), "sect4.2.2");
+        false -> type_checker_core@type_check_err("E2025", location, type_checker_core@rule_message("recursive product introduction", concat("alloc_rec element type must be a recursive tuple, got ", elem_type), "5.2", "4.2.2"), "sect4.2.2");
         true -> validate_recursive_type_declaration(elem_type, location)
     }
 }
@@ -763,7 +733,7 @@ fn ref_types_equal_for_case(inner_ref: string, pattern_ref: string) -> boolean {
                     elem_i: string <- trim_type(nth_top_level_param(params_i, 2));
                     elem_p: string <- trim_type(nth_top_level_param(params_p, 2));
                     case elem_i == "rec" of {
-                        true -> is_tuple_type(elem_p) and type_contains_rec(elem_p) and has_non_rec_base(elem_p);
+                        true -> is_tuple_type(elem_p) and type_contains_rec(elem_p);
                         false -> recursive_types_equal(elem_i, elem_p)
                     }
                 }
@@ -785,7 +755,7 @@ fn case_pattern_matches_ref_optional(scrutinee_type: string, pattern_type: strin
     }
 }
 
-// ---- Q19: an unbound `rec` is E2010 in every position ---------------------------------------------
+// ---- Q19: an unbound `rec` is E2024 in every position ---------------------------------------------
 //
 // data_structure_redesign_requirements.md §2 row Q19 and decision 38; chunk15_stack_memory_design.md
 // §5.1 and §11.1 phase 0 (2026-10-24). `rec` binds to its innermost enclosing TUPLE TYPE, so a `rec`
@@ -796,12 +766,18 @@ fn case_pattern_matches_ref_optional(scrutinee_type: string, pattern_type: strin
 // tuple around it (so `List[ref?(L, S, rec), mem(S)]` inside a node tuple is bound to that node).
 // The check is a single left-to-right walk of the type text with a stack of the open brackets; it
 // runs only on types that mention `rec`.
+//
+// Formation, second half (Lee 2026-12-24, formal verification spec §5.1): a bound `rec` is legal only
+// as the element of a reference, `ref?(L, S, rec)` or `ref(L, S, rec)`. A bare `rec` element
+// (`(int64, rec)`, `List[rec, mem(S)]`, `{ next: rec }`) is rejected in every position by the same
+// walk: the stack records a reference's paren as "r". Both faults are E2024 RecFormation.
 fn validate_rec_bound(type_str: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     case contains(type_str, "rec") of {
         false -> type_checker_core@type_check_ok();
-        true -> case rec_unbound_at(type_str, 0, "", length_bytes(type_str)) of {
-            false -> type_checker_core@type_check_ok();
-            true -> type_checker_core@type_check_err("E2010", location, concat("rec is valid only inside tuple types, got ", type_str), "sect4.2.2")
+        true -> case rec_formation_fault_at(type_str, 0, "", length_bytes(type_str)) of {
+            0 -> type_checker_core@type_check_ok();
+            1 -> type_checker_core@type_check_err("E2024", location, type_checker_core@rule_message("recursive type formation", concat("rec is valid only inside tuple types, got ", type_str), "5.1", "4.2.2"), "sect4.2.2");
+            _: int64 -> type_checker_core@type_check_err("E2024", location, type_checker_core@rule_message("recursive type formation", concat("rec is valid only as the element of ref?(...) or ref(...), got ", type_str), "5.1", "4.2.2"), "sect4.2.2")
         }
     }
 }
@@ -821,7 +797,7 @@ fn unfold_outer_rec(elem: string, whole: string) -> string {
     }
 }
 
-// The bracket stack as in rec_unbound_at; `start` is the first character of s not yet copied to acc
+// The bracket stack as in rec_formation_fault_at ("t" and "c" only); `start` is the first character of s not yet copied to acc
 // (0 with acc "" while nothing was replaced, so the text is returned as it is).
 fn unfold_outer_rec_at(s: string, i: int64, stack: string, n: int64, start: int64, acc: string, whole: string) -> string {
     case i >= n of {
@@ -851,28 +827,94 @@ fn unfold_outer_rec_at(s: string, i: int64, stack: string, n: int64, start: int6
     }
 }
 
-// The open brackets so far: "t" a tuple paren, "c" a constructor's paren, "[" and "{". True when a
-// `rec` token appears with no "t" open.
-fn rec_unbound_at(s: string, i: int64, stack: string, n: int64) -> boolean {
+// The open brackets so far: "t" a tuple paren, "r" the paren of ref(...) or ref?(...), "c" any other
+// constructor's paren, "[" and "{". The first fault met, left to right: 1 when a `rec` token appears
+// with no "t" open (unbound), 2 when it is bound but is not the element of a reference (its innermost
+// open bracket is not an "r", or it is not that reference's last parameter); 0 when there is none.
+fn rec_formation_fault_at(s: string, i: int64, stack: string, n: int64) -> int64 {
     case i >= n of {
-        true -> false;
+        true -> 0;
         false -> {
             c: string <- substring(s, i, i + 1);
             case c == "(" of {
-                true -> rec_unbound_at(s, i + 1, concat(stack, case rec_paren_is_tuple(s, i) of { true -> "t"; false -> "c" }), n);
+                true -> rec_formation_fault_at(s, i + 1, concat(stack, rec_paren_kind(s, i)), n);
                 false -> case c == "[" or c == "{" of {
-                    true -> rec_unbound_at(s, i + 1, concat(stack, c), n);
+                    true -> rec_formation_fault_at(s, i + 1, concat(stack, c), n);
                     false -> case c == ")" or c == "]" or c == "}" of {
-                        true -> rec_unbound_at(s, i + 1, rec_stack_pop(stack), n);
+                        true -> rec_formation_fault_at(s, i + 1, rec_stack_pop(stack), n);
                         false -> case c == "r" and rec_token_at(s, i, n) of {
                             true -> case contains(stack, "t") of {
-                                true -> rec_unbound_at(s, i + 3, stack, n);
-                                false -> true
+                                false -> 1;
+                                true -> case rec_is_ref_element(s, i + 3, stack, n) of {
+                                    true -> rec_formation_fault_at(s, i + 3, stack, n);
+                                    false -> 2
+                                }
                             };
-                            false -> rec_unbound_at(s, i + 1, stack, n)
+                            false -> rec_formation_fault_at(s, i + 1, stack, n)
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+fn rec_paren_kind(s: string, i: int64) -> string {
+    case rec_paren_is_tuple(s, i) of {
+        true -> "t";
+        false -> case rec_paren_is_ref(s, i) of {
+            true -> "r";
+            false -> "c"
+        }
+    }
+}
+
+// The `(` at i (not a tuple's) belongs to `ref` or `ref?`; a token-joined surface spells `ref ? (`.
+fn rec_paren_is_ref(s: string, i: int64) -> boolean {
+    j: int64 <- rec_prev_nonspace(s, i - 1);
+    k: int64 <- case j < 0 of {
+        true -> j;
+        false -> case substring(s, j, j + 1) == "?" of {
+            true -> rec_prev_nonspace(s, j - 1);
+            false -> j
+        }
+    };
+    case k < 2 of {
+        true -> false;
+        false -> case substring(s, k - 2, k + 1) == "ref" of {
+            false -> false;
+            true -> case k == 2 of {
+                true -> true;
+                false -> rec_is_ident_char(substring(s, k - 3, k - 2)) == false
+            }
+        }
+    }
+}
+
+// The `rec` that ends at `after` is the element of a reference: the innermost open bracket is a
+// reference's paren (`stack` is not empty here, a tuple is open) and the next token closes it, so the
+// `rec` is the last of ref(L, S, T)'s parameters.
+fn rec_is_ref_element(s: string, after: int64, stack: string, n: int64) -> boolean {
+    case substring(stack, length_bytes(stack) - 1, length_bytes(stack)) == "r" of {
+        false -> false;
+        true -> {
+            j: int64 <- rec_next_nonspace(s, after, n);
+            case j >= n of {
+                true -> false;
+                false -> substring(s, j, j + 1) == ")"
+            }
+        }
+    }
+}
+
+fn rec_next_nonspace(s: string, j: int64, n: int64) -> int64 {
+    case j >= n of {
+        true -> n;
+        false -> {
+            c: string <- substring(s, j, j + 1);
+            case c == " " or c == "\t" or c == "\n" or c == "\r" of {
+                true -> rec_next_nonspace(s, j + 1, n);
+                false -> j
             }
         }
     }
@@ -928,5 +970,141 @@ fn rec_prev_nonspace(s: string, j: int64) -> int64 {
                 false -> j
             }
         }
+    }
+}
+
+// ---- One named check per rule (formal_verification_plan.md Stage 3, Lee 2026-12-24) ---------------
+//
+// The diagnostics of the product rules (formal verification spec §4.1) and of the recursive product
+// rules (§5.1 to §5.4), each with its own code: E2022 ProductIntroduction, E2023 ProductElimination,
+// E2024 RecFormation (validate_rec_bound, validate_recursive_type_declaration), E2025 RecIntroduction
+// (validate_alloc_rec_element_type), E2026 RecElimination, E2027 RecTypeEquality. The text is
+// type_checker_core@rule_message's "<rule name>: <text> (formal verification spec §N; spec §4.2.2)" and
+// the specSection stays the language one, sect4.2.2. Every function below is called after its check has
+// already failed, so none of this runs for a program that type-checks.
+
+// True when the type text names `rec` as a whole word, at any depth and inside records and lists
+// (type_contains_rec does not look into records, and "record" is not `rec`).
+fn type_names_rec(type_str: string) -> boolean {
+    case contains(type_str, "rec") of {
+        false -> false;
+        true -> rec_token_from(type_str, 0, length_bytes(type_str))
+    }
+}
+
+fn rec_token_from(s: string, i: int64, n: int64) -> boolean {
+    case i >= n of {
+        true -> false;
+        false -> case substring(s, i, i + 1) == "r" and rec_token_at(s, i, n) of {
+            true -> true;
+            false -> rec_token_from(s, i + 1, n)
+        }
+    }
+}
+
+// E2027 RecTypeEquality (§5.4, the occurs check): THE one place that names it. Every reporter of a
+// type mismatch between two arbitrary types passes its finished error and the two surfaces it
+// compared; when both are recursive types the comparison that failed was recursive_types_equal, and
+// the error is restated under the rule with the reporter's own text and location. Any other mismatch
+// is returned as it is.
+fn rec_equality_error(r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, actual: string, expected: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case type_names_rec(actual) and type_names_rec(expected) of {
+        false -> r;
+        true -> type_checker_core@type_check_err("E2027", r.error_location, type_checker_core@rule_message("recursive type equality (occurs check)", r.error_message, "5.4", "4.2.2"), "sect4.2.2")
+    }
+}
+
+// E2022 ProductIntroduction (§4.1): a tuple literal where the expected type is not a tuple type. A
+// difference in element count is product_intro_count_error.
+fn product_intro_shape_error(location: { file: string, line: int64, column: int64, offset: int64 }, expected: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    type_checker_core@type_check_err("E2022", location, type_checker_core@rule_message("product introduction", concat("tuple literal requires tuple type, got ", expected), "4.1", "4.2.2"), "sect4.2.2")
+}
+
+// E2022 ProductIntroduction (§4.1): the literal and the tuple type differ in element count at one
+// level. `location` is the literal's element (or continuation) where the two stop agreeing and
+// `expected` the tuple type at that level; types are never flattened or regrouped (spec §4.2.2), so
+// `(1, 2, 3)` does not fit `(int64, (int64, int64))` and `(1, (2, 3))` does not fit `(int64, int64, int64)`.
+fn product_intro_count_error(location: { file: string, line: int64, column: int64, offset: int64 }, expected: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    type_checker_core@type_check_err("E2022", location, type_checker_core@rule_message("product introduction", concat("element count mismatch: tuple literal does not match tuple type ", expected), "4.1", "4.2.2"), "sect4.2.2")
+}
+
+// E2022 ProductIntroduction (§4.1) at a call: the arguments must match the parameters one for one.
+// Arguments are never regrouped into a tuple, nor a tuple into arguments (spec §4.2.2, Lee 2026-12-24):
+// `f(a, b)` does not fit `fn f(p: (A, B))` and `f((a, b))` does not fit `fn f(a: A, b: B)`. Until then
+// the type checker accepted both for a function of the calling module or a function value.
+// `tuple_for_arguments` is true for the second form; `params` is the callee's parameter list.
+fn product_intro_call_error(location: { file: string, line: int64, column: int64, offset: int64 }, call_name: string, tuple_for_arguments: boolean, params: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    text: string <- case tuple_for_arguments of {
+        true -> concat(concat(concat(concat("element count mismatch: ", call_name), " is called with 1 tuple argument and takes 2 parameters ("), params), "); pass each element as its own argument");
+        false -> concat(concat(concat(concat("element count mismatch: ", call_name), " is called with 2 arguments and takes 1 parameter of tuple type "), params), "; pass one tuple")
+    };
+    type_checker_core@type_check_err("E2022", location, type_checker_core@rule_message("product introduction", text, "4.1", "4.2.2"), "sect4.2.2")
+}
+
+fn rt_has_prefix(s: string, prefix: string) -> boolean {
+    length_bytes(s) >= length_bytes(prefix) and substring(s, 0, length_bytes(prefix)) == prefix
+}
+
+// An element of a tuple literal that failed its own check (§4.1 introduction; §5.2 when the expected
+// tuple is recursive, where the element was checked against its type with `rec` unfolded): the
+// element's error keeps its code, location and section, and its text is prefixed with the rule. One
+// rule name per message (Lee 2026-12-24): an error that already names a rule is returned as it is.
+// That is a text that carries either prefix (the error came up through a nested literal) or one that
+// closes with the rule reference type_checker_core@rule_message writes (E2022 to E2027, for example
+// E2027 from rec_equality_error for an element whose recursive type is not the slot's).
+fn product_intro_element_error(r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, expected_tuple: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case rt_has_prefix(r.error_message, "product introduction: ") or rt_has_prefix(r.error_message, "recursive product introduction (§5.2): ") or contains(r.error_message, "(formal verification spec §") of {
+        true -> r;
+        false -> {
+            rule_prefix: string <- case type_names_rec(expected_tuple) of {
+                true -> "recursive product introduction (§5.2): ";
+                false -> "product introduction: "
+            };
+            type_checker_core@type_check_err(r.error_code, r.error_location, concat(rule_prefix, r.error_message), r.spec_section)
+        }
+    }
+}
+
+// E2023 ProductElimination (§4.1): the right side of a tuple decomposition is not a tuple.
+fn product_elim_shape_error(location: { file: string, line: int64, column: int64, offset: int64 }, rhs_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    type_checker_core@type_check_err("E2023", location, type_checker_core@rule_message("product elimination", concat("tuple decomposition RHS must have tuple type, got ", rhs_type), "4.1", "4.2.2"), "sect4.2.2")
+}
+
+// A tuple pattern whose type is not the right side's. One diagnostic says which mismatch happened: the
+// element count when the two tuples differ in their number of elements, an element type otherwise.
+// E2023 ProductElimination (§4.1); E2026 RecElimination (§5.3) when the right side is a recursive
+// tuple, whose projections have their type with `rec` unfolded. `pattern_type` and `rhs_type` are the
+// two tuple surfaces that were compared.
+fn product_elim_mismatch_error(location: { file: string, line: int64, column: int64, offset: int64 }, pattern_type: string, rhs_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    which: string <- case rt_tuple_element_count(pattern_type) == rt_tuple_element_count(rhs_type) of {
+        true -> "element type mismatch: ";
+        false -> "element count mismatch: "
+    };
+    text: string <- concat(concat(concat(concat(which, "tuple decomposition pattern type "), pattern_type), " does not match RHS type "), rhs_type);
+    case type_names_rec(rhs_type) of {
+        true -> type_checker_core@type_check_err("E2026", location, type_checker_core@rule_message("recursive product elimination", text, "5.3", "4.2.2"), "sect4.2.2");
+        false -> type_checker_core@type_check_err("E2023", location, type_checker_core@rule_message("product elimination", text, "4.1", "4.2.2"), "sect4.2.2")
+    }
+}
+
+// The number of top-level elements of a tuple surface (1 for a text that is not a tuple).
+fn rt_tuple_element_count(type_str: string) -> int64 {
+    t: string <- trim_type(type_str);
+    case is_tuple_type(t) of {
+        false -> 1;
+        true -> {
+            n: int64 <- top_level_param_count(tuple_inner(t));
+            case n == 0 of { true -> 1; false -> n }
+        }
+    }
+}
+
+// E2026 RecElimination (§5.3) at read_ref: the element read out of a reference to a recursive tuple is
+// not the type its position expects. `r` is the read_ref mismatch as it is reported for any other
+// element (E2010, sect4.4.2) and is returned unchanged when the element type is not recursive.
+fn rec_elim_read_ref_error(r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }, elem_type: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case type_names_rec(elem_type) of {
+        false -> r;
+        true -> type_checker_core@type_check_err("E2026", r.error_location, type_checker_core@rule_message("recursive product elimination", r.error_message, "5.3", "4.2.2"), "sect4.2.2")
     }
 }

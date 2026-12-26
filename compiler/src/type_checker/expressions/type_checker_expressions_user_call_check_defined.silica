@@ -25,9 +25,14 @@ use type_checker_expressions_user_call_helpers;
 use type_checker_expressions_user_call_resolve;
 use type_checker_expressions_user_call_check_defined_parsed;
 use type_checker_expressions_call_builtins;
+use arity_overload;
 
 export check_user_defined_call/6;
 export check_call_name_unambiguous/3;
+
+fn type_check_unknown_function(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, call_name: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    type_checker_core@type_check_err("E2007", type_checker_expressions_helpers@expr_loc(expr), concat("unknown function: ", call_name), "sect10.3.3")
+}
 
 // E2007: no function of this name is visible. A bare name that an imported module
 // exports gets the qualified spelling as the hint.
@@ -37,7 +42,13 @@ fn unknown_function_err(expr: { nodes: List[{ kind: int64, value: string, name: 
         false -> type_checker_core@lookup_symbol_source_module(env, call_name)
     };
     case length_bytes(imported_from) of {
-        0 -> type_checker_core@type_check_err("E2007", type_checker_expressions_helpers@expr_loc(expr), concat("unknown function: ", call_name), "sect10.3.3");
+        // A bare name that the module's functions share with different parameter counts
+        // (arity_overload): no function of the name takes this call's argument count, or the name is
+        // also a local name of the calling function, which leaves the call as written.
+        0 -> case length_bytes(arity_overload@env_overload_arities(env, call_name)) == 0 or qualified of {
+            true -> type_check_unknown_function(expr, call_name);
+            false -> type_checker_core@type_check_err("E2007", type_checker_expressions_helpers@expr_loc(expr), concat(concat(concat(concat(concat(concat("unknown function: ", call_name), "; this module defines `"), call_name), "` with "), arity_overload@env_overload_arities(env, call_name)), " parameters, which this call's argument count does not match (a tuple is one argument), or the name is also a parameter or binding of the calling function"), "sect10.3.3")
+        };
         _: int64 -> type_checker_core@type_check_err("E2007", type_checker_expressions_helpers@expr_loc(expr), concat(concat(concat(concat(concat("unknown function: ", call_name), "; imported functions are called module-qualified: "), imported_from), "@"), call_name), "sect19.3.3")
     }
 }
@@ -88,10 +99,42 @@ fn module_defines_fn(context: { env: List[{ name: string, type_id: int64, surfac
     }
 }
 
+fn env_has_local_name(env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], name: string) -> boolean {
+    case env.is_nil of {
+        true -> false;
+        false -> case env.head.name == name and length_bytes(env.head.source_module) == 0 and env.head.is_effect_alias == false and length_bytes(env.head.surface_type) > 0 of {
+            true -> true;
+            false -> env_has_local_name(env.tail, name)
+        }
+    }
+}
+
+// A call the parser bound to one of the module's functions that share the name `src` and differ in
+// parameter count (arity_overload: the call's name carries the arity suffix). The name still follows
+// the rules of a bare name: a builtin's name is E2020 as for any function of the module, and a name
+// the calling function also binds itself (a case pattern's name; parameters and bindings never reach
+// here, arity_overload leaves those calls as written) cannot say which of the two is called. Only code
+// of the unit under check is tested: a callee body typed from another unit has that unit's env.
+fn check_shared_name_unambiguous(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }, src: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    mod_name: string <- type_checker_expressions_device@module_of_location(type_checker_expressions_helpers@expr_loc(expr), context);
+    case is_builtin_name(src) of {
+        true -> type_checker_core@type_check_err("E2020", type_checker_expressions_helpers@expr_loc(expr), concat(concat(concat(concat(concat(concat(concat("call to `", src), "` is ambiguous: `"), src), "` is a builtin and a function of this module; call the module's function as `"), mod_name), "@"), concat(src, "(...)`")), "sect3.3.2");
+        false -> case src == "main" or mod_name != type_checker_expressions_device@current_module_name(context) of {
+            true -> type_checker_core@type_check_ok();
+            false -> case env_has_local_name(context.env, src) of {
+                false -> type_checker_core@type_check_ok();
+                true -> type_checker_core@type_check_err("E2020", type_checker_expressions_helpers@expr_loc(expr), concat(concat(concat(concat(concat(concat(concat("call to `", src), "` is ambiguous: `"), src), "` is a local name of the calling function and the name of functions of this module with different parameter counts; rename the local name, or call the module's function as `"), mod_name), "@"), concat(src, "(...)`")), "sect3.3.2")
+            }
+        }
+    }
+}
+
 fn check_call_name_unambiguous(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }, world: List[{ module_name: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     n: string <- type_checker_expressions_helpers@expr_name(expr);
     case type_checker_core@call_name_is_module_qualified(n) of {
         true -> type_checker_core@type_check_ok();
+        false -> case arity_overload@has_arity_suffix(n) of {
+        true -> check_shared_name_unambiguous(expr, context, arity_overload@source_name(n));
         false -> case is_builtin_name(n) of {
             false -> type_checker_core@type_check_ok();
             true -> {
@@ -101,6 +144,7 @@ fn check_call_name_unambiguous(expr: { nodes: List[{ kind: int64, value: string,
                     true -> type_checker_core@type_check_err("E2020", type_checker_expressions_helpers@expr_loc(expr), concat(concat(concat(concat(concat(concat(concat("call to `", n), "` is ambiguous: `"), n), "` is a builtin and a function of this module; call the module's function as `"), mod_name), "@"), concat(n, "(...)`")), "sect3.3.2")
                 }
             }
+        }
         }
     }
 }

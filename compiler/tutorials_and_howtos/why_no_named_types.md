@@ -73,11 +73,11 @@ sequence proc[mem(normal)]
     r: region(L1, normal) <- alloc_region(normal);
 
     // Build: 3 -> 2 -> 1 -> :none
-    node1: ref(L1, normal, (int64, ref(L1, normal, (int64, rec)) | :none))
+    node1: ref(L1, normal, (int64, ref?(L1, normal, rec)))
         <- alloc_rec(r, (1, :none));
-    node2: ref(L1, normal, (int64, ref(L1, normal, (int64, rec)) | :none))
+    node2: ref(L1, normal, (int64, ref?(L1, normal, rec)))
         <- alloc_rec(r, (2, node1));
-    node3: ref(L1, normal, (int64, ref(L1, normal, (int64, rec)) | :none))
+    node3: ref(L1, normal, (int64, ref?(L1, normal, rec)))
         <- alloc_rec(r, (3, node2));
 produces pure 0 end
 ```
@@ -108,21 +108,18 @@ sequence proc[mem(normal)]
     r: region(L1, normal) <- alloc_region(normal);
 
     // Leaf nodes
-    leaf1: ref(L1, normal, (int64, ref(L1, normal, (int64, rec, rec)) | :none,
-                                    ref(L1, normal, (int64, rec, rec)) | :none))
+    leaf1: ref(L1, normal, (int64, ref?(L1, normal, rec), ref?(L1, normal, rec)))
         <- alloc_rec(r, (1, :none, :none));
-    leaf2: ref(L1, normal, (int64, ref(L1, normal, (int64, rec, rec)) | :none,
-                                    ref(L1, normal, (int64, rec, rec)) | :none))
+    leaf2: ref(L1, normal, (int64, ref?(L1, normal, rec), ref?(L1, normal, rec)))
         <- alloc_rec(r, (3, :none, :none));
 
     // Parent node: 2 with left=1, right=3
-    root: ref(L1, normal, (int64, ref(L1, normal, (int64, rec, rec)) | :none,
-                                   ref(L1, normal, (int64, rec, rec)) | :none))
+    root: ref(L1, normal, (int64, ref?(L1, normal, rec), ref?(L1, normal, rec)))
         <- alloc_rec(r, (2, leaf1, leaf2));
 produces pure 0 end
 ```
 
-Each `rec` in the tuple type marks a position where the same tuple shape recurs. No name needed — the structure *is* the type.
+Each `ref?(L1, normal, rec)` in the tuple type marks a position where the same tuple shape recurs. `rec` is legal only as the last parameter of a `ref?` or `ref`; a bare `rec` element such as `(int64, rec)` is a formation error (E2024). No name needed — the structure *is* the type.
 
 ---
 

@@ -1,0 +1,87 @@
+// The NUCLEO twin of device_actor_addition/device_region_window_moved_once. Spec formal verification §6 (a
+// device_window has a single owner; chunk15_stack_memory_design.md §6.6) and the region checker under
+// `strict region_check;` (Stage 2, E2242 accepted forms): each window is moved once on every path.
+// install_once gives it to spawn_device; hand_over sends it once; either_way moves it in one case arm or the
+// other (a move in each of two arms is legal); forwarder sends its window away and keeps none. None of these
+// is called (the program maps no device), so it prints 7 and ends with 0. The windows carry the board pack's
+// USART2 tag (:stm32l4_usart2). Board-only: a hosted emitter rejects spawn_device with E2220 (see
+// error_enforcement_addition/device_region_window_moved_once_trial). The rejected form is
+// formal_verification_regions_errors_addition/device_region_window_used_after_send_e2242.
+// Expected: 7 / status 0.
+use device_stm32l4_usart2_registers;
+use trial_wait_int64;
+
+strict region_check;
+
+fn holder(msg: int64, state: device_window(L, (:stm32l4_usart2))) -> (:no_reply, device_window(L, (:stm32l4_usart2))) {
+    (:no_reply, state)
+}
+
+fn taker(msg: { op: atom, win: device_window(L, (:stm32l4_usart2)) }, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state + 1)
+}
+
+fn install_once(w: device_window(L, (:stm32l4_usart2))) -> device_actor_ref {
+    sequence proc[concurrency]
+        a: device_actor_ref <- spawn_device(w, holder, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+    produces pure a end
+}
+
+fn hand_over(a: device_actor_ref, n: int64, w: device_window(L, (:stm32l4_usart2))) -> int64 {
+    sequence proc[concurrency]
+        _: boolean <- cast_device(a, { op: :take, win: w } impl ActorMessage {});
+        _: boolean <- cast_device(a, { op: :count, n: n } impl ActorMessage {});
+        m: int64 <- n + 1
+    produces pure m end
+}
+
+fn either_way(a: device_actor_ref, first: boolean, w: device_window(L, (:stm32l4_usart2))) -> int64 {
+    sequence proc[concurrency]
+        r: int64 <- case first of {
+            true -> {
+                _: boolean <- cast_device(a, { op: :take, win: w } impl ActorMessage {});
+                1
+            };
+            false -> {
+                b: device_actor_ref <- spawn_device(w, holder, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                2
+            }
+        }
+    produces pure r end
+}
+
+fn forwarder(msg: { op: atom, other: device_actor_ref }, state: :unmapped | (:mapped, device_window(L, (:stm32l4_usart2)))) -> (:no_reply, :unmapped | (:mapped, device_window(L, (:stm32l4_usart2)))) {
+    sequence proc[concurrency]
+        next: :unmapped | (:mapped, device_window(L, (:stm32l4_usart2))) <- case state of {
+            :unmapped -> :unmapped;
+            (:mapped, w: device_window(L, (:stm32l4_usart2))) -> {
+                _: boolean <- cast_device(msg.other, { op: :take, win: w } impl ActorMessage {});
+                :unmapped
+            }
+        }
+    produces pure (:no_reply, next) end
+}
+
+fn sink(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io]
+        _: atom <- print_int64(msg);
+        println("")
+    produces pure (:no_reply, state) end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_wait_int64@start();
+        _: boolean <- trial_wait_int64@run(fn() -> int64 {
+            sequence proc[concurrency]
+                q: actor_ref <- spawn(0, sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(q, 7 impl ActorMessage {})
+            produces
+                pure 0
+            end
+        });
+        _: int64 <- wait_for_exit()
+    produces
+        pure 0
+    end
+}

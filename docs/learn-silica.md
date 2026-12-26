@@ -236,7 +236,7 @@ fn safe_div(x: int64, y: int64) -> (atom, int64) {
 
 The caller must look at the atom. Forget an arm and `case` is incomplete.
 
-**Recursive tuples** replace named recursive ADTs. Self-reference is the keyword `rec` inside a tuple type, where it means "this same tuple type" (spec §4.2.2). A Python class with a `next` field hides allocation. Here the region is explicit.
+**Recursive tuples** replace named recursive ADTs. Self-reference is the keyword `rec` as the last parameter of a `ref?(L, Space, rec)` that is an element of a tuple type, where it means "this same tuple type" (spec §4.2.2). A `rec` anywhere else, such as `(int64, rec)`, is a compile error (E2024). A Python class with a `next` field hides allocation. Here the region is explicit.
 
 This applies only to tuples whose type contains `rec`. An ordinary tuple such as `(3, true)` is a plain value: no region, no `ref?`, no `:none`, and the compiler decides where it lives. A recursive tuple is different in four ways:
 

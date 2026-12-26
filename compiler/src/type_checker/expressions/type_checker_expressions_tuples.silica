@@ -109,7 +109,7 @@ fn check_tuple_literal_inline_plain(expr: { nodes: List[{ kind: int64, value: st
     case length_bytes(type_checker_expressions_helpers@expect_surf(context, expected_type)) == 7 and substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 0, 1) == "d" and substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 1, 2) == "i" and substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 2, 3) == "s" and substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 3, 4) == "c" and substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 4, 5) == "a" and substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 5, 6) == "r" and substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 6, 7) == "d" of {
         true -> type_checker_core@type_check_ok();
         false -> case length_bytes(type_checker_expressions_helpers@expect_surf(context, expected_type)) < 2 of {
-            true -> type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(expr), concat("tuple literal requires tuple type, got ", type_checker_expressions_helpers@expect_surf(context, expected_type)), "sect4.2.2");
+            true -> type_checker_recursive_tuples@product_intro_shape_error(type_checker_expressions_helpers@expr_loc(expr), type_checker_expressions_helpers@expect_surf(context, expected_type));
             false -> case substring(type_checker_expressions_helpers@expect_surf(context, expected_type), 0, 1) == "(" of {
                 true -> case substring(type_checker_expressions_helpers@expect_surf(context, expected_type), length_bytes(type_checker_expressions_helpers@expect_surf(context, expected_type)) - 1, length_bytes(type_checker_expressions_helpers@expect_surf(context, expected_type))) == ")" of {
                     true -> {
@@ -117,43 +117,63 @@ fn check_tuple_literal_inline_plain(expr: { nodes: List[{ kind: int64, value: st
                         // carries it in that `rec`'s place (unfold_outer_rec).
                         whole_surf: string <- type_checker_expressions_helpers@expect_surf(context, expected_type);
                         inner: string <- substring(whole_surf, 1, length_bytes(whole_surf) - 1);
-                        comma_pos: int64 <- case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_inner(expr)) == 9 of {
-                            true -> tuple_find_last_top_level_comma(inner);
-                            false -> tuple_find_top_level_comma(inner, 0)
-                        };
-                        first_type_raw: string <- substring(inner, 0, comma_pos);
-                        first_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(first_type_raw), whole_surf);
-                        first_type_wrapped: string <- case tuple_find_top_level_comma(first_type, 0) < length_bytes(first_type) of {
-                            true -> concat(concat("(", first_type), ")");
-                            false -> first_type
-                        };
+                        // The parser builds `(a, b, c)` as kind 9 { inner: a, right_expr: kind 9 { inner: b,
+                        // right_expr: c } }; the node that continues the same literal carries the value ","
+                        // (constraint_extract_expr_lits@extract_tuple_elements_tail), a tuple literal written
+                        // as an element, `(a, (b, c))`, does not. `inner` is therefore always the literal's
+                        // first element and is checked against the type's first element; right_expr is either
+                        // the continuation, checked against the tuple of the type's remaining elements, or
+                        // the literal's last element, checked against the type's last element. The two must
+                        // agree on which it is (spec §4.2.2: a tuple type is (T1, ..., Tn), never flattened
+                        // or regrouped; formal verification spec §4.1): before this the remaining types were
+                        // regrouped to fit, so `(1, 2, 3)` was accepted for `(int64, (int64, int64))` and
+                        // `(1, (2, 3))` or `((1, 2), 3)` for `(int64, int64, int64)`.
+                        comma_pos: int64 <- tuple_find_top_level_comma(inner, 0);
+                        first_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(substring(inner, 0, comma_pos)), whole_surf);
                         rest_start: int64 <- comma_pos + 1;
-                        second_type_raw: string <- case rest_start < length_bytes(inner) of {
+                        rest_type_raw: string <- case rest_start < length_bytes(inner) of {
                             true -> substring(inner, rest_start, length_bytes(inner));
                             false -> ""
                         };
-                        second_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(second_type_raw), whole_surf);
-                        second_type_wrapped: string <- case tuple_find_top_level_comma(second_type, 0) < length_bytes(second_type) of {
-                            true -> concat(concat("(", second_type), ")");
-                            false -> second_type
-                        };
-                        first_expect: string <- tuple_elem_type_for_check(first_type_wrapped);
-                        second_expect: string <- tuple_elem_type_for_check(second_type_wrapped);
-                        (first_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), first_expect, context, world);
+                        rest_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(rest_type_raw), whole_surf);
+                        // More than one element type remains after the first.
+                        rest_many: boolean <- tuple_find_top_level_comma(rest_type, 0) < length_bytes(rest_type);
+                        (first_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), tuple_elem_type_for_check(first_type), context, world);
+                        // An element that fails names the rule it failed under (product introduction, formal
+                        // verification spec §4.1, or §5.2 for a recursive tuple) in front of its own text.
                         case first_result.is_ok of {
-                            false -> first_result;
-                            true -> {
-                                (second_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), second_expect, context, world);
-                                second_result
+                            false -> type_checker_recursive_tuples@product_intro_element_error(first_result, whole_surf);
+                            true -> case tuple_literal_continues(type_checker_expressions_helpers@expr_child_right(expr)) == rest_many of {
+                                // The literal continues where the type has one element left, or ends where the
+                                // type has more: the element counts differ at this level (E2022).
+                                false -> type_checker_recursive_tuples@product_intro_count_error(type_checker_expressions_helpers@expr_loc(type_checker_expressions_helpers@expr_child_right(expr)), whole_surf);
+                                true -> {
+                                    second_expect: string <- case rest_many of {
+                                        true -> concat(concat("(", rest_type), ")");
+                                        false -> tuple_elem_type_for_check(rest_type)
+                                    };
+                                    (second_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), second_expect, context, world);
+                                    case second_result.is_ok of {
+                                        true -> second_result;
+                                        false -> type_checker_recursive_tuples@product_intro_element_error(second_result, whole_surf)
+                                    }
+                                }
                             }
                         }
                     };
-                    false -> type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(expr), concat("tuple literal requires tuple type, got ", type_checker_expressions_helpers@expect_surf(context, expected_type)), "sect4.2.2")
+                    false -> type_checker_recursive_tuples@product_intro_shape_error(type_checker_expressions_helpers@expr_loc(expr), type_checker_expressions_helpers@expect_surf(context, expected_type))
                 };
-                false -> type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(expr), concat("tuple literal requires tuple type, got ", type_checker_expressions_helpers@expect_surf(context, expected_type)), "sect4.2.2")
+                false -> type_checker_recursive_tuples@product_intro_shape_error(type_checker_expressions_helpers@expr_loc(expr), type_checker_expressions_helpers@expect_surf(context, expected_type))
             }
         }
     }
+}
+
+// True when `e` is the node that continues a tuple literal past its first element (the `b, c` of
+// `(a, b, c)`), false when it is an element of its own, a nested tuple literal `(b, c)` included. The
+// parser marks the continuation with the value "," (constraint_extract_expr_lits@extract_tuple_elements_tail).
+fn tuple_literal_continues(e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    type_checker_expressions_helpers@expr_kind(e) == 9 and type_checker_expressions_helpers@expr_value(e) == ","
 }
 
 fn tuple_trim_leading(s: string) -> string {
@@ -217,49 +237,6 @@ fn tc_tuple_find_top_level_comma_from(s: string, i: int64, paren: int64, brace: 
     }
 }
 
-// Find last comma at top level (over paren/brace/bracket). For right-nested (a,(b,c)),
-// inner has type (A,B), right_expr has type C; record/list components must not confuse the split.
-fn tuple_find_last_top_level_comma(s: string) -> int64 {
-    tc_tuple_find_last_top_level_comma_from(s, 0, 0, 0, 0, -1)
-}
-
-fn tc_tuple_find_last_top_level_comma_from(s: string, i: int64, paren: int64, brace: int64, bracket: int64, last: int64) -> int64 {
-    case i >= length_bytes(s) of {
-        true -> case last < 0 of { true -> length_bytes(s); false -> last };
-        false -> {
-            c: string <- substring(s, i, i + 1);
-            case c == "(" of {
-                true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren + 1, brace, bracket, last);
-                false -> case c == ")" of {
-                    true -> case paren <= 0 and brace == 0 and bracket == 0 of {
-                        true -> case last < 0 of { true -> length_bytes(s); false -> last };
-                        false -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren - 1, brace, bracket, last)
-                    };
-                    false -> case c == "{" of {
-                        true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace + 1, bracket, last);
-                        false -> case c == "}" of {
-                            true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace - 1, bracket, last);
-                            false -> case c == "[" of {
-                                true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket + 1, last);
-                                false -> case c == "]" of {
-                                    true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket - 1, last);
-                                    false -> case c == "," of {
-                                        true -> case paren == 0 and brace == 0 and bracket == 0 of {
-                                            true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket, i);
-                                            false -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket, last)
-                                        };
-                                        false -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket, last)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn tc_decompose_call_rhs_type(rhs: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, rhs_type: string, context: { env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], interner: { nodes: List[{ kind: int64, arg_a: int64, arg_b: int64, arg_c: int64, buf_size_is_name: boolean }, mem(normal)], by_key: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, names: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, name_lexemes: List[string, mem(normal)], next_id: int64, seq_nil_id: int64 } }) -> string {
     case type_checker_expressions_helpers@expr_kind(rhs) == 4 and length_bytes(type_checker_expressions_helpers@expr_name(rhs)) > 0 of {
         true -> type_checker_collections@resolve_constructor_call_formal(type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_inner(rhs), context), rhs_type);
@@ -280,7 +257,7 @@ fn check_tuple_decompose(expr: { nodes: List[{ kind: int64, value: string, name:
     // bound from the arguments, and one only the result names bound to the pattern's annotation.
     rhs_type: string <- type_checker_tuple_decompose_helpers@call_result_lifetime_subst(type_checker_expressions_helpers@expr_child_inner(expr), context, tc_decompose_call_rhs_type(type_checker_expressions_helpers@expr_child_inner(expr), rhs_type_raw, context), type_checker_tuple_decompose_helpers@build_pattern_type_from_bindings(type_checker_expressions_helpers@expr_pattern_bindings(expr)));
     case length_bytes(rhs_type) < 2 or substring(rhs_type, 0, 1) != "(" of {
-        true -> type_checker_core@type_check_err("E2005", type_checker_expressions_helpers@expr_loc(expr), concat("tuple decomposition RHS must have tuple type, got ", case length_bytes(rhs_type) == 0 of { true -> "[unknown]"; false -> rhs_type }), "sect4.2.2");
+        true -> type_checker_recursive_tuples@product_elim_shape_error(type_checker_expressions_helpers@expr_loc(expr), case length_bytes(rhs_type) == 0 of { true -> "[unknown]"; false -> rhs_type });
         false -> {
             bindings: List[{ name: string, path: string, type_str: string }, mem(normal)] <- type_checker_expressions_helpers@expr_pattern_bindings(expr);
             rhs_trimmed: string <- type_checker_tuple_decompose_helpers@tuple_trim(rhs_type);
@@ -300,7 +277,7 @@ fn check_tuple_decompose(expr: { nodes: List[{ kind: int64, value: string, name:
                 // (`(a: float32, n: int64) <- (1.5, 2)`: the width-less literal infers float64) is
                 // checked against the pattern's type, the binding fixing the literal's width (spec
                 // §7.3). When the literal does not check against it (`(a: float32, n: int64) <- (x64, 2)`)
-                // the inferred type stands and the pattern mismatch is reported as before (E2005).
+                // the inferred type stands and the pattern mismatch is reported as before (E2023).
                 true -> {
                     literal_rhs_type: string <- type_checker_tuple_decompose_helpers@decompose_rhs_type_for_literal(type_checker_expressions_helpers@expr_child_inner(expr), rhs_type, filled);
                     case literal_rhs_type == rhs_type of {

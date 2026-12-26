@@ -144,8 +144,27 @@ Types are shortened here. In a real app the node, environment, and callback type
 
 ### Before: one facade `use`s every leaf
 
+A node is a tuple `(kind, inner, next)` whose two recursive slots are `ref?(L, normal, rec)`: `rec` is legal only directly inside `ref?(…)` or `ref(…)`, and it refers to the enclosing tuple. Silica has no named types, so every signature spells the node type out. A reference never travels without its region (spec §12.1.4, E2319), so a node parameter, and the callback's, is the pair `(region(L, normal), ref(L, normal, node))`. The kind is read through one tiny leaf, so no dispatcher repeats the `read_ref` sequence:
+
+```silica
+// walk_kind.silica
+export kind_of/1;
+
+fn kind_of(node: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))))) -> int64 {
+    sequence proc[mem(normal)]
+        (_: region(L, normal), n: ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec)))) <- node;
+        w: (int64, ref?(L, normal, rec), ref?(L, normal, rec)) <- read_ref(n);
+        (k: int64, _: ref?(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))), _: ref?(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec)))) <- w
+    produces
+        pure k
+    end
+}
+```
+
+
 ```silica
 // report_walk.silica
+use walk_kind;
 use walk_text;
 use walk_heading;
 use walk_section;
@@ -157,8 +176,8 @@ use walk_break;
 
 export walk/1;
 
-fn walk(node: { kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none }) -> bool {
-    case node.kind of {
+fn walk(node: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))))) -> bool {
+    case walk_kind@kind_of(node) of {
         0 -> walk_text@walk_node(node);
         1 -> walk_heading@walk_node(node);
         2 -> walk_section@walk_node(node, walk);
@@ -180,14 +199,15 @@ Leaves that recurse take `walk` as a callback and do **not** `use report_walk`. 
 
 ```silica
 // walk_dispatch_direct.silica
+use walk_kind;
 use walk_text;
 use walk_heading;
 use walk_break;
 
 export walk_direct/1;
 
-fn walk_direct(node: { kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none }) -> bool {
-    case node.kind of {
+fn walk_direct(node: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))))) -> bool {
+    case walk_kind@kind_of(node) of {
         0 -> walk_text@walk_node(node);
         1 -> walk_heading@walk_node(node);
         7 -> walk_break@walk_node(node);
@@ -200,16 +220,17 @@ fn walk_direct(node: { kind: int64, inner: { kind: int64, inner: rec, next: rec 
 
 ```silica
 // walk_dispatch_blocks.silica
+use walk_kind;
 use walk_section;
 use walk_list;
 
 export walk_blocks/2;
 
 fn walk_blocks(
-    node: { kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none },
-    walk_child: fn({ kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none }) -> bool
+    node: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec)))),
+    walk_child: fn((region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))))) -> bool
 ) -> bool {
-    case node.kind of {
+    case walk_kind@kind_of(node) of {
         2 -> walk_section@walk_node(node, walk_child);
         5 -> walk_list@walk_node(node, walk_child);
         _: int64 -> true
@@ -221,6 +242,7 @@ fn walk_blocks(
 
 ```silica
 // walk_dispatch_embeds.silica
+use walk_kind;
 use walk_table;
 use walk_chart;
 use walk_embed;
@@ -228,10 +250,10 @@ use walk_embed;
 export walk_embeds/2;
 
 fn walk_embeds(
-    node: { kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none },
-    walk_child: fn({ kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none }) -> bool
+    node: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec)))),
+    walk_child: fn((region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))))) -> bool
 ) -> bool {
-    case node.kind of {
+    case walk_kind@kind_of(node) of {
         3 -> walk_table@walk_node(node, walk_child);
         4 -> walk_chart@walk_node(node, walk_child);
         6 -> walk_embed@walk_node(node, walk_child);
@@ -244,6 +266,7 @@ fn walk_embeds(
 
 ```silica
 // report_walk.silica
+use walk_kind;
 use walk_dispatch_direct;
 use walk_dispatch_blocks;
 use walk_dispatch_embeds;
@@ -267,10 +290,10 @@ fn is_embed_kind(k: int64) -> bool {
     }
 }
 
-fn walk(node: { kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none }) -> bool {
-    case is_block_kind(node.kind) of {
+fn walk(node: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))))) -> bool {
+    case is_block_kind(walk_kind@kind_of(node)) of {
         true -> walk_dispatch_blocks@walk_blocks(node, walk);
-        false -> case is_embed_kind(node.kind) of {
+        false -> case is_embed_kind(walk_kind@kind_of(node)) of {
             true -> walk_dispatch_embeds@walk_embeds(node, walk);
             false -> walk_dispatch_direct@walk_direct(node)
         }
@@ -283,6 +306,7 @@ fn walk(node: { kind: int64, inner: { kind: int64, inner: rec, next: rec } | :no
 `silica.config` order (dependencies first):
 
 ```text
+walk_kind.silica
 walk_text.silica
 walk_heading.silica
 walk_break.silica
@@ -305,7 +329,7 @@ main.silica
 Suppose tables call back into a caption helper that you must pass as a function value. That helper stays on the facade; its body forwards to the embeds dispatcher:
 
 ```silica
-fn walk_caption_cb(node: { kind: int64, inner: { kind: int64, inner: rec, next: rec } | :none, next: { kind: int64, inner: rec, next: rec } | :none }) -> bool {
+fn walk_caption_cb(node: (region(L, normal), ref(L, normal, (int64, ref?(L, normal, rec), ref?(L, normal, rec))))) -> bool {
     walk_dispatch_embeds@walk_caption(node, walk)
 }
 ```

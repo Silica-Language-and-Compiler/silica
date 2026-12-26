@@ -1,4 +1,4 @@
-# Makefile for the formal-verification region rules not built yet in formal_verification_regions_open_errors_addition (compile-failure trials, golden_fail compared)
+# Makefile for the formal-verification region rules not built yet in formal_verification_regions_open_errors_addition (currently empty) (compile-failure trials, golden_fail compared)
 # A copy of ../error_enforcement_addition/Makefile with no multi-file sub-trials.
 # Files to test: all *.silica directly in this directory (the multi-file trials in
 # SUB_TRIALS use their own Makefile + silica.config).

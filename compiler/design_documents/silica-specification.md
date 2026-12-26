@@ -215,17 +215,20 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
 | E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
 | E2000 to E2021 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
+| E2022 to E2027 | Products and recursive tuples, one code per rule: tuple literal shape (E2022), decomposition (E2023), `rec` formation (E2024), `alloc_rec` (E2025), `read_ref` and decomposition of a recursive tuple (E2026), recursive type equality (E2027) | §4.2.2 |
 | E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
 | E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
 | E2236, E2241, E2243 | Failure reporter start order, ending the calling actor, supervisor operation names | §15.4.13.4, §15.1.2.3, §15.4.8.3 |
-| E2100 | Two rules share this number: a reference that outlives its region (§12.1.4) and external-danger data in a produced value (§26.3.7) | §12.1.4, §26.3.7 |
-| E2101 to E2103, E2406 | External-danger taint | §26.3.7 |
+| E2100 | A returned reference without its region | §12.1.4 |
+| E2101 to E2104, E2406 | External-danger taint; E2104 is external-danger data in a produced value | §26.3.7 |
 | E2110 to E2114 | Foreign declaration types and adapters | §26.3.6 |
 | E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
 | E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
 | E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target and file I/O on a target without a file system | §9.2.2.5, §9.2.2, §5.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
+| E2319, E2320 | A reference passed or sent without its region (the returned form is E2100) | §12.1.4 |
+| E2242 | A `device_window` used or moved after it is given away (`strict region_check;`) | §12.1.4, §4.4.6 |
 | E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
 | E2318 | Comparison of regions, references, buffers | §12.2.4 |
 | E2321, W2300, E4037, E4039 | State release proof | §15.1.1.2 |
@@ -236,7 +239,9 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E4040 to E4049 | FFI worker actors | §26.3.4 |
 | E4030 to E4034 | Sidecar metadata and link manifest | §26.3.5 |
 
-E2100 is the one number two rules share: a reference that outlives its region (§12.1.4) and external-danger data in a produced value (§26.3.7). The message tells them apart. The range E21xx is not reserved for lifetime errors: lifetime errors use E2100, and region binding errors use E2311 in the E23xx range.
+E2100 is the region return rule only (§12.1.4); the external-danger taint rule for a produced value is E2104 (§26.3.7). The range E21xx is not reserved for lifetime errors: the returned-reference error uses E2100, and region binding errors use E2311 in the E23xx range.
+
+A rule of the formal verification specification has one code, and its message names the rule and cites both sections in the form `rule name: text (formal verification spec §N; spec §M)`. The rules named this way are products and recursive tuples (E2022 to E2027, §4.2.2) and the region checker (E2300, E2301, E2302, E2242, §12.1.4, §4.4.6). The `spec §M` part is also the `specSection` of the metadata block; the formal verification section is named in the message only.
 
 An error without a code is a defect, so every message the compiler prints carries one. Every error and every warning uses the structured format of §1.6.1, with the metadata block. The class word in the first line names the kind of defect: `LexicalError`, `ParseError`, `TypeError`, `EffectError`, `CodegenError`, `ModuleError`, `InternalError` and `ModuleWarning`. `InternalError` is the class of the E9xxx range: a defect in the compiler, not in the program. `ModuleWarning` is the class of a warning from the module checker (W4002); a warning prints `warning` as its `errorType`. The messages that report the build or the compiler itself are explained in §1.6.5.
 
@@ -2470,7 +2475,7 @@ For each field fᵢ: pᵢ in the record pattern,
 ρ ⊢ Constructor(p) ⇓ Constructor(v) ⇒ ρ'
 ```
 
-**Pattern errors.** A `case` pattern whose type is not the scrutinee's type is **E2005** (`case pattern does not match scrutinee type`); a `case` on a boolean covers `true` and `false` or has a wildcard arm. A guard that uses none of the names its pattern binds is **E2014**; move the condition before the `case`.
+**Pattern errors.** A `case` pattern whose type is not the scrutinee's type is **E2005** (`case pattern does not match scrutinee type`; **E2027** when both types name `rec`, §4.2.2); a `case` on a boolean covers `true` and `false` or has a wildcard arm. A guard that uses none of the names its pattern binds is **E2014**; move the condition before the `case`.
 
 #### 3.6.3 Exhaustiveness Checking
 
@@ -3408,20 +3413,31 @@ Examples:
 
 **Recursive Tuple Types (Extension):**
 
-Tuple types may contain the keyword `rec` in type positions. `rec` refers to the innermost enclosing tuple type, in every position. Recursive positions are represented as `ref(R, Space, rec) | :none` (optional region reference). The shorthand `ref?(R, Space, T)` denotes `ref(R, Space, T) | :none`.
+Tuple types may contain the keyword `rec`, only as the last parameter of a `ref?(...)` or `ref(...)` that is an element of the tuple. `rec` refers to the innermost enclosing tuple type, in every position. Recursive positions are represented as `ref(R, Space, rec) | :none` (optional region reference). The shorthand `ref?(R, Space, T)` denotes `ref(R, Space, T) | :none`.
 
 Examples:
 ```
-(int64, ref?(R, normal, (int64, rec, rec)), ref?(R, normal, (int64, rec, rec)))   // BST node
-(int64, ref?(R, normal, (int64, rec)))                                            // linked list node
+(int64, ref?(R, normal, rec), ref?(R, normal, rec))   // BST node
+(int64, ref?(R, normal, rec))                          // linked list node
 ```
 
-`rec` binds to the innermost tuple type that encloses it. A `rec` with no enclosing tuple type (an unbound `rec`) is a compile error, E2010. This holds in every position: a binding annotation, a record field, a parameter type and a return type. A structure root, parameter or return is therefore spelled with its node shape, not with a bare `rec`:
+`rec` binds to the innermost tuple type that encloses it. A `rec` with no enclosing tuple type (an unbound `rec`) is a compile error, E2024. This holds in every position: a binding annotation, a record field, a parameter type and a return type. A structure root, parameter or return is therefore spelled with its node shape, not with a bare `rec`:
 
 ```
 root: ref?(L, normal, (KeyType, ValueType, int64, ref?(L, normal, rec), ref?(L, normal, rec)))   // correct
-root: ref?(L, normal, rec)                                                                       // E2010, no enclosing tuple
+root: ref?(L, normal, rec)                                                                       // E2024, no enclosing tuple
 ```
+
+`rec` is legal only directly inside `ref?(...)` or `ref(...)`, as its last parameter: `ref?(L, normal, rec)`. A `rec` anywhere else is a formation error, E2024, in every position (binding annotations, parameters, return types, record fields, list elements, lambda formals, case and tuple pattern annotations). It is an error even inside a tuple:
+
+```
+(int64, ref?(L, normal, rec))                    // correct: rec is the element of a ref?
+(int64, rec)                                     // E2024, rec is a direct element of the tuple
+(int64, { next: rec })                           // E2024, rec is a record field
+(int64, List[rec, mem(normal)])                  // E2024, rec is a list element
+```
+
+The rule makes every recursive position a reference, so a recursive tuple type is finite and a value of it is built from the leaves up (§5.1 of the formal verification specification). A tuple type whose elements are all `ref?(L, S, rec)` is therefore legal: every slot may be `:none`. A tuple with a `ref(L, S, rec)` element and no `ref?` is a legal type that has no value, because a `ref` slot cannot be empty. There is no separate check that a recursive tuple has a non-recursive base.
 
 In a nested tuple, `rec` binds to the inner tuple, not the outer one:
 
@@ -3440,13 +3456,19 @@ The reason is type-directed copying of messages (Q18): the copier follows only r
 - **Base case:** The atom `:none` denotes an empty recursive position.
 - **Construction:** `alloc_rec(r, (value, ...))` allocates a recursive tuple in a region; returns `ref(R, Space, tuple_type)`. Effect: `mem(Space)`.
 - **Decomposition:** Use `read_ref(ref)` to obtain the tuple value, then decompose with `(pattern) <- expr`. Pattern match on `ref?` slots: `case slot of { :none -> ...; ref_var: ref(R, normal, <node tuple type>) -> ... }`.
-- **Type checking:** Structural equality with `rec`-scoped occurs check. `rec` is valid only inside a tuple type and binds to the innermost one; otherwise E2010.
+- **Type checking:** Structural equality with `rec`-scoped occurs check. `rec` is valid only as the element of `ref?(...)` or `ref(...)` inside a tuple type and binds to the innermost tuple; otherwise E2024. A mismatch between two types that both name `rec` is E2027 at every place that compares types.
 
 See [recursive_tuple_specification.md](recursive_tuple_specification.md) for full design.
 
-**Tuple type errors.** A tuple decomposition `(a, b, c) <- expr;` has as many names as `expr` has elements, with matching types; a mismatch is **E2005** (`tuple decomposition pattern type (int64,int64,int64) does not match RHS type (int64, int64)`). A tuple has at least two elements (E2006) and a decomposition binds at most 14 names (E2012; §10.3.6).
+**Tuple type errors.** A tuple has at least two elements (E2006) and a decomposition binds at most 14 names (E2012; §10.3.6). Each rule of products and recursive tuples has its own code. A message names the rule and ends with the two sections, `(formal verification spec §N; spec §4.2.2)`; the code, the name and the texts are:
 
-**`rec` and `alloc_rec` errors (E2010).** `rec` outside a tuple type is E2010, as above. A recursive tuple type must also have a base: at least one element that is not `rec`; `unguarded recursive tuple type lacks a non-recursive base` is E2010. `alloc_rec` takes a recursive tuple type and returns `ref(R, Space, T)`; an element type with no `rec`, or a result that is not a `ref`, is E2010 (`alloc_rec element type must be a recursive tuple`). A `ref?(R, Space, T)` written with other than three parameters is E2010.
+- **E2022, product introduction (§4.1).** A tuple literal where the expected type is not a tuple, or has another number of elements: `product introduction: tuple literal requires tuple type, got int64`. Tuples are never regrouped: `(1, 2, 3)` is not a `(int64, (int64, int64))`; the literal is `(1, (2, 3))`. An element of the literal that does not fit keeps its own code and message, with the prefix `product introduction: `; when the expected tuple names `rec` the prefix is `recursive product introduction (§5.2): `. The two prefixes are never stacked.
+- **E2023, product elimination (§4.1).** A decomposition `(a, b, c) <- expr;` has as many names as `expr` has elements, with matching types. One code says which mismatch happened: `product elimination: tuple decomposition RHS must have tuple type, got int64`; `product elimination: element count mismatch: tuple decomposition pattern type (int64,int64,int64) does not match RHS type (int64, int64)`; and the same with `element type mismatch: `.
+- **E2024, recursive type formation (§5.1).** `rec` outside a tuple type: `recursive type formation: rec is valid only inside tuple types, got <type>`. `rec` that is not the element of `ref?(...)` or `ref(...)`: `recursive type formation: rec is valid only as the element of ref?(...) or ref(...), got <type>`.
+- **E2025, recursive product introduction (§5.2).** `alloc_rec` takes a recursive tuple type: `recursive product introduction: alloc_rec element type must be a recursive tuple, got <type>`. An element type with no `rec`, or a result that is not a `ref`, is E2025.
+- **E2026, recursive product elimination (§5.3).** A decomposition whose right side has a recursive tuple type: `recursive product elimination: element count mismatch: ...` or `element type mismatch: ...`, in the form of E2023. `read_ref` of a recursive element at another type: `recursive product elimination: read_ref: element type <E> does not match expected <T>`.
+- **E2027, recursive type equality (§5.4).** Two types that both name `rec` are not equal under the occurs check. Every place that compares types reports it with this code, and the text is the place's own text after the rule name: `recursive type equality (occurs check): type mismatch: node is <A>, expected <B>`. The places are a binding, a call argument and result, a list element, a record field, a case pattern against its scrutinee, a lambda against its context, the reply of `call` and `call_with_timeout`, and the result of a spawned behavior or of `call_supervisor`. A recursive type against a type that does not name `rec` keeps the place's own code (E2003 and the others).
+- **E2010.** A `ref?(R, Space, T)` written with other than three parameters.
 
 #### 4.2.3 Record Types
 Record types have the form `{field1: Type1, field2: Type2, ..., fieldN: TypeN}`.
@@ -3559,7 +3581,7 @@ The lifetime identifier (e.g. `L1`) is obtained from `fresh_lifetime()` and must
 
 **Region Handle Move Semantics:** Region handles are move-only; they cannot be copied. When a region handle is passed to any function, ownership transfers (the handle is moved). The function must return it if the caller is to keep it; a parameter that is neither returned nor moved is dropped and released at the end of the body. This ensures exactly one handle exists per region at any time. See §12.1.5 for the special case of `spawn`, and §12.1.6 when a region (or related resources) is carried **inside an actor message** (`call`, `cast`).
 
-A region type of a built-in whose result is bound to another type than `region(L, Space)` is **E2003**. The malformed forms are E2010 (§4.4.1).
+A region type of a built-in whose result is bound to another type than `region(L, Space)` is **E2003**. The malformed forms are E2010 (§4.4.1). `alloc_region(S)` bound to `region(L, S')` with another space is E2010 (`alloc_region: space 'atomic' does not match expected type region(L1, normal)`).
 
 #### 4.4.3 Reference Types
 Reference types represent pointers to memory: `ref(L, Space, T)`.
@@ -3567,6 +3589,8 @@ Reference types represent pointers to memory: `ref(L, Space, T)`.
 ```
 ref(L1, normal, int)                  // reference to int in region with lifetime L1
 ```
+
+`read_ref` of a ref whose element type names `rec`, bound to another type than the element type, is **E2026** (`recursive product elimination: read_ref: element type <E> does not match expected <T>`, §4.2.2); for an element without `rec` it is E2010.
 
 **Errors (E2010).** `ref(R, Space, T) requires 3 parameters`; `ref: region identifier R cannot be empty`; `ref: element type T cannot be empty`; `ref: invalid memory space '<s>'`. `ref` and `buf` need a lifetime identifier as first parameter (§4.4.1).
 
@@ -3620,7 +3644,7 @@ An atomic cell written with a type that does not have three parameters, or with 
 
 #### 4.4.6 Device window type
 
-`device_window(L, D)` is the mapped register range of one device. `L` is a lifetime identifier and `D` is a **device tag**, a one-atom tagged tuple type such as `(:my_uart)` that names the device's description. It is created only by `map_device` (§9.2.2), is move-only like a region handle, and is accepted only by `peek` and `poke`; `alloc_ref`, `alloc_buf`, `read_ref`, `write_ref`, and the other region prims reject it. Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7, §4.9.
+`device_window(L, D)` is the mapped register range of one device. `L` is a lifetime identifier and `D` is a **device tag**, a one-atom tagged tuple type such as `(:my_uart)` that names the device's description. It is created only by `map_device` (§9.2.2), is move-only like a region handle, and is accepted only by `peek` and `poke`; `alloc_ref`, `alloc_buf`, `read_ref`, `write_ref`, and the other region prims reject it. A device window has one owner: with `strict region_check;`, a window that is sent, spawned with, stored in a child spec or passed as a move may not be used or moved again (**E2242**, §12.1.4). Full rules: [silica_device_actor_specification.md](silica_device_actor_specification.md) §4.7, §4.9.
 
 ```
 device_window(L1, (:my_uart))    // mapped registers of the device tagged :my_uart
@@ -6414,8 +6438,11 @@ A value must have the type its position expects: the annotation of a binding, th
 
 - **E2001.** A literal does not fit the type its position expects. A boolean literal needs a boolean position, a string literal a `string` position, an atom literal an atom position, and an integer or float literal a numeric position. The message reads `<kind> literal requires <type>, got <type>`. Change the literal or the annotation.
 - **E2003.** An expression has a type other than the one expected. The message names the binding or built-in (`type mismatch: x`, `print_int8 expects atom result, got int64`, `field has type string, expected int64`). A record literal's fields are each checked against the field's declared type (§3.3.7). Change the expression or the declared type.
-  **Lifetime mismatch.** A buffer, a view or a reference travels with the region it was made in. A `ref`, a `region` or a `device_window` of one lifetime is not a value of another lifetime. When two types are the same carrier and differ in the lifetime alone, the message names the value's lifetime, the lifetime expected and, for a call argument, the parameter by position: `type mismatch: r is a reference of lifetime L1, but parameter 2 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass r together with that region`. Outside a call argument it reads `type mismatch: r is a reference of lifetime L1, but lifetime L2 is expected here; a buffer, view or reference travels with the region it was made in: pass r together with that region`. The kind word is `buffer`, `view`, `reference`, `region` or `device window`. For a region argument the call form ends `pass the region the other arguments were made in`. A buffer cites §4.4.4 and a view cites §22.3.8. Pass the value together with the region it was made in.
-- **E2005.** The shape of an expression does not match the shape expected: a call with the wrong number of arguments (§10.3.4), a `case` pattern whose type is not the scrutinee's type (§3.6.2), a tuple decomposition pattern that does not match the right-hand side (§4.2.2), a record without the field named, a built-in given an argument of another kind. The message names the construct.
+  **Lifetime mismatch.** A buffer, a view or a reference travels with the region it was made in. A `ref`, a `region` or a `device_window` of one lifetime is not a value of another lifetime. When two types are the same carrier and differ in the lifetime alone, the message names the value's lifetime, the lifetime expected and, for a call argument, the parameter by position: `type mismatch: r is a reference of lifetime L1, but parameter 2 of first belongs to lifetime L2 in this call (the lifetime of the region or of another argument passed with it); a buffer, view or reference travels with the region it was made in: pass r together with that region`. Outside a call argument it reads `type mismatch: r is a reference of lifetime L1, but lifetime L2 is expected here; a buffer, view or reference travels with the region it was made in: pass r together with that region`. The kind word is `buffer`, `view`, `reference`, `region` or `device window`. For a region argument the call form ends `pass the region the other arguments were made in`. A buffer cites §4.4.4, a view cites §22.3.8, and a region or a reference (`ref`, `ref?`, `atomic_ref`) cites §12.1.4. Pass the value together with the region it was made in.
+  **Recursive types.** When both types name `rec`, the mismatch is E2027 (§4.2.2), not E2003; a lifetime-only difference at a name or a call argument keeps the lifetime message above.
+- **E2005.** The shape of an expression does not match the shape expected: a call with the wrong number of arguments (§10.3.4), a `case` pattern whose type is not the scrutinee's type (§3.6.2), a record without the field named, a built-in given an argument of another kind. The message names the construct.
+- **E2022, E2023.** A tuple literal that does not have the expected tuple type (E2022) and a tuple decomposition that does not match the right-hand side (E2023). An element of a tuple literal that does not fit keeps its own code, prefixed `product introduction: `. §4.2.2.
+- **E2024 to E2027.** The `rec` rules: formation, `alloc_rec`, elimination and type equality of recursive tuples. §4.2.2.
 - **E2011.** An integer literal is outside the range of the integer type it must have: `integer literal -1 is out of range for uint8`. The range of each type is in §4.1.3. Use a literal in range or a wider type.
 - **E2000.** A type error that carries no code of its own is reported as E2000. It marks a gap in the checker, not a rule; the message describes the failure.
 
@@ -7190,7 +7217,7 @@ r2: region(L2, normal) <- alloc_region(normal)
 #### 12.1.4 Static Region Lifetime Analysis
 The compiler performs static analysis to verify region lifetimes and ensure memory safety:
 
-**Implementation status**: Phase A (single scope) is implemented. Phases B (nested scopes) and C (cross-function analysis) require implementation after functions are fully supported. **Status 2026-11-18 (Lee): Phases B and C as first written are superseded by the per-call lifetime check (E2311, always on) and the region checker (`compiler/src/region_checker/region_checker_core.silica`: E2301 use after move, flow-sensitive through nested lets and case arms; E2300 case (a); E2302 for `write_ref` of a frame value into an older cell), which runs only for a unit that declares `strict region_check;`; the gaps, not built, are: (1) the reference-use rule of Phase B (nothing checks that the region behind a `ref` is still live when the ref is used); (2) the callee-side rule of Phase C (a `ref(L)` parameter with no `region(L)` parameter may not be returned or sent); (3) E2300 cases (b) and (c); (4) the Phase A return check does not look inside records or lists (hazard H8).** The old text above is kept as the record.
+**Implementation status (2026-12-23)**: The analysis is enforced by three checks. (1) The per-call lifetime check, E2311, always on: lifetime names in a signature are instantiated at each call, and all arguments and the result must agree on one binding of each name. (2) The reference-with-region rule, always on: a `ref`, `buf` or `atomic_ref` of lifetime L that is returned (E2100), passed (E2319) or sent (E2320) must be held together with `region(L, ...)`; see the text under "E2100, E2319, E2320" below. (3) The region checker (`compiler/src/region_checker/region_checker_core.silica`), which runs only for a unit that declares `strict region_check;`: E2301 use after `move`, flow-sensitive through nested bindings and case arms; E2300 for a frame value passed to a foreign parameter declared `retains`; E2302 for `write_ref` of a frame value into an older cell; E2242 for a `device_window` used or moved after it is given away (sent, spawned with, stored in a child spec or passed as a move; every spawn function counts). The Phase B (nested scopes) and Phase C (cross-function) rules as first written were superseded on 2026-11-18 (Lee) by E2311 and the region checker, and replaced on 2026-12-23 by the reference-with-region rule; they are not built. The scope and cross-function text below is the original statement of intent. The formal statement is in [silica-formal-verification-specification.md](silica-formal-verification-specification.md) section 6.
 
 **Lifetime Tracking:**
 - Regions are tracked through their lexical scope (sequence blocks)
@@ -7520,7 +7547,15 @@ The compiler analyzes region lifetimes across function boundaries:
 
 <a id="spec-region-handles-actor-spawn"></a>
 
-**E2100.** A function whose return type holds a `ref` or `buf` of a lifetime returns the region of that lifetime as well; otherwise the reference outlives its region: `reference outlives region: return type contains ref/buf for lifetime 'L' but region is not returned`. The same number is used for external-danger data in a produced value (§26.3.7).
+**E2100, E2319, E2320.** A reference never moves away from the region it belongs to. A value that is returned, passed or sent holds, with each `ref(L, ...)`, `buf(L, ...)` or `atomic_ref(L, ...)`, the region `region(L, ...)` in the same value:
+
+- **E2100** (returned): the result type of a function or sequence holds a reference of lifetime L without `region(L, ...)`: `reference returned without its region: the result holds a ref/buf of lifetime 'L' that is not together with its region; return the region and the reference, or the data structure that holds the reference, in one tuple or record, for example (region(L, normal), ref(L, normal, T))`. There is one text for every place the result is checked. External-danger data in a produced value is E2104 (§26.3.7).
+- **E2319** (passed): a parameter type, or a formal of a function literal, holds a reference of lifetime L without `region(L, ...)` in the same parameter. A separate region parameter beside a reference parameter does not count. Foreign declarations are checked too.
+- **E2320** (sent): a message of `send`, `cast` or `call`, a spawn initial state or a child spec holds a reference of lifetime L without `region(L, ...)` in the same value.
+
+**Region checker messages.** Each message of the region checker names its rule and ends with the sections, in the form `rule name: text (formal verification spec §6; spec §12.1.4)`: E2301 `use after move: 'v' was moved at line N (arm K) and is used here; ...`, E2300 `frame value retained by foreign code: ...`, E2302 `write_ref into an older cell: ...`, and E2242 `device window moved twice: ...` (which ends `spec §4.4.6`).
+
+*Together* means that a tuple or record enclosing the reference holds `region(L, ...)` as a member, directly or through members that are themselves tuples or records. `(region(L, normal), ref(L, normal, T))` is together, and so is a record that holds a region field beside the structure whose cells have lifetime L (the standard collection records carry `region: region(L, normal)` as their last field, so passing the structure passes its region). Not together: `(region(M, ...), ref(L, ...))` with M different from L, `(List[region(L, ...)], ref(L, ...))` and `(:none | region(L, ...), ref(L, ...))`. A `ref?`, a function type and a `buf_view` are not checked by this rule. The checks are in `type_checker_memory_regions.silica` and the actor built-in checks of the type checker; they need no declaration in the unit.
 
 #### 12.1.5 Region Handles and Actor Spawn
 
@@ -7587,10 +7622,10 @@ r1 ≠ r2    // different references, even with same value
 To test an optional reference, match it against `:none` with a `case`. To compare the contents of two buffers, use `con_time_buf_eq` (§22.3.5) or read the elements.
 
 ```
-r: ref?(L, normal, (int64, rec)) <- ...;
+r: ref?(L, normal, (int64, ref?(L, normal, rec))) <- ...;
 case r of {
     :none -> 0;
-    node: ref(L, normal, (int64, rec)) -> 1
+    node: ref(L, normal, (int64, ref?(L, normal, rec))) -> 1
 }
 ```
 
@@ -8130,6 +8165,8 @@ The result of the analysis is reported as follows.
 - **E2321 (error).** The same message as W2300, reported as an error by a module that declares `strict state_release;` after its `module` line. Use it to keep a behavior on the proven path.
 - **E4037 (error).** A behavior that allocates a buffer a foreign function keeps (`alloc_buf_retained`, §26.3.8) must have a proven release, because the fallback copy would move the buffer the foreign code holds. `behaviour '<name>' allocates a buffer C keeps (alloc_buf_retained) but its state release is not proven: <reason>`. Restructure the behavior until W2300 would not be reported for it.
 - **E4039 (error).** A behavior that allocates a buffer a foreign function keeps does not call `compact_state()`: compaction would move that buffer. A pinned actor never compacts its state area.
+
+E4037 and E4039 cite this section (§15.1.1.2) in their metadata block.
 
 #### 15.1.1.3 Actor Built-in Errors
 
@@ -16969,7 +17006,7 @@ A raw binding crosses the C boundary with fixed-width scalars, `boolean`, and in
 
 Data touched inside a `sequence proc[external_danger]` block is tainted: the foreign code may have made it. Tainted data leaves the worker only in a form the compiler can prove safe.
 
-- **E2100.** A `sequence proc[external_danger]` produces a value that holds tainted data. The block must produce only pure Silica values. (The same number is also used for a reference that outlives its region, §12.1.4.)
+- **E2104.** A `sequence proc[external_danger]` produces a value that holds tainted data. The block must produce only pure Silica values. (A returned reference without its region is E2100, §12.1.4.)
 - **E2101.** A region created, changed or used inside an `external_danger` block appears, at any depth, in an ordinary call reply or cast payload. Only an FFI result cast from the worker to its designated receiver carries such a region.
 - **E2102.** A region from an `external_danger` block moves out of the worker behavior, other than as an actor-state-owned region reference returned as state or delivered by an FFI result cast.
 - **E2103.** Tainted data is used inside a sequence that declares `device_io`, `network_io`, `hot_swap` or `register_rwr`.

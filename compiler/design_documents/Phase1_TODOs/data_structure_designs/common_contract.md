@@ -173,7 +173,7 @@ Structural sharing means physical-node count is not logical size. `size`, `len`,
 Recursive nodes use the approved recursive-tuple model:
 
 ```text
-ref?(R, SpaceType, (..., rec, ...))
+ref?(R, SpaceType, (..., ref?(R, SpaceType, rec), ...))
 ```
 
 `:none` is the empty child/base case. `alloc_rec` creates a new recursive tuple. Records may wrap recursive references, but recursive self-reference is expressed through tuple positions.

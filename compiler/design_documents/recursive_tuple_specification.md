@@ -31,7 +31,7 @@ Implemented end to end: `rec` is a lexer keyword (`lexer_keywords.silica`); `ref
 
 ### 2.1 Keywords
 
-- **rec** — Self-reference in tuple types. Valid only inside a tuple type; refers to the enclosing tuple type.
+- **rec** — Self-reference in tuple types. Valid only as the last parameter of `ref?(...)` or `ref(...)` that is an element of a tuple type; refers to the enclosing tuple type. Any other `rec` is E2024.
 - **:none** — Atom denoting empty recursive position (base case).
 
 ### 2.2 Type Syntax
@@ -43,7 +43,7 @@ type            ::= ... | "rec" | "ref?" "(" region_id "," space "," type ")"
 
 **ref?(R, Space, T)** — Shorthand for `ref(R, Space, T) | :none` (optional region reference).
 
-**rec** — In context of tuple `(T1, rec, rec)`, each `rec` refers to `(T1, rec, rec)`.
+**rec** — In context of tuple `(T1, ref?(R, normal, rec), ref?(R, normal, rec))`, each `rec` refers to that whole tuple. A `rec` that is not the element of a `ref?` or `ref` (for example `(T1, rec, rec)`) is a formation error, E2024.
 
 ### 2.3 Construction
 
@@ -60,8 +60,8 @@ alloc_rec(r, (value, ...))
 
 1. Bind ref: `node_ref: ref(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))) <- expr`
 2. Read: `node: (int64, ref?(R, normal, rec), ref?(R, normal, rec)) <- read_ref(node_ref)`
-3. Decompose: `(key: int64, left: ref?(R, normal, (int64, rec, rec)), right: ref?(R, normal, (int64, rec, rec))) <- node`
-4. Pattern match: `case left of { :none -> ...; left_ref: ref(R, normal, (int64, rec, rec)) -> ... }`
+3. Decompose: `(key: int64, left: ref?(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))), right: ref?(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec)))) <- node`
+4. Pattern match: `case left of { :none -> ...; left_ref: ref(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))) -> ... }`
 
 ---
 
@@ -71,6 +71,7 @@ alloc_rec(r, (value, ...))
 - When comparing types, substitute `rec` with enclosing tuple type.
 - On cycle (rec encountered again), treat as equal when structures match.
 - Decidable; no explicit fold/unfold.
+- Every rule has its own code (formation E2024, `alloc_rec` E2025, elimination E2026, equality E2027); see silica-specification.md §4.2.2 and silica-formal-verification-specification.md §5.
 
 ---
 
@@ -79,13 +80,15 @@ alloc_rec(r, (value, ...))
 Recursive product formation and elimination:
 
 ```
-Γ ⊢ e₁ : T₁    Γ ⊢ e₂ : T₂[rec ↦ (T₁, rec, rec)]    Γ ⊢ e₃ : T₃[rec ↦ (T₁, rec, rec)]
-────────────────────────────────────────────────────────────────────────────────────
-Γ ⊢ (e₁, e₂, e₃) : (T₁, rec, rec)
+T = (T₁, ref?(L, S, rec), ref?(L, S, rec))
 
-Γ ⊢ e : (T₁, rec, rec)
-─────────────────────
-Γ ⊢ πᵢ(e) : Tᵢ   [with rec substitution]
+Γ ⊢ e₁ : T₁    Γ ⊢ e₂ : ref?(L, S, T)    Γ ⊢ e₃ : ref?(L, S, T)
+─────────────────────────────────────────────────────────────────
+Γ ⊢ alloc_rec((e₁, e₂, e₃)) : ref(L, S, T)
+
+Γ ⊢ e : ref(L, S, T)
+──────────────────────────────────
+Γ ⊢ πᵢ(read_ref(e)) : Tᵢ   [with rec ↦ T]
 ```
 
 ---
@@ -111,20 +114,20 @@ Recursive product formation and elimination:
 ```silica
 fn insert(
     r: region(R, normal),
-    tree: ref(R, (int64, ref?(R, normal, (int64, rec, rec)), ref?(R, normal, (int64, rec, rec)))),
+    tree: ref(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))),
     key: int64
-) -> ref(R, (int64, ref?(R, normal, (int64, rec, rec)), ref?(R, normal, (int64, rec, rec)))) proc[mem(normal)] {
-    node: (int64, ref?(R, normal, (int64, rec, rec)), ref?(R, normal, (int64, rec, rec))) <- read_ref(tree);
-    (k: int64, left: ref?(R, normal, (int64, rec, rec)), right: ref?(R, normal, (int64, rec, rec))) <- node;
+) -> ref(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))) proc[mem(normal)] {
+    node: (int64, ref?(R, normal, rec), ref?(R, normal, rec)) <- read_ref(tree);
+    (k: int64, left: ref?(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))), right: ref?(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec)))) <- node;
     case key < k of {
         true -> case left of {
             :none -> alloc_rec(r, (k, alloc_rec(r, (key, :none, :none)), right));
-            left_ref: ref(R, normal, (int64, rec, rec)) -> alloc_rec(r, (k, insert(r, left_ref, key), right))
+            left_ref: ref(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))) -> alloc_rec(r, (k, insert(r, left_ref, key), right))
         };
         false -> case key > k of {
             true -> case right of {
                 :none -> alloc_rec(r, (k, left, alloc_rec(r, (key, :none, :none))));
-                right_ref: ref(R, normal, (int64, rec, rec)) -> alloc_rec(r, (k, left, insert(r, right_ref, key)))
+                right_ref: ref(R, normal, (int64, ref?(R, normal, rec), ref?(R, normal, rec))) -> alloc_rec(r, (k, left, insert(r, right_ref, key)))
             };
             false -> tree
         }
@@ -138,12 +141,12 @@ fn insert(
 fn map(
     r: region(R, normal),
     f: fn(int64) -> int64,
-    xs: ref(R, (int64, ref?(R, normal, (int64, rec))))
-) -> ref(R, (int64, ref?(R, normal, (int64, rec)))) proc[mem(normal)] {
-    (value: int64, next: ref?(R, normal, (int64, rec))) <- read_ref(xs);
+    xs: ref(R, normal, (int64, ref?(R, normal, rec)))
+) -> ref(R, normal, (int64, ref?(R, normal, rec))) proc[mem(normal)] {
+    (value: int64, next: ref?(R, normal, (int64, ref?(R, normal, rec)))) <- read_ref(xs);
     case next of {
         :none -> alloc_rec(r, (f(value), :none));
-        next_ref: ref(R, normal, (int64, rec)) -> alloc_rec(r, (f(value), map(r, f, next_ref)))
+        next_ref: ref(R, normal, (int64, ref?(R, normal, rec))) -> alloc_rec(r, (f(value), map(r, f, next_ref)))
     }
 }
 ```
