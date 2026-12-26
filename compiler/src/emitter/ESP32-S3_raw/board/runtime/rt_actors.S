@@ -482,6 +482,9 @@ silica_registry_atom_buf_invalid:
     .weak   silica_registry_atom_list_index
 silica_registry_atom_list_index:
     .word   -1
+    .weak   silica_registry_atom_arithmetic_overflow
+silica_registry_atom_arithmetic_overflow:
+    .word   -1
     .weak   silica_rt_reply_tag
 silica_rt_reply_tag:
     .word   -1

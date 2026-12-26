@@ -1,0 +1,237 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The integer arithmetic that never wraps (specification §7.3.3) on x86-64: the prims saturating_add,
+// saturating_subtract, saturating_multiply and down_on_overflow_add, down_on_overflow_subtract,
+// down_on_overflow_multiply, for the eight integer types. (A negate builtin is the subtract prim with
+// the constant 0 as its left operand: sir_generator/terms/overflow_arith_builtins.)
+//
+// Register discipline, as every binary integer prim (arithmetic.silica): term_emitter has put the left
+// operand in X9 / W9 and the right in X10 / W10; the result goes to dest (an X name for a 64-bit
+// type, a W name for the others; it may be X9 or X10). The virtual registers X16 and X17 (frame
+// homes, never a binding's) are the only others written, and dest is written last, after both
+// operands were read. The helpers' scratch registers (rax, r12, r13) and the flags are changed.
+//
+// 8-, 16- and 32-bit types. A narrow value is held in a 32-bit register and cut to its width only
+// when it is stored, so an operand may carry bits above its type's width: each operand is first cut
+// to the value a store would keep (sign- or zero-extended from the type's width). The exact result
+// of two such values then fits the register it is computed in (W16 for 8 and 16 bits, X16 for 32
+// bits: the product of two uint16 fits 32 unsigned bits, of two uint32 64 unsigned bits), and
+//   saturating:       the result is clamped to the type's range with compare and cmov (no branch);
+//   down_on_overflow: the result is extended from the type's width again and compared with itself;
+//                     a difference is the overflow.
+//
+// 64-bit types: the processor's flags. x86_isa names conditions as AArch64 does after a compare, so
+// here "VS" is OF set (add, sub and the two-operand imul set it on signed overflow) and "LO" is CF
+// set: the carry OUT of an unsigned add as well as the borrow of an unsigned sub (x86 sets CF for
+// both; on AArch64 an add's carry is HS, so these two lines differ from the AArch64 emitters). The
+// value an int64 operation saturates to is computed before the operation, because the shift and the
+// xor that make it change the flags: the type's largest value when the exact result is positive, the
+// smallest when it is negative (the sign of the left operand for add and subtract, the two signs
+// compared for multiply). x86_put64 and x86_csel are mov / cmov only, so the flags of the operation
+// reach the select or the branch. The unsigned product is the one-operand mul (rdx:rax, CF set when
+// the high half is not 0); rdx is X2's home, kept in r13 over it.
+//
+// down_on_overflow: the test is one conditional branch over the call, as an integer division's zero
+// test is. silica_rt_arithmetic_overflow (prims_actors_stack_asm) ends the actor with (:explicit,
+// :arithmetic_overflow), or aborts in main; it does not return.
+
+use x86_isa;
+use x86_vr;
+
+export is_overflow_arith_prim/1;
+export emit_overflow_arith_op/3;
+
+fn is_overflow_arith_prim(name: string) -> boolean {
+    case name of {
+        "saturating_add" -> true;
+        "saturating_subtract" -> true;
+        "saturating_multiply" -> true;
+        "down_on_overflow_add" -> true;
+        "down_on_overflow_subtract" -> true;
+        "down_on_overflow_multiply" -> true;
+        _: string -> false
+    }
+}
+
+fn is_saturating(prim: string) -> boolean {
+    prim == "saturating_add" or prim == "saturating_subtract" or prim == "saturating_multiply"
+}
+
+// "add", "sub" or "mul".
+fn prim_operation(prim: string) -> string {
+    case prim of {
+        "saturating_add" -> "add";
+        "down_on_overflow_add" -> "add";
+        "saturating_subtract" -> "sub";
+        "down_on_overflow_subtract" -> "sub";
+        _: string -> "mul"
+    }
+}
+
+fn is_signed(type_name: string) -> boolean {
+    type_name == "int8" or type_name == "int16" or type_name == "int32" or type_name == "int64"
+}
+
+fn is_64_bit(type_name: string) -> boolean {
+    type_name == "int64" or type_name == "uint64"
+}
+
+// The register class the exact result of a narrow type is computed in.
+fn narrow_class(type_name: string) -> string {
+    case type_name == "int32" or type_name == "uint32" of {
+        true -> "X";
+        false -> "W"
+    }
+}
+
+fn type_max(type_name: string) -> int64 {
+    case type_name of {
+        "int8" -> 127;
+        "int16" -> 32767;
+        "int32" -> 2147483647;
+        "uint8" -> 255;
+        "uint16" -> 65535;
+        _: string -> 4294967295
+    }
+}
+
+fn type_min(type_name: string) -> int64 {
+    case type_name of {
+        "int8" -> 0 - 128;
+        "int16" -> 0 - 32768;
+        "int32" -> 0 - 2147483648;
+        _: string -> 0
+    }
+}
+
+// The extension that cuts a register to the value a store of the type keeps.
+fn extend_kind(type_name: string) -> string {
+    case type_name of {
+        "int8" -> "SXTB";
+        "int16" -> "SXTH";
+        "int32" -> "SXTW";
+        "uint8" -> "UXTB";
+        "uint16" -> "UXTH";
+        _: string -> "UXTW"
+    }
+}
+
+fn exact_op(operation: string, dst: string, a: string, b: string) -> string {
+    case operation of {
+        "add" -> x86_isa@x86_add(dst, a, b);
+        "sub" -> x86_isa@x86_sub(dst, a, b);
+        _: string -> x86_isa@x86_mul(dst, a, b)
+    }
+}
+
+// The call that ends the actor, skipped when `cond` holds on the flags (no overflow).
+fn down_unless(cond: string) -> string {
+    concat(concat(x86_isa@x86_bcond(cond, "87f"), x86_isa@x86_call("silica_rt_arithmetic_overflow")), "87:\n")
+}
+
+// The exact result in <cls>16, clamped to the type's range.
+fn narrow_clamp(type_name: string, operation: string, cls: string) -> string {
+    r: string <- concat(cls, "16");
+    t: string <- concat(cls, "17");
+    high: string <- x86_isa@x86_movi(t, type_max(type_name));
+    case is_signed(type_name) of {
+        true -> concat(concat(high, x86_isa@x86_cmp_select(r, t, r, "GT", r, t)), concat(x86_isa@x86_movi(t, type_min(type_name)), x86_isa@x86_cmp_select(r, t, r, "LT", r, t)));
+        false -> case operation == "sub" of {
+            // an unsigned difference is too small when it is negative, never too large
+            true -> x86_isa@x86_cmp_select(r, "#0", r, "LT", r, "#0");
+            // an unsigned sum or product is never negative: one unsigned compare
+            false -> concat(high, x86_isa@x86_cmp_select(r, t, r, "HI", r, t))
+        }
+    }
+}
+
+fn emit_narrow(prim: string, type_name: string, dest: string) -> string {
+    cls: string <- narrow_class(type_name);
+    operation: string <- prim_operation(prim);
+    kind: string <- extend_kind(type_name);
+    r: string <- concat(cls, "16");
+    t: string <- concat(cls, "17");
+    exact: string <- concat(concat(x86_isa@x86_ext(kind, r, "W9"), x86_isa@x86_ext(kind, t, "W10")), exact_op(operation, r, r, t));
+    check: string <- case is_saturating(prim) of {
+        true -> narrow_clamp(type_name, operation, cls);
+        false -> concat(concat(x86_isa@x86_ext(kind, t, "W16"), x86_isa@x86_cmp_branch("EQ", r, t, "87f")), concat(x86_isa@x86_call("silica_rt_arithmetic_overflow"), "87:\n"))
+    };
+    concat(concat(exact, check), x86_isa@x86_mov(dest, "W16"))
+}
+
+// X17 = the value an int64 result saturates to, from the sign in X17's top bit: the largest value
+// when it is clear, the smallest when it is set. Changes the flags: emitted before the operation.
+fn int64_limit_from_sign() -> string {
+    concat(x86_isa@x86_asr("X17", "X17", "#63"), x86_isa@x86_eor("X17", "X17", "#9223372036854775807"))
+}
+
+fn flags_op(operation: string) -> string {
+    case operation of {
+        "add" -> x86_isa@x86_adds("X16", "X9", "X10");
+        "sub" -> x86_isa@x86_subs("X16", "X9", "X10");
+        // imul rax, <X10>: OF set when the signed product does not fit 64 bits
+        _: string -> x86_isa@x86_mul("X16", "X9", "X10")
+    }
+}
+
+fn emit_int64(prim: string, dest: string) -> string {
+    operation: string <- prim_operation(prim);
+    case is_saturating(prim) of {
+        true -> {
+            sign: string <- case operation == "mul" of {
+                true -> x86_isa@x86_eor("X17", "X9", "X10");
+                false -> x86_isa@x86_mov("X17", "X9")
+            };
+            concat(concat(concat(sign, int64_limit_from_sign()), flags_op(operation)), x86_isa@x86_csel(dest, "X17", "X16", "VS"))
+        };
+        false -> concat(concat(flags_op(operation), down_unless("VC")), x86_isa@x86_mov(dest, "X16"))
+    }
+}
+
+// rax = the low half of X9 * X10 (unsigned), CF set when the high half is not 0. rdx (X2's home) is
+// kept in r13 over the one-operand mul; the two moves leave the flags as mul set them.
+fn unsigned_product() -> string {
+    concat(concat(concat(x86_vr@x86_load64("X9", "rax"), x86_vr@x86_load64("X10", "r12")), concat(x86_vr@x86_ins("mov", "r13, rdx"), x86_vr@x86_ins("mul", "r12"))), x86_vr@x86_ins("mov", "rdx, r13"))
+}
+
+fn emit_uint64(prim: string, dest: string) -> string {
+    case prim of {
+        // CF = the carry out of the sum: all ones
+        "saturating_add" -> concat(x86_isa@x86_adds("X16", "X9", "X10"), x86_isa@x86_csel(dest, "#-1", "X16", "LO"));
+        // CF = the borrow: 0
+        "saturating_subtract" -> concat(x86_isa@x86_subs("X16", "X9", "X10"), x86_isa@x86_csel(dest, "#0", "X16", "LO"));
+        // r12 = 0 - CF (all ones when the high half is not 0), ORed into the low half
+        "saturating_multiply" -> concat(concat(unsigned_product(), concat(x86_vr@x86_ins("sbb", "r12, r12"), x86_vr@x86_ins("or", "rax, r12"))), x86_vr@x86_put64(dest, "rax"));
+        "down_on_overflow_add" -> concat(concat(x86_isa@x86_adds("X16", "X9", "X10"), down_unless("HS")), x86_isa@x86_mov(dest, "X16"));
+        "down_on_overflow_subtract" -> concat(concat(x86_isa@x86_subs("X16", "X9", "X10"), down_unless("HS")), x86_isa@x86_mov(dest, "X16"));
+        // rax still holds the product at 87: (the branch round the call is the only way there)
+        _: string -> concat(concat(unsigned_product(), down_unless("HS")), x86_vr@x86_put64(dest, "rax"))
+    }
+}
+
+// prim: one of is_overflow_arith_prim. type_name: the prim's type (its operands' type). dest: the
+// result register in the type's own class (X for int64 / uint64, W for the narrow types).
+fn emit_overflow_arith_op(prim: string, type_name: string, dest: string) -> string {
+    case is_64_bit(type_name) of {
+        false -> emit_narrow(prim, type_name, dest);
+        true -> case is_signed(type_name) of {
+            true -> emit_int64(prim, dest);
+            false -> emit_uint64(prim, dest)
+        }
+    }
+}
