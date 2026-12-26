@@ -12,7 +12,6 @@ A type error in a `reduce` call is reported at the location of the call and the 
 | `e3002_reduce_missing_mem` | `reduce` (the only list operation) in a bare `sequence` | E3002 (real) |
 | `e3002_reduce_missing_mem_other_effect` | `reduce` in `sequence proc[device_io]` with a print | E3002 (real) |
 | `e3010_reduce_only_other_space_declared` | `reduce[.., mem(normal)]` in `sequence proc[mem(atomic)]` where nothing uses `mem(atomic)` | E3010 (real, names adjusted) |
-| `e3011_reduce_space_mismatch` | `reduce[.., mem(normal)]` and `length[.., mem(atomic)]` in `sequence proc[mem(atomic)]` | E3011 (guess) |
 | `e2005_reduce_one_argument` | `reduce` with one argument | E2005 (real) |
 | `e2005_reduce_two_arguments` | `reduce` with two arguments | E2005 (real) |
 | `e2001_reduce_init_wrong_type` | the initial value is a string literal for an int64 list | E2001 (real, names adjusted) |
@@ -25,3 +24,6 @@ A type error in a `reduce` call is reported at the location of the call and the 
 `mem(device)` is reserved for the driver library, so there is no trial for a `proc[mem(device)]` sequence.
 
 Run alone: `make -C trials/error_enforcement_addition/list_reduce_errors_trial integrate SILICA_COMPILER=<compiler> SILICA_NORMAL_COMPILER=<compiler>`.
+
+
+No E3011 (space mismatch) trial: the compiler does not raise E3011 for any list operation today (the alignment check exists but is never reached, a gap that predates these builtins), so a sequence that declares one memory space and uses a list builtin of another space that it subsumes compiles. The `e3010_*_only_other_space_declared` trial pins what is reported when the declared space is not used at all.

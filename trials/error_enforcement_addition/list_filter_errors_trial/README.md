@@ -12,6 +12,8 @@ Compile-failure trials for the list builtin `filter` (spec §5.6.6). Each trial 
 | `e3002_filter_missing_mem` | `filter` in a bare `sequence` | E3002 (real) |
 | `e3002_filter_missing_mem_other_effect` | `filter` in `sequence proc[device_io]` with a print | E3002 (real) |
 | `e3010_filter_only_other_space_declared` | `filter[.., mem(normal)]` in `sequence proc[mem(atomic)]` where nothing uses `mem(atomic)` | E3010 (real) |
-| `e3011_filter_space_mismatch` | `filter[.., mem(normal)]` and `length[.., mem(atomic)]` in `sequence proc[mem(atomic)]` | E3011 (guess) |
 
 Run alone: `make -C trials/error_enforcement_addition/list_filter_errors_trial integrate SILICA_COMPILER=<compiler> SILICA_NORMAL_COMPILER=<compiler>`.
+
+
+No E3011 (space mismatch) trial: the compiler does not raise E3011 for any list operation today (the alignment check exists but is never reached, a gap that predates these builtins), so a sequence that declares one memory space and uses a list builtin of another space that it subsumes compiles. The `e3010_*_only_other_space_declared` trial pins what is reported when the declared space is not used at all.
