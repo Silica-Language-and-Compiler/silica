@@ -165,7 +165,8 @@ groups). Design only.
   lacks is a compile error from the emitter: E2220 through `unsupported_prim_reason` and the shared pre-emit pass
   (`sir_target_verify`), the channel that rejects `peek` and `poke` on hosted targets.
 - **A startup check.** A program checks at startup for the instruction sets of its group that its image uses,
-  and stops with abort 71 on a chip that lacks one. Because an application is one compilation unit, the compiler
+  and stops with abort 71 on a chip that lacks one. The abort message names the missing instruction set
+  (decided 2026-12-26). Because an application is one compilation unit, the compiler
   knows which functions are in the image, so the check is emitted only for what the image uses. A program with no
   such function, and no vector lowering the compiler chose for it, needs nothing beyond the baseline and runs
   wherever the baseline compiler's programs run. The compiler emits a group's instructions on its own account

@@ -813,7 +813,8 @@ platform pack, goldens and fixed point, beside the baseline compiler and never i
 | Linux x86-64, AVX-512 | The AVX-512 core sets | Chips with AVX-512. Not a "this chip and later" group: Intel's desktop chips dropped it. The Linux x86-64 build host lacks it, so its trials need another machine. | Planned, not started; after AVX2, when something needs it. |
 | Apple Silicon, M4 and later | SVE types, through SME streaming mode | M4 and later. The ordinary macOS compiler rejects them. | Planned, not started. |
 
-A program checks at startup for the instruction sets its image uses and stops with abort 71 on a chip that lacks one.
+A program checks at startup for the instruction sets its image uses and stops with abort 71 on a chip that lacks one;
+the abort message names the missing instruction set.
 The check is emitted only for what the image uses, so a program with no such function runs wherever the baseline
 compiler's programs run. The rule, the open questions (compiler names, the AES, SHA and carry-less multiply functions)
 and the reasoning are in
