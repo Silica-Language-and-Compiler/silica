@@ -97,6 +97,7 @@ export is_direct_vector_type/1;
 export type_text_mentions_vector/1;
 export vector_type_in_text/1;
 export vector_is_list_element_in_text/1;
+export tidy_type_text/1;
 export vector_type_lane_type/1;
 export vector_type_load_list_function/1;
 export lower_type_text/1;
@@ -605,10 +606,11 @@ fn list_type_of_buffer(name: string, buffer_type: string) -> string {
 }
 
 // What the SIR lowering carries as the "operand type" of a memory function (transport_calls
-// con_time_operand_type): the type of the memory operand. For to_list the result type the context
-// expects goes in front of it, a line break between the two, when the context names a list type.
+// con_time_operand_type): the type of the memory operand. For drop_list and to_list the result type
+// the context expects goes in front of it, a line break between the two, when the context names a
+// list type.
 fn direct_vector_memory_operand_text(name: string, expected_type: string, operand_type: string) -> string {
-    case direct_vector_operation(name) == "to_list" and type_head(expected_type) == "List" of {
+    case (direct_vector_operation(name) == "to_list" or direct_vector_operation(name) == "drop_list") and type_head(expected_type) == "List" of {
         true -> concat(concat(expected_type, "\n"), operand_type);
         false -> operand_type
     }
@@ -639,7 +641,14 @@ fn direct_vector_memory_arg_type(operand_text: string) -> string {
 // type is not known.
 fn direct_vector_memory_result_type(name: string, operand_text: string) -> string {
     case direct_vector_operation(name) of {
-        "drop_list" -> direct_vector_memory_arg_type(operand_text);
+        // the list type as the context writes it when it names one, else the operand's own
+        "drop_list" -> {
+            b: int64 <- line_break_index(operand_text, 0);
+            case b < 0 of {
+                true -> operand_text;
+                false -> substring(operand_text, 0, b)
+            }
+        };
         "to_list" -> {
             b: int64 <- line_break_index(operand_text, 0);
             case b < 0 of {
@@ -839,11 +848,47 @@ fn last_non_blank_before(text: string, i: int64) -> int64 {
 }
 
 // True when the first vector type named in a type text is the element type of a list there:
-// "List[" stands right in front of it.
+// "List" and "[" stand right in front of it, with or without blanks between them (a type text
+// arrives as its tokens with a blank between each: "List [ neon_int32x4 , mem ( normal ) ]").
 fn vector_is_list_element_in_text(text: string) -> boolean {
     i: int64 <- vector_index_from(text, 0, length_bytes(text));
     j: int64 <- last_non_blank_before(text, i);
-    i >= 0 and j >= 4 and substring(text, j - 4, j + 1) == "List["
+    k: int64 <- last_non_blank_before(text, j);
+    i >= 0 and j >= 0 and substring(text, j, j + 1) == "[" and k >= 3 and substring(text, k - 3, k + 1) == "List"
+}
+
+// A type text as a message shows it: without the blanks around its brackets and in front of its
+// commas ("List [ int32 , mem ( normal ) ]" reads "List[int32, mem(normal)]"), and trimmed.
+fn tidy_blank_goes(prev: string, next: string) -> boolean {
+    prev == "(" or prev == "[" or prev == "{" or prev == "" or next == ")" or next == "]" or next == "}" or next == "," or next == "" or next == " "
+        or ((next == "(" or next == "[") and is_identifier_char(prev))
+}
+
+fn tidy_from(text: string, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> case substring(text, i, i + 1) == " " of {
+            false -> tidy_from(text, i + 1, n, concat(acc, substring(text, i, i + 1)));
+            true -> {
+                prev: string <- case length_bytes(acc) == 0 of {
+                    true -> "";
+                    false -> substring(acc, length_bytes(acc) - 1, length_bytes(acc))
+                };
+                next: string <- case i + 1 >= n of {
+                    true -> "";
+                    false -> substring(text, i + 1, i + 2)
+                };
+                case tidy_blank_goes(prev, next) of {
+                    true -> tidy_from(text, i + 1, n, acc);
+                    false -> tidy_from(text, i + 1, n, concat(acc, " "))
+                }
+            }
+        }
+    }
+}
+
+fn tidy_type_text(text: string) -> string {
+    tidy_from(text, 0, length_bytes(text), "")
 }
 
 // The lane type of a vector type name: "int32" for neon_int32x4.
