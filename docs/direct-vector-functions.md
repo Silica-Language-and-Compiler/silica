@@ -903,9 +903,76 @@ checksum:  251
 
 A vector can be bound to a name, passed as an argument to a function of your program, returned from a function, and be the result of a `case` arm or a block. It can be **loaded from a buffer, a buffer view or a list and stored to a buffer or a view** (the section above), and a list can be made from a buffer of results with `to_list`. A vector is a 16-byte block in the frame of the function that made it, so it is still there after a call or a print.
 
-A vector type inside a tuple, a record field, a sum or a function type is E2228 **in this version**, so a vector cannot yet be actor state or part of a message, and two vectors cannot be compared with `==` (use `equal` and `extract`). Vectors inside tuples, records, actor state and messages are planned next and are not implemented.
+A vector can also be **an element of a tuple or a field of a record**, nested to any depth: a record that holds a tuple that holds a record that holds a vector is fine. A tuple or record that holds a vector is built with a literal (a vector function call may stand directly in the literal, `(neon_ram_add_int32x4(a, b), 7)`), taken apart with a tuple pattern, a `case` pattern or a field read, and passed and returned like any other tuple or record. Because of that a vector can be **kept in the state of an actor** and **sent in a message to another actor on the same machine**; the vector is copied with the rest of the message, as any value is.
 
-A vector is **never** the element type of a list; that is refused on purpose and will stay refused.
+What a vector still cannot be:
+
+| Not allowed | What you see | What to do |
+| --- | --- | --- |
+| The element type of a list, or a tuple or record holding a vector as the element type of a list or of another collection | E2228 (below) | Keep the lanes in a `List[int32, mem(S)]` and load it a vector at a time |
+| A variant of a sum type | E2228 | Put the vector in a record that holds the tag beside it |
+| Part of a function type | E2228 | Pass the vector as an argument of an ordinary function |
+| The type argument of `ref(..)`, `ref?(..)` or `buf(..)` | E2228 | Keep the vector in a record or tuple in actor state, or store its lanes in a buffer of the lane type |
+| Part of a message that can reach another machine (`encode` and `decode` of a wire format) | E2401 | Send the lanes |
+| Compared with `==`, `!=`, `<` and the other comparison operators, alone or inside a tuple or record | E2003 | Compare the lanes |
+
+A vector in the signature of a trait method, in an FFI signature and in the state of a Supervisor is not offered yet.
+
+### A vector kept in a record in actor state
+
+An actor keeps its state between messages, and the state may hold a vector. This actor's state is a record with a vector and a count; each message adds a vector to the one in the state and the actor replies with the new count, and the message 0 makes it print the lanes (the whole program is `trials/neon_vector_aggregate_addition/neon_actor_state.silica`, with the twins `sse2_actor_state` and `pie_actor_state`):
+
+```silica
+fn start_state() -> { v: neon_int32x4, count: int64 } {
+    { v: base(), count: 0 }
+}
+
+fn accumulate(msg: int64, state: { v: neon_int32x4, count: int64 }) -> (:reply, int64, { v: neon_int32x4, count: int64 }) {
+    next: { v: neon_int32x4, count: int64 } <- { v: vadd(state.v, delta(msg)), count: state.count + 1 };
+    sequence
+        _: atom <- case msg == 0 of {
+            true -> show_v(state.v);
+            false -> :ok
+        }
+    produces
+        pure (:reply, next.count, next)
+    end
+}
+```
+
+The state is made once and given to `spawn`; each `call` sends a message and gets the reply:
+
+```silica
+                s0: { v: neon_int32x4, count: int64 } <- start_state();
+                w: actor_ref <- spawn(s0, accumulate, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                r1: int64 <- call(w, 1 impl ActorMessage {});
+                r2: int64 <- call(w, 2 impl ActorMessage {});
+                r3: int64 <- call(w, 1 impl ActorMessage {});
+```
+
+The state is the record, so `state.v` is the vector the last message left, and `next` is a new record with a new vector: nothing is changed in place.
+
+### A vector cannot cross to another machine
+
+A vector type belongs to one instruction set: a NEON vector means nothing on an x86-64 chip. A message that can reach another machine, one that is passed to `encode` for a wire format or carried over a link, is therefore refused when it holds a vector. The type checker reports it at the `encode` call (E2401):
+
+```
+encode of (neon_int32x4, int64): component neon_int32x4 at () is a NEON vector type: a vector belongs to one instruction set, so a message that can reach another machine cannot carry it. Send its lanes as int32 values, or as a List[int32, mem(S)] (direct_vector_functions_design.md §13)
+```
+
+Send the lanes instead: four `int32` values in the tuple, or a `List[int32, mem(normal)]`, and make the vector again on the other side with `broadcast` and `insert` or with `load_list`. A message to an actor on the same machine may carry the vector (the example above keeps one in its state).
+
+### A vector is not compared with `==`
+
+No instruction of any set compares two vectors to one boolean, so `a == b` on two vectors is E2003, and so is the comparison of a tuple or record that holds a vector (a tuple or record is not compared as a whole):
+
+```
+comparison operator == is not defined on the vector type neon_int32x4: a vector function is one instruction, and no instruction of NEON compares two vectors to one boolean. Compare the lanes with neon_ram_equal_int32x4, which gives a vector with each lane all ones or zero, and read them with neon_ram_extract_int32x4
+```
+
+Write the comparison on the lanes: `neon_ram_equal_int32x4(a, b)` gives a vector in which each lane is all ones where the lanes were equal and zero where not, and `neon_ram_extract_int32x4(mask, 0)` reads one lane of it. A tuple or record is compared by comparing its other parts one by one.
+
+A vector is **never** the element type of a list, and neither is a tuple or record that holds one; that is refused on purpose and will stay refused.
 
 ## Why a vector cannot be a list element
 
@@ -917,7 +984,13 @@ The error you will see:
 the vector type 'neon_int32x4' is part of the type 'List[neon_int32x4, mem(normal)]': a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List[int32, mem(S)] and load it a vector at a time with neon_load_list_int32x4
 ```
 
-What to write instead of a `List[neon_int32x4, mem(normal)]`: keep the data in a `List[int32, mem(normal)]` and take a vector off its front in the loop, as in "The list loop" and "The end of a list" above:
+The same holds for a tuple or a record that holds a vector, `List[(neon_int32x4, int64), mem(normal)]` or a list of `{ v: neon_int32x4, n: int64 }`, for the same reason: each element would be a pointer to a block that holds a vector somewhere else in memory. The error says so:
+
+```
+the vector type 'neon_int32x4' is part of the type 'List[(neon_int32x4, int64), mem(normal)]': a tuple or record that holds a vector is not offered as the element type of a list or of another collection in this version. Keep the lanes in a List[int32, mem(S)] and load it a vector at a time with neon_load_list_int32x4
+```
+
+What to write instead of a `List[neon_int32x4, mem(normal)]` or a list of tuples or records that hold a vector: keep the data in a `List[int32, mem(normal)]` and take a vector off its front in the loop, as in "The list loop" and "The end of a list" above:
 
 ```silica
         v: neon_int32x4 <- neon_load_list_int32x4(xs);
@@ -947,9 +1020,10 @@ So keep the vector code in one module per instruction set, with functions of you
 
 | Code | Cause |
 | --- | --- |
-| E2003, E2005 | A wrong operand type (a `neon_int16x8` given to `neon_ram_add_int32x4`) or a wrong number of arguments (for the register forms: `neon_register_map_buffer_int8x16 expects 4 arguments (out, src, n, function), then one value for each further parameter of the function`; a buffer whose element type is not the lane type is the same E2003 as for the memory functions). For the memory functions: `<name> takes a buf or a buf_view of <lane> elements: the element type is the lane type, exactly; got <type>` (a buffer of another element type, or a list, given to `load_buffer`, `store_buffer` or `to_list`), `<name> takes a List[<lane>, mem(S)]: the element type is the lane type, exactly; got <type>` (a list of another element type, or a buffer, given to `load_list` or `drop_list`), `<name> is not offered on a buffer of the atomic|device space in this version`, and a memory operand that is not a name with a declared type. |
+| E2003, E2005 | A comparison (`==`, `!=`, `<`, ...) of two vectors, or of tuples or records that hold a vector ("A vector is not compared with `==`"); a wrong operand type (a `neon_int16x8` given to `neon_ram_add_int32x4`) or a wrong number of arguments (for the register forms: `neon_register_map_buffer_int8x16 expects 4 arguments (out, src, n, function), then one value for each further parameter of the function`; a buffer whose element type is not the lane type is the same E2003 as for the memory functions). For the memory functions: `<name> takes a buf or a buf_view of <lane> elements: the element type is the lane type, exactly; got <type>` (a buffer of another element type, or a list, given to `load_buffer`, `store_buffer` or `to_list`), `<name> takes a List[<lane>, mem(S)]: the element type is the lane type, exactly; got <type>` (a list of another element type, or a buffer, given to `load_list` or `drop_list`), `<name> is not offered on a buffer of the atomic|device space in this version`, and a memory operand that is not a name with a declared type. |
 | E2220 | The function belongs to an instruction set the compiler does not have (above); or a kernel needs more vector registers than the set has for one ("How many values a kernel can hold"). |
-| E2228 | A vector type inside a tuple, record, sum or function type (not yet implemented), or as the element type of a list (never allowed: "Why a vector cannot be a list element"). |
+| E2228 | A vector type inside a sum or function type, behind `ref`, `ref?` or `buf`, as the element type of a list, or a tuple or record holding a vector as the element type of a list or another collection (never allowed: "Why a vector cannot be a list element"). A vector in a tuple or a record field is accepted. |
+| E2401 | A message type that can reach another machine holds a vector: reported at the `encode` or `decode` call ("A vector cannot cross to another machine"). |
 | E2229 | The lane index of `insert` or `extract` is not an integer literal from 0 to the last lane. |
 | E2234 | The name looks like a vector function but the chip has no such instruction or no such lanes (`sse2_ram_multiply_int32x4`, `pie_ram_add_int64x2`, `sse2_register_not_buffers_int8x16`); a bare name with no marker (`neon_add_int8x16`); a `register_` kernel operation outside a kernel; an ordinary function that calls a kernel function. |
 | E4059 | The function passed to a whole-loop function cannot be a kernel: it uses something a kernel may not (a `ram_` function, a memory function, `extract`, `insert`, a scalar operation, `case`, a vector of the enclosing function, a call that cannot be seen through, a kernel operation of another set or lane type), or it cannot be seen from the call (held in a binding or a parameter). |
@@ -962,7 +1036,7 @@ So keep the vector code in one module per instruction set, with functions of you
 - SSE2 vector functions on `x86_64-pc_uefi`.
 - Floating-point lanes (`float32x4`, `float64x2`) and, on the ESP32-S3, unsigned lanes.
 - Vector literals and a constructor from all lanes at once. Until these exist, a constant vector is built with `broadcast` and `insert`.
-- Vectors inside tuples, records, actor state and messages (planned next; E2228 today). A vector as the element type of a list is not on this list: it is refused by design.
+- A vector behind `ref`, `ref?` or `buf`; vectors in trait method signatures, in FFI signatures and in a Supervisor's state. A vector, or a tuple or record holding one, as the element type of a list is not on this list: it is refused by design.
 - On the ESP32-S3, the chip's aligned 128-bit load and store in the **memory functions** (`pie_load_buffer` and the others move the data in units of the lane width; the `register_` loop and fused functions do use the aligned access when the addresses are aligned).
 - A result of `to_list` in several memory blocks on the boards, as `map` builds its result (it is one block, as `fast_map`'s is).
 - A list builder filled a vector at a time, and a function that maps a list through a function from vector to vector (`fast_map` covers the lane-pure case, and a buffer with `to_list` the rest).

@@ -73,7 +73,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
 | [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
-| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 7 of 31 done |
+| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 7 of 33 done |
 | [14](#chunk-14) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
@@ -732,7 +732,12 @@ PIE), with the memory functions and the `register_` forms (kernel operations, fu
   operations, equal, greater, min, max, saturating add and subtract (NEON and SSE2), select (NEON), broadcast, insert and
   extract on integer lanes; `pie_ram_add` and `pie_ram_subtract` saturate. A function of an instruction set the compiler lacks is
   E2220 through the emitter (`STM32-L476RG_raw` and `x86_64-pc_uefi` reject all of them), and E2228, E2229 and E2234 cover
-  vectors in aggregates, bad lane indexes and names the set has no instruction for. Memory functions (written
+  vectors where they may not be, bad lane indexes and names the set has no instruction for. A vector may be bound,
+  passed, returned and be a `case` result, and may be an element of a tuple or a field of a record, nested to any depth
+  (written 2026-12-26, awaiting build and trials), and so may be kept in actor state and sent in a message to another
+  actor on the same machine; a vector in a message that can reach another machine is E2401 at the `encode` or `decode`
+  call (a vector belongs to one instruction set), and `==` on a vector, or on a tuple or record holding one, is E2003;
+  a vector as a list element, in a sum variant, in a function type or behind `ref` or `buf` stays E2228. Memory functions (written
   2026-12-26, awaiting build and trials), for every lane type of each set: `<set>_load_buffer_<lanes>` and
   `<set>_store_buffer_<lanes>` on a buffer or a buffer view (bounds-checked: an out-of-range access ends the actor with
   `:buf_bounds`, and aborts in `main`), `<set>_load_list_<lanes>` and `<set>_drop_list_<lanes>` to walk a list a vector at
@@ -751,7 +756,7 @@ PIE), with the memory functions and the `register_` forms (kernel operations, fu
   positions (all three ranges checked before anything is written). Trials written:
   `neon_vector_addition`, `sse2_vector_addition`, `pie_vector_addition`, `neon_vector_memory_addition`,
   `sse2_vector_memory_addition`, `pie_vector_memory_addition`, `neon_vector_register_addition`,
-  `sse2_vector_register_addition`, `pie_vector_register_addition` and the vector rejection trials of
+  `sse2_vector_register_addition`, `pie_vector_register_addition`, `neon_vector_aggregate_addition`, `sse2_vector_aggregate_addition`, `pie_vector_aggregate_addition` (with the pair twins in `vector_aggregate_pair_twin_addition`) and the vector rejection trials of
   `error_enforcement_addition` (including `<set>_vector_register_errors_trial`). Design: `compiler/design_documents/direct_vector_functions_design.md`; guide:
   `docs/direct-vector-functions.md`.
 
@@ -765,8 +770,11 @@ PIE), with the memory functions and the `register_` forms (kernel operations, fu
 - Direct vector functions, not yet implemented: floating-point lanes (`float32x4`, `float64x2`) on NEON and SSE2.
 - Direct vector functions, not yet implemented: PIE unsigned lanes.
 - Direct vector functions, not yet implemented: vector literals, a constructor from all lanes.
-- Direct vector functions, not yet implemented: vectors inside tuples, records, actor state and messages (planned next;
-  E2228 today).
+- Direct vector functions, not yet implemented: a tuple or record that holds a vector as the element type of a list or of
+  another collection (E2228; the lanes stay in a `List[<lane>, mem(S)]`, loaded a vector at a time).
+- Direct vector functions, not yet implemented: a vector behind `ref`, `ref?` or `buf` (E2228).
+- Direct vector functions, not yet implemented: vectors in trait method signatures, in FFI signatures and in a
+  Supervisor's state.
 - Direct vector functions, not yet implemented: on the ESP32-S3, the aligned 128-bit load and store forms in the memory
   functions for a buffer or list position found to be 16-byte aligned (the memory functions move the data in units of
   the lane width today; the `register_` forms use the aligned access when their addresses are aligned).
