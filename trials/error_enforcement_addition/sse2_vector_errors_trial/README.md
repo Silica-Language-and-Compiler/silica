@@ -2,9 +2,7 @@
 
 Compile-failure trials for the places a SSE2 vector value may not be (E2228) and for the lane index rule of `sse2_ram_extract_*` and `sse2_ram_insert_*` (E2229); `compiler/design_documents/direct_vector_functions_design.md` §7 and §9, specification §4.7 and §21.2. Both errors are raised in the pre-emit pass and reported at the function's declaration. They run on linux_x86_64 only (`TRIAL_TARGETS`): a compiler without the SSE2 set may report the E2220 for the sse2_ function first, and which comes first there is not known.
 
-**Golden status: every golden is a GUESS**, written from the design note's message formats with the positions computed from the sources (the declaration's name). Re-derive them from real compiler output after the first build. The same text is the golden of every listed compiler (`<stem>.golden_fail` for apple_silicon_mac, `<stem>.<target>.golden_fail` for the others), because the messages name no target.
-
-**After the `ram_` rename (2026-12-26) every golden in this suite counts as a GUESS again, including those that were real compiler output before it: the function names in the messages and the file-name lines were renamed by hand, and the column and byte offset were recomputed from the renamed source (4 characters more per renamed name earlier on the line, 4 bytes more per renamed name earlier in the file). Re-derive each golden from the next run after the `ram_` rename; the stale `.cur_fail` files were deleted.**
+**Golden status: every golden is a GUESS (not yet run on linux_x86_64).** On 2026-12-26 they were re-derived from the real output of `neon_vector_errors_trial` on apple_silicon_mac: the message text begins `module '<module>', function '<function>': the vector type ...` as the real output does, with the sse2 names substituted, the position at the declaration's name, the byte offset recomputed from each source. The same text is the golden of every listed compiler (`<stem>.linux_x86_64.golden_fail`).
 
 
 | Trial | Rule | Expected |
