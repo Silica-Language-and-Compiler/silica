@@ -1,0 +1,105 @@
+// A relay actor casts a message tuple (vector, int64) to a sink actor, which decomposes it and prints the lanes; main flushes the sink with a call.
+// Expected after the vector-in-tuple/record/actor work lands; today the compiler rejects this program with E2228 (see the pair twin in vector_aggregate_pair_twin_addition).
+// Expected exit status 0; the expected output lines are in the .scout file, derived by hand from the lane rules.
+use trial_support_int64;
+
+fn show_v(v: neon_int32x4) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int32(neon_extract_int32x4(v, 0));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(neon_extract_int32x4(v, 1));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(neon_extract_int32x4(v, 2));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(neon_extract_int32x4(v, 3));
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn first() -> neon_int32x4 {
+    neon_insert_int32x4(neon_insert_int32x4(neon_insert_int32x4(neon_broadcast_int32x4(1), 1, 2), 2, 3), 3, 4)
+}
+
+fn second() -> neon_int32x4 {
+    neon_insert_int32x4(neon_insert_int32x4(neon_insert_int32x4(neon_broadcast_int32x4(10), 1, 20), 2, 30), 3, 40)
+}
+
+fn vadd(a: neon_int32x4, b: neon_int32x4) -> neon_int32x4 {
+    neon_add_int32x4(a, b)
+}
+
+fn line_int(n: int64) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int64(n);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn show_msg(v: neon_int32x4, n: int64) -> atom {
+    sequence proc[device_io]
+        _: atom <- show_v(v);
+        fin: atom <- line_int(n)
+    produces
+        pure fin
+    end
+}
+
+fn make_msg(n: int64) -> (neon_int32x4, int64) {
+    (vadd(first(), second()), n)
+}
+
+fn flush_msg() -> (neon_int32x4, int64) {
+    (first(), 0)
+}
+
+fn sink(msg: (neon_int32x4, int64), state: int64) -> (:reply, int64, int64) {
+    (v: neon_int32x4, n: int64) <- msg;
+    count: int64 <- case n == 0 of {
+        true -> state;
+        false -> state + 1
+    };
+    sequence proc[device_io]
+        _: atom <- case n == 0 of {
+            true -> :ok;
+            false -> show_msg(v, n)
+        }
+    produces
+        pure (:reply, count, count)
+    end
+}
+
+fn relay(msg: int64, state: { sink: actor_ref }) -> (:reply, int64, { sink: actor_ref }) {
+    sequence proc[concurrency]
+        m: (neon_int32x4, int64) <- make_msg(msg);
+        _: boolean <- cast(state.sink, m impl ActorMessage {})
+    produces
+        pure :ok
+    end;
+    (:reply, 0, state)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence proc[concurrency, device_io]
+                k: actor_ref <- spawn(0, sink, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                r: actor_ref <- spawn({ sink: k }, relay, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: int64 <- call(r, 5 impl ActorMessage {});
+                _: int64 <- call(r, 6 impl ActorMessage {});
+                fm: (neon_int32x4, int64) <- flush_msg();
+                c: int64 <- call(k, fm impl ActorMessage {});
+                _: atom <- line_int(c)
+            produces
+                pure 0
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

@@ -10,3 +10,10 @@ Compile-failure trials for the places a NEON vector value may not be (E2228) and
 | `e2229_neon_lane_index_not_literal` | a lane index that is not a literal | E2229 (guess) |
 | `e2228_neon_vector_in_tuple` | a vector as a tuple element | E2228 (guess) |
 | `e2228_neon_vector_in_record_field` | a vector as a record field | E2228 (guess) |
+| `e2228_neon_vector_as_list_element` | a vector as the element type of a list: refused by design, the message says why and names `neon_load_list_int32x4` | E2228 (guess) |
+| `e2228_neon_vector_in_sum_variant` | a vector as a variant of a sum type: stays refused after vectors are allowed in tuples and records | E2228 (guess) |
+| `e2228_neon_vector_in_function_type` | a vector in a function type: stays refused | E2228 (guess) |
+
+`e_neon_vector_in_transport_message` has a `.no_golden_fail` marker: a vector in a message that can cross a transport (design note §13, not written yet), error code and position unknown; it needs the `wire_etf` module, which a single-file isolated compile may not find. Re-derive when the check is written.
+
+The `e2228_neon_vector_in_tuple` and `e2228_neon_vector_in_record_field` trials are to be deleted or converted when tuples and records may hold vectors (see `../../neon_vector_aggregate_addition`).
