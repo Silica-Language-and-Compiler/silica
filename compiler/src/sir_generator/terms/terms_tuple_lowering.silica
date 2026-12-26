@@ -80,10 +80,46 @@ fn expr_to_sir_tuple_decompose_in_body(context: { env: List[{ name: string, type
     }
 }
 
+// The type a tuple literal is lowered with. An expected tuple type is used as it is. With none (a cast
+// or call message and a spawn state are lowered with "discard", their elements with "") the tuple_make
+// chain carries no type and every emitter lays it out by its shape, one word per chain link
+// (prims_tuple count_chain_elements, prims_actors tuple_literal_chain_types). That shape cannot say
+// whether the last link is the literal's last two elements or a tuple literal written as its last
+// element: tuple_make(a, tuple_make(b, c)) is both `(a, b, c)` and `(a, (b, c))`. So a literal whose
+// last element is a tuple literal takes its inferred type here (terms_helpers@sir_infer_expr_type,
+// which follows the parser's continuation mark): the chain is then typed and laid out by the type's
+// arity on every target, with the inner literal as one element. Before this such a message was built
+// as three flat words for a receiver that reads a pair. Every other untyped literal is unchanged, and
+// so is one whose inferred type has an element the inference does not know.
+fn tuple_literal_lowering_type(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, variant_type: string) -> string {
+    case length_bytes(variant_type) > 0 and substring(variant_type, 0, 1) == "(" of {
+        true -> variant_type;
+        false -> case terms_helpers@tuple_literal_ends_in_tuple(expr) of {
+            false -> variant_type;
+            true -> {
+                inferred: string <- terms_helpers@sir_infer_expr_type(context, expr);
+                case tuple_type_text_is_whole(inferred) of {
+                    true -> inferred;
+                    false -> variant_type
+                }
+            }
+        }
+    }
+}
+
+// A tuple type text with every element spelled: "(a,b)" and not "(a,)" or "(,b)", which the inference
+// writes when it does not know an element's type.
+fn tuple_type_text_is_whole(t: string) -> boolean {
+    case length_bytes(t) < 2 of {
+        true -> false;
+        false -> substring(t, 0, 1) == "(" and substring(t, length_bytes(t) - 1, length_bytes(t)) == ")" and contains(t, ",,") == false and contains(t, "(,") == false and contains(t, ",)") == false
+    }
+}
+
 fn expr_to_sir_tuple_inline(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_type: string, lower_expected: fn({ env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, string) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, lower_in_body: fn({ env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, string, string, string) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
     // An expected inline sum type (`:none | (:some, T)`, silica-specification §15.4.11.2) contributes
     // the tagged-tuple variant this literal builds; the tuple itself carries that variant's type.
-    variant_type: string <- sum_variant_for_tuple_literal(expr, expected_type);
+    variant_type: string <- tuple_literal_lowering_type(context, expr, sum_variant_for_tuple_literal(expr, expected_type));
     first_type: string <- terms_helpers@tuple_first_element_type(variant_type);
     rest_type: string <- terms_helpers@tuple_rest_element_type(variant_type);
     first: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_expected(context, type_checker_expressions_helpers@expr_child_inner(expr), first_type);
