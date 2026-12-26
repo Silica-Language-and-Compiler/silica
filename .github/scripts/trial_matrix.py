@@ -15,7 +15,8 @@ A suite also stays out of a target's rows when it does not apply to that target:
 `make integrate` applies the same two files to a whole-tree host run, so local
 and CI agree. A suite a target merely skips for a stated reason
 (trials/targets/<target>.skip) stays in: the driver reports it as skipped, so
-it is visible rather than hidden.
+it is visible rather than hidden. The same holds for STM32-L476RG_raw.hardware_only:
+CI's board shards are emulator-only runs, in which the driver skips what it lists.
 
 The suites are packed per target (so a board's shards stay balanced when it
 runs a different set than the hosts) into N shards by source count, heaviest

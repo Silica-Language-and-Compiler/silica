@@ -313,6 +313,8 @@ SILICA_BOARD_EMULATOR=qemu bash trials/targets/run_one_trial.sh STM32-L476RG_raw
 `board_suite.sh` (`BOARD_ONLY_STEM`), prints the diff on a mismatch, keeps its work area (`--work <dir>`
 or a new directory under `$TMPDIR`) and works for both board targets. It refuses to start while a
 `make integrate` run of the same target holds that target's lock.
+- An emulator-only run skips the suites and trials of `STM32-L476RG_raw.hardware_only` (reported as `SKIP`, with the
+  reason); CI's board shards are such runs. `SILICA_BOARD_RUN_HARDWARE_ONLY=1` runs them in the emulator anyway.
 
 ## Mixed pools: boards and emulators in one run
 

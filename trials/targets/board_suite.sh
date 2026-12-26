@@ -800,6 +800,7 @@ fi
 #   - the trial-support modules the programs `use` (lib_trial_support/trial_{support,call,wait}_*) and
 #     Supervisor, linked into apps/<app>/.trial_stdlib/ (TRIAL_SUPPORT_CONFIG), plus any
 #     compiler/stdlib entry the app's Makefile echoes into silica.config (Supervisor goes to .trial_stdlib);
+#     Supervisor is also linked there for an app whose Makefile sets APP_USES_SUPERVISOR (common_app.mk);
 #   - dangerous_exposure_source -> the board's platform view of the suite's fixtures
 #     (fixtures/build/ESP32-S3_raw/dangerous_exposure_source: metas plus the Xtensa archives, built by
 #     fixtures_board.mk), so wrapper_meta paths resolve and the compiler's archive existence check passes.
@@ -876,7 +877,9 @@ if [ "${#appdirs[@]}" -gt 0 ]; then
         # trial-support modules the staged programs use, and Supervisor (private copy, as TRIAL_SUPPORT_CONFIG)
         mods=$(cd "$cdir" && cat ./*.silica | sed -nE 's/^use (trial_(support|call|wait)_[a-z0-9_]+);.*/\1/p' | LC_ALL=C sort -u)
         stdlib_entries=$(sed -n 's#.*echo *"\(\(\.\./\)*compiler/stdlib/[^"]*\.silica\)".*#\1#p' "$adir/Makefile" 2>/dev/null | LC_ALL=C sort -u)
-        if [ -n "$mods" ] || [ -n "$stdlib_entries" ]; then
+        # APP_USES_SUPERVISOR := 1 in the app's Makefile (common_app.mk): the programs `use Supervisor;`
+        uses_supervisor=$(sed -n 's/^APP_USES_SUPERVISOR[[:space:]]*:\{0,1\}=[[:space:]]*//p' "$adir/Makefile" 2>/dev/null)
+        if [ -n "$mods" ] || [ -n "$stdlib_entries" ] || [ -n "$uses_supervisor" ]; then
             mkdir -p "$cdir/.trial_stdlib"
             ln -sfn "$TRIALS_ROOT/../compiler/stdlib/Supervisor.silica" "$cdir/.trial_stdlib/Supervisor.silica"
             echo ".trial_stdlib/Supervisor.silica" >> "$cdir/silica.config"
