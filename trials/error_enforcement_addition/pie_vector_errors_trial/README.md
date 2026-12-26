@@ -13,7 +13,6 @@ Compile-failure trials for the places a PIE vector value may not be (E2228, and 
 | `e2228_pie_vector_in_sum_variant` | a vector as a variant of a sum type: stays refused after vectors are allowed in tuples and records | E2228 (guess) |
 | `e2228_pie_vector_in_function_type` | a vector in a function type: stays refused | E2228 (guess) |
 | `e2228_pie_tuple_with_vector_as_list_element` | a tuple holding a vector as the element type of a list: refused, as the vector itself is; the message says to keep the lanes in a `List[int32, mem(S)]` | E2228 (guess) |
-| `e2228_pie_vector_behind_ref` | a vector as the value type of a `ref(..)` (also `ref?` and `buf`): a vector may be the whole type, a tuple element or a record field, and nothing else | E2228 (guess; the `ref(L, normal, T)` parameter form is copied from `compile_defects_ref_list_type_split_open_addition`) |
 | `e2003_pie_vector_equality` | `a == b` on two vectors: no instruction compares two vectors to one boolean | E2003 from the type checker (guess) |
 | `e2003_pie_record_with_vector_equality` | `a != b` on two records holding a vector: a record or tuple holding a vector is not compared as a whole | E2003 from the type checker (guess) |
 | `e_pie_vector_in_transport_message` | a tuple holding a vector encoded with `encode((:etf), ..)`: a vector belongs to one instruction set, so a message that can reach another machine cannot carry it | E2401 at the `encode` call, from the type checker (guess) |
@@ -21,3 +20,6 @@ Compile-failure trials for the places a PIE vector value may not be (E2228, and 
 `e_pie_vector_in_transport_message` compiles with the `wire_etf` module, which the compiler finds by itself (the stage list in its golden shows `wire_etf.silica` compiled first, as for `compile_defects_etf_float_scalar_rejected_addition`), so it needs no file of its own beyond the source; the compiler reports the vector at the `encode` call as E2401, with the text `encode of (pie_int32x4, int64): component pie_int32x4 at () is ...`. The golden is a guess: the stage list of `wire_etf` is copied from that suite and the column is the `encode` call.
 
 A vector inside a tuple or a record is accepted now (`../../pie_vector_aggregate_addition`), so the trials `e2228_pie_vector_in_tuple` and `e2228_pie_vector_in_record_field` are gone. The E2003 goldens have no `module ..., function ...` prefix (an expression-level error of the type checker) and the position is the left operand of the comparison: both are guesses.
+
+
+No trial for a vector behind `ref`: a `ref` parameter without its region is refused first (E2319), so the E2228 text for that case is not reachable from a simple program.

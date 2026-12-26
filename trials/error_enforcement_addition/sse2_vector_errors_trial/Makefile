@@ -81,6 +81,7 @@ ee-units: $(CUR_FAILS) $(SUB_TARGETS)
 	tmpdir=$$(mktemp -d); \
 	ln -s "$(THIS_DIR)$$base.silica" "$$tmpdir/$$base.silica"; \
 	echo "$$base.silica" > "$$tmpdir/silica.config"; \
+	if grep -q ':etf' "$(THIS_DIR)$$base.silica"; then ln -s "$(abspath $(THIS_DIR)../../../compiler/stdlib/wire_etf.silica)" "$$tmpdir/wire_etf.silica" && echo wire_etf.silica >> "$$tmpdir/silica.config"; fi; \
 	$(call TRIAL_SUPPORT_IN_TMP,$$tmpdir,$$base.silica); \
 	(cd "$$tmpdir" && { $(call RUN_SILICA_COMPILER_QUIET_WITH,$(SILICA_COMPILER)); }) > "$$base.cur_fail" 2>&1 || true; \
 	rm -rf "$$tmpdir"; \

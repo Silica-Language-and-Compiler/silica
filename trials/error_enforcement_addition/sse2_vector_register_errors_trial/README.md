@@ -26,11 +26,12 @@ Known doubts: which function an E4059 or E2220 names when the kernel is a litera
 | `e4059_sse2_extract_in_kernel` | E4059: the kernel uses sse2_ram_extract_int8x16: a lane is read out of a vector, which a kernel never does (extract has no register form). | E4059 (guess) |
 | `e4059_sse2_insert_in_kernel` | E4059: the kernel uses sse2_ram_insert_int8x16: a lane is replaced in a vector, which a kernel never does (insert has no register form). | E4059 (guess) |
 | `e4059_sse2_kernel_as_parameter` | E4059: the kernel is a parameter of the enclosing function, so it cannot be seen from the call. | E4059 (guess) |
-| `e4059_sse2_kernel_in_binding` | E4059: the kernel is a function value held in a binding, so it cannot be seen from the call. | E4059 (guess) |
 | `e4059_sse2_kernel_op_of_another_lane_type` | E4059: the kernel of an int8x16 loop uses sse2_register_add_int16x8, a kernel operation of another lane type (here in a binding that is never used). | E4059 (guess) |
 | `e4059_sse2_kernel_op_of_another_set` | E4059: the kernel uses neon_register_add_int8x16, a kernel operation of another instruction set (here in a binding that is never used). | E4059 (guess) |
-| `e4059_sse2_memory_function_in_kernel` | E4059: the kernel uses sse2_load_buffer_int8x16, a memory function (it reads a buffer; the buffer is given after the function, as an extra parameter, because a kernel cannot name a buffer of the enclosing function). | E4059 (guess) |
 | `e4059_sse2_ram_function_in_kernel` | E4059: the kernel uses sse2_ram_add_int8x16, which keeps its vector in memory; inside a kernel the register form is written. | E4059 (guess) |
 | `e4059_sse2_scalar_operation` | E4059: a scalar + inside the kernel (k + 1 is computed on a lane value, not on vectors); the kernel is built from vector operations only. | E4059 (guess) |
 
 24 trials.
+
+
+No trial for a kernel held in a binding (a function-value binding is not a statement the parser accepts there; `kernel_as_parameter` covers a kernel that cannot be seen) nor for a memory function inside a kernel (a kernel cannot capture a buffer, and a buffer passed after the function is refused by the type checker, E2003, before the kernel pass).
