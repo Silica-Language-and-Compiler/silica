@@ -1,0 +1,160 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// Direct vector values below the pre-emit check (design_documents/direct_vector_functions_design.md §7, §13).
+//
+// Up to and including sir_target_verify a vector value has its own type name (neon_int32x4,
+// sse2_uint8x16, pie_int16x8: direct_vector_builtins), so the type checker keeps the sets and the
+// lane types apart and the target check names the function as it was written. The emitters do not
+// know those names. In this version a vector value is a block of 16 bytes in the frame of the
+// function that made it, lane 0 at the lowest address, and it is bound, passed and returned exactly
+// as a pair of words is: so this pass, run on the verified module just before emit_module, rewrites
+// every vector type name to the pair "(int64, int64)". The emitters then need no new value class:
+// bindings, spills, arguments, results (the result buffer of a call, adoption and evacuation) are
+// those of a pair, and the only new emitter code is the vector prims themselves
+// (prims_direct_vector), which load the block into a vector register, run the function's one
+// instruction and store the result block.
+//
+// A vector may also be an element of a tuple and a field of a record, nested to any depth, and so
+// part of an actor's state and of a message (§13). There it is rewritten in place, and what the
+// emitters see is the type of the same program with a nested pair where the vector is: a tuple
+// element or record field that points at a 16-byte block, copied by value where a nested pair is
+// (a message, a reply, a state, a result that leaves its frame). That is only true when NO vector
+// name is left in any text an emitter reads: an emitter that met one inside a type would take it
+// for a word it cannot follow (term_message_copy: KIND 10, which ends the actor that copies it).
+// The texts of a SIR function that hold a type are therefore all rewritten here:
+//   - a node's type_name, whatever its kind;
+//   - a function's return type and its parameter types (joined with "|");
+//   - a case node's value: the scrutinee's type (terms_case_lowering@case_expr_to_sir);
+//   - a case branch's name when the branch is a tuple or record pattern: the pattern's text, which
+//     spells the element types ("( v : neon_int32x4 , n : int64 )"); its string literals are kept.
+// No other node text holds a type that can name a vector: a record_make or record_proj value is a
+// field name, a tuple_proj value an element count, a const value the constant, a call or prim value
+// its effects (the direct vector prims: a lane index, a kernel); the list prims carry an element
+// type ("<element type>;@<function>"), and a vector in a list's element type is refused (E2228).
+// The rewrite spells the pair as the text around the name spells one
+// (direct_vector_builtins@lowered_spelling).
+//
+// sir_target_verify has already refused a vector type where one may not stand (E2228). A module
+// that names no vector type is returned as it came.
+
+use sir_ast;
+use direct_vector_builtins;
+
+export lower_module/1;
+
+fn nil_nodes() -> List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] <- empty[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, rest: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] <- prepend[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)](n, rest)
+    produces
+        pure r
+    end
+}
+
+// A case branch (kind 8) whose name is the text of a tuple or record pattern (terms_case_lowering:
+// the branch's value is the pattern's kind).
+fn is_pattern_text_branch(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    n.kind == 8 and (n.value == "tuple" or n.value == "record")
+}
+
+fn node_mentions_vector(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    direct_vector_builtins@type_text_mentions_vector(n.type_name)
+        or (n.kind == 3 and direct_vector_builtins@type_text_mentions_vector(n.value))
+        or (is_pattern_text_branch(n) and direct_vector_builtins@type_text_mentions_vector(n.name))
+}
+
+fn nodes_mention_vector(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
+    case nodes.is_nil of {
+        true -> false;
+        false -> case node_mentions_vector(nodes.head) of {
+            true -> true;
+            false -> nodes_mention_vector(nodes.tail)
+        }
+    }
+}
+
+fn function_mentions_vector(f: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> boolean {
+    direct_vector_builtins@type_text_mentions_vector(f.return_type) or direct_vector_builtins@type_text_mentions_vector(f.param_types) or nodes_mention_vector(f.body.nodes)
+}
+
+fn functions_mention_vector(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> boolean {
+    case fns.is_nil of {
+        true -> false;
+        false -> case function_mentions_vector(fns.head) of {
+            true -> true;
+            false -> functions_mention_vector(fns.tail)
+        }
+    }
+}
+
+fn lower_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    case node_mentions_vector(n) of {
+        false -> n;
+        true -> {
+            // A case node's value is its scrutinee's type.
+            lowered_value: string <- case n.kind == 3 of {
+                true -> direct_vector_builtins@lower_type_text(n.value);
+                false -> n.value
+            };
+            // A tuple or record pattern's text spells its element types.
+            lowered_name: string <- case is_pattern_text_branch(n) of {
+                true -> direct_vector_builtins@lower_pattern_text(n.name);
+                false -> n.name
+            };
+            { kind: n.kind, type_name: direct_vector_builtins@lower_type_text(n.type_name), value: lowered_value, name: lowered_name, inner: n.inner, right_expr: n.right_expr }
+        }
+    }
+}
+
+// The same nodes in the same order (a body's nodes are indexed by position).
+fn lower_nodes(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)] {
+    case nodes.is_nil of {
+        true -> nil_nodes();
+        false -> cons_node(lower_node(nodes.head), lower_nodes(nodes.tail))
+    }
+}
+
+fn lower_function(f: { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }) -> { name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string } {
+    case function_mentions_vector(f) of {
+        false -> f;
+        // The parameter types are joined with "|" (sir_generator/declarations/functions): the
+        // rewrite is by whole names, so the joined text is rewritten as one.
+        true -> { name: f.name, return_type: direct_vector_builtins@lower_type_text(f.return_type), effects: f.effects, body: { nodes: lower_nodes(f.body.nodes), root: f.body.root }, param_names: f.param_names, param_types: direct_vector_builtins@lower_type_text(f.param_types) }
+    }
+}
+
+fn lower_functions(fns: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)]) -> List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] {
+    case fns.is_nil of {
+        true -> sir_ast@nil_sir_functions();
+        false -> sir_ast@cons_sir_functions(lower_function(fns.head), lower_functions(fns.tail))
+    }
+}
+
+fn lower_module(m: { module_name: string, used_modules: List[string, mem(normal)], exports: List[{ fn_name: string, arity: string }, mem(normal)], export_trait_names: List[string, mem(normal)], marker_impl_types: List[string, mem(normal)], supervisor_impl_types: List[string, mem(normal)], supervisor_phase_e: List[{ actor_type: string, init_return_sir: string, init_return_type_name: string }, mem(normal)], failure_reporter_impl_types: List[string, mem(normal)], trait_layouts: string, required_method_sigs: List[{ name: string, param_names: string, param_types: string, return_type: string, effects: string }, mem(normal)], runtime_dependencies: List[string, mem(normal)], is_dangerous_module: boolean, wrapper_meta_paths: List[string, mem(normal)], foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], link_libraries: List[string, mem(normal)], functions: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] }) -> { module_name: string, used_modules: List[string, mem(normal)], exports: List[{ fn_name: string, arity: string }, mem(normal)], export_trait_names: List[string, mem(normal)], marker_impl_types: List[string, mem(normal)], supervisor_impl_types: List[string, mem(normal)], supervisor_phase_e: List[{ actor_type: string, init_return_sir: string, init_return_type_name: string }, mem(normal)], failure_reporter_impl_types: List[string, mem(normal)], trait_layouts: string, required_method_sigs: List[{ name: string, param_names: string, param_types: string, return_type: string, effects: string }, mem(normal)], runtime_dependencies: List[string, mem(normal)], is_dangerous_module: boolean, wrapper_meta_paths: List[string, mem(normal)], foreign_bindings: List[{ local_name: string, c_symbol: string, meta_path: string, return_type: string, param_names: string, param_types: string }, mem(normal)], link_libraries: List[string, mem(normal)], functions: List[{ name: string, return_type: string, effects: string, body: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, param_names: string, param_types: string }, mem(normal)] } {
+    case functions_mention_vector(m.functions) of {
+        false -> m;
+        true -> { module_name: m.module_name, used_modules: m.used_modules, exports: m.exports, export_trait_names: m.export_trait_names, marker_impl_types: m.marker_impl_types, supervisor_impl_types: m.supervisor_impl_types, supervisor_phase_e: m.supervisor_phase_e, failure_reporter_impl_types: m.failure_reporter_impl_types, trait_layouts: m.trait_layouts, required_method_sigs: m.required_method_sigs, runtime_dependencies: m.runtime_dependencies, is_dangerous_module: m.is_dangerous_module, wrapper_meta_paths: m.wrapper_meta_paths, foreign_bindings: m.foreign_bindings, link_libraries: m.link_libraries, functions: lower_functions(m.functions) }
+    }
+}

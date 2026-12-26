@@ -214,7 +214,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
 | E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
-| E4059 | List `fast_map` and `fast_filter`: the function is not visible or not lane-pure | §5.6.4, §5.6.6 |
+| E4059 | List `fast_map` and `fast_filter`: the function is not visible or not lane-pure; a direct vector whole-loop function: the function passed cannot be a kernel | §5.6.4, §5.6.6, §21.2.8 |
 | E2000 to E2023 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
 | E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
 | E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
@@ -224,7 +224,8 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2110 to E2114 | Foreign declaration types and adapters | §26.3.6 |
 | E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
 | E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
-| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target, file I/O on a target without a file system, and `fast_map` or `fast_filter` on a target without a lowering, or on the ESP32-S3 for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values (§5.6.4, §5.6.6) | §9.2.2.5, §9.2.2, §5.2 |
+| E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target, file I/O on a target without a file system, and `fast_map` or `fast_filter` on a target without a lowering, or on the ESP32-S3 for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values (§5.6.4, §5.6.6), and a direct vector function of an instruction set the target lacks (§21.2) | §9.2.2.5, §9.2.2, §5.2, §21.2 |
+| E2228, E2229, E2234 | Direct vector functions: a vector type inside a sum or function type, behind `ref` or `buf`, or as the element type of a list or other collection (never allowed for a list); a lane index that is not an integer literal in range; a function name of a set that has no such instruction or lanes; a bare unmarked name; a `register_` kernel operation outside a kernel | §4.7, §21.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
 | E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
@@ -1878,6 +1879,7 @@ inline_fn twice(x: uint64, k: uint64) -> uint64 {
 - **Arguments are evaluated exactly once, from left to right, before the body runs**, as for an ordinary call, even when the body uses a parameter twice or not at all. An argument that prints, for example, prints once, in call order.
 - **Across modules.** An exported `inline_fn` (`export mix/2;`) is inlined into the modules that call it as `module@mix(...)`. The body travels in the exporting module's `.iface` file on `inline_fn=` lines; an interface that carries no usable body for a function a program calls is E4051.
 - **Also out of line.** Every `inline_fn` is emitted as an ordinary function as well, so its name may be used as a function value (`apply(mix, 5, 9)`); a call through a function value is an ordinary call.
+- **In a `fast_map` function.** An `inline_fn` may be the function of a `fast_map`, `fast_filter` or `fast_reduce` (§5.6.4) only when its body is lane-pure, and a direct vector function (§21.2) is never lane-pure: a body that calls one is not allowed there. The `inline_fn` may call direct vector functions where it is called from ordinary code.
 - Everything else about a function declaration (parameters, return type, at most 8 parameters) is as in §3.4.1. An `inline_fn` has no effects: it contains no `sequence` block (E4027).
 
 **Checked like effects: a violation is an error, never a silent fallback to an ordinary call.**
@@ -3678,70 +3680,45 @@ The core an actor is spawned on is the core it is pinned to for its whole life, 
 
 ### 4.7 SIMD Vector Types
 
-Silica provides first-class SIMD vector types for AArch64 architectures using concrete types and marker traits:
+A program may call a chip's 128-bit vector instructions directly, through vector value types and functions, one function for one processor instruction (§21.2). The functions that take and return vector values carry the marker `ram_` after the set prefix (`neon_ram_add_int32x4`: the vector is held in memory); the forms that keep the work in the vector registers carry `register_` (§21.2.8). The vector types are per instruction set. They are not generic, they have no marker traits, and there is no mask or predicate type.
 
-#### 4.7.1 Marker Traits for Vector Elements
+**Implementation status (2026-12-26).** Written, not yet verified by trials. Implemented in the compilers on the branch `direct-vector-functions` for three instruction sets: NEON (`apple_silicon_mac`, `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`). The trials are written: `trials/neon_vector_addition`, `trials/sse2_vector_addition`, `trials/pie_vector_addition` and, in `trials/error_enforcement_addition`, `direct_vector_errors_trial`, `neon_vector_errors_trial`, `sse2_vector_errors_trial`, `pie_vector_errors_trial` and the three `*_vector_unsupported_target_trial` directories (their `.golden_fail` files are guesses to be re-derived from the next compiler run after the `ram_` rename). Design: `direct_vector_functions_design.md`. The names `Vec128Int32`, `Vec64Int8`, `Pred`, the marker traits `Vec128Element` and `VecElement`, and the modules `arch.neon` and `arch.sve` that earlier drafts of this section and §21 described were never implemented and are not part of the language.
 
-```
-// vec128element.silica — marker trait for NEON 128-bit vector elements
-export trait Vec128Element;
+#### 4.7.1 Vector Types by Instruction Set
 
-impl int8;
-impl int16;
-impl int32;
-impl int64;
-impl float32;
-```
+A vector type is named `<set>_<lane type>x<lane count>`. Every vector is 128 bits.
 
-```
-// vecelement.silica — marker trait for SVE scalable vector elements
-export trait VecElement;
+| Set | Vector types |
+| --- | --- |
+| NEON | `neon_int8x16` `neon_int16x8` `neon_int32x4` `neon_int64x2` `neon_uint8x16` `neon_uint16x8` `neon_uint32x4` `neon_uint64x2` |
+| SSE2 | `sse2_int8x16` `sse2_int16x8` `sse2_int32x4` `sse2_int64x2` `sse2_uint8x16` `sse2_uint16x8` `sse2_uint32x4` `sse2_uint64x2` |
+| PIE | `pie_int8x16` `pie_int16x8` `pie_int32x4` |
 
-impl int8;
-impl int16;
-impl int32;
-impl int64;
-impl float16;
-impl float32;
-impl float64;
-```
+`neon_int32x4` and `sse2_int32x4` are different types although both are four `int32` lanes: the functions differ from chip to chip, and the language has no data type conversions, so no function turns a vector of one set into a vector of another, or changes a vector's lane type or lane count. The PIE has signed 8-, 16- and 32-bit lanes only in this version. There are no floating-point lanes in this version.
 
-#### 4.7.2 NEON 128-bit Vector Types
-Fixed-width 128-bit vectors using NEON instructions:
+#### 4.7.2 Lanes
 
-```
-Vec128Int8    // 16 × int8 elements
-Vec128Int16   // 8 × int16 elements
-Vec128Int32   // 4 × int32 elements
-Vec128Int64   // 2 × int64 elements
-Vec128Float32 // 4 × float32 elements
-Vec128Boolean    // Boolean vector for comparisons
-```
+A vector has `N` lanes of one integer type; lane 0 is the lowest. A lane is read with `<set>_ram_extract_<lanes>(v, i)` and written (producing a new vector) with `<set>_ram_insert_<lanes>(v, i, x)`, where `i` is an integer literal from 0 to `N - 1` (E2229 otherwise, §21.2.6). `<set>_ram_broadcast_<lanes>(x)` makes a vector with `x` in every lane.
 
-**Note**: All NEON vector types use concrete element types. The `Vec128Element` trait marks types that can be used as NEON vector elements.
+There is no mask type. A comparison (`equal`, `greater`) returns a vector of its operands' own type in which each lane is all ones where the comparison holds and all zeros where it does not: `-1` or `0` in a signed lane, the type's largest value or `0` in an unsigned lane. The result is an operand of `and`, `or`, `xor`, `not`, `andnot` and `select` with values of the same type.
 
-#### 4.7.3 SVE Scalable Vector Types
-Scalable vectors using SVE/SVE2 instructions (size determined at runtime):
+#### 4.7.3 Where a Vector Value May Appear
 
-```
-VecInt8       // Scalable vector of int8
-VecInt16      // Scalable vector of int16
-VecInt32      // Scalable vector of int32
-VecInt64      // Scalable vector of int64
-VecFloat16    // Scalable vector of float16
-VecFloat32    // Scalable vector of float32
-VecFloat64    // Scalable vector of float64
-VecBoolean       // Scalable boolean vector
-```
+A vector value may be bound to a name, passed as an argument to a function of the program, returned from a function of the program, and be the result of a `case` arm or a block. It may be loaded from a buffer or a buffer view (`<set>_load_buffer_<lanes>`) and from a list (`<set>_load_list_<lanes>`), and stored to a buffer or a buffer view (`<set>_store_buffer_<lanes>`); a list of results is made from a buffer with `<set>_to_list_<lanes>` (§21.2.5). A vector value is a 16-byte block in the frame of the function that made it; the vector instruction loads its operands from the blocks and stores its result to a new one, so a vector is intact across a call, a print and a yield point.
 
-**Note**: All SVE vector types use concrete element types. The `VecElement` trait marks types that can be used as SVE vector elements.
+A vector value may be an element of a tuple or a field of a record, nested to any depth (a record in a tuple in a record, each holding a vector), and therefore be kept in the state of an actor and be sent in a message to another actor on the same machine. A tuple or record holding a vector is built with a literal, taken apart with a tuple pattern, a `case` pattern or a field read, passed and returned like any tuple or record; each vector in it is a 16-byte block inside the aggregate.
 
-#### 4.7.4 SVE Predicate Type
-```
-Pred          // SVE predicate mask for conditional operations
-```
+A vector may not appear in these places, each rejected with **E2228** at the function's declaration: as the element type of a list (below), and as the element type of any other collection, whether it is the vector or a tuple or record holding a vector; as a variant of a sum type; in a function type; and as the type argument of `ref(..)`, `ref?(..)` or `buf(..)` (a vector may be the whole type, an element of a tuple or a field of a record, and nothing else in this version). A vector in the signature of a trait method, in an FFI signature and in the state of a Supervisor is not offered either (§21.2.7).
 
-The `Pred` type represents a predicate mask used for conditional vector operations in SVE.
+**A vector cannot cross to another machine.** A vector type belongs to one instruction set, and a message that can reach another machine (through `encode` and `decode` of a wire format, or a carrier link) may arrive at a chip that has no such instruction. The type checker rejects a message type that holds a vector at the `encode` or `decode` call with **E2401** (§21.2.6): send the lanes as values of the lane type, or as a `List[<lane>, mem(S)]`.
+
+**A vector, or a tuple or record holding one, is not compared with `==`, `!=`, `<` and the other comparison operators.** No instruction of any set compares two vectors to one boolean, and a tuple or record is not compared as a whole (§10.3.1). The type checker rejects the comparison with **E2003**. Compare the lanes with `<set>_ram_equal_<lanes>`, which gives a vector with each lane all ones or zero, and read them with `<set>_ram_extract_<lanes>`; compare the other parts of a tuple or record one by one.
+
+**A vector is never the element type of a list.** `List[neon_int32x4, mem(normal)]` is rejected with E2228, permanently and by design, and so is a list of a tuple or record that holds a vector, such as `List[(neon_int32x4, int64), mem(normal)]`, for the same reason. A list stores a tuple or record element as one pointer per element, so a list of vectors would be a list of pointers to separate 16-byte blocks and not packed lanes, which gives up what a vector instruction needs. The packed form is a `List[T, mem(S)]` of the lane type `T`, which `<set>_load_list_<lanes>` reads a vector at a time and `<set>_drop_list_<lanes>` advances (§21.2.5).
+
+#### 4.7.4 SVE and Wider Vectors
+
+Scalable vectors (SVE), predicates, 256- and 512-bit vectors (AVX2, AVX-512) and floating-point lanes are not yet implemented and have no names (§21.1, §21.2.7).
 
 ## 5. Built-in Functions and Primitives
 
@@ -4066,6 +4043,8 @@ fn fast_map[ElementType, Space](list: List[ElementType, Space], f: fn(ElementTyp
 
 `fast_map` runs `f` on the processor's vector unit, one list chunk at a time (a chunk holds 16 bytes of elements, so one chunk is one vector operation: 2 x 64-bit, 4 x 32-bit, 8 x 16-bit or 16 x 8-bit lanes). There is never a fallback to an element-by-element call. The rules that follow make that possible.
 
+**`fast_map` and the `register_` whole-loop functions.** `fast_map` works on lists, and the compiler picks the instructions: the program is the same on every target that has a lowering. The direct vector `register_` whole-loop functions (§21.2.8, `<set>_register_map_buffer_<lanes>`) work on buffers, and the programmer names the exact instructions: the program is tied to one chip family.
+
 **`map` and `fast_map` compared.** Both build a new list from a list and a function. They differ in what the function may be, in the element types, and in how the function is applied. `map` is §5.6.5.
 
 | Property | `map` (§5.6.5) | `fast_map` (§5.6.4) |
@@ -4113,7 +4092,7 @@ On `ESP32-S3_raw` the rejection is by element type and by kernel, and each has i
 - **Element type.** `T` is one of `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`, `float32`, `float64`. Any other type (boolean, string, atom, records, tuples, `float16`) is **E2022**.
 - **Argument count.** `fast_map` takes two arguments, the list and the function; another count is **E2005**.
 - **Visible function.** `f` must be visible where `fast_map` is called: a function literal written as the argument, a named function of the same module, or an `inline_fn` of another module (`module@name`). A function value held in a binding, a parameter or a record field is not visible.
-- **Lane-pure function.** The body of `f` may contain only: the element parameter; constants of the element type; `true` and `false`; `+`, `-`, `*` and negation on elements (negation is `negate_<type>(x)`, for example `negate_int32(x)` or `negate_float64(x)`; it exists for signed integer and float element types only, there is no negate for `uint8` to `uint64`, and a unary minus is **E2013**, §10.3.5); `/` on float elements (integer `/` and `%` can fail and are rejected); `band`, `bor`, `bxor` and `bnot` on integer elements; comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between elements; `and`, `or` and `not` on booleans; selection `case <boolean condition> of { true -> a; false -> b }` (no guards; the patterns are `true`, `false` or `_`); bindings inside a block (`y: int64 <- x * 2;`); and calls to other visible functions that are themselves lane-pure. Calls are looked through up to 16 deep; recursion is rejected. A body nested more than 8 values deep is rejected.
+- **Lane-pure function.** The body of `f` may contain only: the element parameter; constants of the element type; `true` and `false`; `+`, `-`, `*` and negation on elements (negation is `negate_<type>(x)`, for example `negate_int32(x)` or `negate_float64(x)`; it exists for signed integer and float element types only, there is no negate for `uint8` to `uint64`, and a unary minus is **E2013**, §10.3.5); `/` on float elements (integer `/` and `%` can fail and are rejected); `band`, `bor`, `bxor` and `bnot` on integer elements; comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between elements; `and`, `or` and `not` on booleans; selection `case <boolean condition> of { true -> a; false -> b }` (no guards; the patterns are `true`, `false` or `_`); bindings inside a block (`y: int64 <- x * 2;`); and calls to other visible functions that are themselves lane-pure. Calls are looked through up to 16 deep; recursion is rejected. A body nested more than 8 values deep is rejected. A direct vector function (§21.2) is a builtin and is not allowed in the function of a `fast_map`, `fast_filter` or `fast_reduce`: the function is not lane-pure (**E4059**).
 - **Not allowed.** Calls to builtins such as `print_int64`, calls to functions of other modules that are not `inline_fn`, recursion, integer division and remainder, shifts and rotations (`shl`, `shr`, `sar`, `rotl`, `rotr`), `case` on a value that is not a boolean or with other patterns, allocation (`prepend`, records, strings) and message sends. A function that takes other than one parameter, or that returns a boolean, is also rejected. Every one of these is **E4059**, reported at the function that contains the `fast_map` call.
 - **Saturating and down-on-overflow arithmetic.** Neither family of §7.3.3 (`saturating_*`, `down_on_overflow_*`) is lane-pure: a call to either in the function is **E4059**, with the operation named in the message. `map` takes both.
 - **Captured names.** A function literal captures only names bound to integer literals (§3.10, E1072): `n: int64 <- 3;` followed by `fn(x: int64) -> int64 { x * n }` works.
@@ -14019,695 +13998,243 @@ SVE2 extensions have varying availability:
 
 ### 21.1 SVE (Scalable Vector Extension)
 
+**Not yet implemented.** SVE needs the Apple Silicon M4-and-later chip-group compiler (reached through SME on a separate macOS target); no `sve_` function or type exists, and the `arch.sve` module, `VecInt*` types and `Pred` that earlier drafts described are not part of the language. A program that needs vectors today uses the NEON functions of §21.2.
+
 #### 21.1.1 Vector Types
-```
-module arch.sve {
-
-    // Concrete SVE vector types (no generics)
-    pub type VecInt8       // Scalable vector of int8
-    pub type VecInt16      // Scalable vector of int16
-    pub type VecInt32      // Scalable vector of int32
-    pub type VecInt64      // Scalable vector of int64
-    pub type VecFloat16    // Scalable vector of float16
-    pub type VecFloat32    // Scalable vector of float32
-    pub type VecFloat64    // Scalable vector of float64
-    pub type VecBoolean       // Scalable boolean vector
-    pub type Pred          // predicate mask for conditional operations
-
-    // Marker trait for SVE-supported element types is defined in vecelement.silica (stdlib)
-    // with: impl int8; impl int16; impl int32; impl int64; impl float16; impl float32; impl float64;
-}
-```
-
-**Note**: Silica uses concrete vector types rather than generic types. Each element type has its own vector type (e.g., `VecInt8` for `int8` elements, `VecInt32` for `int32` elements). The `VecElement` trait marks types that can be used as SVE vector elements.
+Not yet implemented (§21.1).
 
 #### 21.1.2 Vector Operations
-```
-module arch.sve {
-
-    // Concrete load/store operations for each vector type
-    pub fn load_vector_int32(ptr: *int32, pred: OptionPred) -> VecInt32
-    pub fn store_vector_int32(ptr: *int32, vec: VecInt32, pred: OptionPred) -> atom
-    pub fn add_vectors_int32(a: VecInt32, b: VecInt32) -> VecInt32
-    pub fn mul_vectors_int32(a: VecInt32, b: VecInt32) -> VecInt32
-    
-    // Repeat for other types: int8, int16, int64, float16, float32, float64
-    pub fn load_vector_int8(ptr: *int8, pred: OptionPred) -> VecInt8
-    pub fn load_vector_int64(ptr: *int64, pred: OptionPred) -> VecInt64
-    pub fn load_vector_float32(ptr: *float32, pred: OptionPred) -> VecFloat32
-    // ... (similar for all element types)
-
-    // Predicate operations
-    pub fn create_pred_true(len: int) -> Pred
-    pub fn create_pred_from_mask(mask: VecBoolean) -> Pred
-    pub fn test_any_true(pred: Pred) -> boolean
-    pub fn test_all_true(pred: Pred) -> boolean
-}
-```
-
-**Note**: All SVE vector operations are pure runtime functions (no effects required). All vector operations use concrete types. For each element type, there are corresponding operations (e.g., `load_vector_int32` for `VecInt32`, `load_vector_float32` for `VecFloat32`). 
-
-The `OptionPred` type is a variant type (not a generic) defined as `OptionPred = Some(Pred) | None`. This allows SVE operations to work with optional predicates - when `Some(pred)` is provided, only elements where the predicate is true are processed; when `None` is provided, all elements are processed.
+Not yet implemented (§21.1).
 
 #### 21.1.2.1 SVE Code Generation Strategy
-
-The compiler generates AArch64 SVE instructions for vector and predicate operations. This section describes the code generation strategy for SVE operations.
-
-**Register Allocation:**
-
-AArch64 SVE provides:
-- **Vector Registers**: Z0-Z31 (32 scalable vector registers, 128-2048 bits each)
-- **Predicate Registers**: P0-P15 (16 predicate registers, scalable width matching vector length)
-
-**Predicate Register Allocation:**
-
-Predicate operations use predicate registers (P0-P15):
-
-```silica
-pred: Pred <- sve.create_pred_true(len)
-```
-
-Generated code:
-```assembly
-// create_pred_true(len) generates:
-MOV   X0, len              // Load length to general register
-WHILELT P0.B, XZR, X0      // Generate predicate: P0 = (0..len-1) < len
-```
-
-**Predicate Operation Code Generation:**
-
-**create_pred_true(len):**
-```assembly
-// Generates WHILELT instruction
-WHILELT P0.B, XZR, X0      // P0 = active elements for length len
-```
-
-**create_pred_from_mask(mask: VecBoolean):**
-```assembly
-// Converts VecBoolean vector to predicate
-MOV    Z0, mask            // Load boolean vector
-CMPNE  P0.B, Z0/Z, #0      // Generate predicate from non-zero elements
-```
-
-**test_any_true(pred: Pred):**
-```assembly
-// Tests if any predicate bit is set
-PTEST  P0, P0.B            // Test predicate
-CSET   W0, NE               // Set result if any bit is true
-```
-
-**test_all_true(pred: Pred):**
-```assembly
-// Tests if all predicate bits are set
-PTEST  P0, P0.B            // Test predicate
-CSET   W0, EQ               // Set result if all bits are true
-```
-
-**Vector Register Allocation:**
-
-Vector operations use vector registers (Z0-Z31):
-
-```silica
-vec: VecInt32 <- sve.load_vector_int32(ptr, Some(pred))
-```
-
-Generated code:
-```assembly
-// load_vector_int32 with predicate
-LD1W   {Z0.S}, P0/Z, [X0]  // Load int32 vector with predicate P0
-```
-
-**Register Pressure Considerations:**
-
-The compiler manages register pressure for SVE operations:
-
-1. **Predicate Registers**: P0-P15 (16 registers) - typically sufficient for nested loops
-2. **Vector Registers**: Z0-Z31 (32 registers) - compiler allocates based on live ranges
-3. **Spilling Strategy**: When register pressure is high, compiler spills to stack using `STR/STP` instructions
-4. **Predicate Spilling**: Predicate registers can be spilled to general-purpose registers or stack
-
-**Interaction Between Vector and Predicate Registers:**
-
-Predicate registers control vector operations:
-
-```silica
-// Conditional vector operation
-vec: VecInt32 <- sve.load_vector_int32(ptr, Some(pred))
-```
-
-Generated code:
-```assembly
-LD1W   {Z0.S}, P0/Z, [X0]  // P0 controls which elements are loaded
-                          // Elements where P0 is false are set to zero
-```
-
-**Code Generation Examples:**
-
-**Example 1: Simple Vector Load**
-```silica
-vec: VecInt32 <- sve.load_vector_int32(ptr, None)
-```
-
-Generated code:
-```assembly
-MOV    P0.B, #-1           // All-true predicate (None case)
-LD1W   {Z0.S}, P0/Z, [X0]  // Load all elements
-```
-
-**Example 2: Predicated Vector Load**
-```silica
-pred: Pred <- sve.create_pred_true(len)
-vec: VecInt32 <- sve.load_vector_int32(ptr, Some(pred))
-```
-
-Generated code:
-```assembly
-WHILELT P0.B, XZR, X1      // Generate predicate for length
-LD1W   {Z0.S}, P0/Z, [X0]  // Load with predicate
-```
-
-**Example 3: Vector Arithmetic**
-```silica
-result: VecInt32 <- sve.add_vectors_int32(a, b)
-```
-
-Generated code:
-```assembly
-ADD    Z0.S, Z0.S, Z1.S    // Vector addition (Z0 = a, Z1 = b)
-```
-
-**Cross-References:**
-- See Section 27.1.1 (Region-Aware Code Generation) for register allocation strategies
-- See Section 21.1.3.1 (SVE Runtime Behavior) for vector length runtime behavior
+Not yet implemented (§21.1).
 
 #### 21.1.3 Scalable Width
-SVE vectors automatically scale with hardware vector length:
-
-```
-use module arch.sve
-
-fn vector_add(a: *int32, b: *int32, len: int) -> atom proc[] {
-    pred: Pred <- sve.create_pred_true(len)
-    pred_opt: OptionPred <- Some(pred)
-    va: VecInt32 <- sve.load_vector_int32(a, pred_opt)
-    vb: VecInt32 <- sve.load_vector_int32(b, pred_opt)
-    result: VecInt32 <- sve.add_vectors_int32(va, vb)
-    sve.store_vector_int32(a, result, pred_opt)  // a = a + b
-}
-```
-
-**Note**: All operations use concrete types (`VecInt32`, `OptionPred`, etc.). Type inference occurs at compile time.
+Not yet implemented (§21.1).
 
 #### 21.1.3.1 SVE Runtime Behavior
+Not yet implemented (§21.1). The feature registers `ID_AA64ZFR0_EL1` and `ZCR_EL1` that other sections mention in connection with feature detection are read through the capability functions of §21.0 when SVE is implemented.
 
-SVE vectors have scalable width determined at runtime based on hardware capabilities. The runtime queries and manages vector length throughout program execution.
+### 21.2 Direct Vector Functions (NEON, SSE2, PIE)
 
-**Vector Length Query:**
+A direct vector function stands for exactly one processor instruction on a 128-bit vector (a function of the first slice that has no single instruction on its chip does not exist). Programs written with these functions are tied to one chip family; the portable forms are `fast_map`, `fast_filter` and `fast_reduce` (§5.6.4, §5.6.6), which are the same on every target and choose their own instructions.
 
-The runtime provides functions to query SVE vector length:
+**Implementation status (2026-12-26).** Written, not yet verified by trials; see §4.7 for the trials and the branch. Design and the reasons for each choice: `direct_vector_functions_design.md`. Guide with examples: `docs/direct-vector-functions.md`.
 
-```
-// Query vector length in bytes (VL_B)
-get_sve_vector_length_bytes() -> int
-
-// Query vector length in bits (VL_B * 8)
-get_sve_vector_length_bits() -> int
-
-// Query number of elements for a specific type
-get_sve_elements_int32() -> int  // Returns VL_B / 4 for int32
-get_sve_elements_int64() -> int  // Returns VL_B / 8 for int64
-get_sve_elements_float32() -> int  // Returns VL_B / 4 for float32
-```
-
-**Vector Length Characteristics:**
-
-- **Hardware-Dependent**: Vector length is determined by hardware (typically 128, 256, 512, or 1024 bits)
-- **Runtime Constant**: Vector length is constant for the lifetime of the program (queried once at startup)
-- **Element Count**: Number of elements per vector depends on element size:
-  - `int8`: `VL_B` elements
-  - `int16`: `VL_B / 2` elements
-  - `int32`: `VL_B / 4` elements
-  - `int64`: `VL_B / 8` elements
-  - `float32`: `VL_B / 4` elements
-  - `float64`: `VL_B / 8` elements
-
-**Predicate Handling:**
-
-SVE predicates (`Pred` type) are scalable masks that match the vector length:
+#### 21.2.1 The Naming Rule and the Instruction Sets
 
 ```
-// Create predicate for all elements
-create_pred_true(len: int) -> Pred
-
-// Create predicate from boolean vector
-create_pred_from_mask(mask: VecBoolean) -> Pred
-
-// Test predicate conditions
-test_any_true(pred: Pred) -> boolean  // Returns true if any element is active
-test_all_true(pred: Pred) -> boolean  // Returns true if all elements are active
+<set>_ram_<operation>_<lane type>x<lane count>    neon_ram_add_int32x4(a, b)
+                                                  sse2_ram_add_int32x4(a, b)
+                                                  pie_ram_add_int16x8(a, b)
 ```
 
-**Predicate Semantics:**
+`<set>` is `neon`, `sse2` or `pie`. **`ram_` is the marker of a function that takes and returns vector values held in memory.** Every vector function name carries exactly one marker, which says where the vector lives: `ram_` (a vector value in memory) or `register_` (the work stays in the vector registers; the whole-loop functions, the fused functions and the kernel operations, §21.2.8). The five memory functions and the vector type names carry no marker, and a bare name such as `neon_add_int8x16` is not a function. `<operation>` is one of `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, `insert`, `extract`, and the five memory operations `load_buffer`, `store_buffer`, `load_list`, `drop_list` and `to_list` (§21.2.5), which are written `<set>_<operation>_<lane type>x<lane count>` without the marker. `<lane type>x<lane count>` is `int8x16`, `int16x8`, `int32x4`, `int64x2`, `uint8x16`, `uint16x8`, `uint32x4` or `uint64x2`. A function is a builtin: it is called unqualified, it needs no effect (except a memory function, which carries the `mem(S)` effect of the buffer or list it works on, §21.2.5), and the rule of §19.3.3 (E2020) applies to a program function that shares its name. A function exists only where the set has that one instruction; **no function is ever lowered to scalar code, and no function is ever lowered to another instruction set.**
 
-- **Predicate Width**: Predicates have the same width as vectors (one bit per vector element)
-- **Active Elements**: Elements where predicate bit is `1` are processed
-- **Inactive Elements**: Elements where predicate bit is `0` are not modified (for stores) or set to zero (for some operations)
-- **Predicate Operations**: All SVE operations respect predicates - only active elements are processed
+| Indicator | Instruction set | Compilers that lower it |
+| --- | --- | --- |
+| `neon_` | AArch64 Advanced SIMD (NEON) | `apple_silicon_mac`, `linux_aarch64` |
+| `sse2_` | SSE2, the x86-64 baseline | `linux_x86_64` |
+| `pie_` | The ESP32-S3's vector instructions (Espressif's Processor Instruction Extensions) | `ESP32-S3_raw` |
 
-**Scalable Vector Operations:**
+`STM32-L476RG_raw` has no vector unit and rejects every vector function. `x86_64-pc_uefi` has SSE2 but no lowering is written for it, so it rejects every vector function too (E2220, §21.2.6).
 
-All SVE vector operations automatically adapt to hardware vector length:
+In the tables below `<lanes>` is `<lane type>x<lane count>`, "all" means the eight NEON or SSE2 lane types or the three PIE lane types (§4.7.1), `<arr>` is the NEON arrangement (`16B`, `8H`, `4S`, `2D`), and a function is listed for the lane types shown only: the others are E2234.
 
-```
-// Load operation processes VL_B / sizeof(T) elements
-load_vector_int32(ptr: *int32, pred: OptionPred) -> VecInt32
+#### 21.2.2 NEON Functions
 
-// Arithmetic operations process all active elements
-add_vectors_int32(a: VecInt32, b: VecInt32) -> VecInt32
+| Function | Lane types | Instruction |
+| --- | --- | --- |
+| `neon_ram_add_<lanes>(a, b)` | all | `ADD Vd.<arr>` (wraps) |
+| `neon_ram_subtract_<lanes>(a, b)` | all | `SUB Vd.<arr>` (wraps) |
+| `neon_ram_multiply_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `MUL Vd.<arr>` (low bits of each product) |
+| `neon_ram_and_<lanes>(a, b)`, `neon_ram_or_<lanes>(a, b)`, `neon_ram_xor_<lanes>(a, b)` | all | `AND`, `ORR`, `EOR Vd.16B` |
+| `neon_ram_not_<lanes>(a)` | all | `MVN Vd.16B` |
+| `neon_ram_equal_<lanes>(a, b)` | all | `CMEQ Vd.<arr>` |
+| `neon_ram_greater_<lanes>(a, b)` | all | `CMGT` (signed lanes), `CMHI` (unsigned lanes) |
+| `neon_ram_min_<lanes>(a, b)`, `neon_ram_max_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `SMIN`/`UMIN`, `SMAX`/`UMAX` |
+| `neon_ram_saturating_add_<lanes>(a, b)`, `neon_ram_saturating_subtract_<lanes>(a, b)` | all | `SQADD`/`UQADD`, `SQSUB`/`UQSUB` |
+| `neon_ram_select_<lanes>(mask, a, b)` | all | `BSL Vd.16B`: each bit comes from `a` where the mask bit is 1, else from `b` |
+| `neon_ram_broadcast_<lanes>(x)` | all | `DUP Vd.<arr>, Wn` (`Xn` for 64-bit lanes) |
+| `neon_ram_insert_<lanes>(v, i, x)` | all | `INS Vd.<B/H/S/D>[i], Wn` |
+| `neon_ram_extract_<lanes>(v, i)` | all | one load of lane `i` |
 
-// Store operation writes only active elements (per predicate)
-store_vector_int32(ptr: *int32, vec: VecInt32, pred: OptionPred) -> atom
-```
+NEON has no 64-bit `MUL`, `SMIN`/`UMIN` or `SMAX`/`UMAX`, so `neon_ram_multiply`, `neon_ram_min` and `neon_ram_max` on `int64x2` and `uint64x2` do not exist. `neon_ram_add` and `neon_ram_subtract` wrap; `neon_ram_saturating_add` and `neon_ram_saturating_subtract` stop at the lane type's limits.
 
-**Interaction with Fixed-Size Buffers:**
+#### 21.2.3 SSE2 Functions
 
-When working with fixed-size buffers (`buf(R, Space, T, N)`), SVE operations handle remainder elements:
+| Function | Lane types | Instruction |
+| --- | --- | --- |
+| `sse2_ram_add_<lanes>(a, b)`, `sse2_ram_subtract_<lanes>(a, b)` | all | `PADDB/W/D/Q`, `PSUBB/W/D/Q` (wrap) |
+| `sse2_ram_multiply_<lanes>(a, b)` | `int16x8`, `uint16x8` | `PMULLW` (low bits) |
+| `sse2_ram_and_<lanes>(a, b)`, `sse2_ram_or_<lanes>(a, b)`, `sse2_ram_xor_<lanes>(a, b)` | all | `PAND`, `POR`, `PXOR` |
+| `sse2_ram_andnot_<lanes>(a, b)` | all | `PANDN`: (not `a`) and `b` |
+| `sse2_ram_equal_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `PCMPEQB/W/D` |
+| `sse2_ram_greater_<lanes>(a, b)` | `int8x16`, `int16x8`, `int32x4` | `PCMPGTB/W/D` (signed only) |
+| `sse2_ram_min_<lanes>(a, b)`, `sse2_ram_max_<lanes>(a, b)` | `int16x8`, `uint8x16` | `PMINSW`/`PMINUB`, `PMAXSW`/`PMAXUB` |
+| `sse2_ram_saturating_add_<lanes>(a, b)`, `sse2_ram_saturating_subtract_<lanes>(a, b)` | 8- and 16-bit lanes | `PADDSB/W`/`PADDUSB/W`, `PSUBSB/W`/`PSUBUSB/W` |
+| `sse2_ram_broadcast_<lanes>(x)`, `sse2_ram_insert_<lanes>(v, i, x)` | all | a short run of moves (`MOVD`/`MOVQ`, `PUNPCK*`, `PSHUFD`) |
+| `sse2_ram_extract_<lanes>(v, i)` | all | one load of lane `i` |
 
-```
-fn process_buffer(buf: buf(R, normal, int32, 100), len: int) -> atom proc[mem(normal)] {
-    elements_per_vector: int <- get_sve_elements_int32();
-    full_vectors: int <- len / elements_per_vector;
-    remainder: int <- len % elements_per_vector;
-    process_full_vectors(buf, 0, full_vectors, elements_per_vector);
-    case remainder > 0 of {
-        false -> :ok;
-        true -> {
-            remainder_pred: Pred <- create_pred_true(remainder);
-            vec: VecInt32 <- sve.load_vector_int32(&buf[full_vectors * elements_per_vector], Some(remainder_pred));
-            // ... process remainder ...
-            :ok
-        }
-    }
-}
+SSE2 has no NOT (use `sse2_ram_andnot` with an all-ones operand, or `sse2_ram_xor`), no select (combine `and`, `andnot` and `or`), no 8-, 32- or 64-bit multiply, no 64-bit compare, no unsigned greater-than, and min and max for `int16` and `uint8` lanes only. Those functions do not exist. `sse2_ram_add` and `sse2_ram_subtract` wrap.
 
-fn process_full_vectors(buf: buf(R, normal, int32, 100), i: int, count: int, elems: int) -> atom proc[mem(normal)] {
-    case i < count of {
-        false -> :ok;
-        true -> {
-            offset: int <- i * elems;
-            vec: VecInt32 <- sve.load_vector_int32(&buf[offset], Some(create_pred_true(elems)));
-            // ... process vector ...
-            process_full_vectors(buf, i + 1, count, elems)
-        }
-    }
-}
-```
+#### 21.2.4 PIE Functions
 
-**Runtime Vector Length Detection:**
+| Function | Lane types | Instruction |
+| --- | --- | --- |
+| `pie_ram_add_<lanes>(a, b)`, `pie_ram_subtract_<lanes>(a, b)` | all | `EE.VADDS.S8/S16/S32`, `EE.VSUBS.S8/S16/S32` (**saturate**) |
+| `pie_ram_multiply_<lanes>(a, b)` | `int8x16`, `int16x8` | `EE.VMUL.S8/S16` with the shift register SAR at 0 (low bits) |
+| `pie_ram_and_<lanes>(a, b)`, `pie_ram_or_<lanes>(a, b)`, `pie_ram_xor_<lanes>(a, b)` | all | `EE.ANDQ`, `EE.ORQ`, `EE.XORQ` |
+| `pie_ram_not_<lanes>(a)` | all | `EE.NOTQ` |
+| `pie_ram_equal_<lanes>(a, b)`, `pie_ram_greater_<lanes>(a, b)` | all | `EE.VCMP.EQ.S8/S16/S32`, `EE.VCMP.GT.S8/S16/S32` (signed) |
+| `pie_ram_min_<lanes>(a, b)`, `pie_ram_max_<lanes>(a, b)` | all | `EE.VMIN.S8/S16/S32`, `EE.VMAX.S8/S16/S32` |
+| `pie_ram_broadcast_<lanes>(x)`, `pie_ram_insert_<lanes>(v, i, x)` | all | a short run of moves (the value repeated over a word, `EE.MOVI.32.Q`) |
+| `pie_ram_extract_<lanes>(v, i)` | all | one load of lane `i` |
 
-At program startup, the runtime:
+**`pie_ram_add` and `pie_ram_subtract` saturate.** The chip's only add and subtract are the saturating ones, so a lane that overflows holds the lane type's limit (`pie_ram_add_int8x16` of 100 and 100 is 127), where `neon_ram_add` and `sse2_ram_add` wrap. There is therefore no `pie_ram_saturating_add`: it would be a second name for the same instruction. The chip's lane arithmetic and compares are signed, so the first slice has the three signed lane types only; it has no 32-bit multiply and no select.
 
-1. **Hardware Detection**: Checks `ID_AA64ZFR0_EL1` register for SVE support
-2. **Vector Length Query**: Reads `ZCR_EL1.LEN` to determine maximum vector length
-3. **Vector Length Configuration**: Configures `ZCR_EL1` to enable SVE with desired vector length
-4. **Predicate Length**: Sets predicate length to match vector length
-5. **Runtime Constants**: Caches vector length values for efficient queries
+#### 21.2.5 Values In and Out
 
-**SVE Register Specifications:**
+A vector is made from lane values and read back one lane at a time: `broadcast(x)` puts `x` in every lane, `insert(v, i, x)` returns `v` with lane `i` replaced, `extract(v, i)` returns lane `i`. The index `i` of `insert` and `extract` is an integer literal from 0 to the lane count minus 1, and lane 0 is the lowest lane. Vector literals and a constructor from all lanes at once are not yet implemented. Data in memory is moved a vector at a time by the five memory functions below; §4.7.3 gives the places a vector value may be.
 
-**ID_AA64ZFR0_EL1 (AArch64 SVE Feature Register 0):**
+**Memory functions.** For every lane type of each set (NEON and SSE2: the eight lane types of §4.7.1; PIE: its three), with `T` the lane type, `S` a memory space and `<lanes>` as above:
 
-The `ID_AA64ZFR0_EL1` register provides information about SVE feature support:
+| Function | Operands | Result | Effect |
+| --- | --- | --- | --- |
+| `<set>_load_buffer_<lanes>(b, i)` | `b`: `buf(L, S, T, N)` or `buf_view(L, S, T, N)`; `i`: `int64`, an element index | the vector type | `mem(S)`, as `read_buf` |
+| `<set>_store_buffer_<lanes>(b, i, v)` | the same `b` and `i`; `v`: the vector type | `atom` | `mem(S)`, as `write_buf` |
+| `<set>_load_list_<lanes>(xs)` | `xs`: `List[T, mem(S)]` | the vector type | `mem(S)` |
+| `<set>_drop_list_<lanes>(xs)` | `xs`: `List[T, mem(S)]` | `List[T, mem(S)]` | `mem(S)` |
+| `<set>_to_list_<lanes>(b, n)` | `b`: a buffer or a view as above; `n`: `int64` | `List[T, mem(S)]`, `S` the buffer's space | `mem(S)` |
 
-```
-ID_AA64ZFR0_EL1 Register Layout:
-┌─────────────────────────────────────────────────────────────┐
-│ 63:60 │ 59:56 │ 55:52 │ 51:48 │ 47:44 │ 43:40 │ 39:36 │ 35:32 │
-│ SVEVer│ F64MM │ F32MM │ I8MM  │ SM4   │ SM3   │ SHA3  │ BF16  │
-└─────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────┐
-│ 31:28 │ 27:24 │ 23:20 │ 19:16 │ 15:12 │ 11:8  │ 7:4   │ 3:0   │
-│ BitPerm│ BF16  │ AES   │ SVE2  │ SVE   │ Reserved │ Reserved │ Reserved │
-└─────────────────────────────────────────────────────────────┘
-```
+- **The element type is the lane type, exactly.** `neon_load_buffer_int32x4` needs `int32` elements, whatever the width of another type: a `uint32` or an `int16` buffer, or a `float32` buffer, is E2003. Nothing is converted. An operand that is neither a buffer, a view nor (for `load_list` and `drop_list`) a list is E2003 too.
+- **Buffers and views.** `load_buffer(b, i)` is the vector of elements `i` to `i + lanes - 1` of `b`, lane 0 being element `i`; `store_buffer(b, i, v)` writes the lanes of `v` to those elements. A view is used exactly as a buffer, and its own length is the bound. The index and the count are ordinary `int64` expressions. `store_buffer` changes the elements `i` to `i + lanes - 1` and no others.
+- **Bounds.** The whole vector must lie inside the buffer or view: the access is in range when the element count is at least `lanes` and `i <= count - lanes`, both compared unsigned, so a negative index fails with the rest, and every access to a buffer of fewer elements than `lanes` fails. `to_list` is in range when `n <= count` (a negative `n` fails as well); `n = 0` gives the empty list. A failure is the failure of an out-of-range `read_buf` or `write_buf`: inside an actor the actor ends with `(:explicit, :buf_bounds)` and its supervisor handles it (failure report `reason_tag 4`); in `main` the runtime aborts with "buffer index out of bounds" and status 71. The check is made before anything is read, written or allocated.
+- **Lists.** `load_list(xs)` is the vector of the first `lanes` elements of `xs`, lane 0 being the first element; **a lane past the end of the list is 0**, and the empty list gives the zero vector. `drop_list(xs)` is `xs` without its first `lanes` elements, and the empty list when `xs` has that many or fewer. `drop_list` **shares the storage of `xs` and changes nothing**: `xs` is unchanged (its length and elements are as before), and a later `prepend` to the dropped list leaves `xs` intact. Both are O(1), so a loop of `load_list` and `drop_list` walks a list in time proportional to its length; `length(xs)` says how many of the last vector's lanes are elements. They do not depend on how the list was built (by `prepend`, `map`, `filter`, `fast_map`, a literal or `to_list`).
+- **`to_list` copies.** `to_list(b, n)` is a new list of the first `n` elements of `b`. It shares nothing with `b`: writing `b` afterwards does not change the list. The list is a frame allocation of the function that calls `to_list`, like every list result, and may be returned from it. A program fills a list with the results of vector arithmetic by storing the result vectors into a buffer with `store_buffer` and calling `to_list` once.
+- **Atomic and device buffers are refused.** A buffer or view of the `atomic` or `device` space is E2003 (`<name> is not offered on a buffer of the atomic|device space in this version`): those spaces have access rules of their own that a 16-byte access does not keep.
+- **The memory operand is a typed name.** The buffer, view or list operand must be a name with a declared type: `load_list(drop_list(xs))` is refused; bind the dropped list to a name first (`rest: List[int32, mem(normal)] <- drop_list(xs)`).
+- **Effects.** A memory function is used in a `sequence` that declares the `mem(S)` of its buffer or list (and only the effects something directly in it needs, E3010).
+- **No alignment is assumed.** On the ESP32-S3 the load and store functions move the 16 bytes in units of the lane width and use no 128-bit load or store instruction (the chip's aligned forms force the address down to a 16-byte boundary, and a buffer element or a list position is not 16-byte aligned); only the arithmetic on the loaded value uses the vector unit there.
 
-**Key Fields:**
+The loops that use these functions, with worked examples, are in `docs/direct-vector-functions.md` ("Working through data in memory"); the mechanism and the reasons are in `direct_vector_functions_design.md` §12 and §13.
 
-- **SVE [3:0]**: SVE architecture version (0x1 = SVE supported)
-- **SVE2 [19:16]**: SVE2 architecture version (0x1 = SVE2 supported)
-- **F64MM [59:56]**: F64MM (64-bit floating-point matrix multiplication) support
-- **F32MM [55:52]**: F32MM (32-bit floating-point matrix multiplication) support
-- **I8MM [51:48]**: I8MM (8-bit integer matrix multiplication) support
+#### 21.2.6 Errors
 
-**SVE Detection Pseudocode:**
-
-```pseudocode
-// Read ID_AA64ZFR0_EL1 register
-MRS ID_AA64ZFR0_EL1, ID_AA64ZFR0_EL1
-
-// Check if SVE is supported (bits [3:0] != 0)
-if (ID_AA64ZFR0_EL1[3:0] != 0) then
-    SVE_SUPPORTED = true
-    SVE_VERSION = ID_AA64ZFR0_EL1[3:0]
-    
-    // Check SVE2 support (bits [19:16] != 0)
-    if (ID_AA64ZFR0_EL1[19:16] != 0) then
-        SVE2_SUPPORTED = true
-        SVE2_VERSION = ID_AA64ZFR0_EL1[19:16]
-    end if
-else
-    SVE_SUPPORTED = false
-    // SVE not available, fall back to NEON
-end if
-```
-
-**ZCR_EL1 (SVE Control Register for EL1):**
-
-The `ZCR_EL1` register controls SVE vector length configuration:
+- **E2003, E2005.** A wrong operand type (for example a `neon_int16x8` given to `neon_ram_add_int32x4`) or a wrong number of arguments (`<name> expects N argument(s)`), as for every builtin. A comparison returns the operands' type, so `neon_ram_equal_int32x4` returns a `neon_int32x4`. For the memory functions (§21.2.5) the E2003 messages are:
+  - `<name> takes a buf or a buf_view of <lane> elements: the element type is the lane type, exactly; got <type>`: `load_buffer`, `store_buffer` or `to_list` on a buffer or view of another element type, or on a list;
+  - `<name> takes a List[<lane>, mem(S)]: the element type is the lane type, exactly; got <type>`: `load_list` or `drop_list` on a list of another element type, or on a buffer;
+  - `<name> is not offered on a buffer of the atomic|device space in this version`: a buffer or view of the `atomic` or `device` space;
+  - a memory operand that is not a name with a declared type (the result of a call used directly as the buffer or list) is E2003 as well; bind it to a name first.
+- **E2234.** A name with the three parts of a vector function's name whose set has no such instruction or no such lanes (`sse2_ram_multiply_int32x4`, `pie_ram_add_int64x2`, `sse2_ram_not_int8x16`) is not a function: `'<name>' is not a vector function: <SET> has no single instruction for <operation> on <lanes> lanes, and a vector function is never built from other instructions` or `... <SET> has no <lanes> vectors`. Raised by the type checker on every target.
+- **E2229.** The lane index of `extract` or `insert` is not an integer literal from 0 to the last lane: `<name>: the lane index must be an integer literal from 0 to <last lane>`. Raised before emit on every target, at the function's declaration.
+- **E2228.** A vector type is part of a sum type or a function type, the element type of a collection, or the argument of `ref(..)`, `ref?(..)` or `buf(..)`. Raised before emit on every target, at the function's declaration (§4.7.3); a vector in a tuple or a record field is accepted. The message begins `module '<module>', function '<function>': the vector type '<type>' is part of the type '<whole type>': `. For a sum type the message names the sum type; for a function type `a function value that takes or returns a vector is not offered in this version`; for `ref`, `ref?` and `buf` `a vector may be the whole type, an element of a tuple or a field of a record, and nothing else in this version`; for a tuple or record holding a vector as the element type of a list or other collection `a tuple or record that holds a vector is not offered as the element type of a list or of another collection in this version. Keep the lanes in a List[<lane type>, mem(S)] and load it a vector at a time with <set>_load_list_<lanes>`. For a list of vectors the message is `the vector type '<vt>' is part of the type '<type>': a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List[<lane type>, mem(S)] and load it a vector at a time with <set>_load_list_<lanes>`: this refusal is permanent.
+- **E2401.** A message type that can reach another machine holds a vector, found by the type checker at the `encode` or `decode` call: `encode of (neon_int32x4, int64): component neon_int32x4 at () is a NEON vector type: a vector belongs to one instruction set, so a message that can reach another machine cannot carry it. Send its lanes as int32 values, or as a List[int32, mem(S)] (direct_vector_functions_design.md §13)`.
+- **E2003 on a comparison.** A comparison operator on a vector, or on a tuple or record that holds one: `comparison operator == is not defined on the vector type neon_int32x4: a vector function is one instruction, and no instruction of NEON compares two vectors to one boolean. Compare the lanes with neon_ram_equal_int32x4, which gives a vector with each lane all ones or zero, and read them with neon_ram_extract_int32x4`; for an aggregate `comparison operator != is not defined on {x : int64, v : neon_int32x4}, which holds the vector type neon_int32x4: no instruction compares two vectors to one boolean, and a tuple or record is not compared as a whole. Compare its other parts one by one. Compare the lanes with ...`.
+- **E2220.** The function's instruction set is not the compiler's target's. Raised through the emitter, before any assembly is written, by the check that rejects device constructs on a hosted target:
 
 ```
-ZCR_EL1 Register Layout:
-┌─────────────────────────────────────────────────────────────┐
-│ 63:4  │ 3:0 │
-│ Reserved│ LEN │
-└─────────────────────────────────────────────────────────────┘
+module '<module>', function '<function>': the vector function '<name>' cannot be compiled for <target>: <name> is a NEON|an SSE2|a PIE function and <what the target has>. <SET> functions compile for <targets>. A vector function is never lowered to another instruction set or to scalar code
 ```
 
-**LEN Field (bits [3:0]):**
+| Compiler | `<what the target has>` |
+| --- | --- |
+| `apple_silicon_mac`, `linux_aarch64` | this compiler's instruction set is NEON |
+| `linux_x86_64` | this compiler's instruction set is SSE2 |
+| `ESP32-S3_raw` | this compiler's instruction set is PIE (the ESP32-S3's vector instructions) |
+| `STM32-L476RG_raw` | this target's processor has no vector unit |
+| `x86_64-pc_uefi` | the x86_64-pc_uefi compiler has no lowering for vector functions yet (its processor has SSE2) |
 
-The LEN field specifies the maximum vector length:
+`<targets>` is `apple_silicon_mac and linux_aarch64` for NEON, `linux_x86_64` for SSE2 and `ESP32-S3_raw` for PIE.
 
-| LEN Value | Vector Length (bits) | Vector Length (bytes) | Description |
-|-----------|---------------------|----------------------|-------------|
-| 0b0000 | 128 | 16 | Minimum vector length (always supported) |
-| 0b0001 | 256 | 32 | 256-bit vectors |
-| 0b0010 | 512 | 64 | 512-bit vectors |
-| 0b0011 | 1024 | 128 | 1024-bit vectors |
-| 0b0100 | 2048 | 256 | 2048-bit vectors (future) |
-| 0b0101-0b1111 | Reserved | - | Reserved for future use |
+| Compiler | `neon_` | `sse2_` | `pie_` |
+| --- | --- | --- | --- |
+| `apple_silicon_mac`, `linux_aarch64` | accepted | E2220 | E2220 |
+| `linux_x86_64` | E2220 | accepted | E2220 |
+| `ESP32-S3_raw` | E2220 | E2220 | accepted |
+| `STM32-L476RG_raw`, `x86_64-pc_uefi` | E2220 | E2220 | E2220 |
 
-**Vector Length Configuration:**
+A direct vector function is not allowed in the function of a `fast_map`, `fast_filter` or `fast_reduce` (§5.6.4: the function must be lane-pure, E4059).
 
-The runtime configures SVE vector length as follows:
+#### 21.2.7 Not Yet Implemented
 
-```pseudocode
-// Read current ZCR_EL1 configuration
-MRS ZCR_EL1, ZCR_EL1
+- AVX2 (`avx2_`, 256-bit types): waits on the Linux x86-64 AVX2 chip-group compiler. AVX-512 (`avx512_`, 512-bit types, mask registers): likewise. No names are registered.
+- SVE (§21.1): waits on the Apple Silicon M4-and-later chip-group compiler.
+- SSE2 functions on `x86_64-pc_uefi`: rejected with E2220.
+- Floating-point lanes (`float32x4`, `float64x2`); PIE unsigned lanes.
+- Vector literals and a constructor from all lanes.
+- A vector behind `ref`, `ref?` or `buf`; a tuple or record holding a vector as the element type of a list or other collection; vectors in trait method signatures, in FFI signatures and in the state of a Supervisor. A vector as the element type of a list is refused by design and is not on this list (§4.7.3).
+- On the ESP32-S3, the chip's aligned 128-bit load and store used by the **memory functions** where a buffer or list position is found to be 16-byte aligned (the memory functions are moves in units of the lane width today; the `register_` forms of §21.2.8 do use the aligned access when their addresses are aligned).
+- `to_list` on the boards makes its result in one frame block; a result in several blocks, as `map` makes it, is not implemented.
+- A list builder filled a vector at a time, and a function that maps a list through a program function from vector to vector.
+- Memory functions on a buffer or view of the `atomic` or `device` space (E2003), and with a memory operand that is not a typed name.
+- Vector values held in vector registers outside a kernel (a vector register class, vector arguments in registers, vectors kept between statements): today every `ram_` value is a 16-byte block in the frame. Inside a kernel (§21.2.8) the values are in registers.
+- A reducing whole-loop function (`<set>_register_reduce_buffer_<lanes>`): designed, not implemented, not a name (E2007).
+- Whole-loop functions over lists (the `register_` forms take buffers).
+- Kernel operations that change the lane type (widening, narrowing).
+- Further instructions (shifts, widening and narrowing, pairwise and across-lane adds, shuffles, table lookups, absolute value, negate, and others), and the startup check that stops a program using an instruction set the chip lacks.
 
-// Query maximum supported vector length
-MAX_LEN = ZCR_EL1[3:0]
+#### 21.2.8 Register Forms: Kernels, Fused Functions and Whole-Loop Functions
 
-// Configure vector length (use maximum supported)
-// This enables SVE and sets vector length
-ZCR_EL1[3:0] = MAX_LEN
+**Status (2026-12-26): written, not yet verified by trials** (the trials are written: `trials/<set>_vector_register_addition` and `trials/error_enforcement_addition/<set>_vector_register_errors_trial` for `<set>` in `neon`, `sse2`, `pie`). Design and reasons: `direct_vector_functions_design.md` §14. Guide: `docs/direct-vector-functions.md` ("Whole loops over buffers", "One operation between buffers").
 
-// Write ZCR_EL1 register
-MSR ZCR_EL1, ZCR_EL1
+**Naming.** Every vector function name carries exactly one marker after the set prefix: `ram_` (the vector value is held in memory, §21.2.1 to §21.2.5) or `register_` (the work stays in the vector registers). The `register_` names are of three kinds:
 
-// Vector length is now configured
-// VL_B (vector length in bytes) = 16 * (2^MAX_LEN)
-VL_B = 16 * (1 << MAX_LEN)
+```
+<set>_register_<operation>_<lanes>                  a kernel operation (inside a kernel only)
+<set>_register_<operation>_buffers_<lanes>          a fused function
+<set>_register_map_buffer_<lanes>                   a whole-loop function
+<set>_register_map2_buffer_<lanes>                  a whole-loop function over two sources
 ```
 
-**Vector Length Query Functions:**
+A bare name without a marker (`neon_add_int8x16`) is not a function (E2234, which names both marked forms). The memory functions and the vector type names carry no marker.
 
-The runtime provides functions to query configured vector length:
+**Fused functions.** `<set>_register_<operation>_buffers_<lanes>(out, oi, a, ai, b, bi)` returns `atom`; `<set>_register_not_buffers_<lanes>(out, oi, a, ai)` (NEON and PIE; SSE2 has no `not`). A fused function exists for each two-operand operation (`add`, `subtract`, `multiply`, `and`, `or`, `xor`, `andnot` on SSE2, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`) wherever the `ram_` function exists in that set and lane type; any other name of this shape is E2234. `out`, `a` and `b` are buffers or buffer views whose element type is the lane type, exactly; `oi`, `ai`, `bi` are `int64` element indexes. It applies the one instruction to the lanes of `a` from element `ai` and of `b` from element `bi` and stores the result in `out` from element `oi`. The three ranges are checked as for `load_buffer` (`count >= lanes` and `index <= count - lanes`, unsigned, so a negative index fails), **all before anything is written**; a failure is the out-of-range failure of `read_buf` (`:buf_bounds`; in `main` the abort with status 71). `out` may be `a` or `b`: both operands are loaded before the store, so any overlap gives the result of the operands as they were. Effect: `mem(S)` of each buffer's space. Atomic and device buffers are E2003. No frame block is allocated and nothing is called.
 
-```pseudocode
-// Query vector length in bytes
-function get_sve_vector_length_bytes() -> int:
-    // Read ZCR_EL1.LEN
-    MRS ZCR_EL1, ZCR_EL1
-    LEN = ZCR_EL1[3:0]
-    // Return VL_B = 16 * (2^LEN)
-    return 16 * (1 << LEN)
+**Whole-loop functions.**
 
-// Query vector length in bits
-function get_sve_vector_length_bits() -> int:
-    return get_sve_vector_length_bytes() * 8
-
-// Query number of elements for int32
-function get_sve_elements_int32() -> int:
-    VL_B = get_sve_vector_length_bytes()
-    // int32 is 4 bytes, so elements = VL_B / 4
-    return VL_B / 4
+```
+<set>_register_map_buffer_<lanes>(out, src, n, f[, values...])      -> int64
+<set>_register_map2_buffer_<lanes>(out, a, b, n, f[, values...])    -> int64
 ```
 
-**Hardware Constraints:**
+`f` is the **kernel**: for `map`, `fn(v: <vector>[, c: <lane type>...]) -> <vector>`; for `map2`, two vector parameters. The function applies `f` to every whole vector of the first `n` elements, in vector registers, and returns the number of elements it processed, `n - n % lanes`. The generated loop has no Silica recursion, no frame block, no call and no allocation. Effect: `mem(S)` of each buffer's space.
 
-- **Minimum Vector Length**: All SVE implementations support at least 128-bit vectors (LEN=0)
-- **Maximum Vector Length**: Hardware-dependent, determined by reading ZCR_EL1.LEN
-- **Vector Length Granularity**: Vector length must be a multiple of 128 bits
-- **Runtime Constant**: Vector length cannot be changed after program startup
-- **Per-Core Configuration**: ZCR_EL1 is per-core, but Silica runtime ensures consistent configuration across all cores
+- **Tail.** Elements `n - n % lanes` to `n - 1` are neither read nor written; the caller finishes them with ordinary code.
+- **Bounds.** `0 <= n <= count` of every buffer or view, checked once before the loop with one unsigned compare each (a negative `n` fails), else the out-of-range failure; nothing is written first.
+- **Overlap.** `out` may be the same buffer or view as a source (the same address): each vector is loaded before it is stored at the same index. Otherwise `out` lies at least `n` elements from each source, in either direction; if it does not, the call takes the out-of-range failure before anything is written.
+- **Element types.** `out` and the sources have the lane type of the function's name, exactly (E2003 otherwise). No function changes a lane type.
+- **Argument counts.** `map_buffer` takes `out, src, n, f` and one value for each further parameter of `f`; `map2_buffer` takes `out, a, b, n, f` and the further values; any other count is E2005 (`<name> expects 4 arguments (out, src, n, function), then one value for each further parameter of the function`; `5 arguments (out, a, b, n, function), ...` for `map2`; `6 arguments (out, out index, a, a index, b, b index)` and `4 arguments (out, out index, a, a index)` for a fused function and `not`).
 
-**SVE2 Feature Support:**
+**The kernel.** `f` must be visible where the function is called: a function literal, a function of the same module, or an `inline_fn` of another module, as `fast_map` requires; a function held in a binding, a parameter or a record is not (E4059). Its body is built only from:
 
-SVE2 extends SVE with additional features. The runtime detects SVE2 support and exposes SVE2-specific features:
+- its vector parameters;
+- **kernel operations** `<set>_register_<operation>_<lanes>` of the same set and lane type, with the operands and result of the `ram_` function of the same operation and the same one instruction, working on registers: `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, each where the `ram_` function exists (`select` on NEON only; `extract` and `insert` have no register form). Nothing is chosen by the compiler and nothing is synthesised: `neon_register_add` is `ADD`, `neon_register_saturating_add` is `SQADD`, `sse2_register_min_uint8x16` is `PMINUB`, `pie_register_add` is `EE.VADDS` (and saturates);
+- constants `<set>_register_broadcast_<lanes>(c)` where `c` is a literal or a **further value** of the lane type: either a name of the enclosing function used by a function literal (the compiler passes it after the literal; the rule of E1072 does not apply, because the function is not held as a value), or a further parameter of a named kernel, given after the function in the call (`neon_register_map_buffer_int8x16(out, src, n, scale_and_shift, k, c)`). Every constant is loaded into a register once, before the loop; identical constants share one register; a captured vector is E4059;
+- bindings of the above, and calls of functions that can be seen through (functions of the module, `inline_fn` functions of other modules) whose bodies are built the same way.
 
-**SVE2 Detection:**
+**Registers.** A kernel holds its loaded vectors, its constants and its intermediate values in the set's vector registers together (a result overwrites a register only when nothing reads it afterwards):
 
-```pseudocode
-// Read SVE feature register
-MRS ID_AA64ZFR0_EL1, ID_AA64ZFR0_EL1
-SVE2_FIELD = ID_AA64ZFR0_EL1[19:16]
+| Set | Registers for a kernel |
+| --- | --- |
+| NEON | 16 (`V16` to `V31`) |
+| SSE2 | 8 (`xmm8` to `xmm15`) |
+| PIE | 7 (`q1` to `q7`) |
 
-// Check SVE2 support
-if SVE2_FIELD != 0:
-    SVE2_SUPPORTED = true
-    SVE2_VERSION = SVE2_FIELD
-else:
-    SVE2_SUPPORTED = false
-end if
-```
+A kernel that needs more is **E2220**: `the kernel of <name> holds N vectors at once (P loaded, C constants, T intermediate values) and <SET> has M vector registers for a kernel: use fewer different constants, or split the work into two whole-loop calls`.
 
-**SVE2 Features Exposed:**
+**Per-set availability.** The kernel operations and fused functions are those of the `ram_` tables of §21.2.2 to §21.2.4: NEON has all; SSE2 has no `not`, no `select`, no 8-, 32- or 64-bit multiply, no unsigned `greater`, and `min` and `max` only for `int16x8` and `uint8x16`; PIE has signed lanes only, no `saturating_add`, `saturating_subtract`, `andnot` or `select`, `multiply` on `int8x16` and `int16x8` only, and its `add` and `subtract` saturate (so `pie_register_add_int8x16` of 100 and 100 is 127 where `neon_register_add_int8x16` gives -56).
 
-When SVE2 is supported, Silica exposes the following SVE2-specific features:
+**ESP32-S3.** The loop and each fused function test the buffer addresses (once before the loop, for the loop); when all are on a 16-byte boundary the chip's 128-bit load and store (`ee.vld.128.ip`, `ee.vst.128.ip`) are used, and otherwise the 16 bytes move between each buffer and its vector register in units of the lane width with ordinary instructions. The arithmetic is on the vector unit in both cases, and the result is the same.
 
-- **SVE2 Crypto Extensions**: Hardware-accelerated cryptographic operations (if supported via `ID_AA64ZFR0_EL1` crypto fields)
-- **SVE2 Bitwise Operations**: Enhanced bitwise manipulation operations
-- **SVE2 Integer Operations**: Additional integer arithmetic operations
-- **SVE2 Permutation Operations**: Advanced data permutation and rearrangement operations
+**Errors.**
 
-**Hardware Variation:**
+- **E4059** (kernel pass, every target), for anything a kernel may not contain: `function '<caller>': <whole-loop function>: the kernel uses <what> is not allowed in a whole-loop kernel: a kernel is built from the <set>_register_ operations of <lanes> on its parameters and on <set>_register_broadcast_<lanes> constants (a literal, or a value given after the function)`, where `<what>` names a `ram_` function (`'neon_ram_add_int8x16', which keeps its vector in memory; inside a kernel write neon_register_add_int8x16. It`), `extract` or `insert`, a memory function, a fused or whole-loop function, a kernel operation of another set or lane type, a scalar operation (`the operation 'add' (not a vector operation), which`), `'case'`, a call that cannot be seen through, or a name that is neither a parameter nor a binding (a captured vector). When the function itself cannot be seen: `function '<caller>': <whole-loop function>: the function passed cannot be seen from here (a function value held in a binding, a parameter or a record cannot be looked into). A whole-loop function runs its function as generated code in the vector registers, so the function must be visible where it is passed: a function literal, a function of this module or an inline_fn of another module`.
+- **E2234**, a kernel operation outside a kernel: `function '<f>': '<set>_register_<op>_<lanes>' is a register form: it works in the vector registers and can only be used inside the function passed to a <set>_register_ whole-loop function; outside one, write <set>_ram_<op>_<lanes>, which keeps its vector in memory`; an ordinary function that calls a kernel function: `function '<g>' uses '<f>', which is a kernel: its body is built from <set>_register_ operations, so it can only be passed to a whole-loop function (or called by another kernel)`; a bare unmarked name: `'neon_add_int8x16' is not a vector function: write neon_ram_add_int8x16 for a vector value held in memory, or neon_register_add_int8x16 inside the function passed to a neon_register_ function`; an operation the set lacks (`sse2_register_not_buffers_int8x16`, `sse2_register_multiply_buffers_int32x4`).
+- **E2003, E2005.** As above; **E2220** also for every `register_` function on a target without the set (as for a `ram_` function, §21.2.6) and for the register budget.
+- **E2007.** `<set>_register_reduce_buffer_<lanes>` is not implemented and is not a name: `unknown function: <name>`.
 
-Different AArch64 implementations may have varying SVE/SVE2 support:
-
-- **SVE Only**: Some implementations support SVE but not SVE2
-- **SVE2 Full**: Some implementations support full SVE2 feature set
-- **SVE2 Partial**: Some implementations support SVE2 with limited feature subsets
-- **Vector Length Variation**: Maximum vector length varies (128, 256, 512, or 1024 bits)
-
-**Fallback Strategy:**
-
-If SVE is not available:
-- The runtime falls back to NEON (fixed-width SIMD) operations
-- SVE vector types are emulated using NEON 128-bit vectors
-- Scalable operations are implemented using fixed-width NEON operations with loop unrolling
-
-**Vector Length Constraints:**
-
-- **Minimum**: 128 bits (16 bytes) - all SVE implementations support at least 128-bit vectors
-- **Maximum**: Hardware-dependent (typically 256, 512, or 1024 bits)
-- **Granularity**: Vector length must be a multiple of 128 bits
-- **Runtime Limit**: Program cannot change vector length after startup
-
-**Vector Length Change Behavior:**
-
-SVE vector length is determined at program startup and remains constant throughout program execution. However, programs must handle scenarios where vector length may vary between different program runs or different hardware platforms.
-
-**Vector Length Stability:**
-
-Once a program starts, the vector length is fixed:
-
-- **Startup Configuration**: Vector length is configured once at program startup via `ZCR_EL1.LEN`
-- **Runtime Constant**: Vector length does not change during program execution
-- **Per-Program**: Each program instance has its own vector length configuration
-- **Cross-Core Consistency**: All cores in a program use the same vector length (runtime ensures consistency)
-
-**Vector Length Variation Between Runs:**
-
-Different program runs may have different vector lengths:
-
-- **Hardware Variation**: Different hardware platforms may support different maximum vector lengths
-- **OS Configuration**: Operating system may configure different vector lengths for different programs
-- **Runtime Detection**: Program must query vector length at runtime, not assume a specific value
-- **Adaptive Code**: Programs should be written to adapt to any supported vector length
-
-**Handling Variable Vector Lengths:**
-
-Programs must be written to handle variable vector lengths gracefully:
-
-```silica
-use module arch.sve
-
-fn adaptive_vector_processing(data: *int32, len: int) -> atom proc[mem(normal)] {
-    elements_per_vector: int <- get_sve_elements_int32();
-    full_vectors: int <- len / elements_per_vector;
-    remainder: int <- len % elements_per_vector;
-    process_vectors(data, 0, full_vectors, elements_per_vector);
-    process_remainder(data, full_vectors, elements_per_vector, remainder)
-}
-
-fn process_vectors(data: *int32, i: int, count: int, elems: int) -> atom proc[mem(normal)] {
-    case i < count of {
-        false -> :ok;
-        true -> {
-            offset: int <- i * elems;
-            vec: VecInt32 <- sve.load_vector_int32(&data[offset], Some(create_pred_true(elems)));
-            // ... process vector ...
-            process_vectors(data, i + 1, count, elems)
-        }
-    }
-}
-
-fn process_remainder(data: *int32, full_vectors: int, elems: int, remainder: int) -> atom proc[mem(normal)] {
-    case remainder > 0 of {
-        false -> :ok;
-        true -> {
-            remainder_pred: Pred <- create_pred_true(remainder);
-            vec: VecInt32 <- sve.load_vector_int32(&data[full_vectors * elems], Some(remainder_pred));
-            // ... process remainder ...
-            :ok
-        }
-    }
-}
-```
-
-**Vector Length Query Performance:**
-
-Querying vector length has minimal overhead:
-
-- **Cached Value**: Runtime caches vector length at startup, queries are O(1) lookups
-- **No Register Access**: Queries do not require reading `ZCR_EL1` register (cached value used)
-- **Fast Lookup**: Vector length queries typically take < 1 cycle (cached value access)
-
-**Vector Length Impact on Program Behavior:**
-
-Vector length affects program behavior in predictable ways:
-
-- **Element Count**: Number of elements processed per vector operation scales with vector length
-- **Remainder Handling**: Remainder size varies with vector length (smaller remainders for larger vectors)
-- **Performance**: Larger vector lengths provide better performance for data-parallel operations
-- **Memory Alignment**: Programs should align data to vector length boundaries for optimal performance
-
-**Vector Length Change Detection:**
-
-Programs can detect if vector length changes between runs:
-
-```silica
-use module arch.sve
-
-// Store expected vector length (from previous run or configuration)
-expected_elements: int <- 16;  // Expected elements per vector
-
-fn check_vector_length() -> boolean proc[] {
-    actual_elements: int <- get_sve_elements_int32();
-    case actual_elements != expected_elements of {
-        true -> false;
-        false -> true
-    }
-}
-```
-
-**Vector Length Adaptation Strategies:**
-
-Programs should use adaptive strategies to handle variable vector lengths:
-
-- **Runtime Query**: Always query vector length at runtime, never assume a specific value
-- **Dynamic Calculation**: Calculate element counts and remainders dynamically based on queried vector length
-- **Predicate-Based Remainder**: Use predicates to handle remainder elements regardless of remainder size
-- **Cache-Aware Alignment**: Align data to vector length boundaries for optimal cache performance
-
-**Vector Length Performance Characteristics:**
-
-| Vector Length | Elements (int32) | Performance Impact | Cache Alignment | Remainder Handling |
-|--------------|-----------------|-------------------|----------------|-------------------|
-| 128 bits | 4 elements | Baseline | 16-byte aligned | Common (small vectors) |
-| 256 bits | 8 elements | ~2x improvement | 32-byte aligned | Less common |
-| 512 bits | 16 elements | ~4x improvement | 64-byte aligned (cache line) | Rare |
-| 1024 bits | 32 elements | ~8x improvement | 128-byte aligned | Very rare |
-
-**Performance Characteristics:**
-
-- **Vectorization Efficiency**: Larger vector lengths provide better performance for data-parallel operations
-- **Predicate Overhead**: Predicate operations have minimal overhead (hardware-supported)
-- **Remainder Handling**: Processing remainder elements requires additional predicate operations
-- **Cache Effects**: Vector operations benefit from cache line alignment (64-byte cache lines)
-- **Vector Length Scaling**: Performance scales approximately linearly with vector length for data-parallel workloads
-
-**Example: Vector Length Query**
-
-```silica
-use module arch.sve
-
-fn demonstrate_vector_length() -> atom proc[] {
-    // Query vector length (runtime values, not compile-time constants)
-    vl_bytes: int <- get_sve_vector_length_bytes();
-    vl_bits: int <- get_sve_vector_length_bits();
-    elements_int32: int <- get_sve_elements_int32();
-    
-    // Use vector length for processing
-    // elements_int32 elements are processed per vector operation
-    // Program adapts to any supported vector length
-}
-```
-
-**Cross-References:**
-- See Section 21.0.1 (Capability Query Functions) for SVE feature detection
-- See Section 21.1.1 (Vector Types) for SVE vector type definitions
-- See Section 21.1.2 (Vector Operations) for SVE operation semantics
-- See Section 12.1.1.1 (AArch64 Memory Attribute Mapping) for memory alignment requirements
-
-### 21.2 NEON (Fixed-Width SIMD)
-
-#### 21.2.1 Fixed-Width Vectors
-```
-module arch.neon {
-
-    // Concrete NEON vector types (no generics)
-    pub type Vec128Int8    // 128-bit vector of int8
-    pub type Vec128Int16   // 128-bit vector of int16
-    pub type Vec128Int32   // 128-bit vector of int32
-    pub type Vec128Int64   // 128-bit vector of int64
-    pub type Vec128Float32 // 128-bit vector of float32
-    pub type Vec128Boolean    // 128-bit boolean vector
-    pub type Vec64Int8     // 64-bit vector of int8 (limited use)
-    pub type Vec64Int16    // 64-bit vector of int16 (limited use)
-    pub type Vec64Int32    // 64-bit vector of int32 (limited use)
-    pub type Vec64Float32  // 64-bit vector of float32 (limited use)
-
-    // Marker trait for NEON-supported element types is defined in vec128element.silica (stdlib)
-    // with: impl int8; impl int16; impl int32; impl int64; impl float32;
-}
-```
-
-**Note**: Silica uses concrete NEON vector types rather than generic types. Each element type has its own vector type (e.g., `Vec128Int8` for 128-bit vectors of `int8` elements). The `Vec128Element` trait marks types that can be used as NEON vector elements.
-
-#### 21.2.2 NEON Operations
-```
-module arch.neon {
-
-    // Concrete operations for each vector type
-    pub fn load_128_int32(ptr: *int32) -> Vec128Int32
-    pub fn store_128_int32(ptr: *int32, vec: Vec128Int32) -> atom
-    pub fn add_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
-    pub fn mul_128_int32(a: Vec128Int32, b: Vec128Int32) -> Vec128Int32
-    
-    // Repeat for other types: int8, int16, int64, float32
-    pub fn load_128_int8(ptr: *int8) -> Vec128Int8
-    pub fn load_128_float32(ptr: *float32) -> Vec128Float32
-    // ... (similar for all element types)
-
-    // Lane access (type-specific)
-    pub fn extract_lane_128_int32(vec: Vec128Int32, lane: int) -> int32
-    pub fn insert_lane_128_int32(vec: Vec128Int32, lane: int, value: int32) -> Vec128Int32
-    // ... (similar for all element types)
-}
-```
-
-**Note**: All NEON operations are pure runtime functions (no effects required). All NEON operations use concrete types. For each element type, there are corresponding operations (e.g., `load_128_int32` for `Vec128Int32`, `load_128_float32` for `Vec128Float32`).
+**How "inside a kernel" is decided.** A function whose body uses a kernel operation is a *kernel function*. It is accepted when its unit passes it to a whole-loop function, or it is an `inline_fn` (another unit may pass it), or another kernel function calls it; no function that is not a kernel function (or passed as one) may call it or name it. Everything else is E2234 at the function.
 
 ### 21.3 Memory Tagging Extensions (MTE)
 

@@ -1,0 +1,198 @@
+// The list loop of docs/direct-vector-functions.md: the vectors of a list are loaded with neon_load_list_int32x4, doubled, stored into a buffer with store_buffer,
+// and the list is advanced with neon_drop_list_int32x4; neon_to_list_int32x4 makes the result list. [1, 2, 3, 4, 5] gives [2, 4, 6, 8, 10] (out has 8 elements, the lanes
+// after the end of the list are zeros that to_list does not take) and a 37-element list 1..37 gives 2, 4, ..., 74 (out has 40 elements).
+// Expected exit status 0; the expected output lines are in the .scout file.
+use trial_support_int64;
+
+fn show_int32x4(v: neon_int32x4) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int32(neon_ram_extract_int32x4(v, 0));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(neon_ram_extract_int32x4(v, 1));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(neon_ram_extract_int32x4(v, 2));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(neon_ram_extract_int32x4(v, 3));
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn show_elem(x: int32) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int32(x);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn show_count(x: int64) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int64(x);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn show_word(w: string) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_string(w);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn fill_seq(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64, v: int32) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> fill_step(rm, n, b_pair, i, v)
+    }
+}
+
+fn fill_step(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64, v: int32) -> int64 {
+    (_: region(LM, normal), b: buf(LM, normal, int32, n)) <- b_pair;
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, v);
+        out: int64 <- fill_seq(rm, n, (rm, b), i + 1, v + 1)
+    produces
+        pure out
+    end
+}
+
+fn build_list(n: int32, acc: List[int32, mem(normal)]) -> List[int32, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build_step(n, acc)
+    }
+}
+
+fn build_step(n: int32, acc: List[int32, mem(normal)]) -> List[int32, mem(normal)] {
+    sequence proc[mem(normal)]
+        next: List[int32, mem(normal)] <- prepend[int32, mem(normal)](n, acc);
+        out: List[int32, mem(normal)] <- build_list(n - 1, next)
+    produces
+        pure out
+    end
+}
+
+fn add_int32(acc: int32, x: int32) -> int32 {
+    acc + x
+}
+
+fn describe(ys: List[int32, mem(normal)]) -> atom {
+    sequence proc[device_io, mem(normal)]
+        n: int64 <- length[int32, mem(normal)](ys);
+        head_value: int32 <- list_at[int32, mem(normal)](ys, 0);
+        last_value: int32 <- list_at[int32, mem(normal)](ys, n - 1);
+        sum_value: int32 <- reduce[int32, int32, mem(normal)](ys, 0, add_int32);
+        _: atom <- print_int64(n);
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(head_value);
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(last_value);
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(sum_value);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn describe_or_empty(ys: List[int32, mem(normal)]) -> atom {
+    case ys.is_nil of {
+        true -> show_word("empty");
+        false -> describe(ys)
+    }
+}
+
+fn double_into(rm: region(LM, normal), m: int64, out_pair: (region(LM, normal), buf(LM, normal, int32, m)), xs: List[int32, mem(normal)], i: int64) -> int64 {
+    case xs.is_nil of {
+        true -> i;
+        false -> double_step(rm, m, out_pair, xs, i)
+    }
+}
+
+fn double_step(rm: region(LM, normal), m: int64, out_pair: (region(LM, normal), buf(LM, normal, int32, m)), xs: List[int32, mem(normal)], i: int64) -> int64 {
+    (_: region(LM, normal), out: buf(LM, normal, int32, m)) <- out_pair;
+    sequence proc[mem(normal)]
+        v: neon_int32x4 <- neon_load_list_int32x4(xs);
+        _: atom <- neon_store_buffer_int32x4(out, i, neon_ram_add_int32x4(v, v));
+        rest: List[int32, mem(normal)] <- neon_drop_list_int32x4(xs);
+        done: int64 <- double_into(rm, m, (rm, out), rest, i + 4)
+    produces
+        pure done
+    end
+}
+
+fn doubled(rm: region(LM, normal), m: int64, out_pair: (region(LM, normal), buf(LM, normal, int32, m)), xs: List[int32, mem(normal)]) -> List[int32, mem(normal)] {
+    (_: region(LM, normal), out: buf(LM, normal, int32, m)) <- out_pair;
+    sequence proc[mem(normal)]
+        n: int64 <- length[int32, mem(normal)](xs);
+        _: int64 <- double_into(rm, m, (rm, out), xs, 0);
+        ys: List[int32, mem(normal)] <- neon_to_list_int32x4(out, n)
+    produces
+        pure ys
+    end
+}
+
+fn five() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        out: buf(L1, normal, int32, 8) <- alloc_buf(r, 8);
+        _: int64 <- fill_seq(r, 8, (r, out), 0, 0);
+        xs: List[int32, mem(normal)] <- [1, 2, 3, 4, 5];
+        ys: List[int32, mem(normal)] <- doubled(r, 8, (r, out), xs);
+        _: atom <- describe(ys);
+        a: int32 <- list_at[int32, mem(normal)](ys, 0);
+        b: int32 <- list_at[int32, mem(normal)](ys, 1);
+        c: int32 <- list_at[int32, mem(normal)](ys, 2);
+        d: int32 <- list_at[int32, mem(normal)](ys, 3);
+        f: int32 <- list_at[int32, mem(normal)](ys, 4);
+        _: atom <- show_elem(a);
+        _: atom <- show_elem(b);
+        _: atom <- show_elem(c);
+        _: atom <- show_elem(d);
+        _: atom <- show_elem(f)
+    produces
+        pure 0
+    end
+}
+
+fn thirty_seven() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        out: buf(L1, normal, int32, 40) <- alloc_buf(r, 40);
+        _: int64 <- fill_seq(r, 40, (r, out), 0, 0);
+        e: List[int32, mem(normal)] <- empty[int32, mem(normal)]();
+        xs: List[int32, mem(normal)] <- build_list(37, e);
+        ys: List[int32, mem(normal)] <- doubled(r, 40, (r, out), xs);
+        _: atom <- describe(ys)
+    produces
+        pure 0
+    end
+}
+
+fn trial() -> int64 {
+    sequence
+        _: int64 <- five();
+        _: int64 <- thirty_seven()
+    produces
+        pure 0
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 { trial() });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

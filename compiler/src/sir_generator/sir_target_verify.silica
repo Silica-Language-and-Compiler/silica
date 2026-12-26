@@ -28,6 +28,10 @@
 // an atom `agent_type`, as the type checker identifies one), the `register_rwr` effect, the built-in
 // types device_window and device_actor_ref in a signature (whole names), a device description
 // -- are found in the declarations and answered by emitter_core@unsupported_device_element_reason.
+// Direct vector functions (direct_vector_builtins): a function of an instruction set the target lacks
+// is refused by the same question to emitter_core@unsupported_prim_reason, by the function's name:
+// a value function, a memory function, a kernel operation left in a kernel function's own body, a
+// fused function and a whole-loop function alike.
 // Which target refuses is decided only in emitter/<TARGET>/emitter_core.silica; the shared language
 // rules (E2201 onward, E2233 / E2095 / E2094 for a :device child) stay in the type checker and are
 // reported first, on every target.
@@ -37,6 +41,8 @@ use type_checker_links;
 use emitter_core;
 use transport_pack;
 use parser_ast;
+use direct_vector_builtins;
+use direct_vector_kernel;
 
 export verify_module_targets/2;
 
@@ -61,7 +67,12 @@ fn verify_functions(fns: List[{ name: string, return_type: string, effects: stri
     case fns.is_nil of {
         true -> type_checker_core@type_check_ok();
         false -> {
-            r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- verify_nodes(fns.head.body.nodes, fns.head.body.nodes, fns.head.name, sir_module, program);
+            // A vector type in the function's own signature (direct_vector_type_problem), then its nodes.
+            sig: string <- direct_vector_signature_problem(fns.head.return_type, fns.head.param_types);
+            r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case sig == "" of {
+                true -> verify_nodes(fns.head.body.nodes, fns.head.body.nodes, fns.head.name, sir_module, program);
+                false -> direct_vector_err(sig, sir_module.module_name, fns.head.name, declaration_location(program.declarations, fns.head.name, program.location))
+            };
             case r.is_ok of {
                 false -> r;
                 true -> verify_functions(fns.tail, sir_module, program)
@@ -92,7 +103,13 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
                                 // node's "<element type>;<op>;<kernel>".
                                 false -> case by_name == "" and nodes.head.kind == 6 and nodes.head.name == "list_reduce" of {
                                     true -> emitter_core@unsupported_prim_reason(concat("list_reduce:", nodes.head.value));
-                                    false -> by_name
+                                    // A whole-loop direct vector function the target lowers: its kernel must
+                                    // fit the vector registers the function's set has for one
+                                    // (direct_vector_kernel@kernel_budget_reason; the count is the set's).
+                                    false -> case by_name == "" and nodes.head.kind == 6 and direct_vector_builtins@direct_vector_form(nodes.head.name) == "loop" of {
+                                        true -> direct_vector_kernel@kernel_budget_reason(nodes.head.name, nodes.head.value);
+                                        false -> by_name
+                                    }
                                 }
                             };
                             case is_filter_node(nodes.head) of {
@@ -114,7 +131,11 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
                     true -> "sect9.2.2.5";
                     false -> case is_device_prim_name(nodes.head.name) of {
                         true -> "sect9.2.2";
-                        false -> "sect5.2"
+                        // a direct vector function of an instruction set the target lacks (4.7)
+                        false -> case direct_vector_builtins@is_direct_vector_function(nodes.head.name) or direct_vector_builtins@is_direct_vector_register_function(nodes.head.name) of {
+                            true -> "sect4.7";
+                            false -> "sect5.2"
+                        }
                     }
                 }
             };
@@ -122,14 +143,21 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
                 true -> {
                     rp: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case nodes.head.kind == 6 and is_pin_prim(nodes.head.name) of {
                         true -> verify_pin_literal(nodes.head, all, fn_name, sir_module, program);
-                        false -> type_checker_core@type_check_ok()
+                        // The direct vector rules that are not a target's (direct_vector_node_problem).
+                        false -> {
+                            vp: string <- direct_vector_node_problem(nodes.head);
+                            case vp == "" of {
+                                true -> type_checker_core@type_check_ok();
+                                false -> direct_vector_err(vp, sir_module.module_name, fn_name, declaration_location(program.declarations, fn_name, program.location))
+                            }
+                        }
                     };
                     case rp.is_ok of {
                         false -> rp;
                         true -> verify_nodes(nodes.tail, all, fn_name, sir_module, program)
                     }
                 };
-                false -> type_checker_core@type_check_err(code, declaration_location(program.declarations, fn_name, program.location), concat(concat(concat(concat(concat(concat(concat(concat(concat("module '", sir_module.module_name), "', function '"), fn_name), "': the prim '"), case is_filter_node(nodes.head) of { true -> "fast_filter"; false -> prim_source_name(nodes.head.name) }), "' cannot be compiled for "), emitter_core@target_name()), ": "), reason), section)
+                false -> type_checker_core@type_check_err(code, declaration_location(program.declarations, fn_name, program.location), concat(concat(concat(concat(concat(concat(concat(concat(concat("module '", sir_module.module_name), "', function '"), fn_name), case direct_vector_builtins@is_direct_vector_function(nodes.head.name) or direct_vector_builtins@is_direct_vector_register_function(nodes.head.name) of { true -> "': the vector function '"; false -> "': the prim '" }), case is_filter_node(nodes.head) of { true -> "fast_filter"; false -> prim_source_name(nodes.head.name) }), "' cannot be compiled for "), emitter_core@target_name()), ": "), reason), section)
             }
         }
     }
@@ -138,6 +166,98 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
 
 
 
+
+// ---- direct vector functions (direct_vector_builtins; direct_vector_functions_design.md) -------------
+//
+// A function of an instruction set the target lacks is E2220 through emitter_core@unsupported_prim_reason
+// like any other prim (above). Two rules are the same on every target and are reported here because
+// only the SIR shows them whole; each problem text is its code, a blank and the message:
+//   E2229  the lane index of an extract or insert is not an integer literal of a lane the vector has
+//          (transport_calls@build_direct_vector leaves the index in the node's value, "" for a
+//          non-constant);
+//   E2228  a vector type stands where a vector may not: as the element type of a list or inside
+//          one, in a function type, in a variant of a sum type, as an argument of another type
+//          constructor. A vector may be a whole type (bound to a name, passed as an argument,
+//          returned, a case result) and an element of a tuple or a field of a record, nested to
+//          any depth, and so part of an actor's state and of a message (design note §13): below
+//          this check it is a 16-byte block handled as a pair of words is (direct_vector_lower),
+//          and a tuple or record that holds one is handled as one that holds a pair.
+
+// "" when every vector type `type_text` names stands where a vector may
+// (direct_vector_builtins@direct_vector_placement, which walks the brackets around each name).
+// Otherwise the message says which place is refused and why:
+//   the element type of a list   refused on purpose: a list holds a tuple or record element as one
+//                                pointer per element, so it would be a list of pointers to 16-byte
+//                                blocks and not packed lanes; the packed form is a list of the lane
+//                                type, loaded a vector at a time;
+//   inside a list's element type, a function type, a sum, another type constructor
+//                                not offered in this version.
+fn direct_vector_type_problem(type_text: string) -> string {
+    found: string <- direct_vector_builtins@direct_vector_placement(type_text);
+    case found == "" of {
+        true -> "";
+        false -> concat("E2228 ", direct_vector_builtins@direct_vector_placement_error(type_text, found))
+    }
+}
+
+fn direct_vector_node_problem(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> string {
+    case n.kind == 6 and direct_vector_builtins@direct_vector_takes_lane_index(n.name) and direct_vector_builtins@direct_vector_lane_index_ok(n.name, n.value) == false of {
+        true -> concat(concat(concat("E2229 ", n.name), ": the lane index must be an integer literal from 0 to "), direct_vector_builtins@direct_vector_last_lane_text(n.name));
+        false -> {
+            by_type: string <- direct_vector_type_problem(n.type_name);
+            // A case node's value is its scrutinee's type (terms_case_lowering@case_expr_to_sir).
+            case by_type == "" and n.kind == 3 of {
+                true -> direct_vector_type_problem(n.value);
+                false -> by_type
+            }
+        }
+    }
+}
+
+// The parameter types of a SIR function are joined with "|" (sir_generator/declarations/functions).
+// The text is cut at the bars outside every bracket, so a record or tuple parameter with a sum
+// inside it (`{ v: neon_int32x4, mode: :a | :b }`) is checked whole. A parameter that is itself a
+// sum cannot be told from two parameters here; its type is checked at the nodes that name the
+// parameter.
+fn direct_vector_params_problem(text: string, start: int64, i: int64, n: int64, depth: int64) -> string {
+    case i >= n of {
+        true -> direct_vector_type_problem(substring(text, start, n));
+        false -> {
+            c: string <- substring(text, i, i + 1);
+            case c == "(" or c == "[" or c == "{" of {
+                true -> direct_vector_params_problem(text, start, i + 1, n, depth + 1);
+                false -> case c == ")" or c == "]" or c == "}" of {
+                    true -> direct_vector_params_problem(text, start, i + 1, n, depth - 1);
+                    false -> case c == "|" and depth <= 0 of {
+                        false -> direct_vector_params_problem(text, start, i + 1, n, depth);
+                        true -> {
+                            p: string <- direct_vector_type_problem(substring(text, start, i));
+                            case p == "" of {
+                                true -> direct_vector_params_problem(text, i + 1, i + 1, n, 0);
+                                false -> p
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn direct_vector_signature_problem(return_type: string, param_types: string) -> string {
+    r: string <- direct_vector_type_problem(return_type);
+    case r == "" of {
+        false -> r;
+        true -> case direct_vector_builtins@type_text_mentions_vector(param_types) of {
+            false -> "";
+            true -> direct_vector_params_problem(param_types, 0, 0, length_bytes(param_types), 0)
+        }
+    }
+}
+
+fn direct_vector_err(problem: string, module_name: string, fn_name: string, loc: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    type_checker_core@type_check_err(substring(problem, 0, 5), loc, concat(concat(concat(concat("module '", module_name), "', function '"), fn_name), concat("': ", substring(problem, 6, length_bytes(problem)))), "sect4.7")
+}
 
 // The device prims as the SIR names them (sir_generator/terms/actor_calls.silica,
 // sir_device_calls.silica), and the name the programmer wrote, for the message.

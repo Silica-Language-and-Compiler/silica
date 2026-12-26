@@ -46,6 +46,7 @@
 use sir_ast;
 use types;
 use overflow_arith_builtins;
+use direct_vector_builtins;
 
 export is_transport_builtin/1;
 export transport_arg_count/1;
@@ -74,7 +75,14 @@ fn is_transport_builtin(name: string) -> boolean {
         "char_of_code" -> true;
         // The saturating_ and down_on_overflow_ integer arithmetic builtins (specification §7.3.3;
         // overflow_arith_builtins has their table) are checked and lowered with this machinery too.
-        _: string -> is_con_time_builtin(name) or overflow_arith_builtins@is_overflow_arith_builtin(name)
+        // The direct vector functions (direct_vector_builtins has their table) too. A name with the
+        // parts of a vector function's name is taken here even when its instruction set has no such
+        // instruction, so the type checker can say why it does not exist (E2234).
+        // The register forms of the vector functions (fused and whole-loop) are builtins too, so that
+        // every "is this a builtin" question has one answer; they take four to six arguments and
+        // more, so the type checker (check_register_vector_call) and the SIR generator
+        // (terms lower_register_vector_call) give them their own path before this machinery's.
+        _: string -> is_con_time_builtin(name) or overflow_arith_builtins@is_overflow_arith_builtin(name) or direct_vector_builtins@is_direct_vector_name(name) or direct_vector_builtins@is_direct_vector_register_name(name)
     }
 }
 
@@ -154,7 +162,12 @@ fn con_time_operand_type(name: string, expected_type: string, inferred_first: st
         };
         "bytes_of" -> byte_list_type(inferred_first);
         _: string -> case is_con_time_builtin(name) of {
-            false -> inferred_first;
+            // A direct vector memory function carries the type of its memory operand (and, for
+            // to_list, the list type the context expects): direct_vector_builtins.
+            false -> case length_bytes(direct_vector_builtins@direct_vector_memory_operand(name)) > 0 of {
+                true -> direct_vector_builtins@direct_vector_memory_operand_text(name, expected_type, inferred_first);
+                false -> inferred_first
+            };
             true -> case is_con_time_operand_type(expected_type) of {
                 true -> expected_type;
                 false -> inferred_first
@@ -194,7 +207,10 @@ fn transport_arg_count(name: string) -> int64 {
         "con_time_select" -> 3;
         _: string -> case overflow_arith_builtins@is_overflow_arith_builtin(name) of {
             true -> overflow_arith_builtins@overflow_arith_arg_count(name);
-            false -> 1
+            false -> case direct_vector_builtins@is_direct_vector_name(name) of {
+                true -> direct_vector_builtins@direct_vector_arg_count(name);
+                false -> 1
+            }
         }
     }
 }
@@ -223,7 +239,15 @@ fn transport_arg_type(name: string, i: int64, operand_type: string) -> string {
         // type T of the name, whatever the context
         _: string -> case overflow_arith_builtins@is_overflow_arith_builtin(name) of {
             true -> overflow_arith_builtins@overflow_arith_type(name);
-            false -> "int64"
+            // a direct vector function: the vector type, the lane type or the lane index of its name
+            false -> case direct_vector_builtins@is_direct_vector_name(name) of {
+                // "" names the memory operand of a memory function: its type is the argument's own
+                true -> case length_bytes(direct_vector_builtins@direct_vector_arg_type(name, i)) == 0 of {
+                    true -> direct_vector_builtins@direct_vector_memory_arg_type(operand_type);
+                    false -> direct_vector_builtins@direct_vector_arg_type(name, i)
+                };
+                false -> "int64"
+            }
         }
     }
 }
@@ -250,7 +274,15 @@ fn transport_result_type(name: string, operand_type: string) -> string {
         // type T of the name, whatever the context
         _: string -> case overflow_arith_builtins@is_overflow_arith_builtin(name) of {
             true -> overflow_arith_builtins@overflow_arith_type(name);
-            false -> "int64"
+            // a direct vector function: the vector type of its name, the lane type for extract
+            false -> case direct_vector_builtins@is_direct_vector_name(name) of {
+                true -> direct_vector_builtins@direct_vector_memory_result_type(name, operand_type);
+                // a fused function answers atom, a whole-loop function int64
+                false -> case direct_vector_builtins@is_direct_vector_register_name(name) of {
+                    true -> direct_vector_builtins@direct_vector_register_result_type(name);
+                    false -> "int64"
+                }
+            }
         }
     }
 }
@@ -262,6 +294,8 @@ fn build_transport_prim(name: string, operand_type: string, a1: { nodes: List[{ 
         true -> build_con_time_select(operand_type, "x", a1, a2, a3);
         false -> case overflow_arith_builtins@is_overflow_arith_builtin(name) of {
         true -> build_overflow_arith(name, a1, a2);
+        false -> case direct_vector_builtins@is_direct_vector_name(name) of {
+        true -> build_direct_vector(name, operand_type, a1, a2, a3);
         false -> case name == "byte_at" of {
         true -> build_byte_at(operand_type, a1, a2);
         false -> {
@@ -284,6 +318,65 @@ fn build_transport_prim(name: string, operand_type: string, a1: { nodes: List[{ 
             }
         }
         }
+        }
+        }
+    }
+}
+
+// The root node of a term ({ kind: -1, .. } for the absent term). A term's node list holds the newest
+// node first; node `root` is counted from the oldest.
+fn term_root_node(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
+    sequence proc[mem(normal)]
+        n: int64 <- length[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)](t.nodes);
+        r: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- case t.root < 0 or t.root >= n of {
+            true -> { kind: -1, type_name: "", value: "", name: "", inner: -1, right_expr: -1 };
+            false -> {
+                e: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- list_nth(t.nodes, n - 1 - t.root);
+                { kind: e.kind, type_name: e.type_name, value: e.value, name: e.name, inner: e.inner, right_expr: e.right_expr }
+            }
+        }
+    produces
+        pure r
+    end
+}
+
+// The lane index of an extract or insert as its literal reads, "" when the argument is no constant
+// (sir_target_verify then reports E2229: the index must be an integer literal of a lane the vector has).
+fn lane_index_text(index: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> string {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_root_node(index);
+    case n.kind == 0 of {
+        true -> n.value;
+        false -> ""
+    }
+}
+
+// A direct vector function (direct_vector_builtins): one prim (kind 6) named as the function is
+// written, so the pre-emit target check and the emitters read the table by that name. Its type is
+// the function's result type: the vector type of the name, or the lane type for extract.
+//   one or two operands         prim(name, a1, a2)
+//   extract(v, i)               prim(name, v) with the lane index i in the node's value
+//   insert(v, i, x)             prim(name, v, x) with the lane index i in the node's value
+//   select(mask, a, b)          prim(name, mask, prim(direct_vector_pair, a, b))
+//   store_buffer(b, i, v)       prim(name, b, prim(direct_vector_pair, i, v)), type unit
+// The type of drop_list and to_list is a list type, which `operand_type` carries
+// (direct_vector_builtins@direct_vector_memory_result_type).
+fn build_direct_vector(name: string, operand_type: string, a1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, a2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, a3: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    rt: string <- direct_vector_builtins@direct_vector_memory_result_type(name, operand_type);
+    case direct_vector_builtins@direct_vector_operation(name) of {
+        // store_buffer(b, i, v): no value, as buf_store has none (type unit).
+        "store_buffer" -> {
+            rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, "unit", "", direct_vector_builtins@direct_vector_pair_prim(), a2, a3);
+            sir_ast@make_sir_term(6, "unit", "", name, a1, rest)
+        };
+        "extract" -> sir_ast@make_sir_term(6, rt, lane_index_text(a2), name, a1, sir_ast@dummy_sir_term());
+        "insert" -> sir_ast@make_sir_term(6, rt, lane_index_text(a2), name, a1, a3);
+        "select" -> {
+            rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- sir_ast@make_sir_term(6, rt, "", direct_vector_builtins@direct_vector_pair_prim(), a2, a3);
+            sir_ast@make_sir_term(6, rt, "", name, a1, rest)
+        };
+        _: string -> case direct_vector_builtins@direct_vector_arg_count(name) == 1 of {
+            true -> sir_ast@make_sir_term(6, rt, "", name, a1, sir_ast@dummy_sir_term());
+            false -> sir_ast@make_sir_term(6, rt, "", name, a1, a2)
         }
     }
 }

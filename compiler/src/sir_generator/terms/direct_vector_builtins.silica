@@ -1,0 +1,1717 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The direct vector functions (ROADMAP chunk 13; design_documents/direct_vector_functions_design.md):
+// ONE table of names for the type checker, the effect checker, the SIR lowering, the pre-emit target
+// check and the emitters. A rename of a set indicator, an operation word or a lane suffix is a change
+// to this file only: no other module spells a function or a vector type name.
+//
+// A function name is  <set>_<marker>_<operation>_<lanes>  or, for a memory function,
+// <set>_<operation>_<lanes>:
+//
+//   <set>        neon   the AArch64 Advanced SIMD instructions (apple_silicon_mac, linux_aarch64)
+//                sse2   the x86-64 baseline vector instructions (linux_x86_64)
+//                pie    the ESP32-S3's vector instructions, Espressif's Processor Instruction
+//                       Extensions (ESP32-S3_raw)
+//   <marker>     ram       the vector value lives in memory (a 16-byte block): the value functions,
+//                          usable wherever a value expression is
+//                register  the work stays in the vector registers: the kernel operations (legal only
+//                          inside the function passed to a whole-loop function), the fused functions
+//                          <operation>_buffers and the whole-loop functions map_buffer, map2_buffer
+//                No value function is written without a marker (name_form "bare": E2234 names both
+//                marked forms). The memory functions carry none.
+//   <operation>  add subtract multiply and or xor not andnot equal greater min max
+//                saturating_add saturating_subtract select broadcast extract insert
+//                load_buffer store_buffer load_list drop_list to_list (the memory functions, below)
+//                <operation>_buffers, map_buffer, map2_buffer (the register forms, further below)
+//   <lanes>      <lane type>x<lane count>, 128 bits in all: int8x16 int16x8 int32x4 int64x2
+//                uint8x16 uint16x8 uint32x4 uint64x2 (pie: int8x16 int16x8 int32x4 only)
+//
+// A vector type name is  <set>_<lanes>  (neon_int32x4, sse2_uint8x16, pie_int16x8). Each set has
+// its own types: a value of one set is never an operand of another set's function, and no function
+// changes a value's lane type or lane count (the language has no data type conversions).
+//
+// Every function but broadcast, extract and insert stands for ONE instruction of its set, and
+// exists only where the set has that instruction for that lane type (function_exists below is the
+// whole inventory). Nothing is built from other instructions and nothing is lowered to scalar
+// code. broadcast, extract and insert are how values get in and out: they move lane values and
+// compute nothing.
+//
+// The value functions (<m> is ram; the kernel operations are the same list with <m> register,
+// without extract and insert):
+//   <set>_<m>_add_<lanes>(a, b)   <set>_<m>_subtract_<lanes>(a, b) <set>_<m>_multiply_<lanes>(a, b)
+//   <set>_<m>_and_<lanes>(a, b)   <set>_<m>_or_<lanes>(a, b)       <set>_<m>_xor_<lanes>(a, b)
+//   <set>_<m>_not_<lanes>(a)      sse2_<m>_andnot_<lanes>(a, b)    (not a) and b, the PANDN instruction
+//   <set>_<m>_equal_<lanes>(a, b) <set>_<m>_greater_<lanes>(a, b)  a lane of all ones or all zeros
+//   <set>_<m>_min_<lanes>(a, b)   <set>_<m>_max_<lanes>(a, b)
+//   <set>_<m>_saturating_add_<lanes>(a, b)                         <set>_<m>_saturating_subtract_<lanes>(a, b)
+//   neon_<m>_select_<lanes>(mask, a, b)    each bit from a where the mask bit is 1, else from b
+//   <set>_<m>_broadcast_<lanes>(x)         x in every lane
+//   <set>_ram_extract_<lanes>(v, i)        lane i of v; i is an integer literal, 0 the lowest lane
+//   <set>_ram_insert_<lanes>(v, i, x)      v with lane i replaced by x; i is an integer literal
+//
+// Every vector operand and every vector result has the type <set>_<lanes> of the name; x and the
+// result of extract have the lane type. A comparison's result has the operands' type.
+//
+// The SIR prim of a function (kind 6) carries the function's own name, so the pre-emit target check
+// (sir_target_verify) and each emitter's unsupported_prim_reason see it as written. extract and
+// insert carry the lane index in the node's value. select's second operand is the prim
+// direct_vector_pair over a and b. Below the pre-emit check a vector value is a block of 16 bytes,
+// lane 0 at the lowest address, which the emitters handle as the pair (int64, int64)
+// (sir_generator/direct_vector_lower rewrites the type names just before emit).
+
+export is_direct_vector_function/1;
+export is_direct_vector_name/1;
+export direct_vector_set/1;
+export direct_vector_set_title/1;
+export direct_vector_operation/1;
+export direct_vector_lanes/1;
+export direct_vector_lane_type/1;
+export direct_vector_lane_bits/1;
+export direct_vector_lane_count/1;
+export direct_vector_lane_is_unsigned/1;
+export direct_vector_type/1;
+export direct_vector_arg_count/1;
+export direct_vector_arg_type/2;
+export direct_vector_result_type/1;
+export direct_vector_takes_lane_index/1;
+export direct_vector_memory_operand/1;
+export direct_vector_lane_shift/1;
+export direct_vector_memory_space/1;
+export direct_vector_memory_element_type/1;
+export direct_vector_memory_operand_text/3;
+export direct_vector_memory_arg_type/1;
+export direct_vector_memory_result_type/2;
+export direct_vector_lane_index_ok/2;
+export direct_vector_lane_index/1;
+export direct_vector_lane_bytes/1;
+export direct_vector_last_lane_text/1;
+export direct_vector_missing_reason/1;
+export direct_vector_target_reason/3;
+export direct_vector_pair_prim/0;
+export direct_vector_lowered_type/0;
+export is_direct_vector_type/1;
+export type_text_mentions_vector/1;
+export vector_type_in_text/1;
+export vector_is_list_element_in_text/1;
+export tidy_type_text/1;
+export vector_type_lane_type/1;
+export vector_type_load_list_function/1;
+export lower_type_text/1;
+export lower_pattern_text/1;
+export direct_vector_placement/1;
+export direct_vector_placement_error/2;
+export direct_vector_comparison_error/2;
+export direct_vector_transport_error/2;
+export direct_vector_form/1;
+export is_direct_vector_register_name/1;
+export is_direct_vector_register_function/1;
+export direct_vector_register_arg_count/1;
+export direct_vector_register_arg_kind/2;
+export direct_vector_register_result_type/1;
+export direct_vector_register_kernel_params/1;
+export direct_vector_register_signature/1;
+export direct_vector_kernel_function_type/2;
+export direct_vector_kernel_twin/1;
+export direct_vector_ram_twin/1;
+export direct_vector_register_twin/1;
+export direct_vector_kernel_error/2;
+export direct_vector_kernel_use_text/1;
+export direct_vector_outside_kernel_error/1;
+export direct_vector_kernel_callee_error/2;
+export direct_vector_set_register_count/1;
+export direct_vector_operation_is_commutative/1;
+
+fn name_has_prefix(name: string, prefix: string) -> boolean {
+    length_bytes(name) > length_bytes(prefix) and substring(name, 0, length_bytes(prefix)) == prefix
+}
+
+// ---- the three name parts ---------------------------------------------------------------------------
+
+// The instruction set as a message names it.
+fn direct_vector_set_title(set: string) -> string {
+    case set of {
+        "neon" -> "NEON";
+        "sse2" -> "SSE2";
+        "pie" -> "PIE";
+        _: string -> ""
+    }
+}
+
+// The targets whose compiler lowers the set's functions.
+fn set_homes(set: string) -> string {
+    case set of {
+        "neon" -> "apple_silicon_mac and linux_aarch64";
+        "sse2" -> "linux_x86_64";
+        "pie" -> "ESP32-S3_raw";
+        _: string -> ""
+    }
+}
+
+// The operation words. A word that begins another comes first (none does today: every word is
+// followed by "_" when it is matched).
+fn operation_word_at(i: int64) -> string {
+    case i of {
+        0 -> "saturating_add";
+        1 -> "saturating_subtract";
+        2 -> "add";
+        3 -> "subtract";
+        4 -> "multiply";
+        5 -> "andnot";
+        6 -> "and";
+        7 -> "or";
+        8 -> "xor";
+        9 -> "not";
+        10 -> "equal";
+        11 -> "greater";
+        12 -> "min";
+        13 -> "max";
+        14 -> "select";
+        15 -> "broadcast";
+        16 -> "extract";
+        17 -> "insert";
+        18 -> "load_buffer";
+        19 -> "store_buffer";
+        20 -> "load_list";
+        21 -> "drop_list";
+        22 -> "to_list";
+        _: int64 -> ""
+    }
+}
+
+fn operation_from(rest: string, i: int64) -> string {
+    w: string <- operation_word_at(i);
+    case length_bytes(w) == 0 of {
+        true -> "";
+        false -> case name_has_prefix(rest, concat(w, "_")) of {
+            true -> w;
+            false -> operation_from(rest, i + 1)
+        }
+    }
+}
+
+// The lane type of a lane suffix, "" for any other text.
+fn lane_type_of_lanes(lanes: string) -> string {
+    case lanes of {
+        "int8x16" -> "int8";
+        "int16x8" -> "int16";
+        "int32x4" -> "int32";
+        "int64x2" -> "int64";
+        "uint8x16" -> "uint8";
+        "uint16x8" -> "uint16";
+        "uint32x4" -> "uint32";
+        "uint64x2" -> "uint64";
+        _: string -> ""
+    }
+}
+
+fn lane_bits_of_lanes(lanes: string) -> int64 {
+    case lanes of {
+        "int8x16" -> 8;
+        "int16x8" -> 16;
+        "int32x4" -> 32;
+        "int64x2" -> 64;
+        "uint8x16" -> 8;
+        "uint16x8" -> 16;
+        "uint32x4" -> 32;
+        "uint64x2" -> 64;
+        _: string -> 0
+    }
+}
+
+fn lanes_are_unsigned(lanes: string) -> boolean {
+    lanes == "uint8x16" or lanes == "uint16x8" or lanes == "uint32x4" or lanes == "uint64x2"
+}
+
+// The lane suffixes a set's vector types have.
+fn set_has_lanes(set: string, lanes: string) -> boolean {
+    case set of {
+        "neon" -> lane_bits_of_lanes(lanes) > 0;
+        "sse2" -> lane_bits_of_lanes(lanes) > 0;
+        "pie" -> lanes == "int8x16" or lanes == "int16x8" or lanes == "int32x4";
+        _: string -> false
+    }
+}
+
+// ---- the inventory: which instruction exists ------------------------------------------------------
+
+// NEON: every operation on every lane type, except that MUL, SMIN/UMIN and SMAX/UMAX have no
+// 64-bit lanes, and there is no and-not function (BIC is not offered in this version).
+fn neon_has(op: string, lanes: string) -> boolean {
+    case op of {
+        "multiply" -> lane_bits_of_lanes(lanes) < 64;
+        "min" -> lane_bits_of_lanes(lanes) < 64;
+        "max" -> lane_bits_of_lanes(lanes) < 64;
+        "andnot" -> false;
+        _: string -> true
+    }
+}
+
+// SSE2: PADD/PSUB and PAND/POR/PXOR/PANDN on every lane type; PMULLW only; PCMPEQ for 8-, 16- and
+// 32-bit lanes; PCMPGT for signed 8-, 16- and 32-bit lanes; PMINSW/PMAXSW and PMINUB/PMAXUB only;
+// the saturating forms for 8- and 16-bit lanes; no NOT and no select instruction.
+fn sse2_has(op: string, lanes: string) -> boolean {
+    case op of {
+        "add" -> true;
+        "subtract" -> true;
+        "and" -> true;
+        "or" -> true;
+        "xor" -> true;
+        "andnot" -> true;
+        "broadcast" -> true;
+        "extract" -> true;
+        "insert" -> true;
+        "load_buffer" -> true;
+        "store_buffer" -> true;
+        "load_list" -> true;
+        "drop_list" -> true;
+        "to_list" -> true;
+        "multiply" -> lane_bits_of_lanes(lanes) == 16;
+        "equal" -> lane_bits_of_lanes(lanes) < 64;
+        "greater" -> lanes == "int8x16" or lanes == "int16x8" or lanes == "int32x4";
+        "min" -> lanes == "int16x8" or lanes == "uint8x16";
+        "max" -> lanes == "int16x8" or lanes == "uint8x16";
+        "saturating_add" -> lane_bits_of_lanes(lanes) < 32;
+        "saturating_subtract" -> lane_bits_of_lanes(lanes) < 32;
+        _: string -> false
+    }
+}
+
+// PIE (signed 8-, 16- and 32-bit lanes): EE.VADDS / EE.VSUBS are the set's only add and subtract
+// and they saturate, so the pie add and subtract functions saturate and there is no pie saturating_add;
+// EE.VMUL has no 32-bit lanes; no and-not and no select instruction.
+fn pie_has(op: string, lanes: string) -> boolean {
+    case op of {
+        "multiply" -> lane_bits_of_lanes(lanes) < 32;
+        "andnot" -> false;
+        "select" -> false;
+        "saturating_add" -> false;
+        "saturating_subtract" -> false;
+        _: string -> true
+    }
+}
+
+fn function_exists(set: string, op: string, lanes: string) -> boolean {
+    case set_has_lanes(set, lanes) of {
+        false -> false;
+        true -> case set of {
+            "neon" -> neon_has(op, lanes);
+            "sse2" -> sse2_has(op, lanes);
+            "pie" -> pie_has(op, lanes);
+            _: string -> false
+        }
+    }
+}
+
+// ---- reading a name ---------------------------------------------------------------------------------
+
+// The instruction-set indicator of a name that begins with one ("neon", "sse2", "pie"), else "".
+// Every prim of every unit is asked this by the pre-emit check, so it makes no string.
+fn name_set(name: string) -> string {
+    case starts_with(name, "neon_") of {
+        true -> "neon";
+        false -> case starts_with(name, "sse2_") of {
+            true -> "sse2";
+            false -> case starts_with(name, "pie_") of {
+                true -> "pie";
+                false -> ""
+            }
+        }
+    }
+}
+
+fn name_rest(name: string) -> string {
+    set: string <- name_set(name);
+    case length_bytes(set) == 0 of {
+        true -> "";
+        false -> substring(name, length_bytes(set) + 1, length_bytes(name))
+    }
+}
+
+// The words of the value functions, of the memory functions, of the kernel operations (the value
+// functions that work on vectors only: extract and insert move a lane to or from a general register)
+// and of the fused functions (the kernel operations with two vector operands, and not).
+fn is_value_word(w: string) -> boolean {
+    case w of {
+        "saturating_add" -> true; "saturating_subtract" -> true; "add" -> true; "subtract" -> true;
+        "multiply" -> true; "andnot" -> true; "and" -> true; "or" -> true; "xor" -> true; "not" -> true;
+        "equal" -> true; "greater" -> true; "min" -> true; "max" -> true; "select" -> true;
+        "broadcast" -> true; "extract" -> true; "insert" -> true;
+        _: string -> false
+    }
+}
+
+fn is_memory_word(w: string) -> boolean {
+    w == "load_buffer" or w == "store_buffer" or w == "load_list" or w == "drop_list" or w == "to_list"
+}
+
+fn is_kernel_word(w: string) -> boolean {
+    is_value_word(w) and w != "extract" and w != "insert"
+}
+
+fn is_fused_word(w: string) -> boolean {
+    is_kernel_word(w) and w != "select" and w != "broadcast"
+}
+
+// "ram", "register" or "" (no marker): what follows the set indicator.
+fn name_marker(name: string) -> string {
+    rest: string <- name_rest(name);
+    case starts_with(rest, "ram_") of {
+        true -> "ram";
+        false -> case starts_with(rest, "register_") of {
+            true -> "register";
+            false -> ""
+        }
+    }
+}
+
+// The text after the set indicator and the marker.
+fn name_body(name: string) -> string {
+    rest: string <- name_rest(name);
+    case name_marker(name) of {
+        "ram" -> substring(rest, 4, length_bytes(rest));
+        "register" -> substring(rest, 9, length_bytes(rest));
+        _: string -> rest
+    }
+}
+
+// The whole-loop words. (reduce_buffer is designed and not implemented: it is no name.)
+fn loop_word_of(body: string) -> string {
+    case name_has_prefix(body, "map_buffer_") of {
+        true -> "map_buffer";
+        false -> case name_has_prefix(body, "map2_buffer_") of {
+            true -> "map2_buffer";
+            false -> ""
+        }
+    }
+}
+
+// What kind of name the set, marker and operation make ("" for a text that is none):
+//   "ram"     <set>_ram_<value word>_...        a value function
+//   "kernel"  <set>_register_<kernel word>_...  a kernel operation
+//   "fused"   <set>_register_<fused word>_buffers_...
+//   "loop"    <set>_register_map_buffer_... / <set>_register_map2_buffer_...
+//   "memory"  <set>_<memory word>_...
+//   "bare"    <set>_<value word>_...            no function: a value function without its marker
+fn name_form(name: string) -> string {
+    case length_bytes(name_set(name)) == 0 of {
+        true -> "";
+        false -> {
+            body: string <- name_body(name);
+            w: string <- operation_from(body, 0);
+            case name_marker(name) of {
+                "ram" -> case is_value_word(w) of {
+                    true -> "ram";
+                    false -> ""
+                };
+                "register" -> case length_bytes(loop_word_of(body)) > 0 of {
+                    true -> "loop";
+                    false -> case is_kernel_word(w) of {
+                        false -> "";
+                        true -> case name_has_prefix(substring(body, length_bytes(w) + 1, length_bytes(body)), "buffers_") of {
+                            true -> case is_fused_word(w) of {
+                                true -> "fused";
+                                false -> ""
+                            };
+                            false -> "kernel"
+                        }
+                    }
+                };
+                _: string -> case is_memory_word(w) of {
+                    true -> "memory";
+                    false -> case is_value_word(w) of {
+                        true -> "bare";
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The word of the name: add for neon_ram_add_..., neon_register_add_... and
+// neon_register_add_buffers_...; map_buffer for a whole-loop function.
+fn name_base_word(name: string) -> string {
+    body: string <- name_body(name);
+    case name_form(name) of {
+        "" -> "";
+        "loop" -> loop_word_of(body);
+        _: string -> operation_from(body, 0)
+    }
+}
+
+// The operation the tables are read with: the word, and <word>_buffers for a fused function.
+fn name_operation(name: string) -> string {
+    case name_form(name) of {
+        "" -> "";
+        "fused" -> concat(name_base_word(name), "_buffers");
+        _: string -> name_base_word(name)
+    }
+}
+
+// The text after the operation and its "_" (a lane suffix when the name is a vector function's), else "".
+fn name_lanes(name: string) -> string {
+    op: string <- name_operation(name);
+    case length_bytes(op) == 0 of {
+        true -> "";
+        false -> {
+            body: string <- name_body(name);
+            substring(body, length_bytes(op) + 1, length_bytes(body))
+        }
+    }
+}
+
+// A name with every part of a vector function's name, of any form.
+fn is_vector_shaped(name: string) -> boolean {
+    case length_bytes(name_set(name)) == 0 of {
+        true -> false;
+        false -> lane_bits_of_lanes(name_lanes(name)) > 0
+    }
+}
+
+// "" for a text that is no vector function name, else its form (name_form).
+fn direct_vector_form(name: string) -> string {
+    case is_vector_shaped(name) of {
+        true -> name_form(name);
+        false -> ""
+    }
+}
+
+// A name the one-, two- and three-argument machinery takes (transport_calls): a value function, a
+// kernel operation, a memory function, or a value function written without its marker. It is one
+// whether or not the set has the instruction: sse2_ram_multiply_int32x4 is one, and the type checker
+// says why it does not exist (direct_vector_missing_reason).
+fn is_direct_vector_name(name: string) -> boolean {
+    case is_vector_shaped(name) of {
+        false -> false;
+        true -> {
+            form: string <- name_form(name);
+            form == "ram" or form == "kernel" or form == "memory" or form == "bare"
+        }
+    }
+}
+
+// A value function, a kernel operation or a memory function the set has. A kernel operation is one
+// here because a function whose body uses kernel operations is still a function of its unit: its
+// own code (never run: sir_inline allows it only as a kernel) is that of the value functions.
+fn is_direct_vector_function(name: string) -> boolean {
+    case is_direct_vector_name(name) of {
+        false -> false;
+        true -> name_form(name) != "bare" and function_exists(name_set(name), name_operation(name), name_lanes(name))
+    }
+}
+
+// A fused or whole-loop name, whether or not the set has the instruction.
+fn is_direct_vector_register_name(name: string) -> boolean {
+    case is_vector_shaped(name) of {
+        false -> false;
+        true -> {
+            form: string <- name_form(name);
+            form == "fused" or form == "loop"
+        }
+    }
+}
+
+// A fused function exists where the value function of its word exists; a whole-loop function for
+// every lane type of its set.
+fn is_direct_vector_register_function(name: string) -> boolean {
+    case is_direct_vector_register_name(name) of {
+        false -> false;
+        true -> case name_form(name) of {
+            "fused" -> function_exists(name_set(name), name_base_word(name), name_lanes(name));
+            _: string -> set_has_lanes(name_set(name), name_lanes(name))
+        }
+    }
+}
+
+// "neon", "sse2" or "pie" for a vector function name of any form, "" for any other name.
+fn direct_vector_set(name: string) -> string {
+    case is_vector_shaped(name) of {
+        true -> name_set(name);
+        false -> ""
+    }
+}
+
+fn direct_vector_operation(name: string) -> string {
+    case is_vector_shaped(name) of {
+        true -> name_operation(name);
+        false -> ""
+    }
+}
+
+fn direct_vector_lanes(name: string) -> string {
+    case is_vector_shaped(name) of {
+        true -> name_lanes(name);
+        false -> ""
+    }
+}
+
+fn direct_vector_lane_type(name: string) -> string {
+    lane_type_of_lanes(direct_vector_lanes(name))
+}
+
+fn direct_vector_lane_bits(name: string) -> int64 {
+    lane_bits_of_lanes(direct_vector_lanes(name))
+}
+
+fn direct_vector_lane_count(name: string) -> int64 {
+    bits: int64 <- direct_vector_lane_bits(name);
+    case bits == 0 of {
+        true -> 0;
+        false -> 128 / bits
+    }
+}
+
+fn direct_vector_lane_is_unsigned(name: string) -> boolean {
+    lanes_are_unsigned(direct_vector_lanes(name))
+}
+
+// The vector type of a function's vector operands and vector result: "<set>_<lanes>".
+fn direct_vector_type(name: string) -> string {
+    case is_vector_shaped(name) of {
+        true -> concat(concat(name_set(name), "_"), name_lanes(name));
+        false -> ""
+    }
+}
+
+fn direct_vector_takes_lane_index(name: string) -> boolean {
+    op: string <- direct_vector_operation(name);
+    op == "extract" or op == "insert"
+}
+
+fn direct_vector_arg_count(name: string) -> int64 {
+    case direct_vector_operation(name) of {
+        "not" -> 1;
+        "broadcast" -> 1;
+        "select" -> 3;
+        "insert" -> 3;
+        "store_buffer" -> 3;
+        "load_list" -> 1;
+        "drop_list" -> 1;
+        _: string -> 2
+    }
+}
+
+// The surface type of the i-th argument (1-based). "" for the memory operand of a memory function
+// (its first argument: a buffer, a view or a list), whose type is the argument's own.
+fn direct_vector_arg_type(name: string, i: int64) -> string {
+    case direct_vector_operation(name) of {
+        "load_buffer" -> case i == 2 of {
+            true -> "int64";
+            false -> ""
+        };
+        "store_buffer" -> case i of {
+            2 -> "int64";
+            3 -> direct_vector_type(name);
+            _: int64 -> ""
+        };
+        "load_list" -> "";
+        "drop_list" -> "";
+        "to_list" -> case i == 2 of {
+            true -> "int64";
+            false -> ""
+        };
+        "broadcast" -> direct_vector_lane_type(name);
+        "extract" -> case i == 2 of {
+            true -> "int64";
+            false -> direct_vector_type(name)
+        };
+        "insert" -> case i of {
+            2 -> "int64";
+            3 -> direct_vector_lane_type(name);
+            _: int64 -> direct_vector_type(name)
+        };
+        _: string -> direct_vector_type(name)
+    }
+}
+
+// "" for drop_list and to_list, whose result is a list type that depends on the memory operand
+// (direct_vector_memory_result_type).
+fn direct_vector_result_type(name: string) -> string {
+    case direct_vector_operation(name) of {
+        "extract" -> direct_vector_lane_type(name);
+        "store_buffer" -> "atom";
+        "drop_list" -> "";
+        "to_list" -> "";
+        _: string -> direct_vector_type(name)
+    }
+}
+
+// ---- the memory functions ---------------------------------------------------------------------------
+//
+//   <set>_load_buffer_<lanes>(b, i)       the vector of elements i .. i + count - 1 of the buffer or view b
+//   <set>_store_buffer_<lanes>(b, i, v)   the lanes of v stored to elements i .. i + count - 1 of b
+//   <set>_load_list_<lanes>(xs)           the vector of the first count elements of the list xs; a lane
+//                                         past the end of the list is 0
+//   <set>_drop_list_<lanes>(xs)           xs without its first count elements (the empty list when it
+//                                         has count elements or fewer)
+//   <set>_to_list_<lanes>(b, n)           a new list of the first n elements of the buffer or view b
+// The element type of the buffer, view or list is exactly the lane type of the name.
+
+// "buffer" (the first argument is a buf or a buf_view), "list" (it is a List), "" for every other name.
+fn direct_vector_memory_operand(name: string) -> string {
+    case direct_vector_operation(name) of {
+        "load_buffer" -> "buffer";
+        "store_buffer" -> "buffer";
+        "to_list" -> "buffer";
+        "load_list" -> "list";
+        "drop_list" -> "list";
+        _: string -> ""
+    }
+}
+
+// The shift that turns an element index into a byte offset: 0, 1, 2 or 3.
+fn direct_vector_lane_shift(name: string) -> int64 {
+    case direct_vector_lane_bits(name) of {
+        8 -> 0;
+        16 -> 1;
+        32 -> 2;
+        _: int64 -> 3
+    }
+}
+
+fn trim_leading(s: string) -> string {
+    case length_bytes(s) > 0 and substring(s, 0, 1) == " " of {
+        true -> trim_leading(substring(s, 1, length_bytes(s)));
+        false -> s
+    }
+}
+
+fn trim_trailing(s: string) -> string {
+    case length_bytes(s) > 0 and substring(s, length_bytes(s) - 1, length_bytes(s)) == " " of {
+        true -> trim_trailing(substring(s, 0, length_bytes(s) - 1));
+        false -> s
+    }
+}
+
+fn trim_text(s: string) -> string {
+    trim_trailing(trim_leading(s))
+}
+
+// The index of the first "(" or "[" of a type text, its length when it has none.
+fn type_open_index(t: string, i: int64) -> int64 {
+    case i >= length_bytes(t) of {
+        true -> i;
+        false -> case substring(t, i, i + 1) == "(" or substring(t, i, i + 1) == "[" of {
+            true -> i;
+            false -> type_open_index(t, i + 1)
+        }
+    }
+}
+
+// The word in front of a type's parameters: "buf", "buf_view", "List", "region", "mem".
+fn type_head(t: string) -> string {
+    trim_text(substring(t, 0, type_open_index(t, 0)))
+}
+
+// The text between a type's first bracket and its last character, "" when it has no parameters.
+fn type_inner(t0: string) -> string {
+    t: string <- trim_text(t0);
+    open: int64 <- type_open_index(t, 0);
+    case open + 1 >= length_bytes(t) of {
+        true -> "";
+        false -> substring(t, open + 1, length_bytes(t) - 1)
+    }
+}
+
+fn is_open_bracket(c: string) -> boolean {
+    c == "(" or c == "[" or c == "{"
+}
+
+fn is_close_bracket(c: string) -> boolean {
+    c == ")" or c == "]" or c == "}"
+}
+
+// Parameter k (from 0) of a parameter text, split at its commas outside brackets; "" when there is none.
+fn param_from(inner: string, i: int64, depth: int64, start: int64, k: int64) -> string {
+    case i >= length_bytes(inner) of {
+        true -> case k == 0 of {
+            true -> trim_text(substring(inner, start, length_bytes(inner)));
+            false -> ""
+        };
+        false -> case is_open_bracket(substring(inner, i, i + 1)) of {
+            true -> param_from(inner, i + 1, depth + 1, start, k);
+            false -> case is_close_bracket(substring(inner, i, i + 1)) of {
+                true -> param_from(inner, i + 1, depth - 1, start, k);
+                false -> case substring(inner, i, i + 1) == "," and depth == 0 of {
+                    false -> param_from(inner, i + 1, depth, start, k);
+                    true -> case k == 0 of {
+                        true -> trim_text(substring(inner, start, i));
+                        false -> param_from(inner, i + 1, depth, i + 1, k - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn type_param(t: string, k: int64) -> string {
+    param_from(type_inner(t), 0, 0, 0, k)
+}
+
+// A space written mem(S) is S; a bare space stays as it is.
+fn unwrap_mem(space: string) -> string {
+    case type_head(space) == "mem" and length_bytes(type_inner(space)) > 0 of {
+        true -> trim_text(type_inner(space));
+        false -> space
+    }
+}
+
+// The memory space named by a buffer, view, list or region type text: S of buf(L, S, T, N),
+// buf_view(L, S, T, N), List[T, mem(S)] and region(L, S); "" for any other text.
+fn direct_vector_memory_space(t: string) -> string {
+    case type_head(t) of {
+        "buf" -> type_param(t, 1);
+        "buf_view" -> type_param(t, 1);
+        "region" -> type_param(t, 1);
+        "List" -> unwrap_mem(type_param(t, 1));
+        _: string -> ""
+    }
+}
+
+// The element type named by a buffer, view or list type text, "" for any other text.
+fn direct_vector_memory_element_type(t: string) -> string {
+    case type_head(t) of {
+        "buf" -> type_param(t, 2);
+        "buf_view" -> type_param(t, 2);
+        "List" -> type_param(t, 0);
+        _: string -> ""
+    }
+}
+
+// The list type to_list makes from a buffer or view type: List[<lane type>, mem(<the buffer's space>)].
+fn list_type_of_buffer(name: string, buffer_type: string) -> string {
+    space: string <- direct_vector_memory_space(buffer_type);
+    case length_bytes(space) == 0 of {
+        true -> "";
+        false -> concat(concat(concat(concat("List[", direct_vector_lane_type(name)), ", mem("), space), ")]")
+    }
+}
+
+// What the SIR lowering carries as the "operand type" of a memory function (transport_calls
+// con_time_operand_type): the type of the memory operand. For drop_list and to_list the result type
+// the context expects goes in front of it, a line break between the two, when the context names a
+// list type.
+fn direct_vector_memory_operand_text(name: string, expected_type: string, operand_type: string) -> string {
+    case (direct_vector_operation(name) == "to_list" or direct_vector_operation(name) == "drop_list") and type_head(expected_type) == "List" of {
+        true -> concat(concat(expected_type, "\n"), operand_type);
+        false -> operand_type
+    }
+}
+
+fn line_break_index(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> case substring(s, i, i + 1) == "\n" of {
+            true -> i;
+            false -> line_break_index(s, i + 1)
+        }
+    }
+}
+
+// The type of the memory operand itself, from the text above.
+fn direct_vector_memory_arg_type(operand_text: string) -> string {
+    b: int64 <- line_break_index(operand_text, 0);
+    case b < 0 of {
+        true -> operand_text;
+        false -> substring(operand_text, b + 1, length_bytes(operand_text))
+    }
+}
+
+// The result type of a memory function, from the text above: the vector type for the loads, atom
+// for store_buffer, the operand's own list type for drop_list, and for to_list the list type the
+// context expects, else the list type of the buffer's element type and space. "" when the operand's
+// type is not known.
+fn direct_vector_memory_result_type(name: string, operand_text: string) -> string {
+    case direct_vector_operation(name) of {
+        // the list type as the context writes it when it names one, else the operand's own
+        "drop_list" -> {
+            b: int64 <- line_break_index(operand_text, 0);
+            case b < 0 of {
+                true -> operand_text;
+                false -> substring(operand_text, 0, b)
+            }
+        };
+        "to_list" -> {
+            b: int64 <- line_break_index(operand_text, 0);
+            case b < 0 of {
+                true -> list_type_of_buffer(name, operand_text);
+                false -> substring(operand_text, 0, b)
+            }
+        };
+        _: string -> direct_vector_result_type(name)
+    }
+}
+
+// ---- the lane index of extract and insert -----------------------------------------------------------
+
+fn digit_value(c: string) -> int64 {
+    case c of {
+        "0" -> 0;
+        "1" -> 1;
+        "2" -> 2;
+        "3" -> 3;
+        "4" -> 4;
+        "5" -> 5;
+        "6" -> 6;
+        "7" -> 7;
+        "8" -> 8;
+        "9" -> 9;
+        _: string -> 0 - 1
+    }
+}
+
+// The value of a decimal text of one or two digits, -1 for any other text.
+fn small_decimal(text: string) -> int64 {
+    n: int64 <- length_bytes(text);
+    case n of {
+        1 -> digit_value(text);
+        2 -> {
+            hi: int64 <- digit_value(substring(text, 0, 1));
+            lo: int64 <- digit_value(substring(text, 1, 2));
+            case hi < 0 or lo < 0 of {
+                true -> 0 - 1;
+                false -> hi * 10 + lo
+            }
+        };
+        _: int64 -> 0 - 1
+    }
+}
+
+// The lane index a node's value holds (-1 for a text that is no index).
+fn direct_vector_lane_index(text: string) -> int64 {
+    small_decimal(text)
+}
+
+// The size of one lane in bytes: lane i of a vector value is at byte i * this of its 16 bytes.
+fn direct_vector_lane_bytes(name: string) -> int64 {
+    direct_vector_lane_bits(name) / 8
+}
+
+// True when `text` is the decimal lane index of a lane the function's vector has.
+fn direct_vector_lane_index_ok(name: string, text: string) -> boolean {
+    v: int64 <- small_decimal(text);
+    v >= 0 and v < direct_vector_lane_count(name)
+}
+
+// The highest lane index of the function's vector, as a message writes it.
+fn direct_vector_last_lane_text(name: string) -> string {
+    case direct_vector_lane_count(name) of {
+        16 -> "15";
+        8 -> "7";
+        4 -> "3";
+        _: int64 -> "1"
+    }
+}
+
+// ---- messages ---------------------------------------------------------------------------------------
+
+fn set_article(set: string) -> string {
+    case set of {
+        "sse2" -> "an ";
+        _: string -> "a "
+    }
+}
+
+// Why a name with the parts of a vector function's name is no function (type checker, E2234): the
+// set has no such vectors, or no such instruction, or the name is a value function without its marker.
+fn direct_vector_missing_reason(name: string) -> string {
+    set: string <- name_set(name);
+    title: string <- direct_vector_set_title(set);
+    lanes: string <- name_lanes(name);
+    word: string <- name_base_word(name);
+    case set_has_lanes(set, lanes) of {
+        false -> concat(concat(concat(concat(concat(concat("'", name), "' is not a vector function: "), title), " has no "), lanes), " vectors");
+        true -> case name_form(name) == "bare" and function_exists(set, word, lanes) of {
+            false -> concat(concat(concat(concat(concat(concat(concat(concat("'", name), "' is not a vector function: "), title), " has no single instruction for "), word), " on "), lanes), " lanes, and a vector function is never built from other instructions");
+            true -> {
+                ram: string <- marked_name(set, "ram", word, lanes);
+                case is_kernel_word(word) of {
+                    true -> concat(concat(concat(concat(concat(concat(concat(concat("'", name), "' is not a vector function: write "), ram), " for a vector value held in memory, or "), marked_name(set, "register", word, lanes)), " inside the function passed to a "), set), "_register_ function");
+                    false -> concat(concat(concat(concat("'", name), "' is not a vector function: write "), ram), " (the vector value is held in memory)")
+                }
+            }
+        }
+    }
+}
+
+// "<set>_<marker>_<word>_<lanes>"
+fn marked_name(set: string, marker: string, word: string, lanes: string) -> string {
+    concat(concat(concat(concat(concat(concat(set, "_"), marker), "_"), word), "_"), lanes)
+}
+
+// Why the emitter of a target cannot compile a vector function (pre-emit target check, E2220), ""
+// when it can or when `name` is no vector function. `target_set` is the set the asking emitter
+// lowers ("" for none); `target_note` says what the target has instead.
+fn direct_vector_target_reason(name: string, target_set: string, target_note: string) -> string {
+    case is_direct_vector_function(name) or is_direct_vector_register_function(name) of {
+        false -> "";
+        true -> {
+            set: string <- name_set(name);
+            title: string <- direct_vector_set_title(set);
+            case set == target_set of {
+                true -> "";
+                false -> concat(concat(concat(concat(concat(concat(concat(concat(concat(name, " is "), set_article(set)), title), " function and "), target_note), ". "), title), " functions compile for "), concat(set_homes(set), ". A vector function is never lowered to another instruction set or to scalar code"))
+            }
+        }
+    }
+}
+
+// ---- the register forms: fused functions and whole-loop functions -----------------------------------
+//
+// (design_documents/direct_vector_functions_design.md §14.) The work stays in the vector registers:
+// nothing is a 16-byte block of memory, and no frame memory is allocated.
+//
+//   <set>_register_<word>_buffers_<lanes>(out, oi, a, ai, b, bi)   lanes of a from element ai, lanes
+//          of b from element bi, the ONE instruction of <word>, the result to out from element oi.
+//          <word> is every two-operand word the set has for the lane type. Result: atom.
+//   <set>_register_not_buffers_<lanes>(out, oi, a, ai)             the same with one source.
+//   <set>_register_map_buffer_<lanes>(out, src, n, f)              f: fn(vector) -> vector
+//   <set>_register_map2_buffer_<lanes>(out, a, b, n, f)            f: fn(vector, vector) -> vector
+//          A generated loop over the whole vectors of the first n elements: load, the kernel f with
+//          every value in a vector register, store. Result: int64, the elements processed
+//          (n - n % lane count). f is named, not evaluated: sir_inline (vector kernels) turns it
+//          into the prim's kernel. Its body is built from the kernel operations
+//          <set>_register_<word>_<lanes> on its parameters and on <set>_register_broadcast_<lanes>
+//          constants. A kernel may take further parameters of the lane type after its vector
+//          parameters: their values are given after f in the call, and each is loaded into a
+//          register once, before the loop. That is how a function literal's captured scalars reach
+//          the loop: constraint_extract_hof_wrap adds them to the call.
+// out, src, a and b are buffers or views whose element type is the lane type; the indexes and n are
+// int64.
+//
+// The SIR prim (kind 6) is named as the function is written. Its operands are every argument but
+// f, the first as the node's inner and the rest chained in direct_vector_pair nodes off its right.
+// A whole-loop prim's value is "@<function name>" until sir_inline puts the kernel there: the
+// kernel in postfix, one token a blank (direct_vector_kernel has the reader):
+//     p0 p1        the kernel's vector parameters
+//     c<lexeme>    a literal constant, in every lane
+//     s<i>         the i-th further argument (from 0), in every lane
+//     <set>_register_<word>_<lanes>   the instruction of that kernel operation
+
+// 6, 4 (not_buffers), 4 (map_buffer), 5 (map2_buffer): the arguments of the written signature. A
+// whole-loop call may have more: the values of its kernel's further parameters.
+fn direct_vector_register_arg_count(name: string) -> int64 {
+    case name_form(name) of {
+        "fused" -> case name_base_word(name) == "not" of {
+            true -> 4;
+            false -> 6
+        };
+        _: string -> case name_base_word(name) == "map2_buffer" of {
+            true -> 5;
+            false -> 4
+        }
+    }
+}
+
+// What the i-th argument (1-based) is: "buffer" (a buf or buf_view of the lane type), "int64" (an
+// index or the count), "function" (the kernel), "scalar" (a value of the lane type for a further
+// kernel parameter).
+fn direct_vector_register_arg_kind(name: string, i: int64) -> string {
+    case name_form(name) of {
+        "fused" -> case i % 2 == 1 of {
+            true -> "buffer";
+            false -> "int64"
+        };
+        _: string -> {
+            buffers: int64 <- direct_vector_register_arg_count(name) - 2;
+            case i <= buffers of {
+                true -> "buffer";
+                false -> case i == buffers + 1 of {
+                    true -> "int64";
+                    false -> case i == buffers + 2 of {
+                        true -> "function";
+                        false -> "scalar"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn direct_vector_register_result_type(name: string) -> string {
+    case name_form(name) of {
+        "fused" -> "atom";
+        _: string -> "int64"
+    }
+}
+
+// How many vector parameters the kernel of a whole-loop function has (0 for a fused function).
+fn direct_vector_register_kernel_params(name: string) -> int64 {
+    case name_form(name) of {
+        "loop" -> direct_vector_register_arg_count(name) - 3;
+        _: string -> 0
+    }
+}
+
+// The argument list as a message writes it.
+fn direct_vector_register_signature(name: string) -> string {
+    case name_form(name) of {
+        "fused" -> case name_base_word(name) == "not" of {
+            true -> "4 arguments (out, out index, a, a index)";
+            false -> "6 arguments (out, out index, a, a index, b, b index)"
+        };
+        _: string -> case name_base_word(name) == "map2_buffer" of {
+            true -> "5 arguments (out, a, b, n, function), then one value for each further parameter of the function";
+            false -> "4 arguments (out, src, n, function), then one value for each further parameter of the function"
+        }
+    }
+}
+
+fn repeat_param(t: string, n: int64) -> string {
+    case n <= 0 of {
+        true -> "";
+        false -> concat(concat(", ", t), repeat_param(t, n - 1))
+    }
+}
+
+// The type of the kernel of a whole-loop function whose call gives `extra` further values:
+// fn(vector[, vector][, lane type ...]) -> vector.
+fn direct_vector_kernel_function_type(name: string, extra: int64) -> string {
+    v: string <- direct_vector_type(name);
+    vectors: string <- case direct_vector_register_kernel_params(name) == 2 of {
+        true -> concat(concat(v, ", "), v);
+        false -> v
+    };
+    concat(concat(concat(concat("fn(", vectors), repeat_param(direct_vector_lane_type(name), extra)), ") -> "), v)
+}
+
+// The kernel operation of a fused function's word: neon_register_add_int8x16 for
+// neon_register_add_buffers_int8x16 (the emitters read their instruction tables by it).
+fn direct_vector_kernel_twin(name: string) -> string {
+    case is_vector_shaped(name) of {
+        false -> "";
+        true -> marked_name(name_set(name), "register", name_base_word(name), name_lanes(name))
+    }
+}
+
+// The value function of a kernel operation: neon_ram_add_int8x16 for neon_register_add_int8x16.
+fn direct_vector_ram_twin(name: string) -> string {
+    case is_vector_shaped(name) of {
+        false -> "";
+        true -> marked_name(name_set(name), "ram", name_base_word(name), name_lanes(name))
+    }
+}
+
+// The kernel operation of a value function, "" when it has none (extract, insert) or `name` is no
+// value function.
+fn direct_vector_register_twin(name: string) -> string {
+    case is_vector_shaped(name) and name_form(name) == "ram" and is_kernel_word(name_base_word(name)) of {
+        true -> marked_name(name_set(name), "register", name_base_word(name), name_lanes(name));
+        false -> ""
+    }
+}
+
+// The vector registers a kernel of the set may hold at once (parameters, constants and intermediate
+// values together): V16 to V31; xmm8 to xmm15; q1 to q7 (q0 is the runtime's).
+fn direct_vector_set_register_count(set: string) -> int64 {
+    case set of {
+        "neon" -> 16;
+        "sse2" -> 8;
+        "pie" -> 7;
+        _: string -> 0
+    }
+}
+
+// True when the operation of a kernel operation gives the same lanes with its operands exchanged
+// (an emitter whose instruction overwrites its first operand may then overwrite the second instead).
+fn direct_vector_operation_is_commutative(name: string) -> boolean {
+    case name_base_word(name) of {
+        "add" -> true; "multiply" -> true; "and" -> true; "or" -> true; "xor" -> true;
+        "equal" -> true; "min" -> true; "max" -> true; "saturating_add" -> true;
+        _: string -> false
+    }
+}
+
+// What a kernel error says of a value function it found in a kernel (sir_inline, vector kernels):
+// `prim` is the SIR prim's name. The text is completed by direct_vector_kernel_error.
+fn direct_vector_kernel_use_text(prim: string) -> string {
+    case length_bytes(direct_vector_register_twin(prim)) > 0 of {
+        true -> concat(concat(concat(concat("'", prim), "', which keeps its vector in memory; inside a kernel write "), direct_vector_register_twin(prim)), ". It");
+        false -> concat(concat("'", prim), "', which")
+    }
+}
+
+// E4059 (sir_inline): `used` is what the kernel uses, as direct_vector_kernel_use_text or the kernel
+// pass words it ("'<operation>', which").
+fn direct_vector_kernel_error(loop_name: string, used: string) -> string {
+    set: string <- name_set(loop_name);
+    lanes: string <- name_lanes(loop_name);
+    concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(loop_name, ": the kernel uses "), used), " is not allowed in a whole-loop kernel: a kernel is built from the "), set), "_register_ operations of "), lanes), " on its parameters and on "), marked_name(set, "register", "broadcast", lanes)), " constants (a literal, or a value given after the function)"), "")
+}
+
+// E4059 (sir_inline): the function passed cannot be made a kernel for a reason that is not one use.
+fn direct_vector_kernel_callee_error(loop_name: string, why: string) -> string {
+    concat(concat(concat(loop_name, ": the function passed "), why), ". A whole-loop function runs its function as generated code in the vector registers, so the function must be visible where it is passed: a function literal, a function of this module or an inline_fn of another module")
+}
+
+// E2234 (sir_inline): a kernel operation in a function that is not a kernel.
+fn direct_vector_outside_kernel_error(prim: string) -> string {
+    concat(concat(concat(concat(concat(concat("'", prim), "' is a register form: it works in the vector registers and can only be used inside the function passed to a "), name_set(prim)), "_register_ whole-loop function; outside one, write "), direct_vector_ram_twin(prim)), ", which keeps its vector in memory")
+}
+
+// ---- vector types -----------------------------------------------------------------------------------
+
+// The prim that holds the second and third operand of select.
+fn direct_vector_pair_prim() -> string {
+    "direct_vector_pair"
+}
+
+// What a vector value is below the pre-emit check: 16 bytes, lane 0 at the lowest address, handled
+// by the emitters as a pair of words.
+fn direct_vector_lowered_type() -> string {
+    "(int64, int64)"
+}
+
+fn is_direct_vector_type(type_name: string) -> boolean {
+    set: string <- name_set(type_name);
+    case length_bytes(set) == 0 of {
+        true -> false;
+        false -> set_has_lanes(set, name_rest(type_name))
+    }
+}
+
+// A cheap test that is true for every text that names a vector type (and for some that do not).
+fn type_text_mentions_vector(text: string) -> boolean {
+    contains(text, "neon_") or contains(text, "sse2_") or contains(text, "pie_")
+}
+
+fn is_identifier_char(c: string) -> boolean {
+    length_bytes(c) == 1 and contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", c)
+}
+
+fn identifier_end(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> i;
+        false -> case is_identifier_char(substring(text, i, i + 1)) of {
+            true -> identifier_end(text, i + 1, n);
+            false -> i
+        }
+    }
+}
+
+// The index of the last character before i that is not a blank, -1 when there is none.
+fn last_non_blank_before(text: string, i: int64) -> int64 {
+    case i <= 0 of {
+        true -> 0 - 1;
+        false -> case substring(text, i - 1, i) == " " of {
+            true -> last_non_blank_before(text, i - 1);
+            false -> i - 1
+        }
+    }
+}
+
+// The index of the first character at or after i that is not a blank, n when there is none.
+fn first_non_blank_from(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case substring(text, i, i + 1) == " " of {
+            true -> first_non_blank_from(text, i + 1, n);
+            false -> i
+        }
+    }
+}
+
+// An identifier that starts at i is a type name there unless it is an atom's name (":name"). A
+// record field's type also stands right behind a colon when the text has no blanks
+// ("{v:neon_int32x4,n:int64}", the spelling strip_spaces_rt gives): there the colon follows the
+// field's name, while an atom's colon follows nothing, a bracket, a comma, a bar or another colon.
+fn follows_colon(text: string, i: int64) -> boolean {
+    case i > 0 and substring(text, i - 1, i) == ":" of {
+        false -> false;
+        true -> {
+            p: int64 <- last_non_blank_before(text, i - 1);
+            case p < 0 of {
+                true -> true;
+                false -> is_identifier_char(substring(text, p, p + 1)) == false
+            }
+        }
+    }
+}
+
+// An identifier that ends at e is a label there (a record field's name, a parameter's name in a
+// function type, a name in a pattern) when a single colon follows it: "{ neon_int32x4: int64 }"
+// names a field, not a vector type.
+fn is_label_before_colon(text: string, e: int64, n: int64) -> boolean {
+    j: int64 <- first_non_blank_from(text, e, n);
+    j < n and substring(text, j, j + 1) == ":" and (j + 1 >= n or substring(text, j + 1, j + 2) != ":")
+}
+
+// True when the identifier text[i..e) names a vector type there.
+fn names_vector_type_at(text: string, i: int64, e: int64, n: int64) -> boolean {
+    is_direct_vector_type(substring(text, i, e)) and follows_colon(text, i) == false and is_label_before_colon(text, e, n) == false
+}
+
+fn vector_type_from(text: string, i: int64, n: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> case is_identifier_char(substring(text, i, i + 1)) of {
+            false -> vector_type_from(text, i + 1, n);
+            true -> {
+                e: int64 <- identifier_end(text, i, n);
+                word: string <- substring(text, i, e);
+                case names_vector_type_at(text, i, e, n) of {
+                    true -> word;
+                    false -> vector_type_from(text, e, n)
+                }
+            }
+        }
+    }
+}
+
+fn vector_index_from(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case is_identifier_char(substring(text, i, i + 1)) of {
+            false -> vector_index_from(text, i + 1, n);
+            true -> {
+                e: int64 <- identifier_end(text, i, n);
+                case names_vector_type_at(text, i, e, n) of {
+                    true -> i;
+                    false -> vector_index_from(text, e, n)
+                }
+            }
+        }
+    }
+}
+
+// True when the first vector type named in a type text is the element type of a list there:
+// "List" and "[" stand right in front of it, with or without blanks between them (a type text
+// arrives as its tokens with a blank between each: "List [ neon_int32x4 , mem ( normal ) ]").
+fn vector_is_list_element_in_text(text: string) -> boolean {
+    vector_is_list_element_at(text, vector_index_from(text, 0, length_bytes(text)))
+}
+
+// The same for the vector type name that starts at i.
+fn vector_is_list_element_at(text: string, i: int64) -> boolean {
+    j: int64 <- last_non_blank_before(text, i);
+    k: int64 <- last_non_blank_before(text, j);
+    i >= 0 and j >= 0 and substring(text, j, j + 1) == "[" and k >= 3 and substring(text, k - 3, k + 1) == "List"
+}
+
+// A type text as a message shows it: without the blanks around its brackets and in front of its
+// commas ("List [ int32 , mem ( normal ) ]" reads "List[int32, mem(normal)]"), and trimmed.
+fn tidy_blank_goes(prev: string, next: string) -> boolean {
+    prev == "(" or prev == "[" or prev == "{" or prev == "" or next == ")" or next == "]" or next == "}" or next == "," or next == "" or next == " "
+        or ((next == "(" or next == "[") and is_identifier_char(prev))
+}
+
+fn tidy_from(text: string, i: int64, n: int64, acc: string) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> case substring(text, i, i + 1) == " " of {
+            false -> tidy_from(text, i + 1, n, concat(acc, substring(text, i, i + 1)));
+            true -> {
+                prev: string <- case length_bytes(acc) == 0 of {
+                    true -> "";
+                    false -> substring(acc, length_bytes(acc) - 1, length_bytes(acc))
+                };
+                next: string <- case i + 1 >= n of {
+                    true -> "";
+                    false -> substring(text, i + 1, i + 2)
+                };
+                case tidy_blank_goes(prev, next) of {
+                    true -> tidy_from(text, i + 1, n, acc);
+                    false -> tidy_from(text, i + 1, n, concat(acc, " "))
+                }
+            }
+        }
+    }
+}
+
+fn tidy_type_text(text: string) -> string {
+    tidy_from(text, 0, length_bytes(text), "")
+}
+
+// The lane type of a vector type name: "int32" for neon_int32x4.
+fn vector_type_lane_type(type_name: string) -> string {
+    lane_type_of_lanes(name_rest(type_name))
+}
+
+// The function that loads a vector of this type from a list of its lane type: <set>_load_list_<lanes>.
+fn vector_type_load_list_function(type_name: string) -> string {
+    concat(concat(name_set(type_name), "_load_list_"), name_rest(type_name))
+}
+
+// The first vector type named in a type text (as a whole name), "" when it names none.
+fn vector_type_in_text(text: string) -> string {
+    case type_text_mentions_vector(text) of {
+        false -> "";
+        true -> vector_type_from(text, 0, length_bytes(text))
+    }
+}
+
+// The pair a vector type name becomes, spelled as the text around the name spells a nested pair, so
+// that a lowered text is what the same program gives with the pair `(int64, int64)` written where
+// the vector type is. A type text reaches the SIR in three spellings: as the program wrote it,
+// "(neon_int32x4, int64)" and "{ v: neon_int32x4, n: int64 }"; as the parser joins a type's tokens,
+// "{v : neon_int32x4 , n : int64 }" and "( v : neon_int32x4 , n : int64 )"; and without blanks,
+// "(neon_int32x4,int64)" and "{v:neon_int32x4,n:int64}" (strip_spaces_rt). The spelling is read from
+// what stands in front of the name (a colon or a comma with a blank before it is the token
+// spelling; one that touches the name is the spelling without blanks) and, for a name that opens a
+// tuple, from the comma behind it. A name that is a whole type, or one of a function's parameter
+// types joined by "|", is the plain "(int64, int64)".
+fn lowered_spelling(text: string, i: int64, e: int64, n: int64) -> string {
+    p: int64 <- last_non_blank_before(text, i);
+    case p < 0 of {
+        true -> direct_vector_lowered_type();
+        false -> {
+            pc: string <- substring(text, p, p + 1);
+            blank_in_front: boolean <- p > 0 and substring(text, p - 1, p) == " ";
+            touches: boolean <- p == i - 1;
+            case pc == ":" or pc == "," of {
+                true -> case blank_in_front of {
+                    true -> "( int64 , int64 )";
+                    false -> case touches of {
+                        true -> "(int64,int64)";
+                        false -> direct_vector_lowered_type()
+                    }
+                };
+                false -> case pc == "(" of {
+                    false -> direct_vector_lowered_type();
+                    true -> case touches of {
+                        false -> "( int64 , int64 )";
+                        true -> case e + 1 < n and substring(text, e, e + 1) == "," and substring(text, e + 1, e + 2) != " " of {
+                            true -> "(int64,int64)";
+                            false -> direct_vector_lowered_type()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The index behind the string literal whose opening quote is at i - 1 (a backslash escapes the next
+// character), n when it is not closed.
+fn string_literal_end(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case substring(text, i, i + 1) == "\\" of {
+            true -> string_literal_end(text, i + 2, n);
+            false -> case substring(text, i, i + 1) == "\"" of {
+                true -> i + 1;
+                false -> string_literal_end(text, i + 1, n)
+            }
+        }
+    }
+}
+
+// skip_strings: the text is a case pattern, which may hold string literals; they are copied as
+// they are.
+fn lower_from(text: string, i: int64, n: int64, acc: string, skip_strings: boolean) -> string {
+    case i >= n of {
+        true -> acc;
+        false -> case is_identifier_char(substring(text, i, i + 1)) of {
+            false -> case skip_strings and substring(text, i, i + 1) == "\"" of {
+                false -> lower_from(text, i + 1, n, concat(acc, substring(text, i, i + 1)), skip_strings);
+                true -> {
+                    q: int64 <- string_literal_end(text, i + 1, n);
+                    lower_from(text, q, n, concat(acc, substring(text, i, q)), skip_strings)
+                }
+            };
+            true -> {
+                e: int64 <- identifier_end(text, i, n);
+                case names_vector_type_at(text, i, e, n) of {
+                    true -> lower_from(text, e, n, concat(acc, lowered_spelling(text, i, e, n)), skip_strings);
+                    false -> lower_from(text, e, n, concat(acc, substring(text, i, e)), skip_strings)
+                }
+            }
+        }
+    }
+}
+
+// A type text with every vector type name replaced by the pair the emitters handle.
+fn lower_type_text(text: string) -> string {
+    case length_bytes(vector_type_in_text(text)) == 0 of {
+        true -> text;
+        false -> lower_from(text, 0, length_bytes(text), "", false)
+    }
+}
+
+// The same for the text of a case pattern ("( v : neon_int32x4 , n : int64 )"): the types written
+// in it are lowered, its string literals are left as they are.
+fn lower_pattern_text(text: string) -> string {
+    case type_text_mentions_vector(text) of {
+        false -> text;
+        true -> lower_from(text, 0, length_bytes(text), "", true)
+    }
+}
+
+// ---- where a vector type may stand inside another type (design note §13) ---------------------------
+//
+// A vector may be the whole type, an element of a tuple and a field of a record, nested to any
+// depth. Everywhere else it is refused: as the element type of a list, inside the element type of
+// a list or another bracketed collection type, in a function type, in a variant of a sum type, and
+// as an argument of another type constructor (ref, buf, ...).
+
+// The index of the bracket that opens the group holding position i: the nearest "(", "[" or "{" to
+// the left of i that is not closed before i. -1 when i is at the top level. Called with depth 0.
+fn group_open_before(text: string, i: int64, depth: int64) -> int64 {
+    case i <= 0 of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(text, i - 1, i);
+            case is_close_bracket(c) of {
+                true -> group_open_before(text, i - 1, depth + 1);
+                false -> case is_open_bracket(c) of {
+                    false -> group_open_before(text, i - 1, depth);
+                    true -> case depth == 0 of {
+                        true -> i - 1;
+                        false -> group_open_before(text, i - 1, depth - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The index of the bracket that closes the group holding position i: the first ")", "]" or "}" at
+// or after i that was not opened at or after i. n when there is none. Called with depth 0.
+fn group_close_from(text: string, i: int64, n: int64, depth: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> {
+            c: string <- substring(text, i, i + 1);
+            case is_open_bracket(c) of {
+                true -> group_close_from(text, i + 1, n, depth + 1);
+                false -> case is_close_bracket(c) of {
+                    false -> group_close_from(text, i + 1, n, depth);
+                    true -> case depth == 0 of {
+                        true -> i;
+                        false -> group_close_from(text, i + 1, n, depth - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A group's pieces are separated by its commas at depth 0 (a tuple's elements, a record's fields).
+// The start of the piece that holds position lo: behind the last such comma in text[j..lo), `first`
+// when there is none. Called with j the group's first position, depth 0 and first = j.
+fn piece_start_from(text: string, j: int64, lo: int64, depth: int64, first: int64) -> int64 {
+    case j >= lo of {
+        true -> first;
+        false -> {
+            c: string <- substring(text, j, j + 1);
+            case is_open_bracket(c) of {
+                true -> piece_start_from(text, j + 1, lo, depth + 1, first);
+                false -> case is_close_bracket(c) of {
+                    true -> piece_start_from(text, j + 1, lo, depth - 1, first);
+                    false -> case c == "," and depth == 0 of {
+                        true -> piece_start_from(text, j + 1, lo, depth, j + 1);
+                        false -> piece_start_from(text, j + 1, lo, depth, first)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The end of that piece: the first comma at depth 0 in text[j..stop), `stop` when there is none.
+fn piece_stop_from(text: string, j: int64, stop: int64, depth: int64) -> int64 {
+    case j >= stop of {
+        true -> stop;
+        false -> {
+            c: string <- substring(text, j, j + 1);
+            case is_open_bracket(c) of {
+                true -> piece_stop_from(text, j + 1, stop, depth + 1);
+                false -> case is_close_bracket(c) of {
+                    true -> piece_stop_from(text, j + 1, stop, depth - 1);
+                    false -> case c == "," and depth == 0 of {
+                        true -> j;
+                        false -> piece_stop_from(text, j + 1, stop, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// True when `needle` stands in text[j..stop) outside every bracket opened in it. Called with depth 0.
+fn depth0_has(text: string, j: int64, stop: int64, depth: int64, needle: string) -> boolean {
+    case j >= stop of {
+        true -> false;
+        false -> {
+            c: string <- substring(text, j, j + 1);
+            case is_open_bracket(c) of {
+                true -> depth0_has(text, j + 1, stop, depth + 1, needle);
+                false -> case is_close_bracket(c) of {
+                    true -> depth0_has(text, j + 1, stop, depth - 1, needle);
+                    false -> case depth == 0 and j + length_bytes(needle) <= stop and substring(text, j, j + length_bytes(needle)) == needle of {
+                        true -> true;
+                        false -> depth0_has(text, j + 1, stop, depth, needle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// What the group opened at `at` is for a vector inside it: "" for a tuple or a record, where a
+// vector may stand; "in_list" for a bracketed type (a list, a collection); "function" for the
+// parameters of a function type; "other" for the arguments of any other type constructor
+// (ref(..), ref?(..), buf(..), ...).
+fn group_kind(text: string, at: int64) -> string {
+    c: string <- substring(text, at, at + 1);
+    case c == "{" of {
+        true -> "";
+        false -> case c == "[" of {
+            true -> "in_list";
+            false -> {
+                q: int64 <- last_non_blank_before(text, at);
+                case q < 0 of {
+                    true -> "";
+                    false -> case substring(text, q, q + 1) == "?" of {
+                        true -> "other";
+                        false -> case is_identifier_char(substring(text, q, q + 1)) of {
+                            false -> "";
+                            true -> case q >= 1 and substring(text, q - 1, q + 1) == "fn" and (q < 2 or is_identifier_char(substring(text, q - 2, q - 1)) == false) of {
+                                true -> "function";
+                                false -> "other"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// text[lo..hi) is the vector type name, then each group that holds it, from the inside out. At each
+// level the piece that holds it must not be a function type ("->" in the piece) or a sum ("|" in
+// the piece), and the group must be a tuple or a record.
+fn placement_walk(text: string, lo: int64, hi: int64, n: int64) -> string {
+    at: int64 <- group_open_before(text, lo, 0);
+    stop_all: int64 <- case at < 0 of {
+        true -> n;
+        false -> group_close_from(text, hi, n, 0)
+    };
+    first: int64 <- piece_start_from(text, at + 1, lo, 0, at + 1);
+    stop: int64 <- piece_stop_from(text, hi, stop_all, 0);
+    case depth0_has(text, first, stop, 0, "->") of {
+        true -> "function";
+        false -> case depth0_has(text, first, stop, 0, "|") of {
+            true -> "sum";
+            false -> case at < 0 of {
+                true -> "";
+                false -> case length_bytes(group_kind(text, at)) == 0 of {
+                    false -> group_kind(text, at);
+                    true -> placement_walk(text, at, case stop_all < n of { true -> stop_all + 1; false -> n }, n)
+                }
+            }
+        }
+    }
+}
+
+fn placement_from(text: string, i: int64, n: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> case is_identifier_char(substring(text, i, i + 1)) of {
+            false -> placement_from(text, i + 1, n);
+            true -> {
+                e: int64 <- identifier_end(text, i, n);
+                case names_vector_type_at(text, i, e, n) of {
+                    false -> placement_from(text, e, n);
+                    true -> {
+                        found: string <- case vector_is_list_element_at(text, i) of {
+                            true -> "list";
+                            false -> placement_walk(text, i, e, n)
+                        };
+                        case length_bytes(found) == 0 of {
+                            true -> placement_from(text, e, n);
+                            false -> concat(concat(found, " "), substring(text, i, e))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// "" when every vector type named in a type text stands where a vector may. Otherwise the first
+// place that is refused and the vector type there, as "<place> <vector type>":
+//   list       the element type of a list
+//   in_list    inside the element type of a list or of another bracketed collection type
+//   function   in a function type
+//   sum        in a variant of a sum type
+//   other      an argument of another type constructor
+fn direct_vector_placement(text: string) -> string {
+    case type_text_mentions_vector(text) of {
+        false -> "";
+        true -> placement_from(text, 0, length_bytes(text))
+    }
+}
+
+// The place and the vector type of a direct_vector_placement answer.
+fn placement_place(found: string) -> string {
+    substring(found, 0, first_blank_from(found, 0, length_bytes(found)))
+}
+
+fn placement_vector_type(found: string) -> string {
+    b: int64 <- first_blank_from(found, 0, length_bytes(found));
+    case b >= length_bytes(found) of {
+        true -> "";
+        false -> substring(found, b + 1, length_bytes(found))
+    }
+}
+
+fn first_blank_from(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case substring(text, i, i + 1) == " " of {
+            true -> i;
+            false -> first_blank_from(text, i + 1, n)
+        }
+    }
+}
+
+// E2228: the message for a direct_vector_placement answer about `type_text`.
+fn direct_vector_placement_error(type_text: string, found: string) -> string {
+    vt: string <- placement_vector_type(found);
+    lead: string <- concat(concat(concat(concat("the vector type '", vt), "' is part of the type '"), tidy_type_text(type_text)), "': ");
+    case placement_place(found) of {
+        "list" -> concat(concat(concat(concat(lead, "a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List["), vector_type_lane_type(vt)), ", mem(S)] and load it a vector at a time with "), vector_type_load_list_function(vt));
+        "in_list" -> concat(concat(concat(concat(lead, "a tuple or record that holds a vector is not offered as the element type of a list or of another collection in this version. Keep the lanes in a List["), vector_type_lane_type(vt)), ", mem(S)] and load it a vector at a time with "), vector_type_load_list_function(vt));
+        "function" -> concat(lead, "a function value that takes or returns a vector is not offered in this version");
+        "sum" -> concat(lead, "a vector as a variant of a sum type is not offered in this version");
+        _: string -> concat(lead, "a vector may be the whole type, an element of a tuple or a field of a record, and nothing else in this version")
+    }
+}
+
+// E2003: a comparison operator on a vector, or on a tuple or record that holds one.
+fn direct_vector_comparison_error(op: string, type_text: string) -> string {
+    vt: string <- vector_type_in_text(type_text);
+    shown: string <- tidy_type_text(type_text);
+    extract_name: string <- concat(concat(name_set(vt), "_ram_extract_"), name_rest(vt));
+    equal_name: string <- concat(concat(name_set(vt), "_ram_equal_"), name_rest(vt));
+    how: string <- case is_direct_vector_function(equal_name) of {
+        true -> concat(concat(concat("Compare the lanes with ", equal_name), ", which gives a vector with each lane all ones or zero, and read them with "), extract_name);
+        false -> concat(concat("Read the lanes with ", extract_name), " and compare them")
+    };
+    case vt == shown of {
+        true -> concat(concat(concat(concat(concat(concat("comparison operator ", op), " is not defined on the vector type "), vt), ": a vector function is one instruction, and no instruction of "), direct_vector_set_title(name_set(vt))), concat(" compares two vectors to one boolean. ", how));
+        false -> concat(concat(concat(concat(concat(concat("comparison operator ", op), " is not defined on "), shown), ", which holds the vector type "), vt), concat(": no instruction compares two vectors to one boolean, and a tuple or record is not compared as a whole. Compare its other parts one by one. ", how))
+    }
+}
+
+// E2401: a vector type as a component of a type that is encoded for or decoded from a wire protocol
+// (type_checker/transport_types). `component` is the vector type, without blanks.
+fn direct_vector_transport_error(component: string, path: string) -> string {
+    concat(concat(concat(concat(concat(concat("component ", component), " at "), path), " is a "), direct_vector_set_title(name_set(component))), concat(concat(concat(concat(" vector type: a vector belongs to one instruction set, so a message that can reach another machine cannot carry it. Send its lanes as ", vector_type_lane_type(component)), " values, or as a List["), vector_type_lane_type(component)), ", mem(S)] (direct_vector_functions_design.md §13)"))
+}
