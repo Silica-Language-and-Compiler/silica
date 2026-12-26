@@ -724,10 +724,7 @@ fn list_map_pie_reason(v: string) -> string {
         false -> substring(v, p + 1, length_bytes(v))
     };
     w: int64 <- pie_width(lane);
-    case lmapt_to_at(k) >= 0 of {
-    // fast_map[T, U, S]: the kernel ends with `to:<U>`.
-    true -> list_map_typed_pie_reason(lane, k);
-    false -> case w == 0 of {
+    case w == 0 of {
         true -> concat(concat("ESP32-S3: fast_map over ", lane), " elements: this chip's vector instructions work on 8-, 16- and 32-bit integers only, with no 64-bit and no floating-point lanes: use map, which applies the function to one element at a time");
         false -> case w == 32 and lmap_has_tok(k, 0, "mul") of {
             true -> concat(concat("ESP32-S3: fast_map with a multiplication over ", lane), " elements: this chip's vector instructions multiply 8- and 16-bit integers only: use map, which applies the function to one element at a time");
@@ -736,7 +733,6 @@ fn list_map_pie_reason(v: string) -> string {
                 false -> ""
             }
         }
-    }
     }
 }
 
@@ -915,165 +911,6 @@ fn lmap_keep_at(k: string) -> int64 {
     }
 }
 
-// ---- fast_map[T, U, S] on the PIE: a result of another element type as wide as the source's ------------
-//
-// prim(list_map) with value "<T>;<kernel> to:<U>" (sir_inline, typed map kernels): a token that works on
-// values of U carries the type (c5:uint32, add:uint32, lt:uint32), a token without one works on T. This
-// target lowers it when T and U are 8-, 16- or 32-bit integers of the same width (int32 and uint32, int16
-// and uint16, int8 and uint8): the lanes, the chunk shape and the loop are fast_map's, and only whether an
-// operation is the signed or the unsigned one changes from token to token. Every other pair is rejected
-// (list_map_typed_pie_reason, E2220): a result of another width, a float, a 64-bit integer, and boolean,
-// whose List element is an 8-byte word.
-
-fn lmapt_colon(tok: string, i: int64) -> int64 {
-    case i < 0 of {
-        true -> -1;
-        false -> case substring(tok, i, i + 1) == ":" of {
-            true -> i;
-            false -> lmapt_colon(tok, i - 1)
-        }
-    }
-}
-
-// A token without its type: add:float32 -> add, c1.5:float32 -> c1.5.
-fn lmapt_base(tok: string) -> string {
-    c: int64 <- lmapt_colon(tok, length_bytes(tok) - 1);
-    case c < 0 of {
-        true -> tok;
-        false -> substring(tok, 0, c)
-    }
-}
-
-// The type a token works on: the one it names, or the element type.
-fn lmapt_lane(tok: string, lane: string) -> string {
-    c: int64 <- lmapt_colon(tok, length_bytes(tok) - 1);
-    case c < 0 of {
-        true -> lane;
-        false -> substring(tok, c + 1, length_bytes(tok))
-    }
-}
-
-fn lmapt_last_blank(k: string, i: int64) -> int64 {
-    case i < 0 of {
-        true -> -1;
-        false -> case substring(k, i, i + 1) == " " of {
-            true -> i;
-            false -> lmapt_last_blank(k, i - 1)
-        }
-    }
-}
-
-// Where the blank before the kernel's last token is when that token is `to:<U>`; -1 for any other kernel.
-fn lmapt_to_at(k: string) -> int64 {
-    s: int64 <- lmapt_last_blank(k, length_bytes(k) - 1);
-    case s < 0 or s + 4 > length_bytes(k) of {
-        true -> -1;
-        false -> case substring(k, s + 1, s + 4) == "to:" of {
-            true -> s;
-            false -> -1
-        }
-    }
-}
-
-fn lmapt_delta(tok: string) -> int64 {
-    base: string <- lmapt_base(tok);
-    case base == "mcv" of {
-        true -> 0;
-        false -> lmap_delta(base)
-    }
-}
-
-fn lmapt_max_depth(k: string, i: int64, depth: int64, deepest: int64) -> int64 {
-    case i >= length_bytes(k) of {
-        true -> deepest;
-        false -> {
-            e: int64 <- lmap_tok_end(k, i);
-            d2: int64 <- depth + lmapt_delta(substring(k, i, e));
-            case d2 > deepest of {
-                true -> lmapt_max_depth(k, e + 1, d2, d2);
-                false -> lmapt_max_depth(k, e + 1, d2, deepest)
-            }
-        }
-    }
-}
-
-
-fn lmapt_has_base(k: string, i: int64, want: string) -> boolean {
-    case i >= length_bytes(k) of {
-        true -> false;
-        false -> {
-            e: int64 <- lmap_tok_end(k, i);
-            case lmapt_base(substring(k, i, e)) == want of {
-                true -> true;
-                false -> lmapt_has_base(k, e + 1, want)
-            }
-        }
-    }
-}
-
-fn lmapt_type_words(t: string) -> string {
-    case t == "bool" of {
-        true -> "boolean";
-        false -> t
-    }
-}
-
-// Why this target cannot compile a fast_map[T, U, S] of value "<T>;<kernel> to:<U>" (k is what follows
-// the ';'); "" when it can.
-fn list_map_typed_pie_reason(lane: string, k: string) -> string {
-    s: int64 <- lmapt_to_at(k);
-    out: string <- substring(k, s + 4, length_bytes(k));
-    kk: string <- substring(k, 0, s);
-    w: int64 <- pie_width(lane);
-    case w == 0 of {
-        true -> concat(concat("ESP32-S3: fast_map over ", lane), " elements: this chip's vector instructions work on 8-, 16- and 32-bit integers only, with no 64-bit and no floating-point lanes: use map, which applies the function to one element at a time");
-        false -> case pie_width(out) != w of {
-            true -> concat(concat(concat(concat("ESP32-S3: fast_map from ", lane), " elements to "), lmapt_type_words(out)), " elements: this chip's vector instructions work on 8-, 16- and 32-bit integers only, and on this chip the result's element type must be an integer type as wide as the source's: use map, which applies the function to one element at a time");
-            false -> case w == 32 and lmapt_has_base(kk, 0, "mul") of {
-                true -> concat(concat("ESP32-S3: fast_map with a multiplication over ", lane), " elements: this chip's vector instructions multiply 8- and 16-bit integers only: use map, which applies the function to one element at a time");
-                false -> case lmapt_max_depth(kk, 0, 0, 0) > 4 of {
-                    true -> "ESP32-S3: this fast_map function needs more vector registers than this chip's eight: use map, which applies the function to one element at a time";
-                    false -> ""
-                }
-            }
-        }
-    }
-}
-
-fn pie_body_typed(k: string, i: int64, depth: int64, w: int64, lane: string) -> string {
-    case i >= length_bytes(k) of {
-        true -> "";
-        false -> {
-            e: int64 <- lmap_tok_end(k, i);
-            tok: string <- substring(k, i, e);
-            base: string <- lmapt_base(tok);
-            code: string <- case lmap_is_const_tok(base) of {
-                true -> pie_const_into(substring(base, 1, length_bytes(base)), depth + 1, w);
-                false -> pie_op(base, depth, w, pie_unsigned(lmapt_lane(tok, lane)))
-            };
-            concat(code, pie_body_typed(k, e + 1, depth + lmapt_delta(tok), w, lane))
-        }
-    }
-}
-
-// X9 = the list of T. -> dest = the list of U (0 for the empty list). k is the kernel without its
-// `to:<U>` token. The code is emit_list_map's, the kernel's operations chosen token by token.
-fn emit_list_map_typed(lane: string, k: string, dest: string) -> string {
-    w: int64 <- pie_width(lane);
-    scale: string <- case w of {
-        8 -> "    mov a6, a2\n";
-        16 -> "    slli a6, a2, 1\n";
-        _: int64 -> "    slli a6, a2, 2\n"
-    };
-    head_asm: string <- concat(concat("    bnez a4, 70f\n    j 79f\n70:\n    l32i a2, a4, 0\n    l32i a5, a4, 16\n    l32i a4, a4, 8\n", scale), "    add a6, a6, a5\n    addi a6, a6, 15\n    srli a6, a6, 4\n    slli a12, a6, 5\n    addi a12, a12, 32\n    movi a13, 0\n");
-    alloc: string <- xt_frame@dyn_alloc_asm("X1", "X0");
-    handle: string <- "    movi a3, 0\n    s32i a2, a10, 0\n    s32i a3, a10, 4\n    addi a7, a10, 32\n    s32i a7, a10, 8\n    s32i a3, a10, 12\n    s32i a5, a10, 16\n    s32i a3, a10, 20\n    ssai 0\n";
-    body: string <- pie_body_typed(k, 0, 0, w, lane);
-    load: string <- "71:\n    ee.ld.128.usar.ip q5, a4, 16\n    ee.vld.128.ip q6, a4, -16\n    ee.src.q q0, q5, q6\n";
-    post: string <- "    ee.vst.128.ip q1, a7, 0\n    movi a3, 0\n    s32i a5, a7, 24\n    s32i a3, a7, 28\n    movi a5, 0\n    l32i a4, a4, 16\n    addi a6, a6, -1\n    beqz a6, 72f\n    addi a2, a7, 32\n    s32i a2, a7, 16\n    s32i a3, a7, 20\n    mov a7, a2\n    j 71b\n72:\n    s32i a3, a7, 16\n    s32i a3, a7, 20\n    j 78f\n79:\n    movi a10, 0\n    movi a11, 0\n78:\n";
-    concat(concat(concat(concat(head_asm, alloc), concat(handle, pie_mask_load(w))), concat(concat(load, body), post)), xt_isa@xt_mov(dest, "X0"))
-}
-
 // X9 = the list. -> dest = the mapped list (0 for the empty list).
 fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
     v: string <- sir_term_root_node(term).value;
@@ -1089,10 +926,7 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
     w: int64 <- pie_width(lane);
     case substring(k, 0, 1) == "@" or length_bytes(list_map_pie_reason(v)) > 0 of {
         true -> ".error \"list_map this target cannot lower (sir_target_verify did not run, or the kernel is missing)\"\n";
-        false -> case lmapt_to_at(k) >= 0 of {
-          // fast_map[T, U, S]: the kernel ends with `to:<U>`.
-          true -> emit_list_map_typed(lane, substring(k, 0, lmapt_to_at(k)), dest);
-          false -> case lmap_keep_at(k) >= 0 of {
+        false -> case lmap_keep_at(k) >= 0 of {
           true -> emit_list_filter(lane, substring(k, 0, lmap_keep_at(k)), dest);
           false -> {
             // a2 = length, a5 = cursor, a4 = source chunk, a6 = chunks = (cursor + length * slot + 15) / 16.
@@ -1110,7 +944,6 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
             // Store the chunk and its claim; link the next result chunk unless this was the last.
             post: string <- "    ee.vst.128.ip q1, a7, 0\n    movi a3, 0\n    s32i a5, a7, 24\n    s32i a3, a7, 28\n    movi a5, 0\n    l32i a4, a4, 16\n    addi a6, a6, -1\n    beqz a6, 72f\n    addi a2, a7, 32\n    s32i a2, a7, 16\n    s32i a3, a7, 20\n    mov a7, a2\n    j 71b\n72:\n    s32i a3, a7, 16\n    s32i a3, a7, 20\n    j 78f\n79:\n    movi a10, 0\n    movi a11, 0\n78:\n";
             concat(concat(concat(concat(head_asm, alloc), concat(handle, pie_mask_load(w))), concat(concat(load, body), post)), xt_isa@xt_mov(dest, "X0"))
-          }
           }
         }
     }
