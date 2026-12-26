@@ -4,13 +4,14 @@ Compile-failure trials for the list builtin `filter` (spec §5.6.6). Each trial 
 
 `filter` requires `mem(S)` of the enclosing `sequence proc[...]` block, like `prepend` and `fast_map`: E3001 outside any sequence, E3002 when the sequence does not declare `mem(S)`, E3011 when the call's space differs from the sequence's first declared `mem` space.
 
-**Golden status: every `.golden_fail` here is a guess**, written by hand from the rules (line, column and offset of the `filter` call computed from the source; the E3001 message text is shortened). Re-derive each one from real compiler output.
+**Golden status.** Real compiler output (run on the `list-reduce` branch): `e3001_filter_outside_sequence` (copied from `.cur_fail`), `e3002_filter_missing_mem` and `e3002_filter_missing_mem_other_effect` (already matching). `e3010_filter_only_other_space_declared` is real output too (the old `e3011_` program, renamed, because the compiler reports E3010 when nothing else in the sequence uses `mem(atomic)`; file-name lines and offset adjusted by hand, re-confirm on the next run). **`e3011_filter_space_mismatch` is a GUESS**: a new program whose sequence really uses `mem(atomic)` (`length` on an atomic list) and also calls `filter[.., mem(normal)]`; the compiler may report E3002 first, re-derive from real output.
 
-| Trial | Rule | Expected (guess) |
+| Trial | Rule | Expected |
 | --- | --- | --- |
-| `e3001_filter_outside_sequence` | `filter` in the body of a plain function | E3001 |
-| `e3002_filter_missing_mem` | `filter` in a bare `sequence` | E3002 |
-| `e3002_filter_missing_mem_other_effect` | `filter` in `sequence proc[device_io]` with a print | E3002 |
-| `e3011_filter_space_mismatch` | `filter[.., mem(normal)]` in `sequence proc[mem(atomic)]` | E3011 |
+| `e3001_filter_outside_sequence` | `filter` in the body of a plain function | E3001 (real) |
+| `e3002_filter_missing_mem` | `filter` in a bare `sequence` | E3002 (real) |
+| `e3002_filter_missing_mem_other_effect` | `filter` in `sequence proc[device_io]` with a print | E3002 (real) |
+| `e3010_filter_only_other_space_declared` | `filter[.., mem(normal)]` in `sequence proc[mem(atomic)]` where nothing uses `mem(atomic)` | E3010 (real) |
+| `e3011_filter_space_mismatch` | `filter[.., mem(normal)]` and `length[.., mem(atomic)]` in `sequence proc[mem(atomic)]` | E3011 (guess) |
 
 Run alone: `make -C trials/error_enforcement_addition/list_filter_errors_trial integrate SILICA_COMPILER=<compiler> SILICA_NORMAL_COMPILER=<compiler>`.
