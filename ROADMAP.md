@@ -48,6 +48,7 @@ here: when it is removed is a decision made later, and it does not happen automa
 | ESP32-S3 | Raw | Follows at its own pace. Board release 1 reached (2026-11-18); full board run 2026-12-25: 23,684 passed, 3 failed (a harness defect, see [Board compilers](#board-compilers)). |
 | STM32 NUCLEO-L476RG | Raw | Delivered; board release 1 reached; full run 2026-12-25: 12,588 passed, 4 failed (see [Board compilers](#board-compilers)). A native Thumb-2 emitter is being built. |
 | Raw x86-64 (PC, UEFI) | Raw | Ported (emitter `x86_64-pc_uefi`, 2026-12-21). Runs as a UEFI application in QEMU/KVM on a Linux host. |
+| Chip-group compilers: Linux x86-64 AVX2 and AVX-512, Apple Silicon M4 and later | Hosted | Planned, not started (see [Chip groups](#chip-groups)). |
 | RP2350 | Raw | Started: a README only, no emitter. |
 | Bare-metal AArch64 | Raw | Planned, not started. |
 | RISC-V, Windows | — | Later. No path exists. |
@@ -72,7 +73,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
 | [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
-| [13](#chunk-13) | Raw chip features | Real memory attributes and chip-specific instructions on boards. | 6 of 11 done |
+| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 6 of 12 done |
 | [14](#chunk-14) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
@@ -95,7 +96,8 @@ Chunks are not ranked; any can be taken up. The open work the roadmap records, m
 5. Chunk 12: re-creation of composite foreign values.
 6. Chunk 9: many-connection and malformed-packet trials.
 7. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
-8. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64.
+8. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64, and the chip-group
+   compilers (see [Chip groups](#chip-groups)).
 
 ## Part 2: Detail for contributors
 
@@ -266,7 +268,9 @@ path. The ESP32-S3 and the hosted paths meet this; the board gap items remain.
 
 **Goal.** `map`, `list_filter` and `list_reduce` over immutable lists, with region-backed chunked storage and
 Collectable elements. `map` is delivered, together with `fast_map`, its vector-unit form, and so is `filter`, with `fast_filter`;
-`list_reduce` is open.
+`list_reduce` is open. `fast_map` and `fast_filter` choose the vector instructions themselves, from one function that
+is the same on every target. Calling the vector instructions directly, by functions named for their instruction set, is
+[chunk 13](#chunk-13); `fast_map`, `fast_filter` and any vector form of `reduce` sit on the same instructions.
 
 **Status (2026-12-25).** Partly done. `map`, `fast_map`, `filter` and `fast_filter` are delivered and available to programs; `reduce`
 is not. An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong: there is no `list_map`
@@ -316,7 +320,7 @@ such trial under `trials/list_addition`.
 - Element-type rejection: a `List` whose element type is not the type of a value (`discard`, an effect) is E2023 at the
   declaration or the builtin call. Negative trials: `list_element_errors_trial` in `trials/error_enforcement_addition`; accepted
   element shapes: `list_of_function_values`, `list_map_function_value_elements`, `list_of_actor_refs`, `list_of_float16`,
-  `list_of_char`, `list_of_unit`, and `list_of_untagged_tuple_sum` in `trials/list_untagged_tuple_sum_element_addition`.
+  `list_of_char` and `list_of_unit`. A sum written tuple first, `(int64, int64) | :none`, is not a type (E2003).
 
 **Open work.**
 - `reduce`: no builtin and no trial (TODO M1 to M3).
@@ -682,21 +686,32 @@ values pass the taint checks that raw foreign values fail.
 
 <a id="chunk-13"></a>
 
-### Chunk 13: Raw paths: chip features
+### Chunk 13: Chip features
 
-**Goal.** The rest of each chip's capabilities, on raw paths only. On hosted paths the memory spaces are a discipline
-without guaranteed attribute differentiation (§12.1.1.0). A feature the chip lacks is recorded in the port notes as not
-applicable rather than left open. Prerequisite: peek and poke, which define the `device` space.
+**Goal.** The rest of each chip's capabilities. The memory spaces, MTE, PAC and system-register access are for raw
+paths only: on hosted paths the memory spaces are a discipline without guaranteed attribute differentiation
+(§12.1.1.0). The vector functions are for every path whose chip has a vector unit, hosted paths included. A feature the
+chip lacks is recorded in the port notes as not applicable rather than left open. Prerequisite: peek and poke, which
+define the `device` space.
 
-| Feature | Spec | What the raw path delivers |
+Direct vector functions (decided 2026-12-26; design only, nothing is built). A program may call a chip's vector
+instructions directly, through vector value types and functions that each stand for one instruction. The functions
+differ from chip to chip, and that is expected: each function's name carries the indicator of its instruction set
+(NEON, SSE2, AVX2, AVX-512, SVE, and the ESP32-S3's set). No function is lowered to scalar code. Using a function whose
+instruction set the compiler's chip group does not have is a compile error raised by the emitter (E2220, through the
+same pre-emit pass that rejects `peek` and `poke` on hosted paths). Which compiler accepts which instruction set is
+set by its chip group (see [Chip groups](#chip-groups)). The spelling of the names is not decided.
+
+| Feature | Spec | What the path delivers |
 | --- | --- | --- |
 | Memory spaces: `region(L, Space)` with `normal`, `normal_writeback`, `normal_writethrough`, `normal_noncacheable`, `atomic` and `device` (§4.4). OS-free runtimes give each space its real attributes, on AArch64 through `MAIR_EL1` (§12.1.1.0, §12.1.1.1). | §4.4, §12.1.1 | Every space the chip can distinguish maps to the matching cache policy, shareability or device attribute; `device` is the peek-and-poke window. Spaces the chip cannot distinguish are documented as collapsed. |
-| Chip-specific behaviours: feature detection and capability queries (§21.0), then whatever the chip has. On AArch64: SVE (§21.1), NEON (§21.2), MTE (§21.3), PAC (§21.4) and the system-register access of §21.0.2. On ESP32-S3: the Xtensa LX7 equivalents (vector and cache-control instructions), and none of the AArch64-only items. | §21 | Each raw path carries the §21 items its chip supports, with trials, and lists the rest as not applicable. |
+| Chip-specific behaviours: feature detection and capability queries (§21.0), then whatever the chip has. On AArch64: SVE (§21.1), NEON (§21.2), MTE (§21.3), PAC (§21.4) and the system-register access of §21.0.2. On ESP32-S3: the Xtensa LX7 equivalents (vector and cache-control instructions), and none of the AArch64-only items. | §21 | Each raw path carries the §21 items its chip supports, with trials, and lists the rest as not applicable. Each hosted path carries the vector functions of its chip group's instruction sets, with trials, and rejects the rest. |
 
 **Status (2026-12-25).** Partly done (numbered 14 until 2026-12-25). Memory spaces are delivered on both boards. Of the
 §21 behaviours, feature detection exists and vector instructions are used by `fast_map` on the ESP32-S3 (see [chunk 3](#chunk-3)); the rest is
 not started (checked in the code on 2026-12-25). The vector item is still open on the raw x86-64 UEFI path, and the
-Nucleo has no vector unit.
+Nucleo has no vector unit. Direct vector functions named by instruction set are designed and not started; they
+apply to hosted paths too.
 
 **Delivered.**
 - ESP32-S3: `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`.
@@ -710,6 +725,10 @@ Nucleo has no vector unit.
   ESP32-S3.
 
 **Open work.**
+- Direct vector functions named by instruction set, on every path with a vector unit, hosted paths included: the
+  vector types of specification §4.7 and the functions of §21.1 and §21.2 renamed to carry their instruction set, the
+  x86-64 sets, and a trial suite for each instruction set with a compile-failure trial on each compiler that must
+  reject it. Not started; the AVX2, AVX-512 and SVE functions also wait on their [chip-group](#chip-groups) compilers.
 - Vector instructions on the raw x86-64 UEFI path: it has SSE2 but no `fast_map` lowering yet, and rejects it (and `fast_filter`) with E2220
   ([chunk 3](#chunk-3)). Not started.
 - MTE: not started. There is no tag instruction anywhere; the string helpers use software bounds checking in its place
@@ -718,9 +737,13 @@ Nucleo has no vector unit.
 - System-register access: not offered to programs; the runtimes use system registers internally only.
 - For each raw path, the §21 items listed as delivered with trials or as not applicable in its port notes.
 
-**Done when.** Each raw path's port notes list every item as delivered with trials or as not applicable.
+**Done when.** Each raw path's port notes list every item as delivered with trials or as not applicable. Every path
+with a vector unit, hosted or raw, has the vector functions of its instruction sets with trials, and each compiler
+rejects the functions of the instruction sets its chip group lacks, with a trial.
 
-**Documents.** Spec §4.4, §12.1.1, §21; [history](compiler/design_documents/roadmap_history.md#chunk-14).
+**Documents.** Spec §4.4, §4.7, §12.1.1, §21;
+[target_platform_packs_design.md](compiler/design_documents/target_platform_packs_design.md) §4.3 (chip groups);
+[history](compiler/design_documents/roadmap_history.md#chunk-14).
 
 <a id="chunk-14"></a>
 
@@ -797,6 +820,27 @@ section 11); [data_structure_redesign_requirements.md](compiler/design_documents
 | ESP32-S3 (Xtensa LX7, OS-free) | `emitter/ESP32-S3_raw/` | Not in lock-step; no fixed point. Its first board release has the behaviours of Apple Silicon's first fixed point plus peek and poke. It then works through the chunks at its own pace, skipping hosted-only items. Port notes: [esp32s3_xtensa_port.md](compiler/design_documents/ports/esp32s3_xtensa_port.md), [porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md). |
 | STM32 NUCLEO-L476RG (Cortex-M4F, OS-free) | `STM32-L476RG_raw` | A raw path like the ESP32-S3. See [Later paths](#later-paths). |
 | Raw x86-64 (PC, UEFI) | `x86_64-pc_uefi` | Ported 2026-12-21. A raw path that runs as a UEFI application in QEMU/KVM on a Linux host. A compiler for it is not yet published in `binaries/` (open). |
+
+<a id="chip-groups"></a>
+
+**Chip groups (decided 2026-12-05 and 2026-12-26; design only).** A hosted compiler serves one chip group: the chips
+that share the instruction sets Silica uses. The three hosted paths above are the baseline groups: NEON on both AArch64
+paths, SSE2 on Linux x86-64. A chip group with further instruction sets gets its own compiler, with its own name,
+platform pack, goldens and fixed point, beside the baseline compiler and never in place of it. The planned ones:
+
+| Chip group | Adds | Runs on | State |
+| --- | --- | --- | --- |
+| Linux x86-64, AVX2 | SSE4.2, AVX, AVX2, FMA | Chips with AVX2 (Intel from 2013, AMD from 2015). The Linux x86-64 build host has it. | Planned, not started. |
+| Linux x86-64, AVX-512 | The AVX-512 core sets | Chips with AVX-512. Not a "this chip and later" group: Intel's desktop chips dropped it. The Linux x86-64 build host lacks it, so its trials need another machine. | Planned, not started; after AVX2, when something needs it. |
+| Apple Silicon, M4 and later | SVE types, through SME streaming mode | M4 and later. The ordinary macOS compiler rejects them. | Planned, not started. |
+
+A program checks at startup for the instruction sets its image uses and stops with abort 71 on a chip that lacks one;
+the abort message names the missing instruction set.
+The check is emitted only for what the image uses, so a program with no such function runs wherever the baseline
+compiler's programs run. The rule, the open questions (compiler names, the AES, SHA and carry-less multiply functions)
+and the reasoning are in
+[target_platform_packs_design.md](compiler/design_documents/target_platform_packs_design.md) §4.3. The functions
+themselves are [chunk 13](#chunk-13).
 
 **ESP32-S3 peripherals (2026-11-18).** Peripheral drivers written in Silica are tracked in
 [esp32s3_board_peripherals_plan.md](compiler/design_documents/esp32s3_board_peripherals_plan.md). Item G is done on the
@@ -958,6 +1002,9 @@ Order of attention (updated 2026-11-14):
   and 4 were built and run on the physical Nucleo from 2026-12-12 to 2026-12-14
   ([native_board_emitter.md](compiler/design_documents/ports/native_board_emitter.md)). The current link is under
   [Board compilers](#board-compilers).
+- **Chip-group compilers** (Linux x86-64 AVX2, then AVX-512; Apple Silicon M4 and later): planned, not started. Each
+  starts from its baseline path's current fixed point and adds only its instruction sets
+  (see [Chip groups](#chip-groups)).
 - **RP2350_raw**: started, a README only, no emitter.
 - **Bare-metal AArch64**: planned, not started (no emitter), and no longer "next". A new OS-free emitter. Its first
   board pack is QEMU's `virt` board, followed by real AArch64 boards as further packs over the same `aarch64` ISA layer
