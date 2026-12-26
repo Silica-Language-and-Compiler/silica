@@ -732,8 +732,8 @@ Spawning the counter and calling it once:
 ```silica
 fn main() -> int64 {
     sequence proc[concurrency]
-        _: atom <- register_failure_reporter(spawn(0, reporter, stack_policy(0, :keep_last_message)));
-        a: actor_ref <- spawn(0, counter, stack_policy(0, :keep_last_message));
+        _: atom <- register_failure_reporter(spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area)));
+        a: actor_ref <- spawn(0, counter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         n: int64 <- call(a, 3 impl ActorMessage {})
     produces
         pure n
@@ -743,7 +743,7 @@ fn main() -> int64 {
 
 The first line registers a FailureReporter, the cast-only actor that receives every failure report; `reporter` is the behaviour shown in "Keep `main` small" below. `main` must register one before it starts any actor or supervisor (spec §15.4.13.4), or the compiler rejects the first start with E2236. The reporter's own `spawn`, written as `register_failure_reporter`'s argument (or bound to a name the same function then registers), is the one start allowed before registration.
 
-`spawn(0, counter, stack_policy(0, :keep_last_message))` starts an actor whose state is `0`. Every spawn form takes a stack policy (spec §15.1.2.2): an optional cap in bytes on the memory of the actor's stack chunks and state segments (`0` means no cap) and a release algorithm, one of five (`:keep_last_message` keeps what the last message used). Nothing is taken at spawn: the stack is a chain of chunks that grows as the actor uses it. An actor that passes its cap ends with `(:explicit, :reservation_exceeded)`; one whose memory the host refuses ends with `(:explicit, :out_of_memory)`. `call` sends `3` and waits for the reply. Messages need `ActorMessage`, usually written `expr impl ActorMessage {}` at the send site.
+`spawn(0, counter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))` starts an actor whose state is `0`. Every spawn form takes a stack policy and a state policy (spec §15.1.1 and §15.1.2.2); `state_policy(:keep_state_area)` is the plain state policy, and every child spec carries the same `state_policy` field after `flavor`. The stack policy is an optional cap in bytes on the memory of the actor's stack chunks and state segments (`0` means no cap) and a release algorithm, one of five (`:keep_last_message` keeps what the last message used). Nothing is taken at spawn: the stack is a chain of chunks that grows as the actor uses it. An actor that passes its cap ends with `(:explicit, :reservation_exceeded)`; one whose memory the host refuses ends with `(:explicit, :out_of_memory)`. `call` sends `3` and waits for the reply. Messages need `ActorMessage`, usually written `expr impl ActorMessage {}` at the send site.
 
 The runtime model is Erlang `gen_server`, not a user-level receive loop:
 
@@ -809,7 +809,8 @@ fn init(initial_state: int64) -> (
             behavior: fn(msg: string, state: int64) -> (:no_reply, int64),
             restart: :permanent | :temporary | :transient,
             shutdown: int64,
-            flavor: :plain | :dangerous
+            flavor: :plain | :dangerous,
+            state_policy: state_policy
         },
         mem(normal)
     ]
@@ -828,7 +829,8 @@ fn init(initial_state: int64) -> (
                 behavior: fn(msg: string, state: int64) -> (:no_reply, int64),
                 restart: :permanent | :temporary | :transient,
                 shutdown: int64,
-                flavor: :plain | :dangerous
+                flavor: :plain | :dangerous,
+                state_policy: state_policy
             },
             mem(normal)
         ] <- [
@@ -839,7 +841,8 @@ fn init(initial_state: int64) -> (
                 behavior: logger@log,
                 restart: :permanent,
                 shutdown: 0,
-                flavor: :plain
+                flavor: :plain,
+                state_policy: state_policy(:keep_state_area)
             }
         ]
     produces
@@ -873,16 +876,16 @@ fn reporter(report: string, state: int64) -> (:no_reply, int64) {
 }
 ```
 
-`region_dump_limit` is part of the `FailureReporter` contract: registration calls it once, and `0` turns region dumps off.
+`region_dump_limit` is part of the `FailureReporter` contract and is required: any module that calls `register_failure_reporter` must define `fn region_dump_limit() -> int64` itself, with no parameters, or the compiler reports E2090 (`register_failure_reporter needs fn region_dump_limit()`; spec §15.4.13.4 and the trait errors beside it). Registration calls it once and caches the result: it is the most bytes of each region a failure report may include, and `0` turns region dumps off.
 
 `main` registers the reporter, launches the supervisor, sends one initialization message, and waits:
 
 ```silica
 fn main() -> int64 {
     sequence proc[concurrency, device_io]
-        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message));
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: atom <- register_failure_reporter(reporter_ref);
-        _: supervisor_ref <- spawn_registered_supervisor(AppSupervisor, 0, :app_supervisor, stack_policy(0, :keep_last_message));
+        _: supervisor_ref <- spawn_registered_supervisor(AppSupervisor, 0, :app_supervisor, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: boolean <- cast_registered(:log, "service started" impl ActorMessage {});
         _: int64 <- wait_for_exit()
     produces
@@ -905,6 +908,8 @@ The program's command-line arguments are part of that initialization. `main` rea
 The FailureReporter above is the usual caller: the report of the root supervisor means nothing is supervising the program any more, so by convention the reporter calls `cast_exit(70)`, the fault status (§15.4.5.5, §15.4.13.4).
 
 A supervisor that ends takes its children with it. It stops them one at a time, last row of its child table first, waiting for each (a child supervisor stops its own children first), then it goes. A child whose `shutdown` is `0` is killed at once and ends with `(:explicit, :killed)`, reason tag 4; a child with `shutdown` above `0` is allowed to finish the message it is handling and ends with `(:explicit, :shutdown)`, reason tag 4. The time limit that a positive `shutdown` names is not enforced yet: nothing preempts a running message. Each stopped child produces a failure report like any other death, and its registered names are freed. A `:temporary` child’s row is removed when it ends; `:permanent` and `:transient` rows stay (trial `supervisors_addition/child_shut_down_with_supervisor`).
+
+**A supervisor as a child.** A child row may itself be a supervisor. Put the child supervisor in its own module: the module declares `use Supervisor;`, exports a start function named after its supervisor type with `export <Name>_child_start/1;`, declares `impl <Name> for Supervisor;`, and defines its own `init`. The parent lists the module with `use <Name>;` and gives the row `agent_type: :supervisor`, `initial_state` for the child's `init`, and `behavior: <Name>@<Name>_child_start`. The row's `behavior` type is then the type of that `init` function (the strategy record and the list of child records), not a `fn(msg, state)` type. The runtime runs the child supervisor's `init` when it starts the row, and `call_supervisor(child_ref, { op: :count_children } impl SupervisorMessage {})` works on the child supervisor like on any other. Trial: `trials/supervisors_addition/phase_e_nested_declarative_supervisor_child.silica`, with its helper `trials/supervisors_addition/traits/PhaseENestedChildSup.silica`.
 
 A supervisor answers questions about its table through `call_supervisor(sup, { op: :get_child, id: :log } impl SupervisorMessage {})`: the reply is the child that has that id (its `child` reference and a `child_info` record), not the first live child. The trial `supervisors_addition/supervisor_get_child_by_id` shows the reply type.
 
@@ -989,9 +994,9 @@ fn spanish(word: string) -> string {
 ```silica
 fn main() -> int64 {
     sequence proc[concurrency, device_io]
-        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message));
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: atom <- register_failure_reporter(reporter_ref);
-        _: supervisor_ref <- spawn_registered_supervisor(AppSupervisor, 0, :app_supervisor, stack_policy(0, :keep_last_message));
+        _: supervisor_ref <- spawn_registered_supervisor(AppSupervisor, 0, :app_supervisor, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: boolean <- cast_registered(:client, "hello" impl ActorMessage {});
         _: boolean <- cast_registered(:client, "thanks" impl ActorMessage {});
         _: int64 <- wait_for_exit()

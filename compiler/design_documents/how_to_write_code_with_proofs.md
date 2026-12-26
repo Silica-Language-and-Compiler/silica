@@ -291,25 +291,55 @@ end
 **The code:**
 
 ```
+use Supervisor;
+impl BankSupervisor for Supervisor;
+
 rule … bank_supervisor … end
-fn init(st: { opening_balance: int64 }) -> (supervisor_flags, List[child_spec, mem(normal)]) {
+fn init(st: { opening_balance: int64 }) -> ({ strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 }, List[{ id: atom, agent_type: :worker | :supervisor, initial_state: { balance: int64 }, behavior: fn(msg: (:withdraw, int64), state: { balance: int64 }) -> (:reply, atom, { balance: int64 }), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]) {
     sequence proc[mem(normal)]
-        flags: supervisor_flags <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 10 };
-        account_child: child_spec <- { id: :account, agent_type: :account,
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 3, restarts_time_frame: 10 };
+        account_child: { id: atom, agent_type: :worker | :supervisor, initial_state: { balance: int64 }, behavior: fn(msg: (:withdraw, int64), state: { balance: int64 }) -> (:reply, atom, { balance: int64 }), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy } <- { id: :account, agent_type: :worker,
                                        initial_state: { balance: st.opening_balance },
-                                       behavior: account, restart: :permanent, shutdown: 100 };
-        children: List[child_spec, mem(normal)] <- [account_child]
+                                       behavior: account, restart: :permanent, shutdown: 100,
+                                       flavor: :plain, state_policy: state_policy(:keep_state_area) };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: { balance: int64 }, behavior: fn(msg: (:withdraw, int64), state: { balance: int64 }) -> (:reply, atom, { balance: int64 }), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [account_child]
     produces
         pure (flags, children)
     end
 }
 ```
 
+The record types are written out in full; there are no `supervisor_flags` or `child_spec` type names. `behavior` is the `account` function of Example 3, so the supervisor module also holds it. `flavor` and `state_policy` are fields every child record has.
+
+**Starting it.** A failure reporter must be registered before the supervisor starts, and it needs a `region_dump_limit` function:
+
+```
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rr: actor_ref <- spawn(0, rep, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rr);
+        _: supervisor_ref <- spawn_registered_supervisor(BankSupervisor, { opening_balance: 100 }, :bank_supervisor,
+                                                         stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        r: atom <- call_registered(:account, (:withdraw, 30) impl ActorMessage {});
+        _: boolean <- cast_exit(0);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+```
+
+Here `rep` is the reporter behaviour. The working version of this example is the trial `howto_example4_bank_supervisor` with its helper module `BankSupervisor`.
+
 **What the compiler checks:**
 
 - The flags and every child spec meet the conclusion. The `∀` is over a list written out in the code, whose length is known; over a list built at run time it needs the sequence layer.
 - Each child's `initial_state` meets the premise of the child's own behaviour rule. Here that means `balance ≥ 0` for `account`, so a restarted account always starts valid.
-- A `spawn_registered_supervisor(bank_supervisor, { opening_balance: -5 }, ...)` fails to compile: the premise `st.opening_balance ≥ 0` is not met.
+- A `spawn_registered_supervisor(BankSupervisor, { opening_balance: -5 }, ...)` (with the same remaining arguments as above) fails to compile: the premise `st.opening_balance ≥ 0` is not met.
 
 ## Example 5: traits
 
@@ -320,7 +350,7 @@ A rule on a `required` method is the trait's rule. Every `impl fn` of it states 
 **The rules and code:**
 
 ```
-// shape.silica
+// Shape.silica
 export trait Shape;
 export area/1;
 export is_larger_than/2;
@@ -329,7 +359,7 @@ required {
     rule
       Γ ⊢ s : Shape
     ──────────────── area
-      Γ ⊢ shape@area(s) ≥ 0
+      Γ ⊢ Shape@area(s) ≥ 0
     end
     fn area(s: Shape) -> int64;
 }
@@ -338,10 +368,10 @@ provided {
     rule
       Γ ⊢ s : Shape    Γ ⊢ other : Shape
     ───────────────────────────────────────────────────────── is_larger_than
-      Γ ⊢ shape@is_larger_than(s, other) ⇔ shape@area(s) > shape@area(other)
+      Γ ⊢ Shape@is_larger_than(s, other) ⇔ Shape@area(s) > Shape@area(other)
     end
     fn is_larger_than(s: Shape, other: Shape) -> boolean {
-        shape@area(s) > shape@area(other)
+        Shape@area(s) > Shape@area(other)
     }
 }
 
@@ -365,7 +395,9 @@ impl fn area(r: { length: int64 }) -> int64 {
 
 - `is_larger_than` meets its rule for every implementing type. The body is the conclusion itself, so this is proved once.
 - The `impl fn area` for a strip three units wide meets its own rule, and its conclusion `0 ≤ area(r) ≤ 3000000` implies the trait's `area ≥ 0`. It adds no premise. The clamp keeps `r.length * 3` inside `int64`, so there is no overflow obligation left, and since an `impl` cannot add premises, the code has to be written so that none is needed.
-- A caller that knows the type is a strip sees the bound `3000000`; a caller of `shape@area(s)` sees only `≥ 0`.
+- A caller that knows the type is a strip sees the bound `3000000`; a caller of `Shape@area(s)` sees only `≥ 0`.
+
+The direct comparison `Shape@area(s) > Shape@area(other)` in `is_larger_than` currently fails to assemble: the compiler emits an unsupported-type error for a comparison of two trait-typed calls. This is a compiler defect that is being fixed, and a trial covers it (`compile_defects_trait_call_comparison_addition`).
 
 A rectangle `r.width * r.height` multiplies two variables, which the prover does not decide yet: it is rejected as outside the logic. A later addition lets a product of two values proved `≥ 0` be `≥ 0`; until then the rule uses constants only.
 

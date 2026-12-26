@@ -72,7 +72,8 @@ fn init(initial_state: int64) -> (
             behavior: fn(msg: (int64, int64), state: int64) -> (:no_reply, int64),
             restart: :permanent | :temporary | :transient,
             shutdown: int64,
-            flavor: :plain | :dangerous
+            flavor: :plain | :dangerous,
+            state_policy: state_policy
         },
         mem(normal)
     ]
@@ -91,7 +92,8 @@ fn init(initial_state: int64) -> (
                 behavior: fn(msg: (int64, int64), state: int64) -> (:no_reply, int64),
                 restart: :permanent | :temporary | :transient,
                 shutdown: int64,
-                flavor: :plain | :dangerous
+                flavor: :plain | :dangerous,
+                state_policy: state_policy
             },
             mem(normal)
         ] <- [
@@ -102,7 +104,8 @@ fn init(initial_state: int64) -> (
                 behavior: adder@add_and_print,  // the mother gives birth to her calf, and will watch over it from now on
                 restart: :permanent,
                 shutdown: 0,
-                flavor: :plain
+                flavor: :plain,
+                state_policy: state_policy(:keep_state_area)
             }
         ]
     produces
@@ -112,9 +115,9 @@ fn init(initial_state: int64) -> (
 
 fn main() -> int64 {
     sequence proc[concurrency, device_io]
-        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message));
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: atom <- register_failure_reporter(reporter_ref);
-        _: supervisor_ref <- spawn_registered_supervisor(AdderSupervisor, 0, :adder_supervisor, stack_policy(0, :keep_last_message));  // the elephant mother arrives, ready to have her calf
+        _: supervisor_ref <- spawn_registered_supervisor(AdderSupervisor, 0, :adder_supervisor, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));  // the elephant mother arrives, ready to have her calf
         _: boolean <- cast_registered(:adder, (2, 3) impl ActorMessage {});  // something in the world nudges the calf: "here are two numbers"
         _: int64 <- wait_for_exit()
     produces
@@ -143,6 +146,8 @@ fn reporter(report: string, state: int64) -> (:no_reply, int64) {
     end
 }
 ```
+
+`region_dump_limit` is required in any module that calls `register_failure_reporter`: without it the compiler reports E2090 (`register_failure_reporter needs fn region_dump_limit()`). It takes no parameters and returns an `int64`. The runtime calls it once, when the reporter is registered, to learn how many bytes of each region to put in a failure report; `0` turns region dumps off, which is what this book always wants.
 
 The second file is `adder.silica`:
 
@@ -567,6 +572,8 @@ Silica makes effects visible. You declare them on the sequence that performs the
 - `concurrency` — this sequence may start actors or send messages. `main` in the first program starts actors and sends a message, so it says `concurrency`. It also says `device_io`, because its last step, `wait_for_exit()`, listens to the keyboard for the word `exit`.
 - `mem(normal)` — this sequence may ask for ordinary memory to hold something new, such as a growing list (Chapter 15). The supervisor's `init` builds its list of children, so it says `mem(normal)`.
 
+The rule also works in the other direction. A sequence may name only the effects its own steps use. If it names one that none of its steps needs, the compiler reports E3010 (unused effect declaration). Calling your own function does not count as a step that needs an effect: a function that prints has its own sequence with `device_io`, and its caller needs no `device_io` of its own. Remove the extra effect from the caller.
+
 Why the ceremony? Because a function that only adds numbers and a function that writes a file are different kinds of thing. Silica will not let you print from inside a sequence that does not say so. The sequence that does the printing must admit `device_io`, and the sequence that sends a message must admit `concurrency`. Each sequence declares what its own steps do and nothing more: if a helper function prints, the helper has its own sequence with `device_io`, and whoever calls the helper does not repeat it. A sequence that lists an effect none of its own steps needs is refused too.
 
 That is not bureaucracy for its own sake. It is honesty. When you read a program six months later, the word `device_io` tells you: this part talks to the world. The word `concurrency` tells you: this part talks to other actors.
@@ -631,13 +638,15 @@ One more thing to notice: `main` did not use `wait_for_exit()` here. `call_regis
 
 ### The calf's scratch paper
 
-Every program in this book starts its supervisor with `stack_policy(0, :keep_last_message)`, and every `spawn` in Silica has a stack policy like it. Here is what it means.
+Every program in this book starts its supervisor with `stack_policy(0, :keep_last_message), state_policy(:keep_state_area)`, and every `spawn` in Silica takes a stack policy and a state policy like these. Here is what they mean.
 
 Besides its state, each actor has a **stack**: scratch paper it writes on while it handles one message. The names it binds, the functions it calls, and the sums it is in the middle of all go on that paper. When the message is handled, the paper is not needed any more, because the next message starts fresh (Chapter 6).
 
 A stack policy answers two questions about that paper. The number is a limit on how much paper the actor may ever use; `0` means "no limit," which is almost always what you want. Nothing is set aside when the actor starts: the paper is added a sheet at a time as the actor needs it. An actor that goes past a limit you set is stopped with the reason `:reservation_exceeded`, and one the computer cannot find more paper for is stopped with `:out_of_memory`. The atom says what the actor keeps on its desk between messages: `:keep_last_message` means "keep as much paper as the last message needed, and give the rest back."
 
-Silica requires this at every spawn so that nothing about an actor's memory is hidden. The [language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md) (section 15.1.2.2) lists the other choices, such as `:release_on_return`, which gives all the paper back after every message.
+The state policy, written second, says what happens to the actor's state area (the memory that holds its state between messages). `state_policy(:keep_state_area)` is the plain choice used throughout this book (the specification, section 15.1.2.2, lists the others, `:shrink_after_compaction` and `:compact_on_request`). The same `state_policy` field also appears in every child spec, as in the supervisor's `init` above.
+
+Silica requires both at every spawn so that nothing about an actor's memory is hidden. The [language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md) (section 15.1.2.2) lists the other choices, such as `:release_on_return`, which gives all the paper back after every message.
 
 ### Try this
 
@@ -836,7 +845,8 @@ Its list of children has four records. The resharer's is:
     behavior: reshare,
     restart: :permanent,
     shutdown: 0,
-    flavor: :plain
+    flavor: :plain,
+    state_policy: state_policy(:keep_state_area)
 }
 ```
 
@@ -1018,9 +1028,9 @@ fn summer(msg: List[int64, mem(normal)], state: int64) -> (:no_reply, int64) {
 
 ```silica
     sequence proc[concurrency, device_io, mem(normal)]
-        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message));
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: atom <- register_failure_reporter(reporter_ref);
-        _: supervisor_ref <- spawn_registered_supervisor(SumSupervisor, 0, :sum_supervisor, stack_policy(0, :keep_last_message));
+        _: supervisor_ref <- spawn_registered_supervisor(SumSupervisor, 0, :sum_supervisor, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         numbers: List[int64, mem(normal)] <- [1, 2, 3];
         _: boolean <- cast_registered(:summer, numbers impl ActorMessage {});
         _: int64 <- wait_for_exit()
@@ -1184,7 +1194,8 @@ and the child is:
     behavior: triage,
     restart: :permanent,
     shutdown: 0,
-    flavor: :plain
+    flavor: :plain,
+    state_policy: state_policy(:keep_state_area)
 }
 ```
 
@@ -1476,7 +1487,8 @@ and in `init`:
                 behavior: doubler,
                 restart: :permanent,
                 shutdown: 0,
-                flavor: :plain
+                flavor: :plain,
+                state_policy: state_policy(:keep_state_area)
             },
             {
                 id: :squarer,
@@ -1485,7 +1497,8 @@ and in `init`:
                 behavior: squarer,
                 restart: :permanent,
                 shutdown: 0,
-                flavor: :plain
+                flavor: :plain,
+                state_policy: state_policy(:keep_state_area)
             }
         ]
 ```
