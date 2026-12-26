@@ -6,6 +6,7 @@ Compile-failure trials for the PIE direct vector functions on the compilers that
 | --- | --- |
 | `pie_vector_unsupported_nested_calls` | `pie_add_int32x4(pie_broadcast_int32x4(1), pie_broadcast_int32x4(2))` in one function; the golden names the outer function (a guess: the reported function may be an inner `pie_broadcast_int32x4`) |
 | `pie_vector_unsupported_single_call` | one call, `pie_broadcast_int32x4(1)`, so the reported function name is unambiguous |
+| `pie_vector_unsupported_load_list` | one memory function, `pie_load_list_int32x4(xs)` in a function `load`: the memory functions are rejected like the arithmetic ones (goldens are guesses derived from the `single_call` goldens: same text with the function name, the vector function name and the position changed) |
 
 Per target, the text after "`pie_...` is a PIE function and":
 

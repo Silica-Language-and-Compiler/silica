@@ -73,7 +73,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
 | [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
-| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 7 of 23 done |
+| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 7 of 28 done |
 | [14](#chunk-14) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
@@ -714,7 +714,7 @@ the indicators `neon_`, `sse2_` and `pie_` (the ESP32-S3's Processor Instruction
 §21 behaviours, feature detection exists and vector instructions are used by `fast_map` on the ESP32-S3 (see [chunk 3](#chunk-3)); the rest is
 not started (checked in the code on 2026-12-25). The vector item is still open on the raw x86-64 UEFI path, and the
 Nucleo has no vector unit. Direct vector functions named by instruction set: the first slice (NEON, SSE2 and the ESP32-S3's
-PIE) is written and awaits build and trials; they apply to hosted paths too.
+PIE), with the memory functions, is written and awaits build and trials; they apply to hosted paths too.
 
 **Delivered.**
 - ESP32-S3: `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`.
@@ -732,8 +732,15 @@ PIE) is written and awaits build and trials; they apply to hosted paths too.
   operations, equal, greater, min, max, saturating add and subtract (NEON and SSE2), select (NEON), broadcast, insert and
   extract on integer lanes; `pie_add` and `pie_subtract` saturate. A function of an instruction set the compiler lacks is
   E2220 through the emitter (`STM32-L476RG_raw` and `x86_64-pc_uefi` reject all of them), and E2228, E2229 and E2234 cover
-  vectors in aggregates, bad lane indexes and names the set has no instruction for. Trials written:
-  `neon_vector_addition`, `sse2_vector_addition`, `pie_vector_addition` and the vector rejection trials of
+  vectors in aggregates, bad lane indexes and names the set has no instruction for. Memory functions (written
+  2026-12-26, awaiting build and trials), for every lane type of each set: `<set>_load_buffer_<lanes>` and
+  `<set>_store_buffer_<lanes>` on a buffer or a buffer view (bounds-checked: an out-of-range access ends the actor with
+  `:buf_bounds`, and aborts in `main`), `<set>_load_list_<lanes>` and `<set>_drop_list_<lanes>` to walk a list a vector at
+  a time (the lanes past the list's end are 0), and `<set>_to_list_<lanes>` to make a list from a buffer of results. A
+  vector as a list element is refused by design: a list stores a tuple or record element as one pointer per element, so
+  it would not be packed lanes (the packed form is a list of the lane type). Trials written:
+  `neon_vector_addition`, `sse2_vector_addition`, `pie_vector_addition`, `neon_vector_memory_addition`,
+  `sse2_vector_memory_addition`, `pie_vector_memory_addition` and the vector rejection trials of
   `error_enforcement_addition`. Design: `compiler/design_documents/direct_vector_functions_design.md`; guide:
   `docs/direct-vector-functions.md`.
 
@@ -746,9 +753,19 @@ PIE) is written and awaits build and trials; they apply to hosted paths too.
 - Direct vector functions, not yet implemented: the SSE2 functions on `x86_64-pc_uefi` (rejected with E2220 today).
 - Direct vector functions, not yet implemented: floating-point lanes (`float32x4`, `float64x2`) on NEON and SSE2.
 - Direct vector functions, not yet implemented: PIE unsigned lanes.
-- Direct vector functions, not yet implemented: loading a vector from and storing it to memory, and vector literals.
-- Direct vector functions, not yet implemented: vectors inside records, tuples, lists, actor state and messages (E2228
+- Direct vector functions, not yet implemented: vector literals, a constructor from all lanes.
+- Direct vector functions, not yet implemented: vectors inside tuples, records, actor state and messages (planned next;
+  E2228 today).
+- Direct vector functions, not yet implemented: on the ESP32-S3, the aligned 128-bit load and store forms for a buffer or
+  list position found to be 16-byte aligned (the memory functions move the data in units of the lane width today).
+- Direct vector functions, not yet implemented: the result of `to_list` in several memory blocks on the boards (one block
   today).
+- Direct vector functions, not yet implemented: a list builder filled a vector at a time, and a function that maps a list
+  through a function from vector to vector.
+- Direct vector functions, not yet implemented: the memory functions on a buffer of the `atomic` or `device` space (E2003
+  today).
+- Direct vector functions, not yet implemented: a memory operand that is not a name with a declared type (bind it to a
+  name first).
 - Direct vector functions, not yet implemented: vector values held in vector registers (today each value is a 16-byte
   block in the frame).
 - Direct vector functions, not yet implemented: further instructions (shifts, widening and narrowing, pairwise and

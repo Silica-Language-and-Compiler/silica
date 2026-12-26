@@ -1,0 +1,106 @@
+// The two-buffers loop of docs/direct-vector-functions.md: a = 1..8 and b = 10..17 are added into out four lanes at a time with load, add and store.
+// out is read back with read_buf (dump_line): 11 13 15 17 19 21 23 25.
+// Expected exit status 0; the expected output lines are in the .scout file.
+use trial_support_int64;
+
+fn fill_seq(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64, v: int32) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> fill_step(rm, n, b_pair, i, v)
+    }
+}
+
+fn fill_step(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64, v: int32) -> int64 {
+    (_: region(LM, normal), b: buf(LM, normal, int32, n)) <- b_pair;
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, v);
+        out: int64 <- fill_seq(rm, n, (rm, b), i + 1, v + 1)
+    produces
+        pure out
+    end
+}
+
+fn dump_from(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64) -> int64 {
+    case i >= n of {
+        true -> 0;
+        false -> dump_step(rm, n, b_pair, i)
+    }
+}
+
+fn dump_step(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64) -> int64 {
+    (_: region(LM, normal), b: buf(LM, normal, int32, n)) <- b_pair;
+    sequence proc[device_io, mem(normal)]
+        x: int32 <- read_buf(b, i);
+        _: atom <- print_int32(x);
+        _: atom <- print_string(" ");
+        out: int64 <- dump_from(rm, n, (rm, b), i + 1)
+    produces
+        pure out
+    end
+}
+
+fn dump_line(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n))) -> int64 {
+    (_: region(LM, normal), b: buf(LM, normal, int32, n)) <- b_pair;
+    sequence proc[device_io, mem(normal)]
+        _: int64 <- dump_from(rm, n, (rm, b), 0);
+        _: atom <- println("")
+    produces
+        pure 0
+    end
+}
+
+fn add_into(rm: region(LM, normal), n: int64, a_pair: (region(LM, normal), buf(LM, normal, int32, n)), b_pair: (region(LM, normal), buf(LM, normal, int32, n)), out_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64) -> int64 {
+    case i + 4 > n of {
+        true -> i;
+        false -> add_step(rm, n, a_pair, b_pair, out_pair, i)
+    }
+}
+
+fn add_step(rm: region(LM, normal), n: int64, a_pair: (region(LM, normal), buf(LM, normal, int32, n)), b_pair: (region(LM, normal), buf(LM, normal, int32, n)), out_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64) -> int64 {
+    (_: region(LM, normal), a: buf(LM, normal, int32, n)) <- a_pair;
+    (_: region(LM, normal), b: buf(LM, normal, int32, n)) <- b_pair;
+    (_: region(LM, normal), out: buf(LM, normal, int32, n)) <- out_pair;
+    sequence proc[mem(normal)]
+        va: neon_int32x4 <- neon_load_buffer_int32x4(a, i);
+        vb: neon_int32x4 <- neon_load_buffer_int32x4(b, i);
+        _: atom <- neon_store_buffer_int32x4(out, i, neon_add_int32x4(va, vb));
+        done: int64 <- add_into(rm, n, (rm, a), (rm, b), (rm, out), i + 4)
+    produces
+        pure done
+    end
+}
+
+fn run() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        a: buf(L1, normal, int32, 8) <- alloc_buf(r, 8);
+        b: buf(L1, normal, int32, 8) <- alloc_buf(r, 8);
+        out: buf(L1, normal, int32, 8) <- alloc_buf(r, 8);
+        _: int64 <- fill_seq(r, 8, (r, a), 0, 1);
+        _: int64 <- fill_seq(r, 8, (r, b), 0, 10);
+        _: int64 <- fill_seq(r, 8, (r, out), 0, 0);
+        _: int64 <- add_into(r, 8, (r, a), (r, b), (r, out), 0);
+        _: int64 <- dump_line(r, 8, (r, out))
+    produces
+        pure 0
+    end
+}
+
+fn trial() -> int64 {
+    sequence
+        _: int64 <- run()
+    produces
+        pure 0
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 { trial() });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

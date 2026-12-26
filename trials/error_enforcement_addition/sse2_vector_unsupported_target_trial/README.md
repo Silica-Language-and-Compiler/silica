@@ -6,6 +6,7 @@ Compile-failure trials for the SSE2 direct vector functions on the compilers tha
 | --- | --- |
 | `sse2_vector_unsupported_nested_calls` | `sse2_add_int32x4(sse2_broadcast_int32x4(1), sse2_broadcast_int32x4(2))` in one function; the golden names the outer function (a guess: the reported function may be an inner `sse2_broadcast_int32x4`) |
 | `sse2_vector_unsupported_single_call` | one call, `sse2_broadcast_int32x4(1)`, so the reported function name is unambiguous |
+| `sse2_vector_unsupported_load_list` | one memory function, `sse2_load_list_int32x4(xs)` in a function `load`: the memory functions are rejected like the arithmetic ones (goldens are guesses derived from the `single_call` goldens: same text with the function name, the vector function name and the position changed) |
 
 Per target, the text after "`sse2_...` is an SSE2 function and":
 

@@ -225,7 +225,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
 | E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
 | E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target, file I/O on a target without a file system, and `fast_map` or `fast_filter` on a target without a lowering, or on the ESP32-S3 for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values (§5.6.4, §5.6.6), and a direct vector function of an instruction set the target lacks (§21.2) | §9.2.2.5, §9.2.2, §5.2, §21.2 |
-| E2228, E2229, E2234 | Direct vector functions: a vector type inside a tuple, record, list, sum or function type; a lane index that is not an integer literal in range; a function name of a set that has no such instruction or lanes | §4.7, §21.2 |
+| E2228, E2229, E2234 | Direct vector functions: a vector type inside a tuple, record, sum or function type, or as a list element (never allowed); a lane index that is not an integer literal in range; a function name of a set that has no such instruction or lanes | §4.7, §21.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
 | E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
@@ -3704,7 +3704,11 @@ There is no mask type. A comparison (`equal`, `greater`) returns a vector of its
 
 #### 4.7.3 Where a Vector Value May Appear
 
-In this version a vector value may be bound to a name, passed as an argument to a function of the program, returned from a function of the program, and be the result of a `case` arm or a block. A vector type inside a tuple, a record field, a list element, a sum variant or a function type is rejected with **E2228**: so a vector cannot be actor state or part of a message, and it cannot be compared with `==`. A vector value is a 16-byte block in the frame of the function that made it; the vector instruction loads its operands from the blocks and stores its result to a new one, so a vector is intact across a call, a print and a yield point.
+A vector value may be bound to a name, passed as an argument to a function of the program, returned from a function of the program, and be the result of a `case` arm or a block. It may be loaded from a buffer or a buffer view (`<set>_load_buffer_<lanes>`) and from a list (`<set>_load_list_<lanes>`), and stored to a buffer or a buffer view (`<set>_store_buffer_<lanes>`); a list of results is made from a buffer with `<set>_to_list_<lanes>` (§21.2.5). A vector value is a 16-byte block in the frame of the function that made it; the vector instruction loads its operands from the blocks and stores its result to a new one, so a vector is intact across a call, a print and a yield point.
+
+A vector type inside a tuple, a record field, a sum variant or a function type is rejected with **E2228** in this version: so a vector cannot yet be actor state or part of a message, and it cannot be compared with `==` (use `equal` and `extract`). Vectors inside tuples, records, actor state and messages are planned and not yet implemented (§21.2.7).
+
+**A vector is never the element type of a list.** `List[neon_int32x4, mem(normal)]` is rejected with E2228, permanently and by design. A list stores a tuple or record element as one pointer per element, so a list of vectors would be a list of pointers to separate 16-byte blocks and not packed lanes, which gives up what a vector instruction needs. The packed form is a `List[T, mem(S)]` of the lane type `T`, which `<set>_load_list_<lanes>` reads a vector at a time and `<set>_drop_list_<lanes>` advances (§21.2.5).
 
 #### 4.7.4 SVE and Wider Vectors
 
@@ -14017,7 +14021,7 @@ A direct vector function stands for exactly one processor instruction on a 128-b
                                                   pie_add_int16x8(a, b)
 ```
 
-`<set>` is `neon`, `sse2` or `pie`. `<operation>` is one of `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, `insert`, `extract`. `<lane type>x<lane count>` is `int8x16`, `int16x8`, `int32x4`, `int64x2`, `uint8x16`, `uint16x8`, `uint32x4` or `uint64x2`. A function is a builtin: it is called unqualified, it needs no effect, and the rule of §19.3.3 (E2020) applies to a program function that shares its name. A function exists only where the set has that one instruction; **no function is ever lowered to scalar code, and no function is ever lowered to another instruction set.**
+`<set>` is `neon`, `sse2` or `pie`. `<operation>` is one of `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, `insert`, `extract`, and the five memory operations `load_buffer`, `store_buffer`, `load_list`, `drop_list` and `to_list` (§21.2.5). `<lane type>x<lane count>` is `int8x16`, `int16x8`, `int32x4`, `int64x2`, `uint8x16`, `uint16x8`, `uint32x4` or `uint64x2`. A function is a builtin: it is called unqualified, it needs no effect (except a memory function, which carries the `mem(S)` effect of the buffer or list it works on, §21.2.5), and the rule of §19.3.3 (E2020) applies to a program function that shares its name. A function exists only where the set has that one instruction; **no function is ever lowered to scalar code, and no function is ever lowered to another instruction set.**
 
 | Indicator | Instruction set | Compilers that lower it |
 | --- | --- | --- |
@@ -14083,14 +14087,40 @@ SSE2 has no NOT (use `sse2_andnot` with an all-ones operand, or `sse2_xor`), no 
 
 #### 21.2.5 Values In and Out
 
-A vector is made from lane values and read back one lane at a time: `broadcast(x)` puts `x` in every lane, `insert(v, i, x)` returns `v` with lane `i` replaced, `extract(v, i)` returns lane `i`. The index `i` of `insert` and `extract` is an integer literal from 0 to the lane count minus 1, and lane 0 is the lowest lane. Loading a vector from memory, storing it, vector literals and a constructor from all lanes at once are not yet implemented, so today a vector is built lane by lane; §4.7.3 gives the places a vector value may be.
+A vector is made from lane values and read back one lane at a time: `broadcast(x)` puts `x` in every lane, `insert(v, i, x)` returns `v` with lane `i` replaced, `extract(v, i)` returns lane `i`. The index `i` of `insert` and `extract` is an integer literal from 0 to the lane count minus 1, and lane 0 is the lowest lane. Vector literals and a constructor from all lanes at once are not yet implemented. Data in memory is moved a vector at a time by the five memory functions below; §4.7.3 gives the places a vector value may be.
+
+**Memory functions.** For every lane type of each set (NEON and SSE2: the eight lane types of §4.7.1; PIE: its three), with `T` the lane type, `S` a memory space and `<lanes>` as above:
+
+| Function | Operands | Result | Effect |
+| --- | --- | --- | --- |
+| `<set>_load_buffer_<lanes>(b, i)` | `b`: `buf(L, S, T, N)` or `buf_view(L, S, T, N)`; `i`: `int64`, an element index | the vector type | `mem(S)`, as `read_buf` |
+| `<set>_store_buffer_<lanes>(b, i, v)` | the same `b` and `i`; `v`: the vector type | `atom` | `mem(S)`, as `write_buf` |
+| `<set>_load_list_<lanes>(xs)` | `xs`: `List[T, mem(S)]` | the vector type | `mem(S)` |
+| `<set>_drop_list_<lanes>(xs)` | `xs`: `List[T, mem(S)]` | `List[T, mem(S)]` | `mem(S)` |
+| `<set>_to_list_<lanes>(b, n)` | `b`: a buffer or a view as above; `n`: `int64` | `List[T, mem(S)]`, `S` the buffer's space | `mem(S)` |
+
+- **The element type is the lane type, exactly.** `neon_load_buffer_int32x4` needs `int32` elements, whatever the width of another type: a `uint32` or an `int16` buffer, or a `float32` buffer, is E2003. Nothing is converted. An operand that is neither a buffer, a view nor (for `load_list` and `drop_list`) a list is E2003 too.
+- **Buffers and views.** `load_buffer(b, i)` is the vector of elements `i` to `i + lanes - 1` of `b`, lane 0 being element `i`; `store_buffer(b, i, v)` writes the lanes of `v` to those elements. A view is used exactly as a buffer, and its own length is the bound. The index and the count are ordinary `int64` expressions. `store_buffer` changes the elements `i` to `i + lanes - 1` and no others.
+- **Bounds.** The whole vector must lie inside the buffer or view: the access is in range when the element count is at least `lanes` and `i <= count - lanes`, both compared unsigned, so a negative index fails with the rest, and every access to a buffer of fewer elements than `lanes` fails. `to_list` is in range when `n <= count` (a negative `n` fails as well); `n = 0` gives the empty list. A failure is the failure of an out-of-range `read_buf` or `write_buf`: inside an actor the actor ends with `(:explicit, :buf_bounds)` and its supervisor handles it (failure report `reason_tag 4`); in `main` the runtime aborts with "buffer index out of bounds" and status 71. The check is made before anything is read, written or allocated.
+- **Lists.** `load_list(xs)` is the vector of the first `lanes` elements of `xs`, lane 0 being the first element; **a lane past the end of the list is 0**, and the empty list gives the zero vector. `drop_list(xs)` is `xs` without its first `lanes` elements, and the empty list when `xs` has that many or fewer. `drop_list` **shares the storage of `xs` and changes nothing**: `xs` is unchanged (its length and elements are as before), and a later `prepend` to the dropped list leaves `xs` intact. Both are O(1), so a loop of `load_list` and `drop_list` walks a list in time proportional to its length; `length(xs)` says how many of the last vector's lanes are elements. They do not depend on how the list was built (by `prepend`, `map`, `filter`, `fast_map`, a literal or `to_list`).
+- **`to_list` copies.** `to_list(b, n)` is a new list of the first `n` elements of `b`. It shares nothing with `b`: writing `b` afterwards does not change the list. The list is a frame allocation of the function that calls `to_list`, like every list result, and may be returned from it. A program fills a list with the results of vector arithmetic by storing the result vectors into a buffer with `store_buffer` and calling `to_list` once.
+- **Atomic and device buffers are refused.** A buffer or view of the `atomic` or `device` space is E2003 (`<name> is not offered on a buffer of the atomic|device space in this version`): those spaces have access rules of their own that a 16-byte access does not keep.
+- **The memory operand is a typed name.** The buffer, view or list operand must be a name with a declared type: `load_list(drop_list(xs))` is refused; bind the dropped list to a name first (`rest: List[int32, mem(normal)] <- drop_list(xs)`).
+- **Effects.** A memory function is used in a `sequence` that declares the `mem(S)` of its buffer or list (and only the effects something directly in it needs, E3010).
+- **No alignment is assumed.** On the ESP32-S3 the load and store functions move the 16 bytes in units of the lane width and use no 128-bit load or store instruction (the chip's aligned forms force the address down to a 16-byte boundary, and a buffer element or a list position is not 16-byte aligned); only the arithmetic on the loaded value uses the vector unit there.
+
+The loops that use these functions, with worked examples, are in `docs/direct-vector-functions.md` ("Working through data in memory"); the mechanism and the reasons are in `direct_vector_functions_design.md` §12 and §13.
 
 #### 21.2.6 Errors
 
-- **E2003, E2005.** A wrong operand type (for example a `neon_int16x8` given to `neon_add_int32x4`) or a wrong number of arguments, as for every builtin. A comparison returns the operands' type, so `neon_equal_int32x4` returns a `neon_int32x4`.
+- **E2003, E2005.** A wrong operand type (for example a `neon_int16x8` given to `neon_add_int32x4`) or a wrong number of arguments (`<name> expects N argument(s)`), as for every builtin. A comparison returns the operands' type, so `neon_equal_int32x4` returns a `neon_int32x4`. For the memory functions (§21.2.5) the E2003 messages are:
+  - `<name> takes a buf or a buf_view of <lane> elements: the element type is the lane type, exactly; got <type>`: `load_buffer`, `store_buffer` or `to_list` on a buffer or view of another element type, or on a list;
+  - `<name> takes a List[<lane>, mem(S)]: the element type is the lane type, exactly; got <type>`: `load_list` or `drop_list` on a list of another element type, or on a buffer;
+  - `<name> is not offered on a buffer of the atomic|device space in this version`: a buffer or view of the `atomic` or `device` space;
+  - a memory operand that is not a name with a declared type (the result of a call used directly as the buffer or list) is E2003 as well; bind it to a name first.
 - **E2234.** A name with the three parts of a vector function's name whose set has no such instruction or no such lanes (`sse2_multiply_int32x4`, `pie_add_int64x2`, `sse2_not_int8x16`) is not a function: `'<name>' is not a vector function: <SET> has no single instruction for <operation> on <lanes> lanes, and a vector function is never built from other instructions` or `... <SET> has no <lanes> vectors`. Raised by the type checker on every target.
 - **E2229.** The lane index of `extract` or `insert` is not an integer literal from 0 to the last lane: `<name>: the lane index must be an integer literal from 0 to <last lane>`. Raised before emit on every target, at the function's declaration.
-- **E2228.** A vector type is part of a tuple, record, list, sum or function type: `the vector type '<type>' is part of the type '<whole type>': in this version a vector value can only be bound to a name, passed as an argument and returned from a function`. Raised before emit on every target (§4.7.3).
+- **E2228.** A vector type is part of a tuple, record, sum or function type: `the vector type '<type>' is part of the type '<whole type>': in this version a vector value can only be bound to a name, passed as an argument and returned from a function`. Raised before emit on every target (§4.7.3). For a list the message is `the vector type '<vt>' is part of the type '<type>': a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List[<lane type>, mem(S)] and load it a vector at a time with <set>_load_list_<lanes>`: this refusal is permanent.
 - **E2220.** The function's instruction set is not the compiler's target's. Raised through the emitter, before any assembly is written, by the check that rejects device constructs on a hosted target:
 
 ```
@@ -14122,8 +14152,12 @@ A direct vector function is not allowed in the function of a `fast_map`, `fast_f
 - SVE (§21.1): waits on the Apple Silicon M4-and-later chip-group compiler.
 - SSE2 functions on `x86_64-pc_uefi`: rejected with E2220.
 - Floating-point lanes (`float32x4`, `float64x2`); PIE unsigned lanes.
-- Loading a vector from and storing it to memory, vector literals.
-- Vectors inside records, tuples, lists, actor state and messages (E2228).
+- Vector literals and a constructor from all lanes.
+- Vectors inside tuples, records, actor state and messages (E2228 today; planned next). A vector as the element type of a list is refused by design and is not on this list (§4.7.3).
+- On the ESP32-S3, the chip's aligned 128-bit load and store used where a buffer or list position is found to be 16-byte aligned (the loads and stores are moves in units of the lane width today).
+- `to_list` on the boards makes its result in one frame block; a result in several blocks, as `map` makes it, is not implemented.
+- A list builder filled a vector at a time, and a function that maps a list through a program function from vector to vector.
+- Memory functions on a buffer or view of the `atomic` or `device` space (E2003), and with a memory operand that is not a typed name.
 - Vector values held in vector registers across operations (today each value is a 16-byte block in the frame).
 - Further instructions (shifts, widening and narrowing, pairwise and across-lane adds, shuffles, table lookups, absolute value, negate, and others), and the startup check that stops a program using an instruction set the chip lacks.
 
