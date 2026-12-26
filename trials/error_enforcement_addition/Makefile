@@ -44,7 +44,7 @@ SUB_TRIALS      := ffi_addition module_duplicate_name_trial module_nonexported_c
 	$(if $(filter apple_silicon_mac linux_aarch64 linux_x86_64,$(SILICA_EMIT_TARGET)),normal_build_trial_hook_rejected_trial)
 
 # fast_map / map failure trials of the list builtins (each a directory of single-file failure trials with its own Makefile).
-SUB_TRIALS += list_fast_map_errors_trial list_map_errors_trial fast_map_unsupported_target_trial list_filter_errors_trial list_fast_filter_errors_trial fast_filter_unsupported_target_trial list_fast_reduce_errors_trial list_reduce_errors_trial fast_reduce_unsupported_target_trial
+SUB_TRIALS += list_fast_map_errors_trial list_map_errors_trial fast_map_unsupported_target_trial list_filter_errors_trial list_fast_filter_errors_trial fast_filter_unsupported_target_trial list_fast_reduce_errors_trial list_reduce_errors_trial fast_reduce_unsupported_target_trial list_element_errors_trial
 
 # Single-file trial sources: every *.silica directly in this directory. $(wildcard)
 # rather than $(shell find): the tree holds ~20k files and this file is parsed several times.
