@@ -52,6 +52,7 @@ export chunk_elem_slot_bytes_from_list_t/1;
 export list_elem_type_from_list_t/1;
 export chunk_data_bytes_from_list_t/1;
 export list_elem_is_inline_aggregate/1;
+export emit_list_map_piece/4;
 
 
 // Local SIRTerm arena helpers (sir_ast node accessors are not exported).
@@ -103,7 +104,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_list_prim(name: string) -> boolean {
-    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at"
+    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at" or name == "list_map"
 }
 
 fn term_has_list_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
@@ -499,7 +500,10 @@ fn emit_list_cons(term: { nodes: List[{ kind: int64, type_name: string, value: s
         true -> "";
         false -> x86_isa@x86_mov(dest, "X0")
     };
-    concat(box_asm, concat(concat(concat(concat(frame, mov_es), agg_flag), bl), mov_d))
+    case sir_term_root_node(term).value == "map_put" of {
+        true -> concat(box_asm, emit_list_map_put(et, dest));
+        false -> concat(box_asm, concat(concat(concat(concat(frame, mov_es), agg_flag), bl), mov_d))
+    }
 }
 
 // X9 = list handle pointer.  Dereference handle → chunk → cursor → element.
@@ -588,7 +592,12 @@ fn emit_list_remove_head(term: { nodes: List[{ kind: int64, type_name: string, v
         true -> "";
         false -> x86_isa@x86_mov(dest, "X0")
     };
-    concat(concat(setup, bl), mov_d)
+    case sir_term_root_node(term).value of {
+        "map_begin" -> emit_list_map_piece("map_begin", dest, es, cd);
+        "map_next" -> emit_list_map_piece("map_next", dest, es, cd);
+        "map_new" -> emit_list_map_piece("map_new", dest, chunk_elem_slot_bytes_from_list_t(sir_term_root_node(term).type_name), chunk_data_bytes_from_list_t(sir_term_root_node(term).type_name));
+        _: string -> concat(concat(setup, bl), mov_d)
+    }
 }
 
 // X9 = list handle.  Length is memoized at handle[0].  O(1).
@@ -608,6 +617,445 @@ fn emit_list_length_helper() -> string {
     "L_list_length_helper:\n    test rdi, rdi\n    jz L_list_len_nil\n    mov rdi, QWORD PTR [rdi]\n    ret\nL_list_len_nil:\n    xor edi, edi\n    ret\n"
 }
 
+// ---- fast_map (list_map): the function's kernel on the SSE2 vector unit, a chunk (16 bytes) of
+// elements at a time. The kernel is what sir_inline's map kernels pass left in the prim's value:
+// "<element type>;<postfix tokens>" (x the element, c<lexeme> a constant, t / f, the operations).
+//
+// Registers. The kernel's value stack is xmm0 .. xmm7 (depth is at most 8). Those are the homes of
+// D0-D7, so the ones the kernel uses are saved before the loop and restored after it, in a save
+// area at the end of the frame block the result is allocated in. xmm15 = the source chunk,
+// xmm10-xmm14 = the kernel's first five constants, xmm8 and xmm9 = scratch (the helpers' scratch;
+// xmm12-xmm15 are no home and no scratch of the emitted code). General registers: r10 = the list on
+// entry; rsi = length, rdx = source chunk, rcx = cursor, r8 = chunks left, r9 = result chunk,
+// r14 = the chunk's claim, r15 = a temporary, rdi = the result; rax, r12, r13 = scratch.
+// SSE2 only: what SSE2 has no instruction for (64-bit compares, 8-, 32- and 64-bit multiplies,
+// unsigned compares) is built from what it has.
+fn lmap_semicolon(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> -1;
+        false -> case substring(s, i, i + 1) == ";" of {
+            true -> i;
+            false -> lmap_semicolon(s, i + 1)
+        }
+    }
+}
+
+fn lmap_tok_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == " " of {
+            true -> i;
+            false -> lmap_tok_end(s, i + 1)
+        }
+    }
+}
+
+fn lmap_width(lane: string) -> int64 {
+    case lane of {
+        "int8" -> 8; "uint8" -> 8;
+        "int16" -> 16; "uint16" -> 16;
+        "int32" -> 32; "uint32" -> 32; "float32" -> 32;
+        _: string -> 64
+    }
+}
+
+// The lane letter of the integer instructions (paddb, paddw, paddd, paddq).
+fn lmap_sfx(lane: string) -> string {
+    case lmap_width(lane) of {
+        8 -> "b";
+        16 -> "w";
+        32 -> "d";
+        _: int64 -> "q"
+    }
+}
+
+// The suffix of the float instructions (addps, addpd).
+fn lmap_fs(lane: string) -> string {
+    case lane == "float32" of {
+        true -> "ps";
+        false -> "pd"
+    }
+}
+
+fn lmap_is_float(lane: string) -> boolean {
+    lane == "float32" or lane == "float64"
+}
+
+fn lmap_is_unsigned(lane: string) -> boolean {
+    substring(lane, 0, 1) == "u"
+}
+
+fn lmap_x(n: int64) -> string {
+    concat("xmm", atom_table@int64_to_decimal_string(n))
+}
+
+fn lmap_i2(op: string, d: string, s: string) -> string {
+    concat(concat(concat(concat(concat("    ", op), " "), d), ", "), concat(s, "\n"))
+}
+
+fn lmap_i3(op: string, d: string, s: string, imm: string) -> string {
+    concat(concat(concat(concat(concat("    ", op), " "), d), ", "), concat(concat(concat(s, ", "), imm), "\n"))
+}
+
+// The low lane of r into every lane.
+fn lmap_spread(r: string, lane: string) -> string {
+    case lmap_width(lane) of {
+        64 -> lmap_i3("pshufd", r, r, "68");
+        32 -> lmap_i3("pshufd", r, r, "0");
+        16 -> concat(lmap_i3("pshuflw", r, r, "0"), lmap_i3("pshufd", r, r, "0"));
+        _: int64 -> concat(lmap_i2("punpcklbw", r, r), concat(lmap_i3("pshuflw", r, r, "0"), lmap_i3("pshufd", r, r, "0")))
+    }
+}
+
+// A constant of the element type in every lane of r. The lexeme is assembled in place and jumped
+// over, so integers of any size and base and floats need no conversion here.
+fn lmap_const_into(lex: string, r: string, lane: string) -> string {
+    directive: string <- case lane of {
+        "float64" -> ".double ";
+        "float32" -> ".float ";
+        _: string -> ".quad "
+    };
+    load: string <- case lmap_width(lane) == 64 of {
+        true -> concat(concat("    movq ", r), ", QWORD PTR [rip + 76b]\n");
+        false -> concat(concat("    movd ", r), ", DWORD PTR [rip + 76b]\n")
+    };
+    concat(concat(concat(concat("    jmp 77f\n    .p2align 3\n76:\n    ", directive), lex), "\n77:\n"), concat(load, lmap_spread(r, lane)))
+}
+
+// The sign bit of every lane into xmm8.
+fn lmap_sign_mask(lane: string) -> string {
+    q: string <- case lmap_width(lane) of {
+        8 -> "0x8080808080808080";
+        16 -> "0x8000800080008000";
+        32 -> "0x8000000080000000";
+        _: int64 -> "0x8000000000000000"
+    };
+    concat(concat(concat(concat("    jmp 74f\n    .p2align 4\n73:\n    .quad ", q), "\n    .quad "), q), "\n74:\n    movdqa xmm8, XMMWORD PTR [rip + 73b]\n")
+}
+
+// SSE2 compares integers as signed: an unsigned compare flips the sign bit of both sides first.
+fn lmap_bias(a: string, b: string, lane: string) -> string {
+    case lmap_is_unsigned(lane) of {
+        true -> concat(lmap_sign_mask(lane), concat(lmap_i2("pxor", a, "xmm8"), lmap_i2("pxor", b, "xmm8")));
+        false -> ""
+    }
+}
+
+// d = d > o, signed, in every lane. 64-bit lanes: greater in the high half, or equal there and a
+// borrow out of o - d; the high half's answer is then copied over the low half.
+fn lmap_gt_core(d: string, o: string, lane: string) -> string {
+    case lmap_width(lane) == 64 of {
+        true -> concat(concat(concat(lmap_i2("movdqa", "xmm8", o), lmap_i2("psubq", "xmm8", d)), concat(lmap_i2("movdqa", "xmm9", d), lmap_i2("pcmpeqd", "xmm9", o))), concat(concat(lmap_i2("pand", "xmm8", "xmm9"), lmap_i2("pcmpgtd", d, o)), concat(lmap_i2("por", d, "xmm8"), lmap_i3("pshufd", d, d, "245"))));
+        false -> lmap_i2(concat("pcmpgt", lmap_sfx(lane)), d, o)
+    }
+}
+
+// a = a > b.
+fn lmap_int_gt(a: string, b: string, lane: string) -> string {
+    concat(lmap_bias(a, b, lane), lmap_gt_core(a, b, lane))
+}
+
+// a = a < b.
+fn lmap_int_lt(a: string, b: string, lane: string) -> string {
+    concat(lmap_bias(a, b, lane), concat(lmap_gt_core(b, a, lane), lmap_i2("movdqa", a, b)))
+}
+
+fn lmap_invert(r: string) -> string {
+    concat(lmap_i2("pcmpeqd", "xmm8", "xmm8"), lmap_i2("pxor", r, "xmm8"))
+}
+
+fn lmap_eq(a: string, b: string, lane: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> lmap_i3(concat("cmp", lmap_fs(lane)), a, b, "0");
+        false -> case lmap_width(lane) == 64 of {
+            // Both halves equal: the 32-bit answer and-ed with itself, halves swapped.
+            true -> concat(lmap_i2("pcmpeqd", a, b), concat(lmap_i3("pshufd", "xmm8", a, "177"), lmap_i2("pand", a, "xmm8")));
+            false -> lmap_i2(concat("pcmpeq", lmap_sfx(lane)), a, b)
+        }
+    }
+}
+
+// a = a > b (pred "1") or a >= b (pred "2") for floats: b < a or b <= a, computed in xmm8.
+fn lmap_float_gt(a: string, b: string, lane: string, pred: string) -> string {
+    concat(lmap_i2("movaps", "xmm8", b), concat(lmap_i3(concat("cmp", lmap_fs(lane)), "xmm8", a, pred), lmap_i2("movaps", a, "xmm8")))
+}
+
+// 32-bit lanes: pmuludq multiplies lanes 0 and 2; lanes 1 and 3 are shifted down and multiplied
+// the same way, and the four low halves are put back together.
+fn lmap_mul32(a: string, b: string) -> string {
+    concat(concat(concat(lmap_i2("movdqa", "xmm8", a), lmap_i2("pmuludq", a, b)), concat(lmap_i2("psrlq", "xmm8", "32"), lmap_i2("movdqa", "xmm9", b))), concat(concat(lmap_i2("psrlq", "xmm9", "32"), lmap_i2("pmuludq", "xmm8", "xmm9")), concat(concat(lmap_i3("pshufd", a, a, "8"), lmap_i3("pshufd", "xmm8", "xmm8", "8")), lmap_i2("punpckldq", a, "xmm8"))))
+}
+
+// 8-bit lanes: the even bytes are the low bytes of a 16-bit multiply, the odd bytes are shifted
+// down, multiplied and shifted back.
+fn lmap_mul8(a: string, b: string) -> string {
+    concat(concat(concat(lmap_i2("movdqa", "xmm8", a), lmap_i2("movdqa", "xmm9", b)), concat(lmap_i2("pmullw", a, b), lmap_i2("psrlw", "xmm8", "8"))), concat(concat(concat(lmap_i2("psrlw", "xmm9", "8"), lmap_i2("pmullw", "xmm8", "xmm9")), concat(lmap_i2("psllw", "xmm8", "8"), lmap_i2("pcmpeqd", "xmm9", "xmm9"))), concat(concat(lmap_i2("psrlw", "xmm9", "8"), lmap_i2("pand", a, "xmm9")), lmap_i2("por", a, "xmm8"))))
+}
+
+// 64-bit lanes: each lane goes through a general register.
+fn lmap_mul64(a: string, b: string) -> string {
+    concat(concat(concat(lmap_i2("movq", "rax", a), lmap_i2("movq", "r12", b)), concat(lmap_i2("imul", "rax", "r12"), lmap_i3("pshufd", "xmm8", a, "238"))), concat(concat(concat(lmap_i2("movq", "r13", "xmm8"), lmap_i3("pshufd", "xmm9", b, "238")), concat(lmap_i2("movq", "r12", "xmm9"), lmap_i2("imul", "r13", "r12"))), concat(concat(lmap_i2("movq", a, "rax"), lmap_i2("movq", "xmm8", "r13")), lmap_i2("punpcklqdq", a, "xmm8"))))
+}
+
+fn lmap_mul(a: string, b: string, lane: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> lmap_i2(concat("mul", lmap_fs(lane)), a, b);
+        false -> case lmap_width(lane) of {
+            8 -> lmap_mul8(a, b);
+            16 -> lmap_i2("pmullw", a, b);
+            32 -> lmap_mul32(a, b);
+            _: int64 -> lmap_mul64(a, b)
+        }
+    }
+}
+
+fn lmap_addsub(base: string, a: string, b: string, lane: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> lmap_i2(concat(base, lmap_fs(lane)), a, b);
+        false -> lmap_i2(concat(concat("p", base), lmap_sfx(lane)), a, b)
+    }
+}
+
+fn lmap_neg(b: string, lane: string) -> string {
+    case lmap_is_float(lane) of {
+        true -> concat(lmap_sign_mask(lane), lmap_i2("pxor", b, "xmm8"));
+        false -> concat(lmap_i2("pxor", "xmm8", "xmm8"), concat(lmap_i2(concat("psub", lmap_sfx(lane)), "xmm8", b), lmap_i2("movdqa", b, "xmm8")))
+    }
+}
+
+fn lmap_is_const_tok(tok: string) -> boolean {
+    length_bytes(tok) > 1 and substring(tok, 0, 1) == "c"
+}
+
+// The kernel's first five constants into xmm10-xmm14, before the loop.
+fn lmap_hoist(k: string, i: int64, cidx: int64, lane: string) -> string {
+    case i >= length_bytes(k) or cidx >= 5 of {
+        true -> "";
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            tok: string <- substring(k, i, e);
+            case lmap_is_const_tok(tok) of {
+                true -> concat(lmap_const_into(substring(tok, 1, length_bytes(tok)), lmap_x(10 + cidx), lane), lmap_hoist(k, e + 1, cidx + 1, lane));
+                false -> lmap_hoist(k, e + 1, cidx, lane)
+            }
+        }
+    }
+}
+
+// How a token changes the stack depth.
+fn lmap_delta(tok: string) -> int64 {
+    case lmap_is_const_tok(tok) of {
+        true -> 1;
+        false -> case tok of {
+            "x" -> 1; "t" -> 1; "f" -> 1;
+            "neg" -> 0; "bnot" -> 0; "not" -> 0;
+            "sel" -> -2;
+            _: string -> -1
+        }
+    }
+}
+
+// The deepest the kernel's stack gets: how many of xmm0-xmm7 it uses.
+fn lmap_max_depth(k: string, i: int64, depth: int64, deepest: int64) -> int64 {
+    case i >= length_bytes(k) of {
+        true -> deepest;
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            d2: int64 <- depth + lmap_delta(substring(k, i, e));
+            case d2 > deepest of {
+                true -> lmap_max_depth(k, e + 1, d2, d2);
+                false -> lmap_max_depth(k, e + 1, d2, deepest)
+            }
+        }
+    }
+}
+
+// One token that is not a constant, with `depth` values on the stack before it: the stack is
+// xmm0 .. xmm(depth - 1), so a binary operation reads a = top - 1 and b = top and leaves a.
+fn lmap_op(tok: string, depth: int64, lane: string) -> string {
+    a: string <- lmap_x(depth - 2);
+    b: string <- lmap_x(depth - 1);
+    push: string <- lmap_x(depth);
+    is_f: boolean <- lmap_is_float(lane);
+    case tok of {
+        "x" -> lmap_i2("movdqa", push, "xmm15");
+        "t" -> lmap_i2("pcmpeqd", push, push);
+        "f" -> lmap_i2("pxor", push, push);
+        "add" -> lmap_addsub("add", a, b, lane);
+        "sub" -> lmap_addsub("sub", a, b, lane);
+        "mul" -> lmap_mul(a, b, lane);
+        "div" -> lmap_i2(concat("div", lmap_fs(lane)), a, b);
+        "neg" -> lmap_neg(b, lane);
+        "band" -> lmap_i2("pand", a, b);
+        "bor" -> lmap_i2("por", a, b);
+        "bxor" -> lmap_i2("pxor", a, b);
+        "bnot" -> lmap_invert(b);
+        "eq" -> lmap_eq(a, b, lane);
+        "nq" -> concat(lmap_eq(a, b, lane), lmap_invert(a));
+        "gt" -> case is_f of {
+            true -> lmap_float_gt(a, b, lane, "1");
+            false -> lmap_int_gt(a, b, lane)
+        };
+        "ge" -> case is_f of {
+            true -> lmap_float_gt(a, b, lane, "2");
+            false -> concat(lmap_int_lt(a, b, lane), lmap_invert(a))
+        };
+        "lt" -> case is_f of {
+            true -> lmap_i3(concat("cmp", lmap_fs(lane)), a, b, "1");
+            false -> lmap_int_lt(a, b, lane)
+        };
+        "le" -> case is_f of {
+            true -> lmap_i3(concat("cmp", lmap_fs(lane)), a, b, "2");
+            false -> concat(lmap_int_gt(a, b, lane), lmap_invert(a))
+        };
+        "and" -> lmap_i2("pand", a, b);
+        "or" -> lmap_i2("por", a, b);
+        "not" -> lmap_invert(b);
+        // condition, then, else: the then-lane where the condition lane is all ones.
+        "sel" -> concat(lmap_i2("pand", lmap_x(depth - 2), lmap_x(depth - 3)), concat(lmap_i2("pandn", lmap_x(depth - 3), lmap_x(depth - 1)), lmap_i2("por", lmap_x(depth - 3), lmap_x(depth - 2))));
+        _: string -> concat(concat(".error \"unknown map kernel operation: ", tok), "\"\n")
+    }
+}
+
+fn lmap_body(k: string, i: int64, depth: int64, cidx: int64, lane: string) -> string {
+    case i >= length_bytes(k) of {
+        true -> "";
+        false -> {
+            e: int64 <- lmap_tok_end(k, i);
+            tok: string <- substring(k, i, e);
+            is_c: boolean <- lmap_is_const_tok(tok);
+            code: string <- case is_c of {
+                true -> case cidx < 5 of {
+                    true -> lmap_i2("movdqa", lmap_x(depth), lmap_x(10 + cidx));
+                    false -> lmap_const_into(substring(tok, 1, length_bytes(tok)), lmap_x(depth), lane)
+                };
+                false -> lmap_op(tok, depth, lane)
+            };
+            next_c: int64 <- case is_c of {
+                true -> cidx + 1;
+                false -> cidx
+            };
+            concat(code, lmap_body(k, e + 1, depth + lmap_delta(tok), next_c, lane))
+        }
+    }
+}
+
+// xmm0 .. xmm(n - 1) to (save true) or from the save area r15 points at.
+fn lmap_save(i: int64, n: int64, save: boolean) -> string {
+    case i >= n of {
+        true -> "";
+        false -> {
+            slot: string <- concat(concat("XMMWORD PTR [r15 + ", atom_table@int64_to_decimal_string(i * 16)), "]");
+            one: string <- case save of {
+                true -> lmap_i2("movdqu", slot, lmap_x(i));
+                false -> lmap_i2("movdqu", lmap_x(i), slot)
+            };
+            concat(one, lmap_save(i + 1, n, save))
+        }
+    }
+}
+
+// X9 = r10 = the list. -> dest = the mapped list (0 for the empty list).
+fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    v: string <- sir_term_root_node(term).value;
+    p: int64 <- lmap_semicolon(v, 0);
+    lane: string <- case p < 0 of {
+        true -> "";
+        false -> substring(v, 0, p)
+    };
+    k: string <- case p < 0 of {
+        true -> "@";
+        false -> substring(v, p + 1, length_bytes(v))
+    };
+    case substring(k, 0, 1) == "@" or chunk_data_bytes(lane) != 16 or chunk_elem_slot_bytes(lane) > 8 of {
+        true -> ".error \"list_map without a kernel (sir_inline map kernels did not run)\"\n";
+        false -> {
+            es_s: string <- atom_table@int64_to_decimal_string(chunk_elem_slot_bytes(lane));
+            used: int64 <- lmap_max_depth(k, 0, 0, 0);
+            block_s: string <- atom_table@int64_to_decimal_string(32 + used * 16);
+            // rsi = length, rdx = source chunk, rcx = cursor, r8 = chunks = (cursor + length * slot + 15) / 16.
+            // The block: the handle (32), the chunks (32 each), the save area (16 for each of xmm0.. used).
+            pre: string <- concat(concat(concat(concat("    test r10, r10\n    jz 79f\n    mov rsi, QWORD PTR [r10]\n    mov rdx, QWORD PTR [r10 + 8]\n    mov rcx, QWORD PTR [r10 + 16]\n    imul r8, rsi, ", es_s), "\n    add r8, rcx\n    add r8, 15\n    shr r8, 4\n    mov rax, r8\n    shl rax, 5\n    add rax, "), block_s), "\n    call L_dyn_alloc\n");
+            // The handle: length, first chunk (r9), cursor. r14 = the first chunk's claim (its cursor).
+            handle: string <- "    mov QWORD PTR [rax], rsi\n    lea r9, [rax + 32]\n    mov QWORD PTR [rax + 8], r9\n    mov QWORD PTR [rax + 16], rcx\n    mov QWORD PTR [rax + 24], 0\n    mov rdi, rax\n    mov r14, rcx\n";
+            // r15 = the save area: past the handle and the chunks.
+            save_at: string <- "    mov r15, r8\n    shl r15, 5\n    lea r15, [rdi + r15 + 32]\n";
+            hoist: string <- lmap_hoist(k, 0, 0, lane);
+            body: string <- lmap_body(k, 0, 0, 0, lane);
+            // Store the chunk, its claim; link the next result chunk unless this was the last.
+            post: string <- "    movdqu XMMWORD PTR [r9], xmm0\n    mov QWORD PTR [r9 + 24], r14\n    xor r14d, r14d\n    mov rdx, QWORD PTR [rdx + 16]\n    sub r8, 1\n    jz 72f\n    lea r15, [r9 + 32]\n    mov QWORD PTR [r9 + 16], r15\n    mov r9, r15\n    jmp 71b\n72:\n    mov QWORD PTR [r9 + 16], 0\n";
+            // The save area again, from the result's own length and cursor.
+            restore_at: string <- concat(concat("    imul r15, QWORD PTR [rdi], ", es_s), "\n    add r15, QWORD PTR [rdi + 16]\n    add r15, 15\n    shr r15, 4\n    shl r15, 5\n    lea r15, [rdi + r15 + 32]\n");
+            done: string <- "    jmp 78f\n79:\n    xor edi, edi\n78:\n";
+            mov_d: string <- case dest == "X0" of {
+                true -> "";
+                false -> x86_isa@x86_mov(dest, "X0")
+            };
+            concat(concat(concat(concat(pre, handle), concat(save_at, lmap_save(0, used, true))), concat(concat(hoist, "71:\n    movdqu xmm15, XMMWORD PTR [rdx]\n"), concat(body, post))), concat(concat(concat(restore_at, lmap_save(0, used, false)), done), mov_d))
+        }
+    }
+}
+
+// ---- map: the pieces of parser/list_map_expand --------------------------------------------------------
+//
+// map[T, U, S](xs, f) is a loop written in Silica (list_map_expand) over four prims, which reach this
+// emitter as list_remove_head with the value map_begin, map_next or map_new, and list_cons with the
+// value map_put, so that every pass treats them as the list prims they resemble:
+//   map_begin  X9 = r10 = a list      -> a private copy of its handle (32 bytes), or 0 for the empty list
+//   map_next   X9 = r10 = that copy   -> the copy stepped to its tail in place, or 0 at the end
+//   map_new    X9 = r10 = n (> 0)     -> a handle and the chunks for n elements in one frame block
+//                                        (as fast_map makes), holding no element yet: length 0
+//   map_put    X1 = rsi = element, X2 = rdx = it -> the element stored as the next one, the length one more
+// The result list is filled from its first element to its last, so at every step it is a well-formed
+// list of the elements stored so far: element k is at byte cursor + k * slot of the chunk run, and a
+// chunk is linked to the one before it when its first slot is written.
+// Registers: rdi rsi rdx rcx r8 r9 and rax only (L_dyn_alloc keeps all of them but rax). The result is
+// left in rdi = X0. Local labels 61-66 are this code's own.
+
+fn lmp_out(dest: string) -> string {
+    case dest == "X0" of {
+        true -> "";
+        false -> x86_isa@x86_mov(dest, "X0")
+    }
+}
+
+fn emit_list_map_piece(what: string, dest: string, es: int64, cd: int64) -> string {
+    es_s: string <- atom_table@int64_to_decimal_string(es);
+    cd_s: string <- atom_table@int64_to_decimal_string(cd);
+    case what of {
+        "map_begin" -> concat("    mov rdi, r10\n    test rdi, rdi\n    jz 61f\n    mov rsi, rdi\n    mov eax, 32\n    call L_dyn_alloc\n    mov rdi, QWORD PTR [rsi]\n    mov QWORD PTR [rax], rdi\n    mov rdi, QWORD PTR [rsi + 8]\n    mov QWORD PTR [rax + 8], rdi\n    mov rdi, QWORD PTR [rsi + 16]\n    mov QWORD PTR [rax + 16], rdi\n    mov QWORD PTR [rax + 24], 0\n    mov rdi, rax\n61:\n", lmp_out(dest));
+        "map_next" -> concat(concat(concat(concat(concat(concat("    mov rdi, r10\n    test rdi, rdi\n    jz 62f\n    mov rax, QWORD PTR [rdi]\n    sub rax, 1\n    jz 63f\n    mov QWORD PTR [rdi], rax\n    mov rax, QWORD PTR [rdi + 16]\n    add rax, ", es_s), "\n    cmp rax, "), cd_s), "\n    jb 64f\n    mov rsi, QWORD PTR [rdi + 8]\n    mov rsi, QWORD PTR [rsi + "), cd_s), concat("]\n    mov QWORD PTR [rdi + 8], rsi\n    xor eax, eax\n64:\n    mov QWORD PTR [rdi + 16], rax\n    jmp 62f\n63:\n    xor edi, edi\n62:\n", lmp_out(dest)));
+        _: string -> case cd == 16 of {
+            // rsi = the bytes of all elements, rdx = chunks, then the cursor of the first chunk.
+            true -> concat(concat(concat("    mov rsi, r10\n    imul rsi, rsi, ", es_s), "\n    lea rdx, [rsi + 15]\n    shr rdx, 4\n    mov rax, rdx\n    shl rax, 5\n    add rax, 32\n    call L_dyn_alloc\n    shl rdx, 4\n    sub rdx, rsi\n    lea rsi, [rax + 32]\n    mov QWORD PTR [rax], 0\n    mov QWORD PTR [rax + 8], rsi\n    mov QWORD PTR [rax + 16], rdx\n    mov QWORD PTR [rax + 24], 0\n    mov QWORD PTR [rsi + 16], 0\n    mov QWORD PTR [rsi + 24], rdx\n    mov rdi, rax\n"), lmp_out(dest));
+            // One element a chunk: n chunks of cd + 16 bytes, the block rounded to 16.
+            false -> concat(concat(concat(concat(concat(concat(concat("    mov rax, r10\n    imul rax, rax, ", atom_table@int64_to_decimal_string(cd + 16)), "\n    add rax, 47\n    and rax, -16\n    call L_dyn_alloc\n    lea rsi, [rax + 32]\n    mov QWORD PTR [rax], 0\n    mov QWORD PTR [rax + 8], rsi\n    mov QWORD PTR [rax + 16], 0\n    mov QWORD PTR [rax + 24], 0\n    mov QWORD PTR [rsi + "), cd_s), "], 0\n    mov QWORD PTR [rsi + "), atom_table@int64_to_decimal_string(cd + 8)), "], 0\n    mov rdi, rax\n"), lmp_out(dest))
+        }
+    }
+}
+
+// X1 = rsi = the element (a word, or the address of an element kept inline), X2 = rdx = the list map_new made.
+fn emit_list_map_put(et: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(et);
+    cd: int64 <- chunk_data_bytes(et);
+    es_s: string <- atom_table@int64_to_decimal_string(es);
+    // rcx = elements so far, r8 = the slot. A chunk's first slot links it to the chunk before.
+    slot: string <- case cd == 16 of {
+        true -> concat(concat("    mov rcx, QWORD PTR [rdx]\n    mov r8, QWORD PTR [rdx + 8]\n    mov rax, rcx\n    imul rax, rax, ", es_s), "\n    add rax, QWORD PTR [rdx + 16]\n    mov r9, rax\n    shr r9, 4\n    and eax, 15\n    mov rdi, r9\n    shl rdi, 5\n    add r8, rdi\n    test rax, rax\n    jnz 65f\n    test r9, r9\n    jz 65f\n    mov QWORD PTR [r8 - 16], r8\n    mov QWORD PTR [r8 + 16], 0\n    mov QWORD PTR [r8 + 24], 0\n65:\n    add r8, rax\n");
+        false -> concat(concat(concat(concat(concat(concat("    mov rcx, QWORD PTR [rdx]\n    mov r8, rcx\n    imul r8, r8, ", atom_table@int64_to_decimal_string(cd + 16)), "\n    add r8, QWORD PTR [rdx + 8]\n    mov QWORD PTR [r8 + "), atom_table@int64_to_decimal_string(cd)), "], 0\n    mov QWORD PTR [r8 + "), atom_table@int64_to_decimal_string(cd + 8)), "], 0\n    test rcx, rcx\n    jz 65f\n    mov QWORD PTR [r8 - 16], r8\n65:\n")
+    };
+    store: string <- case list_elem_is_inline_aggregate(et) of {
+        true -> concat(concat("    xor eax, eax\n66:\n    mov rdi, QWORD PTR [rsi + rax]\n    mov QWORD PTR [r8 + rax], rdi\n    add rax, 8\n    cmp rax, ", es_s), "\n    jb 66b\n");
+        false -> case es of {
+            1 -> "    mov BYTE PTR [r8], sil\n";
+            2 -> "    mov WORD PTR [r8], si\n";
+            4 -> "    mov DWORD PTR [r8], esi\n";
+            _: int64 -> "    mov QWORD PTR [r8], rsi\n"
+        }
+    };
+    concat(concat(concat(slot, store), "    add rcx, 1\n    mov QWORD PTR [rdx], rcx\n    mov rdi, rdx\n"), lmp_out(dest))
+}
+
 fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
     case sir_term_root_node(term).name of {
         "list_nil" -> emit_list_nil(dest);
@@ -616,6 +1064,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "list_at" -> emit_list_at(term, dest);
         "list_head" -> emit_list_head(term, dest);
         "list_remove_head" -> emit_list_remove_head(term, dest);
+        "list_map" -> emit_list_map(term, dest);
         _: string -> concat(concat(".error \"unsupported list prim: ", concat(sir_term_root_node(term).name, "\"\n")), "\n")
     }
 }

@@ -6,6 +6,12 @@ left to do. What Silica is, and why, is described at [silicalang.org](https://si
 Part 1 is a short overview. [Part 2](#part-2-detail-for-contributors) holds the detail for each piece of work. The dated
 record of decisions and past status notes is in [roadmap_history.md](compiler/design_documents/roadmap_history.md).
 
+This is the current, ongoing roadmap. It is kept up to date as chunks progress. Chunks, or their equivalents, have been
+removed in the past as the language was developed, and the remaining chunks were renumbered after each removal, so the
+numbers here are simply the current numbering. The record of earlier status and decisions is in
+[roadmap_history.md](compiler/design_documents/roadmap_history.md). A chunk that is completed from now on stays listed
+here: when it is removed is a decision made later, and it does not happen automatically when the chunk is done.
+
 ## Part 1: Overview
 
 ### Terms used here
@@ -48,26 +54,33 @@ record of decisions and past status notes is in [roadmap_history.md](compiler/de
 
 ### The chunks
 
-Status words: **Done**, **Partly done**, **Not started**. There is no chunk 12.
+Status words: **Done**, **Not started**, or a fraction such as **3 of 7 done** for a chunk that is under way. The fraction
+counts the items listed in the chunk's detail section: the items under "Delivered", over the items under "Delivered"
+plus the items under "Open work". It is a count of listed items, not a measure of effort.
 
 | # | Chunk | What it delivers | Status |
 | --- | --- | --- | --- |
 | [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
-| [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | Partly done |
-| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | Partly done |
+| [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | 5 of 8 done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 5 of 13 done |
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
-| [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | Partly done |
-| [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | Partly done |
+| [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
+| [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
 | [7](#chunk-7) | Extended numerics | Big integers, big floats, rationals and 128-bit integers. | Not started |
-| [8](#chunk-8) | Tooling and proof | Formal verification tooling, the Silica CLI, editor support, tighter code. | Partly done |
-| [9](#chunk-9) | Networking through Fifi | Sockets, TCP and UDP through a foreign-function wrapper library. | Partly done |
-| [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | Partly done |
+| [8](#chunk-8) | Tooling and proof | Formal verification tooling, the Silica CLI, editor support, tighter code. | 4 of 7 done |
+| [9](#chunk-9) | Networking through Fifi | Sockets, TCP and UDP through a foreign-function wrapper library. | 4 of 6 done |
+| [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
-| [13](#chunk-13) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | Partly done |
-| [14](#chunk-14) | Raw chip features | Real memory attributes and chip-specific instructions on boards. | Partly done |
-| [15](#chunk-15) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
+| [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
+| [13](#chunk-13) | Raw chip features | Real memory attributes and chip-specific instructions on boards. | 6 of 11 done |
+| [14](#chunk-14) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
+
+Renumbering note: the chunks now numbered 12, 13 and 14 were numbered 13, 14 and 15 until 2026-12-25. Older documents,
+the history file and source comments use the earlier numbers, and so do the dated history statements in this roadmap:
+"chunk 15 phase 4" and the like name the phases of the stack memory model, now chunk 14, as they were called when the
+work was done.
 
 ### What is next
 
@@ -78,10 +91,10 @@ Chunks are not ranked; any can be taken up. The open work the roadmap records, m
 2. Close the ESP32-S3 board gap from chunk 2: decide on acquire mode 2 and add the missing board trial.
 3. Finish chunk 10: `panic`, `register` / `whereis` / `unregister`, the `shutdown` time limit, and the exit-report
    ordering race.
-4. Chunk 3: build list map, filter and reduce.
-5. Chunk 13: re-creation of composite foreign values.
+4. Chunk 3: build list `filter` and `reduce` (`map` and `fast_map` are delivered), and finish the chunk's other open items.
+5. Chunk 12: re-creation of composite foreign values.
 6. Chunk 9: many-connection and malformed-packet trials.
-7. Chunks 5, 6, 8 and 14 remainders, then chunk 7.
+7. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
 8. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64.
 
 ## Part 2: Detail for contributors
@@ -146,7 +159,7 @@ actors hold no stack memory; the compiler runs as an actor; all with trials. All
 
 <a id="chunk-2"></a>
 
-<a id="actor-placement-in-chunk-2-raw-chip-features-in-chunk-14"></a>
+<a id="actor-placement-in-chunk-2-raw-chip-features-in-chunk-13"></a>
 
 ### Chunk 2: Actor placement, pinning and cooperative multitasking
 
@@ -251,24 +264,48 @@ path. The ESP32-S3 and the hosted paths meet this; the board gap items remain.
 
 ### Chunk 3: Immutable lists: map, filter, reduce
 
-**Goal.** `list_map`, `list_filter` and `list_reduce` over immutable lists, with region-backed chunked storage and
-Collectable elements.
+**Goal.** `map`, `list_filter` and `list_reduce` over immutable lists, with region-backed chunked storage and
+Collectable elements. `map` is delivered, together with `fast_map`, its vector-unit form; `list_filter` and
+`list_reduce` are open.
 
-**Status (2026-12-25).** Partly done. The builtins are not delivered: there are no `list_map`, `list_filter` or `list_reduce` builtins in the
-type checker and no such trial under `trials/list_addition`. An earlier claim (2026-09-12) that milestones M1 to M3 were
-delivered was wrong. Vector instructions for the list `map` function are being worked on, on Apple Silicon and Linux
-x86-64, as direct language primitive functions; they are not yet available to programs.
+**Status (2026-12-25).** Partly done. `map` and `fast_map` are delivered and available to programs; `filter` and `reduce`
+are not. An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong: there is no `list_map`
+builtin, the builtin is called `map`, and there is no `list_filter` or `list_reduce` builtin in the type checker and no
+such trial under `trials/list_addition`.
 
 **Delivered.**
+- `map[T, U, S](xs, f)`, and `map[T, S](xs, f)` when the result element type is T. It applies any function to one
+  element at a time, first element first, on every target. It builds its result in one block, filled first element to
+  last.
+- `fast_map[T, S](xs, f)`, which runs a visible, straight-line arithmetic, compare and select function on the
+  processor's vector unit, on four targets: NEON on Apple Silicon and Linux AArch64, SSE2 on Linux x86-64, and the
+  ESP32-S3's vector instructions for 8-, 16- and 32-bit integer elements. It handles a 16-byte chunk of elements per
+  vector instruction. On the ESP32-S3 it is rejected with E2220 for 64-bit and floating-point elements, for a
+  multiplication over 32-bit elements and for a kernel that needs more than four values at once, and `map` is the one to
+  use there. One difference to know: on the ESP32-S3, add, subtract and negate over a signed element type clamp a result
+  that does not fit instead of wrapping as on every other target and in `map` (int8 `100 + 100` is 127 there, -56
+  elsewhere); the specification states it in §5.6.4, "Overflow on the ESP32-S3". The ESP32-S3 `fast_map` passes its trials on the physical ESP32-S3 boards (2026-12-25). The STM32 Nucleo is **not
+  applicable**: its processor has no vector unit, so its rejecting `fast_map` is correct and does not count against
+  closing this chunk. The UEFI PC target still rejects `fast_map` (open item below).
+- Trials: the `map` trials are `list_map_*` in `trials/list_addition`; the `fast_map` trials are in
+  `trials/list_fast_map_addition` (the hosts), `trials/list_fast_map_narrow_addition` (the hosts and the ESP32-S3) and
+  `trials/list_fast_map_esp32s3_saturation_addition` (the ESP32-S3 only); the compile-failure trials are
+  `list_map_errors_trial`, `list_fast_map_errors_trial` and `fast_map_unsupported_target_trial` in
+  `trials/error_enforcement_addition`. They pass on the Mac, Linux AArch64 and Linux x86-64. The `map` trials also pass
+  on the ESP32-S3 and Nucleo boards (apart from a few too large for the boards' memory, which are skipped there) and on the UEFI target in QEMU.
+- A benchmark of `map` and `fast_map`, with its method and results, in `benchmarking/list_map/`.
 - Element trials for records, sums and tuples: `list_of_record_sum_elements`, `list_of_tuple_literals`,
   `list_at_record_elem`. E3011 is registered.
 
 **Open work.**
-- The `list_map`, `list_filter` and `list_reduce` builtins and their trials (TODO M1 to M3).
-- Vector instructions for `map` as direct language primitive functions (Apple Silicon and Linux x86-64): under way, not
-  yet available to programs. The same work is listed under chunk 14.
+- `filter` and `reduce`: no builtin and no trial (TODO M1 to M3).
+- `fast_map` to a different element type.
+- A `fast_map` lowering for the UEFI target.
 - Negative trials for unsupported element shapes.
 - The closing audit against the specification.
+- Known limit: a type error in a `map` call names the generated helper function, not `map`.
+- Known limit: `map` does not require `mem(S)` of the sequence that calls it.
+- Known limit: on a board, a `map` result must fit in one block of the actor's memory.
 
 **Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3.
 
@@ -298,7 +335,7 @@ The current model, as the code does it (checked in the source on 2026-12-25):
   foreign parameter that retains it), E2302 (a `write_ref` of a value built in this frame into an older cell), and E2242
   (a device window used after it was moved).
 - At run time: buffer bounds checks on every target with the actor-failure outcome; the write log keeps a young value
-  written with `write_ref` into an older cell ([chunk 15](#chunk-15)); memory is cleared on release.
+  written with `write_ref` into an older cell ([chunk 14](#chunk-14)); memory is cleared on release.
 - The linear-ownership design is withdrawn: E2303 to E2309 and E2312 are retired and never emitted, and there are no
   owner lists and no `drop_owned`. Nothing in the compiler rejects using a region after passing it to a function. E2310
   (rejecting a reference stored in a region of another lifetime) is not emitted: the 2026-11-18 isolation rule (both
@@ -329,7 +366,7 @@ stage 6.
   - A literal length in a buffer type is a guarantee: `alloc_buf` with a run-time count bound to it is E2327,
     `alloc_buf_checked` compares once, E2328 covers a named-length type, and a differing literal is E2313 (#122).
 - The write log: a young value written with `write_ref` into an older cell is kept rather than left dangling
-  (2026-12-25; see chunk 15).
+  (2026-12-25; see chunk 14).
 
 **Follow-up (does not hold the chunk open).**
 - Make the `strict region_check;` errors (E2301, E2300, E2302) apply by default, not only under `strict`.
@@ -383,7 +420,7 @@ effects.
 - Regions and cells in the `atomic` memory space, with trials: 47 trials with "atomic" in the name in
   `memory_region_addition` and 44 rejection trials in `error_enforcement_addition`.
 - The `atomic` space is real on both boards, with a barrier on each atomic read and write (see
-  [chunk 14](#chunk-14)).
+  [chunk 13](#chunk-13)).
 
 **Open work.**
 - The audit of every operation in specification §17 and §18 against a trial and a documented ordering.
@@ -591,16 +628,16 @@ trials.
 **Documents.** Spec §15.1.2 (Actor Pinning Policy), §16.1.1.2, §22.10, §22.14, §23.1.1;
 [history](compiler/design_documents/roadmap_history.md#chunk-11).
 
-<a id="chunk-13"></a>
+<a id="chunk-12"></a>
 
-### Chunk 13: Foreign data: byte buffers and re-creation
+### Chunk 12: Foreign data: byte buffers and re-creation
 
 **Goal.** `buf(L, Space, uint8, N)` across the Fifi boundary, and the `Recreatable` trait: a compiler-derived `recreate`
 that checks declared limits and rebuilds a tainted value in a region the caller owns, so it may leave the handler that
 received it. Libraries that root their own `dangerous_` exposure source. On raw paths, Fifi through the board pack's C
 runtime. Prerequisite: chunk 4's buffer bounds checks.
 
-**Status (2026-12-20).** Partly delivered. `recreate` for composite values is open.
+**Status (2026-12-20).** Partly delivered (numbered 13 until 2026-12-25). `recreate` for composite values is open.
 
 **Delivered.**
 - FFI buffers (chunk 15 phase 7): `retains:` and pinned buffers; trials `ffi_addition/app_frame_buf_nonretaining_wrapper`
@@ -622,9 +659,9 @@ values pass the taint checks that raw foreign values fail.
 [porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md) §9.1;
 [history](compiler/design_documents/roadmap_history.md#chunk-13).
 
-<a id="chunk-14"></a>
+<a id="chunk-13"></a>
 
-### Chunk 14: Raw paths: chip features
+### Chunk 13: Raw paths: chip features
 
 **Goal.** The rest of each chip's capabilities, on raw paths only. On hosted paths the memory spaces are a discipline
 without guaranteed attribute differentiation (§12.1.1.0). A feature the chip lacks is recorded in the port notes as not
@@ -635,8 +672,10 @@ applicable rather than left open. Prerequisite: peek and poke, which define the 
 | Memory spaces: `region(L, Space)` with `normal`, `normal_writeback`, `normal_writethrough`, `normal_noncacheable`, `atomic` and `device` (§4.4). OS-free runtimes give each space its real attributes, on AArch64 through `MAIR_EL1` (§12.1.1.0, §12.1.1.1). | §4.4, §12.1.1 | Every space the chip can distinguish maps to the matching cache policy, shareability or device attribute; `device` is the peek-and-poke window. Spaces the chip cannot distinguish are documented as collapsed. |
 | Chip-specific behaviours: feature detection and capability queries (§21.0), then whatever the chip has. On AArch64: SVE (§21.1), NEON (§21.2), MTE (§21.3), PAC (§21.4) and the system-register access of §21.0.2. On ESP32-S3: the Xtensa LX7 equivalents (vector and cache-control instructions), and none of the AArch64-only items. | §21 | Each raw path carries the §21 items its chip supports, with trials, and lists the rest as not applicable. |
 
-**Status (2026-12-25).** Partly done. Memory spaces are delivered on both boards. Of the §21 behaviours only feature
-detection exists; the rest is not started or under way (checked in the code on 2026-12-25).
+**Status (2026-12-25).** Partly done (numbered 14 until 2026-12-25). Memory spaces are delivered on both boards. Of the
+§21 behaviours, feature detection exists and vector instructions are used by `fast_map` on the ESP32-S3 (see [chunk 3](#chunk-3)); the rest is
+not started (checked in the code on 2026-12-25). The vector item is still open on the raw x86-64 UEFI path, and the
+Nucleo has no vector unit.
 
 **Delivered.**
 - ESP32-S3: `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`.
@@ -644,12 +683,14 @@ detection exists; the rest is not started or under way (checked in the code on 2
 - Another space is an assembler error naming the board. Atomic reads and writes get a barrier (`memw` on the ESP32-S3,
   `dmb sy` on the Nucleo).
 - Trials: `memory_space_esp32s3_addition`, `memory_space_nucleo_addition`.
+- Vector instructions: on the ESP32-S3 they are used by `fast_map` for 8-, 16- and 32-bit integer elements
+  ([chunk 3](#chunk-3)), which passes its trials on the physical ESP32-S3 boards (2026-12-25); the Nucleo's Cortex-M4 has no vector unit, so the item is not applicable there.
 - §21 feature detection through `get_core_capabilities`: real capability flags on the Mac and Linux, an empty list on the
   ESP32-S3.
 
 **Open work.**
-- Vector instructions: being worked on as direct language primitive functions (the same work as
-  [chunk 3](#chunk-3)); not yet available to programs.
+- Vector instructions on the raw x86-64 UEFI path: it has SSE2 but no `fast_map` lowering yet, and rejects it with E2220
+  ([chunk 3](#chunk-3)). Not started.
 - MTE: not started. There is no tag instruction anywhere; the string helpers use software bounds checking in its place
   (§21.3).
 - PAC: not started. There is no PAC instruction anywhere.
@@ -660,16 +701,16 @@ detection exists; the rest is not started or under way (checked in the code on 2
 
 **Documents.** Spec §4.4, §12.1.1, §21; [history](compiler/design_documents/roadmap_history.md#chunk-14).
 
-<a id="chunk-15"></a>
+<a id="chunk-14"></a>
 
-### Chunk 15: Data structure redesign: the stack memory model
+### Chunk 14: Data structure redesign: the stack memory model
 
 **Goal.** Redesign the ownership, copying and release of the standard data structures (about 21 families in
 `compiler/stdlib/data_structures`), replacing the never-freed family-arena model. Release must be deterministic and
 proven by the compiler.
 
-**Status (2026-12-25).** Delivered on every target. The write log is in on all five targets. Full board runs of both
-boards were started on 2026-12-25.
+**Status (2026-12-25).** Delivered on every target (numbered 15 until 2026-12-25). The write log is in on all five
+targets. Full board runs of both boards were started on 2026-12-25.
 
 **Delivered.**
 - The design: [chunk15_stack_memory_design.md](compiler/design_documents/chunk15_stack_memory_design.md). Structures and
@@ -901,8 +942,8 @@ Order of attention (updated 2026-11-14):
   board pack is QEMU's `virt` board, followed by real AArch64 boards as further packs over the same `aarch64` ISA layer
   ([target_platform_packs_design.md](compiler/design_documents/target_platform_packs_design.md), whose `pc_uefi` pack for raw
   x86-64 PCs is ported, see [The target paths](#the-four-paths)). Its first board release has the behaviours of the ESP32-S3's current board release.
-  Chunk 2 then brings actor pinning, chunk 14 the AArch64 chip features (memory spaces through `MAIR_EL1`; SVE, NEON,
-  MTE and PAC where the core has them), and chunk 13 Fifi through the board pack's C runtime. Project BEES lists raw
+  Chunk 2 then brings actor pinning, chunk 13 the AArch64 chip features (memory spaces through `MAIR_EL1`; SVE, NEON,
+  MTE and PAC where the core has them), and chunk 12 Fifi through the board pack's C runtime. Project BEES lists raw
   AArch64 as a 1.0 platform. Bring-up order and image format:
   [porting_for_os_free_targets.md](compiler/design_documents/porting_for_os_free_targets.md) §8 and §11.
 - **RISC-V** after that.

@@ -1,0 +1,99 @@
+// fast_map on List[int8]: add, sub, muladd (a constant added, subtracted, multiplied then added) over lists whose lengths cross the 16-byte chunk boundary (lengths [1, 15, 16, 17, 40]).
+// Source element i (1-based) is src(i); every element of every result and every length is checked in the program against the same function applied one element at a time.
+// values -28..50; x + 30 reaches 80, x - 70 reaches -98, x * 2 + 5 stays within -51..105: nothing overflows int8, so the saturating chip and the wrapping targets agree.
+// Expected exit status 0, the same on every target.
+use trial_support_int64;
+
+fn src(n: int8) -> int8 {
+    n * 2 - 30
+}
+
+fn f_add(x: int8) -> int8 {
+    x + 30
+}
+
+fn f_sub(x: int8) -> int8 {
+    x - 70
+}
+
+fn f_muladd(x: int8) -> int8 {
+    x * 2 + 5
+}
+
+fn build(n: int8, acc: List[int8, mem(normal)]) -> List[int8, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build_step(n, acc)
+    }
+}
+
+fn build_step(n: int8, acc: List[int8, mem(normal)]) -> List[int8, mem(normal)] {
+    sequence proc[mem(normal)]
+        v: int8 <- src(n);
+        next: List[int8, mem(normal)] <- prepend[int8, mem(normal)](v, acc);
+        out: List[int8, mem(normal)] <- build(n - 1, next)
+    produces
+        pure out
+    end
+}
+
+fn bad_cmp(a: List[int8, mem(normal)], b: List[int8, mem(normal)], off: int64, j: int64, cnt: int64) -> int64 {
+    case j == cnt of {
+        true -> 0;
+        false -> bad_cmp_step(a, b, off, j, cnt)
+    }
+}
+
+fn bad_cmp_step(a: List[int8, mem(normal)], b: List[int8, mem(normal)], off: int64, j: int64, cnt: int64) -> int64 {
+    sequence proc[mem(normal)]
+        e: int8 <- list_at[int8, mem(normal)](a, j);
+        w: int8 <- list_at[int8, mem(normal)](b, j + off);
+        rest: int64 <- bad_cmp(a, b, off, j + 1, cnt)
+    produces
+        pure case e == w of { true -> rest; false -> rest + 1 }
+    end
+}
+
+fn run_lists(n: int8, cnt: int64) -> int64 {
+    sequence proc[mem(normal)]
+        e: List[int8, mem(normal)] <- empty[int8, mem(normal)]();
+        xs: List[int8, mem(normal)] <- build(n, e);
+        y_f_add: List[int8, mem(normal)] <- fast_map[int8, mem(normal)](xs, f_add);
+        r_f_add: List[int8, mem(normal)] <- map[int8, int8, mem(normal)](xs, f_add);
+        l_f_add: int64 <- length[int8, mem(normal)](y_f_add);
+        b_f_add: int64 <- bad_cmp(y_f_add, r_f_add, 0, 0, cnt);
+        k_f_add: int64 <- case l_f_add == cnt of { true -> 0; false -> 1 };
+        y_f_sub: List[int8, mem(normal)] <- fast_map[int8, mem(normal)](xs, f_sub);
+        r_f_sub: List[int8, mem(normal)] <- map[int8, int8, mem(normal)](xs, f_sub);
+        l_f_sub: int64 <- length[int8, mem(normal)](y_f_sub);
+        b_f_sub: int64 <- bad_cmp(y_f_sub, r_f_sub, 0, 0, cnt);
+        k_f_sub: int64 <- case l_f_sub == cnt of { true -> 0; false -> 1 };
+        y_f_muladd: List[int8, mem(normal)] <- fast_map[int8, mem(normal)](xs, f_muladd);
+        r_f_muladd: List[int8, mem(normal)] <- map[int8, int8, mem(normal)](xs, f_muladd);
+        l_f_muladd: int64 <- length[int8, mem(normal)](y_f_muladd);
+        b_f_muladd: int64 <- bad_cmp(y_f_muladd, r_f_muladd, 0, 0, cnt);
+        k_f_muladd: int64 <- case l_f_muladd == cnt of { true -> 0; false -> 1 }
+    produces
+        pure b_f_add + k_f_add + b_f_sub + k_f_sub + b_f_muladd + k_f_muladd
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 {
+            sequence
+                r0: int64 <- run_lists(1, 1);
+                r1: int64 <- run_lists(15, 15);
+                r2: int64 <- run_lists(16, 16);
+                r3: int64 <- run_lists(17, 17);
+                r4: int64 <- run_lists(40, 40)
+            produces
+                pure case (r0 + r1 + r2 + r3 + r4) == 0 of { true -> 0; false -> 1 }
+            end
+        });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

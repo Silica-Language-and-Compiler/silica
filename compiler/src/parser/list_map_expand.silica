@@ -1,0 +1,285 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// map[T, U, S](xs, f) and map[T, S](xs, f): the list map that applies f to one element at a time,
+// first element first, and builds a new List[U, S] (U = T in the two-type form). f is any function
+// value of type fn(T) -> U. (fast_map is the other one: it runs a lane-pure function on the
+// processor's vector unit, sir_inline map kernels.)
+//
+// Silica has no generic functions, and a call spells its types, so the call is expanded here, on
+// the tokens, before parsing: `map[T, U, S]` becomes the name of a function made for those three
+// types, and the functions (two, below) are added at the end of the unit, once for each distinct
+// (T, U, S) the unit uses. Every later stage sees ordinary functions and an ordinary call.
+//
+//     __silica_map_K(xs, f)             the call: the loop, started with no result yet
+//     __silica_map_K_run(st, f, out)    the loop, a tail call to itself for each element
+//
+// The loop is made of six builtins that only these functions can name (type_checker_lists
+// is_map_internal_name: their names hold a '%', which is not a character of an identifier). On its
+// first turn the loop makes the result list, with room for every element in one block and no element
+// in it yet (map%new), and a private copy of the source list's handle (map%begin). Each turn calls f on
+// the first element of that copy, stores the result as the result list's next element (map%put), and
+// steps the copy to its tail in place (map%next). So the whole map allocates the result once and
+// nothing for each element, and applies f first element first. Both the result and the copy are
+// made inside the loop function's own frame: an element that is a pointer is then never stored into a
+// chunk of an older frame.
+//
+// The loop is a tail call, so the stack does not grow with the list. A unit that does not call
+// map gets its tokens back untouched. `map` after `@` or `.` (another module's function, a field)
+// and `map` that is not followed by `[ ... ] (` are left alone.
+
+use lexer_token_kind;
+use lexer_core;
+use lexer_runner;
+
+export expand/1;
+
+fn nil_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_string(s: string, rest: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- prepend[string, mem(normal)](s, rest)
+    produces
+        pure r
+    end
+}
+
+fn count_strings(a: List[string, mem(normal)], acc: int64) -> int64 {
+    case a.is_nil of {
+        true -> acc;
+        false -> count_strings(a.tail, acc + 1)
+    }
+}
+
+fn nil_insts() -> List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <- empty[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_inst(i: { key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, rest: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <- prepend[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)](i, rest)
+    produces
+        pure r
+    end
+}
+
+fn digit_text(d: int64) -> string {
+    substring("0123456789", d, d + 1)
+}
+
+fn int_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit_text(n);
+        false -> concat(int_text(n / 10), digit_text(n % 10))
+    }
+}
+
+fn opens(lexeme: string) -> boolean {
+    lexeme == "(" or lexeme == "[" or lexeme == "{"
+}
+
+fn closes(lexeme: string) -> boolean {
+    lexeme == ")" or lexeme == "]" or lexeme == "}"
+}
+
+// The type arguments after `map [`, last one first, and the tokens after the closing `]`. Each is
+// its tokens' lexemes with a blank between them. false when the bracket never closes.
+fn read_type_args(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], depth: int64, cur: string, parts: List[string, mem(normal)]) -> (boolean, List[string, mem(normal)], List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) {
+    case ts.is_nil of {
+        true -> (false, parts, ts);
+        false -> case ts.head.kind == lexer_token_kind@token_kind_eof() of {
+            true -> (false, parts, ts);
+            false -> case depth == 0 and ts.head.lexeme == "]" of {
+                true -> (true, cons_string(cur, parts), ts.tail);
+                false -> case depth == 0 and ts.head.lexeme == "," of {
+                    true -> read_type_args(ts.tail, 0, "", cons_string(cur, parts));
+                    false -> {
+                        d1: int64 <- case opens(ts.head.lexeme) of {
+                            true -> depth + 1;
+                            false -> depth
+                        };
+                        d2: int64 <- case closes(ts.head.lexeme) of {
+                            true -> d1 - 1;
+                            false -> d1
+                        };
+                        joined: string <- case length_bytes(cur) == 0 of {
+                            true -> ts.head.lexeme;
+                            false -> concat(concat(cur, " "), ts.head.lexeme)
+                        };
+                        read_type_args(ts.tail, d2, joined, parts)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn starts_with_lexeme(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], lexeme: string) -> boolean {
+    case ts.is_nil of {
+        true -> false;
+        false -> ts.head.lexeme == lexeme
+    }
+}
+
+// The number of the functions made for (t, u, s), with the list they are in: found, or added as n.
+fn find_inst(scan: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], key: string) -> int64 {
+    case scan.is_nil of {
+        true -> -1;
+        false -> case scan.head.key == key of {
+            true -> scan.head.number;
+            false -> find_inst(scan.tail, key)
+        }
+    }
+}
+
+// ts in source order; out is the result so far, last token first. -> (out, the instances, how many).
+fn walk(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], prev: string, out: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], insts: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], n: int64) -> (List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], int64) {
+    case ts.is_nil of {
+        true -> (out, insts, n);
+        false -> case ts.head.kind == lexer_token_kind@token_kind_identifier() and ts.head.lexeme == "map" and prev != "@" and prev != "." and starts_with_lexeme(ts.tail, "[") of {
+            false -> walk(ts.tail, ts.head.lexeme, lexer_runner@cons_token(ts.head, out), insts, n);
+            true -> {
+                (ok: boolean, parts: List[string, mem(normal)], after: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) <- read_type_args(ts.tail.tail, 0, "", nil_strings());
+                nparts: int64 <- count_strings(parts, 0);
+                case ok and starts_with_lexeme(after, "(") and (nparts == 2 or nparts == 3) of {
+                    false -> walk(ts.tail, ts.head.lexeme, lexer_runner@cons_token(ts.head, out), insts, n);
+                    true -> {
+                        // parts is last first: [S, U, T] or [S, T].
+                        s: string <- parts.head;
+                        u: string <- parts.tail.head;
+                        t: string <- case nparts == 3 of {
+                            true -> parts.tail.tail.head;
+                            false -> u
+                        };
+                        key: string <- concat(concat(concat(concat(t, " | "), u), " | "), s);
+                        found: int64 <- find_inst(insts, key);
+                        number: int64 <- case found < 0 of {
+                            true -> n;
+                            false -> found
+                        };
+                        insts2: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <- case found < 0 of {
+                            true -> cons_inst({ key: key, number: n, t: t, u: u, s: s, location: ts.head.location }, insts);
+                            false -> insts
+                        };
+                        n2: int64 <- case found < 0 of {
+                            true -> n + 1;
+                            false -> n
+                        };
+                        name: string <- concat("__silica_map_", int_text(number));
+                        walk(after, name, lexer_runner@cons_token(lexer_core@make_token(lexer_token_kind@token_kind_identifier(), name, ts.head.location), out), insts2, n2)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The two functions for one (t, u, s), as source text. The names map_nil, map_count, map_begin, map_next,
+// map_new and map_put stand for the pieces: push_helper turns each into the builtin's real name, which
+// has a '%' where the '_' is (same length, so the offsets of the tokens after it still hold).
+fn helper_text(number: int64, t: string, u: string, s: string) -> string {
+    name: string <- concat("__silica_map_", int_text(number));
+    list_t: string <- concat(concat(concat(concat("List[", t), ", "), s), "]");
+    list_u: string <- concat(concat(concat(concat("List[", u), ", "), s), "]");
+    fn_t: string <- concat(concat(concat("fn(", t), ") -> "), u);
+    targs: string <- concat(concat(concat(concat("[", t), ", "), s), "]");
+    uargs: string <- concat(concat(concat(concat("[", u), ", "), s), "]");
+    run_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_run(st: "), list_t), ", f: "), fn_t), ", out: "), list_u), ") -> "), list_u), " {\n    case st.is_nil of {\n        true -> out;\n        false -> {\n            o: "), list_u), " <- case out.is_nil of {\n                true -> map_new"), uargs), "(map_count"), targs), "(st));\n                false -> out\n            };\n            s: "), list_t), " <- case out.is_nil of {\n                true -> map_begin"), targs), "(st);\n                false -> st\n            };\n            y: "), u), " <- f(s.head);\n            "), name), "_run(map_next"), targs), "(s), f, map_put"), uargs), "(y, o))\n        }\n    }\n}\n");
+    top_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "(xs: "), list_t), ", f: "), fn_t), ") -> "), list_u), " {\n    "), name), "_run(xs, f, map_nil"), uargs), "())\n}\n");
+    concat(run_fn, top_fn)
+}
+
+// A piece's stand-in name in the helper text -> the builtin's name; any other lexeme is itself.
+fn piece_lexeme(lexeme: string) -> string {
+    case lexeme of {
+        "map_nil" -> "map%nil";
+        "map_count" -> "map%count";
+        "map_begin" -> "map%begin";
+        "map_next" -> "map%next";
+        "map_new" -> "map%new";
+        "map_put" -> "map%put";
+        _: string -> lexeme
+    }
+}
+
+// toks: a tokenized helper text as the lexer leaves it, last token first with eof (or a lexical
+// error) at the head. Its tokens go in front of out, each one at the map call's line and column so
+// that an error in them is reported where the program wrote map. The offset is the token's offset
+// in the helper text plus base, a range past the end of the unit that no other token has: the
+// parser tells two tokens apart by offset and reads "no blank between these two" from offsets.
+fn push_helper(toks: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 }, base: int64, out: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    case toks.is_nil of {
+        true -> out;
+        false -> case toks.head.kind == lexer_token_kind@token_kind_eof() of {
+            true -> push_helper(toks.tail, location, base, out);
+            false -> lexer_runner@cons_token(lexer_core@make_token(toks.head.kind, case toks.head.kind == lexer_token_kind@token_kind_identifier() of { true -> piece_lexeme(toks.head.lexeme); false -> toks.head.lexeme }, { file: location.file, line: location.line, column: location.column, offset: base + toks.head.location.offset }), push_helper(toks.tail, location, base, out))
+        }
+    }
+}
+
+// The bytes the helper texts of these instances take, one more for each: where the next one's
+// offsets start.
+fn helpers_bytes(insts: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], acc: int64) -> int64 {
+    case insts.is_nil of {
+        true -> acc;
+        false -> helpers_bytes(insts.tail, acc + 1 + length_bytes(helper_text(insts.head.number, insts.head.t, insts.head.u, insts.head.s)))
+    }
+}
+
+// The instances are newest first; the functions of the oldest go in first, which keeps the order of
+// the unit's functions the order the calls are written in.
+fn push_helpers(insts: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], base: int64, out: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    case insts.is_nil of {
+        true -> out;
+        false -> {
+            older: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <- push_helpers(insts.tail, base, out);
+            toks: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <- lexer_runner@tokenize(lexer_core@new_lexer(helper_text(insts.head.number, insts.head.t, insts.head.u, insts.head.s), insts.head.location.file), lexer_runner@empty_token_list());
+            push_helper(toks, insts.head.location, base + helpers_bytes(insts.tail, 0), older)
+        }
+    }
+}
+
+fn reverse_into(acc: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], xs: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    case xs.is_nil of {
+        true -> acc;
+        false -> reverse_into(lexer_runner@cons_token(xs.head, acc), xs.tail)
+    }
+}
+
+// tokens: the unit's tokens newest first (eof at the head), as the lexer gives them and the parser
+// takes them. -> the same, with every map call expanded. The walk reads them in source order.
+fn expand(tokens: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    (out: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], insts: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], n: int64) <- walk(reverse_into(lexer_runner@empty_token_list(), tokens), "", lexer_runner@empty_token_list(), nil_insts(), 0);
+    case n == 0 or out.is_nil of {
+        true -> tokens;
+        false -> case out.head.kind == lexer_token_kind@token_kind_eof() of {
+            // A unit that ends in a lexical error is reported as it is.
+            false -> tokens;
+            true -> lexer_runner@cons_token(out.head, push_helpers(insts, out.head.location.offset + 1, out.tail))
+        }
+    }
+}
