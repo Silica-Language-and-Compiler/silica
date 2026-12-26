@@ -330,6 +330,8 @@ ys: List[int32, mem(normal)] <- fast_map[int32, mem(normal)](xs, fn(x: int32) ->
 flags: List[boolean, mem(normal)] <- map[int64, boolean, mem(normal)](xs, fn(x: int64) -> boolean { x > 2 })
 ```
 
+Like `fast_map`, `map` allocates its result, so the call sits in a `sequence proc[mem(Space)]` block that declares the space of the list; the line above is one binding of such a block. A call in a sequence without `mem(Space)` is E3002, a call outside any sequence (in the body of an ordinary function) is E3001, and a call whose space differs from the one the sequence declares is E3011. A function that only maps a list wraps the call in its own `sequence proc[mem(normal)] ys: List[int64, mem(normal)] <- map[int64, int64, mem(normal)](xs, f) produces pure ys end`, and its callers need nothing. A type error in a `map` call names `map`.
+
 **Use `fast_map` when the function qualifies, and give the list the narrowest integer type that holds every value the computation produces.** A vector holds 16 bytes of elements, so `fast_map` does 2 `int64` elements per instruction, 4 `int32`, 8 `int16` or 16 `int8`. `map` costs about the same for every type. On an Apple silicon Mac `fast_map` was about 3 to 4 times faster than `map` for 64-bit elements (`int64`, `float64`), about 5 to 6 times for `int32`, about 8 to 11 times for `int16` and roughly 14 to 23 times for `int8`, for kernels such as `x + 1`, `x * 3 + 7` and a select. One machine, under load, and part of every time is allocating the result, so read the ratios as a guide; the method and the caveats are in the [benchmark](https://github.com/Silica-Language-and-Compiler/silica/blob/main/benchmarking/list_map/README.md).
 
 ![Time per element of fast_map and map for int8, int16, int32, int64 and float64](https://raw.githubusercontent.com/Silica-Language-and-Compiler/silica/main/benchmarking/list_map/fast_map_vs_map.svg)
@@ -341,6 +343,25 @@ The limits:
 - `fast_map` maps a list to a list of the same element type with a straight-line function: arithmetic (negation is `negate_<type>(x)`, for signed and float types only), comparisons, `case` on a boolean and calls to other such functions. The function must be visible at the call (a function literal, a function of the same module or an `inline_fn`). Anything else (another result type, a call to a builtin, integer `/` or `%`, recursion) needs `map`. An element type that is not an integer or a float is E2022 and a function that does not qualify is E4059.
 
 Working programs: `[list_fast_map_int32_mul_add.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_int32_mul_add.silica)`, `[list_fast_map_select.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_select.silica)`, `[list_map_int64_to_boolean.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_addition/list_map_int64_to_boolean.silica)`, `[list_map_chained_with_fast_map.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_map_chained_with_fast_map.silica)`. Rules: specification sections 5.6.4 and 5.6.5.
+
+### Filtering a list: `fast_filter` and `filter`
+
+Two builtins keep, in order, the elements for which a function returns `true`, and return a new list; the source list is unchanged. An empty source, or one with no kept element, gives the empty list. `filter` calls the function once per element, so the function can be anything (a function literal, a named function, or a function held in a binding or parameter) and the elements can be of any type. `fast_filter` evaluates the function for a whole 16-byte chunk of elements at a time on the processor's vector unit (a mask of the lanes to keep), then copies the kept lanes to the result. Both allocate, so they are used inside `sequence proc[mem(Space)]` (for `filter` the rule is the same as for `map`: E3002 without the `mem`, E3001 outside any sequence, E3011 for a different space):
+
+```silica
+xs: List[int32, mem(normal)] <- [1, 2, 3, 4, 5, 6];
+a: List[int32, mem(normal)] <- filter[int32, mem(normal)](xs, fn(x: int32) -> boolean { (x % 2) == 0 })        // [2, 4, 6]
+b: List[int32, mem(normal)] <- fast_filter[int32, mem(normal)](xs, fn(x: int32) -> boolean { (x > 2) and (x < 6) })   // [3, 4, 5]
+```
+
+**Use `fast_filter` when the test qualifies.** It needs what `fast_map` needs: a numeric element type (`int8` to `uint64`, `float32`, `float64`), a function that is visible at the call and lane-pure (straight-line arithmetic, comparisons and selection on the element, no calls, allocation or message sends), and a target with a vector lowering. The function must produce its boolean from comparisons; `and`, `or` and `not` may combine them. It is faster than `filter` because the test is evaluated for a whole chunk per step, with no call and no branch per element on Apple Silicon, AArch64 and x86-64. The gain is smaller than `fast_map`'s, because the kept elements are still copied lane by lane. Measurements are not yet recorded.
+
+The limits:
+
+- `fast_filter` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for 64-bit or float lists and not for a 32-bit multiply; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit) and `x86_64-pc_uefi` (no lowering yet). There is no scalar fallback: use `filter` wherever it is rejected. The ESP32-S3 saturation note for signed arithmetic in `fast_map` applies to arithmetic inside the function of a `fast_filter` too (specification section 5.6.4).
+- A function that is not visible or not lane-pure is E4059 (the message names `fast_filter` and suggests `filter`); an element type that is not an integer or a float is E2022.
+
+Working programs are in [`trials/list_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_addition) (`list_filter_*`), [`trials/list_fast_filter_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_fast_filter_addition) and [`trials/list_fast_filter_narrow_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_fast_filter_narrow_addition). Rules: specification section 5.6.6.
 
 ## 7. Recursion only
 

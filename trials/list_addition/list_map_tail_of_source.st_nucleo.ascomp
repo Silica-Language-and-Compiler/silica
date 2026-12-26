@@ -1,0 +1,8194 @@
+.bss
+.balign 8
+.lcomm _silica_frame_depth, 8
+.lcomm _silica_frame_max, 8
+.lcomm _silica_fuel, 8
+.lcomm _silica_saved_pc, 8
+
+    .syntax unified
+    .cpu cortex-m4
+    .fpu fpv4-sp-d16
+    .thumb
+.macro MOVI32 r, v
+.if ((\v) >= 0) && ((\v) <= 65535)
+movw \r, #(\v)
+.else
+movw \r, #((\v) & 0xffff)
+movt \r, #(((\v) >> 16) & 0xffff)
+.endif
+.endm
+.macro XADDR r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+add \r, sp, #(\off)
+.else
+MOVI32 \r, \off
+add \r, \r, sp
+.endif
+.endm
+.macro XL32 r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldr \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldr \r, [sp, \r]
+.endif
+.endm
+.macro XS32 r, off, t
+.if ((\off) >= 0) && ((\off) <= 4095)
+str \r, [sp, #(\off)]
+.else
+MOVI32 \t, \off
+str \r, [sp, \t]
+.endif
+.endm
+.macro XL16U r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrh \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrh \r, [sp, \r]
+.endif
+.endm
+.macro XL16S r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrsh \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrsh \r, [sp, \r]
+.endif
+.endm
+.macro XS16 r, off, t
+.if ((\off) >= 0) && ((\off) <= 4095)
+strh \r, [sp, #(\off)]
+.else
+MOVI32 \t, \off
+strh \r, [sp, \t]
+.endif
+.endm
+.macro XL8U r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrb \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrb \r, [sp, \r]
+.endif
+.endm
+.macro XS8 r, off, t
+.if ((\off) >= 0) && ((\off) <= 4095)
+strb \r, [sp, #(\off)]
+.else
+MOVI32 \t, \off
+strb \r, [sp, \t]
+.endif
+.endm
+.macro XL8S r, off
+.if ((\off) >= 0) && ((\off) <= 4095)
+ldrsb \r, [sp, #(\off)]
+.else
+MOVI32 \r, \off
+ldrsb \r, [sp, \r]
+.endif
+.endm
+.macro FRAME_ENTER n
+.if (\n) <= 4095
+subw r10, sp, #(\n)
+.else
+MOVI32 r10, \n
+sub r10, sp, r10
+.endif
+ldr r11, [r9, #116]
+cmp r10, r11
+bhs.w 1f
+mov r11, lr
+MOVI32 r10, \n
+bl silica_rt_stack_grow
+mov lr, r11
+b.w 2f
+1:
+mov sp, r10
+2:
+.if ((\n) - 4) <= 4095
+str lr, [sp, #((\n) - 4)]
+.else
+MOVI32 r10, (\n) - 4
+str lr, [sp, r10]
+.endif
+.endm
+.macro FRAME_LEAVE n
+.if ((\n) - 4) <= 4095
+ldr lr, [sp, #((\n) - 4)]
+.else
+MOVI32 r10, (\n) - 4
+ldr lr, [sp, r10]
+.endif
+.if (\n) <= 4095
+addw sp, sp, #(\n)
+.else
+MOVI32 r10, \n
+add sp, sp, r10
+.endif
+bx lr
+.endm
+    .text
+    # use trial_support_int64
+.global main
+
+    # --- recursion phases (recursion_implementation.jsonld) ---
+    # p1: explicit frame fields; p2: push/dispatch/pop; p3: fuel on back-edges
+    # p4: PC/source map hooks; p5: tail BR (see emit_tail_call_body); p6: trampoline fallback
+
+    # p4 observability: frame -> (fn id, source id) map; filter trampoline frames
+
+    # p6 trampoline fallback (optional):
+    # _silica_trampoline_dispatch: load target from frame / BR X8
+    # never rely on unbounded native recursion for general calls
+
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    movw r10, #4
+    movw r11, #0
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+
+
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    orrs r10, r10, r11
+    bne.w 1f
+    bl silica_rt_badarith
+1:
+    XL32 r8, SVR_X10
+    XL32 r12, SVR_X10+4
+    mov r10, r6
+    mov r11, r7
+    orrs lr, r8, r12
+    beq.w 90f
+    XS32 r0, SVR_LC, lr
+    XS32 r1, SVR_LC+4, lr
+    XS32 r2, SVR_LC+8, lr
+    XS32 r3, SVR_LC+12, lr
+    mov r0, r10
+    mov r1, r11
+    mov r2, r8
+    mov r3, r12
+    bl __aeabi_ldivmod
+    mov r10, r2
+    mov r11, r3
+    XL32 r0, SVR_LC
+    XL32 r1, SVR_LC+4
+    XL32 r2, SVR_LC+8
+    XL32 r3, SVR_LC+12
+    b.w 91f
+90:
+    movw r10, #0
+    movw r11, #0
+91:
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 8
+.set SVR_X28, 16
+.set SVR_LC, 24
+    .section .text.list_map_tail_of_source_a_srcval,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_srcval, %function
+list_map_tail_of_source_a_srcval:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL2
+    mov r2, r1
+    mov r1, r0
+    movw r10, #1
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln14n_list_map_tail_of_source_a_srcval
+    movs r0, #1
+    b .Ln15d_list_map_tail_of_source_a_srcval
+.Ln14n_list_map_tail_of_source_a_srcval:
+    movw r10, #2
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln13n_list_map_tail_of_source_a_srcval
+    movs r0, #2
+    b .Ln15d_list_map_tail_of_source_a_srcval
+.Ln13n_list_map_tail_of_source_a_srcval:
+    movw r10, #3
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln12n_list_map_tail_of_source_a_srcval
+    movs r0, #3
+    b .Ln15d_list_map_tail_of_source_a_srcval
+.Ln12n_list_map_tail_of_source_a_srcval:
+    movs r0, #4
+.Ln15d_list_map_tail_of_source_a_srcval:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_srcval
+    .p2align 2
+    .word list_map_tail_of_source_a_srcval
+    .word L_fname_list_map_tail_of_source_a_srcval
+L_fname_list_map_tail_of_source_a_srcval:
+    .asciz "list_map_tail_of_source_a_srcval"
+    .text
+.purgem NISL2
+
+
+.macro NPOST8
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_a_build,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_build, %function
+list_map_tail_of_source_a_build:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln12e_list_map_tail_of_source_a_build
+    XL32 r0, 8
+    b .Ln12d_list_map_tail_of_source_a_build
+.Ln12e_list_map_tail_of_source_a_build:
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_build_step
+    NPOST8
+.Ln12d_list_map_tail_of_source_a_build:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_build
+    .p2align 2
+    .word list_map_tail_of_source_a_build
+    .word L_fname_list_map_tail_of_source_a_build
+L_fname_list_map_tail_of_source_a_build:
+    .asciz "list_map_tail_of_source_a_build"
+    .text
+.purgem NPOST8
+
+
+.macro NPOST10
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL4
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #4
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.set SFRAME, 80
+.set SFP, 48
+.set SVR_X27, 24
+.set SVR_X28, 32
+    .section .text.list_map_tail_of_source_a_build_step,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_build_step, %function
+list_map_tail_of_source_a_build_step:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_srcval
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 12, r10
+    # NS16; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL4
+    XS32 r0, 16, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    subs r0, r0, #1
+    sbcs r1, r1, #0
+    XL32 r2, 16
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_build
+    NPOST10
+    mov r4, r0
+    mov r0, r4
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_build_step
+    .p2align 2
+    .word list_map_tail_of_source_a_build_step
+    .word L_fname_list_map_tail_of_source_a_build_step
+L_fname_list_map_tail_of_source_a_build_step:
+    .asciz "list_map_tail_of_source_a_build_step"
+    .text
+.purgem NPOST10
+.purgem NISL4
+
+
+.set SFRAME, 32
+.set SFP, 0
+    .section .text.list_map_tail_of_source_a_convert,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_convert, %function
+list_map_tail_of_source_a_convert:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    mov r4, r0
+    # NS0; NB0;
+    cmp r4, #1
+    bne .Ln27e_list_map_tail_of_source_a_convert
+    movw r0, #58369
+    movt r0, #21515
+    movs r1, #2
+    b .Ln27d_list_map_tail_of_source_a_convert
+.Ln27e_list_map_tail_of_source_a_convert:
+    cmp r4, #2
+    bne .Ln23e_list_map_tail_of_source_a_convert
+    movw r0, #51202
+    movt r0, #43031
+    movs r1, #4
+    b .Ln23d_list_map_tail_of_source_a_convert
+.Ln23e_list_map_tail_of_source_a_convert:
+    cmp r4, #3
+    bne .Ln19e_list_map_tail_of_source_a_convert
+    movw r0, #44035
+    movt r0, #64547
+    movs r1, #6
+    b .Ln19d_list_map_tail_of_source_a_convert
+.Ln19e_list_map_tail_of_source_a_convert:
+    movw r0, #36868
+    movt r0, #20527
+    movs r1, #9
+.Ln19d_list_map_tail_of_source_a_convert:
+.Ln23d_list_map_tail_of_source_a_convert:
+.Ln27d_list_map_tail_of_source_a_convert:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_convert
+    .p2align 2
+    .word list_map_tail_of_source_a_convert
+    .word L_fname_list_map_tail_of_source_a_convert
+L_fname_list_map_tail_of_source_a_convert:
+    .asciz "list_map_tail_of_source_a_convert"
+    .text
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    movw r10, #4
+    movw r11, #0
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+
+
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    orrs r10, r10, r11
+    bne.w 1f
+    bl silica_rt_badarith
+1:
+    XL32 r8, SVR_X10
+    XL32 r12, SVR_X10+4
+    mov r10, r6
+    mov r11, r7
+    orrs lr, r8, r12
+    beq.w 90f
+    XS32 r0, SVR_LC, lr
+    XS32 r1, SVR_LC+4, lr
+    XS32 r2, SVR_LC+8, lr
+    XS32 r3, SVR_LC+12, lr
+    mov r0, r10
+    mov r1, r11
+    mov r2, r8
+    mov r3, r12
+    bl __aeabi_ldivmod
+    mov r10, r2
+    mov r11, r3
+    XL32 r0, SVR_LC
+    XL32 r1, SVR_LC+4
+    XL32 r2, SVR_LC+8
+    XL32 r3, SVR_LC+12
+    b.w 91f
+90:
+    movw r10, #0
+    movw r11, #0
+91:
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 8
+.set SVR_X28, 16
+.set SVR_LC, 24
+    .section .text.list_map_tail_of_source_a_expected,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_expected, %function
+list_map_tail_of_source_a_expected:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL2
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln14n_list_map_tail_of_source_a_expected
+    movw r0, #58369
+    movt r0, #21515
+    movs r1, #2
+    b .Ln15d_list_map_tail_of_source_a_expected
+.Ln14n_list_map_tail_of_source_a_expected:
+    movw r10, #1
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln13n_list_map_tail_of_source_a_expected
+    movw r0, #51202
+    movt r0, #43031
+    movs r1, #4
+    b .Ln15d_list_map_tail_of_source_a_expected
+.Ln13n_list_map_tail_of_source_a_expected:
+    movw r10, #2
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln12n_list_map_tail_of_source_a_expected
+    movw r0, #44035
+    movt r0, #64547
+    movs r1, #6
+    b .Ln15d_list_map_tail_of_source_a_expected
+.Ln12n_list_map_tail_of_source_a_expected:
+    movw r0, #36868
+    movt r0, #20527
+    movs r1, #9
+.Ln15d_list_map_tail_of_source_a_expected:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_expected
+    .p2align 2
+    .word list_map_tail_of_source_a_expected
+    .word L_fname_list_map_tail_of_source_a_expected
+L_fname_list_map_tail_of_source_a_expected:
+    .asciz "list_map_tail_of_source_a_expected"
+    .text
+.purgem NISL2
+
+
+.set SFRAME, 32
+.set SFP, 0
+    .section .text.list_map_tail_of_source_a_prefix,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_prefix, %function
+list_map_tail_of_source_a_prefix:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    mov r4, r0
+    mov r5, r1
+    # NS0; NB0;
+    movw r10, #0
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln15n_list_map_tail_of_source_a_prefix
+    movw r0, #58369
+    movt r0, #21515
+    movs r1, #2
+    b .Ln16d_list_map_tail_of_source_a_prefix
+.Ln15n_list_map_tail_of_source_a_prefix:
+    movw r10, #1
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln14n_list_map_tail_of_source_a_prefix
+    movw r0, #51202
+    movt r0, #43031
+    movs r1, #4
+    b .Ln16d_list_map_tail_of_source_a_prefix
+.Ln14n_list_map_tail_of_source_a_prefix:
+    movw r10, #2
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln13n_list_map_tail_of_source_a_prefix
+    movw r0, #44035
+    movt r0, #64547
+    movs r1, #6
+    b .Ln16d_list_map_tail_of_source_a_prefix
+.Ln13n_list_map_tail_of_source_a_prefix:
+    movw r10, #3
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln12n_list_map_tail_of_source_a_prefix
+    movw r0, #36868
+    movt r0, #20527
+    movs r1, #9
+    b .Ln16d_list_map_tail_of_source_a_prefix
+.Ln12n_list_map_tail_of_source_a_prefix:
+    movw r0, #58369
+    movt r0, #21515
+    movs r1, #2
+.Ln16d_list_map_tail_of_source_a_prefix:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_prefix
+    .p2align 2
+    .word list_map_tail_of_source_a_prefix
+    .word L_fname_list_map_tail_of_source_a_prefix
+L_fname_list_map_tail_of_source_a_prefix:
+    .asciz "list_map_tail_of_source_a_prefix"
+    .text
+
+
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_a_wanted,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_wanted, %function
+list_map_tail_of_source_a_wanted:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r3, 12, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS16; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    subs r10, r0, r2
+    sbcs r10, r1, r3
+    bge .Ln13e_list_map_tail_of_source_a_wanted
+    XL32 r0, 0
+    XL32 r1, 4
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    b .Ln13d_list_map_tail_of_source_a_wanted
+.Ln13e_list_map_tail_of_source_a_wanted:
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    subs r0, r0, r2
+    sbcs r1, r1, r3
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_expected
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.Ln13d_list_map_tail_of_source_a_wanted:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_wanted
+    .p2align 2
+    .word list_map_tail_of_source_a_wanted
+    .word L_fname_list_map_tail_of_source_a_wanted
+L_fname_list_map_tail_of_source_a_wanted:
+    .asciz "list_map_tail_of_source_a_wanted"
+    .text
+
+
+.macro NPOST5
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NPOST9
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL1
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_a_make,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_make, %function
+list_map_tail_of_source_a_make:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    NISL1
+    XS32 r0, 8, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_build
+    NPOST5
+    XS32 r0, 12, r10
+    # NS16; NB0;
+    XL32 r0, 12
+    movs r1, #0
+    movw r2, #:lower16:list_map_tail_of_source_a_convert
+    movt r2, #:upper16:list_map_tail_of_source_a_convert
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_0
+    NPOST9
+    mov r4, r0
+    mov r0, r4
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_make
+    .p2align 2
+    .word list_map_tail_of_source_a_make
+    .word L_fname_list_map_tail_of_source_a_make
+L_fname_list_map_tail_of_source_a_make:
+    .asciz "list_map_tail_of_source_a_make"
+    .text
+.purgem NPOST5
+.purgem NPOST9
+.purgem NISL1
+
+
+.macro NPOST3
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_a_remap,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_remap, %function
+list_map_tail_of_source_a_remap:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    # NS4; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    movw r2, #:lower16:list_map_tail_of_source_a_convert
+    movt r2, #:upper16:list_map_tail_of_source_a_convert
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_0
+    NPOST3
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_remap
+    .p2align 2
+    .word list_map_tail_of_source_a_remap
+    .word L_fname_list_map_tail_of_source_a_remap
+L_fname_list_map_tail_of_source_a_remap:
+    .asciz "list_map_tail_of_source_a_remap"
+    .text
+.purgem NPOST3
+
+
+.set SFRAME, 80
+.set SFP, 48
+    .section .text.list_map_tail_of_source_a_bad,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_bad, %function
+list_map_tail_of_source_a_bad:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    ldr r12, [r9, #8]
+    ldr r8, [r9, #12]
+    XS32 r12, 28, r10
+    XS32 r8, 32, r10
+    ldr r12, [r9, #0]
+    ldr r8, [r9, #4]
+    XS32 r12, 20, r10
+    XS32 r8, 24, r10
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS36; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    XL32 r2, 12
+    XL32 r3, 16
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln18e_list_map_tail_of_source_a_bad
+    movs r0, #0
+    movs r1, #0
+    b .Ln18d_list_map_tail_of_source_a_bad
+.Ln18e_list_map_tail_of_source_a_bad:
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    XL32 r4, 12
+    XL32 r5, 16
+    XL32 r12, 20
+    XL32 r8, 24
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    XL32 r12, 28
+    XL32 r8, 32
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_bad_step
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.Ln18d_list_map_tail_of_source_a_bad:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_bad
+    .p2align 2
+    .word list_map_tail_of_source_a_bad
+    .word L_fname_list_map_tail_of_source_a_bad
+L_fname_list_map_tail_of_source_a_bad:
+    .asciz "list_map_tail_of_source_a_bad"
+    .text
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r6, [r11, #0]
+    str r7, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r6, r8
+    mov r7, r12
+    mov r0, r6
+    mov r1, r7
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    mov r2, r10
+    mov r3, r11
+    movw r4, #8
+    movt r4, #16
+    movw r5, #0
+    bl silica_rt_list_at
+    XS32 r0, SVR_X10, r11
+    XS32 r1, SVR_X10+4, r11
+    XL32 r11, SVR_X10
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    mov r0, r8
+    mov r1, r12
+
+.endm
+.set SFRAME, 112
+.set SFP, 80
+.set SVR_X10, 56
+.set SVR_X27, 64
+.set SVR_X28, 72
+    .section .text.list_map_tail_of_source_a_bad_step,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_bad_step, %function
+list_map_tail_of_source_a_bad_step:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    ldr r12, [r9, #8]
+    ldr r8, [r9, #12]
+    XS32 r12, 28, r10
+    XS32 r8, 32, r10
+    ldr r12, [r9, #0]
+    ldr r8, [r9, #4]
+    XS32 r12, 20, r10
+    XS32 r8, 24, r10
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS36; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 4
+    XL32 r1, 8
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL2
+    XS32 r0, 36, r10
+    XS32 r1, 40, r10
+    # NS44; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    XL32 r2, 20
+    XL32 r3, 24
+    adds r0, r0, r2
+    adcs r1, r1, r3
+    XL32 r2, 28
+    XL32 r3, 32
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_wanted
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 44, r10
+    XS32 r1, 48, r10
+    # NS52; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r4, 12
+    XL32 r5, 16
+    XL32 r12, 20
+    XL32 r8, 24
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    XL32 r12, 28
+    XL32 r8, 32
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 36
+    XL32 r1, 40
+    XL32 r2, 44
+    XL32 r3, 48
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln32e_list_map_tail_of_source_a_bad_step
+    mov r0, r4
+    mov r1, r5
+    b .Ln32d_list_map_tail_of_source_a_bad_step
+.Ln32e_list_map_tail_of_source_a_bad_step:
+    mov r0, r4
+    mov r1, r5
+    adds r0, r0, #1
+    adcs r1, r1, #0
+.Ln32d_list_map_tail_of_source_a_bad_step:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_bad_step
+    .p2align 2
+    .word list_map_tail_of_source_a_bad_step
+    .word L_fname_list_map_tail_of_source_a_bad_step
+L_fname_list_map_tail_of_source_a_bad_step:
+    .asciz "list_map_tail_of_source_a_bad_step"
+    .text
+.purgem NISL2
+
+
+.set SFRAME, 64
+.set SFP, 32
+    .section .text.list_map_tail_of_source_a_sbad,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_sbad, %function
+list_map_tail_of_source_a_sbad:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    XL32 r2, 12
+    XL32 r3, 16
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln14e_list_map_tail_of_source_a_sbad
+    movs r0, #0
+    movs r1, #0
+    b .Ln14d_list_map_tail_of_source_a_sbad
+.Ln14e_list_map_tail_of_source_a_sbad:
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    XL32 r4, 12
+    XL32 r5, 16
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_sbad_step
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.Ln14d_list_map_tail_of_source_a_sbad:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_sbad
+    .p2align 2
+    .word list_map_tail_of_source_a_sbad
+    .word L_fname_list_map_tail_of_source_a_sbad
+L_fname_list_map_tail_of_source_a_sbad:
+    .asciz "list_map_tail_of_source_a_sbad"
+    .text
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r6, [r11, #0]
+    str r7, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r6, r8
+    mov r7, r12
+    mov r0, r6
+    mov r1, r7
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    mov r2, r10
+    mov r3, r11
+    movw r4, #4
+    movt r4, #16
+    movw r5, #0
+    bl silica_rt_list_at
+    XS32 r0, SVR_X10, r11
+    XS32 r1, SVR_X10+4, r11
+    XL32 r11, SVR_X10
+    ldr r8, [r11, #0]
+    mov r0, r8
+    movw r1, #0
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 32
+.set SVR_X27, 40
+.set SVR_X28, 48
+    .section .text.list_map_tail_of_source_a_sbad_step,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_sbad_step, %function
+list_map_tail_of_source_a_sbad_step:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 4
+    XL32 r1, 8
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL2
+    mov r2, r0
+    XS32 r2, 20, r10
+    # NS24; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_srcval
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 24, r10
+    # NS28; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r4, 12
+    XL32 r5, 16
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_sbad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 20
+    XL32 r1, 24
+    cmp r0, r1
+    bne .Ln26e_list_map_tail_of_source_a_sbad_step
+    mov r0, r4
+    mov r1, r5
+    b .Ln26d_list_map_tail_of_source_a_sbad_step
+.Ln26e_list_map_tail_of_source_a_sbad_step:
+    mov r0, r4
+    mov r1, r5
+    adds r0, r0, #1
+    adcs r1, r1, #0
+.Ln26d_list_map_tail_of_source_a_sbad_step:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_sbad_step
+    .p2align 2
+    .word list_map_tail_of_source_a_sbad_step
+    .word L_fname_list_map_tail_of_source_a_sbad_step
+L_fname_list_map_tail_of_source_a_sbad_step:
+    .asciz "list_map_tail_of_source_a_sbad_step"
+    .text
+.purgem NISL2
+
+
+.macro NPOST1
+    .ifndef L_ev_list_map_tail_of_source_a_trial_1_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_a_trial_1_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_a_trial_1_1, 0
+L_ev_list_map_tail_of_source_a_trial_1_1:
+    .quad 1, 8
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_a_trial_1_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_a_trial_1_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NISL3
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.set SFRAME, 64
+.set SFP, 32
+.set SVR_X28, 24
+    .section .text.list_map_tail_of_source_a_trial,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_trial, %function
+list_map_tail_of_source_a_trial:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_make
+    NPOST1
+    mov r2, r0
+    XS32 r2, 8, r10
+    # NS12; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL3
+    XS32 r0, 12, r10
+    XS32 r1, 16, r10
+    # NS20; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 12
+    XL32 r1, 16
+    XL32 r2, 0
+    XL32 r3, 4
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln25e_list_map_tail_of_source_a_trial
+    mov r0, r4
+    mov r1, r5
+    b .Ln25d_list_map_tail_of_source_a_trial
+.Ln25e_list_map_tail_of_source_a_trial:
+    mov r0, r4
+    mov r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln25d_list_map_tail_of_source_a_trial:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_trial
+    .p2align 2
+    .word list_map_tail_of_source_a_trial
+    .word L_fname_list_map_tail_of_source_a_trial
+L_fname_list_map_tail_of_source_a_trial:
+    .asciz "list_map_tail_of_source_a_trial"
+    .text
+.purgem NPOST1
+.purgem NISL3
+
+
+.macro NPOST1
+    .ifndef L_ev_list_map_tail_of_source_a_ptrial_1_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_a_ptrial_1_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_a_ptrial_1_1, 0
+L_ev_list_map_tail_of_source_a_ptrial_1_1:
+    .quad 1, 8
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_a_ptrial_1_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_a_ptrial_1_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NISL6
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL11
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL16
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL21
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL26
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #8
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL28
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL30
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.set SFRAME, 144
+.set SFP, 112
+.set SVR_X27, 96
+.set SVR_X28, 104
+    .section .text.list_map_tail_of_source_a_ptrial,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_ptrial, %function
+list_map_tail_of_source_a_ptrial:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_make
+    NPOST1
+    mov r2, r0
+    XS32 r2, 8, r10
+    # NS12; NB0;
+    movs r0, #4
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 12, r10
+    XS32 r1, 16, r10
+    # NS20; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 12
+    XL32 r1, 16
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL6
+    mov r2, r0
+    XS32 r2, 20, r10
+    # NS24; NB0;
+    movs r0, #3
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 24, r10
+    XS32 r1, 28, r10
+    # NS32; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 24
+    XL32 r1, 28
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL11
+    mov r2, r0
+    XS32 r2, 32, r10
+    # NS36; NB0;
+    movs r0, #2
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 36, r10
+    XS32 r1, 40, r10
+    # NS44; NB0;
+    XL32 r0, 32
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 36
+    XL32 r1, 40
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL16
+    mov r2, r0
+    XS32 r2, 44, r10
+    # NS48; NB0;
+    movs r0, #1
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 48, r10
+    XS32 r1, 52, r10
+    # NS56; NB0;
+    XL32 r0, 44
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 48
+    XL32 r1, 52
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL21
+    mov r2, r0
+    XS32 r2, 56, r10
+    # NS60; NB0;
+    movs r0, #0
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 60, r10
+    XS32 r1, 64, r10
+    # NS68; NB0;
+    XL32 r0, 56
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 60
+    XL32 r1, 64
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL26
+    mov r2, r0
+    XS32 r2, 68, r10
+    # NS72; NB0;
+    XL32 r0, 68
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL28
+    XS32 r0, 72, r10
+    XS32 r1, 76, r10
+    # NS80; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL30
+    XS32 r0, 80, r10
+    XS32 r1, 84, r10
+    # NS88; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    adds r0, r0, #5
+    adcs r1, r1, #0
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 68
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #5
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 88, r10
+    XS32 r1, 92, r10
+    # NS96; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 72
+    XL32 r1, 76
+    XL32 r2, 0
+    XL32 r3, 4
+    adds r2, r2, #5
+    adcs r3, r3, #0
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln74e_list_map_tail_of_source_a_ptrial
+    XL32 r0, 80
+    XL32 r1, 84
+    XL32 r2, 0
+    XL32 r3, 4
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln74e_list_map_tail_of_source_a_ptrial
+    XL32 r0, 88
+    XL32 r1, 92
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    b .Ln74d_list_map_tail_of_source_a_ptrial
+.Ln74e_list_map_tail_of_source_a_ptrial:
+    XL32 r0, 88
+    XL32 r1, 92
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln74d_list_map_tail_of_source_a_ptrial:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_ptrial
+    .p2align 2
+    .word list_map_tail_of_source_a_ptrial
+    .word L_fname_list_map_tail_of_source_a_ptrial
+L_fname_list_map_tail_of_source_a_ptrial:
+    .asciz "list_map_tail_of_source_a_ptrial"
+    .text
+.purgem NPOST1
+.purgem NISL6
+.purgem NISL11
+.purgem NISL16
+.purgem NISL21
+.purgem NISL26
+.purgem NISL28
+.purgem NISL30
+
+
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL20
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    movw r2, #8
+    movw r3, #0
+    movw r4, #16
+    movw r5, #0
+    bl silica_rt_list_tail
+
+
+.endm
+.set SFRAME, 80
+.set SFP, 48
+.set SVR_X28, 40
+    .section .text.list_map_tail_of_source_a_tails_bad,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_tails_bad, %function
+list_map_tail_of_source_a_tails_bad:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    XS32 r0, 20, r10
+    XS32 r1, 24, r10
+    # NS28; NB0;
+    XL32 r0, 12
+    XL32 r1, 16
+    XL32 r2, 4
+    XL32 r3, 8
+    subs r0, r0, r2
+    sbcs r1, r1, r3
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 0
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r12, 4
+    XL32 r8, 8
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 28, r10
+    XS32 r1, 32, r10
+    # NS36; NB0;
+    XL32 r4, 4
+    XL32 r5, 8
+    XL32 r2, 12
+    XL32 r3, 16
+    eor r10, r4, r2
+    eor r11, r5, r3
+    orrs r10, r10, r11
+    bne .Ln31e_list_map_tail_of_source_a_tails_bad
+    movs r4, #0
+    movs r5, #0
+    b .Ln31d_list_map_tail_of_source_a_tails_bad
+.Ln31e_list_map_tail_of_source_a_tails_bad:
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL20
+    XS32 r0, 36, r10
+    # NS40; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 36
+    movs r1, #0
+    XL32 r4, 12
+    XL32 r5, 16
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_tails_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+.Ln31d_list_map_tail_of_source_a_tails_bad:
+    XL32 r0, 20
+    XL32 r1, 24
+    XL32 r2, 12
+    XL32 r3, 16
+    XL32 r12, 4
+    XL32 r8, 8
+    subs r2, r2, r12
+    sbcs r3, r3, r8
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln49e_list_map_tail_of_source_a_tails_bad
+    XL32 r0, 28
+    XL32 r1, 32
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    b .Ln49d_list_map_tail_of_source_a_tails_bad
+.Ln49e_list_map_tail_of_source_a_tails_bad:
+    XL32 r0, 28
+    XL32 r1, 32
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln49d_list_map_tail_of_source_a_tails_bad:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_tails_bad
+    .p2align 2
+    .word list_map_tail_of_source_a_tails_bad
+    .word L_fname_list_map_tail_of_source_a_tails_bad
+L_fname_list_map_tail_of_source_a_tails_bad:
+    .asciz "list_map_tail_of_source_a_tails_bad"
+    .text
+.purgem NISL1
+.purgem NISL20
+
+
+.macro NPOST1
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_a_tails,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_tails, %function
+list_map_tail_of_source_a_tails:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_make
+    NPOST1
+    mov r2, r0
+    XS32 r2, 8, r10
+    # NS12; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_tails_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    mov r0, r4
+    mov r1, r5
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_tails
+    .p2align 2
+    .word list_map_tail_of_source_a_tails
+    .word L_fname_list_map_tail_of_source_a_tails
+L_fname_list_map_tail_of_source_a_tails:
+    .asciz "list_map_tail_of_source_a_tails"
+    .text
+.purgem NPOST1
+
+
+.macro NISL6
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    movw r2, #4
+    movw r3, #0
+    movw r4, #16
+    movw r5, #0
+    bl silica_rt_list_tail
+
+
+.endm
+.set SFRAME, 64
+.set SFP, 32
+.set SVR_X28, 16
+    .section .text.list_map_tail_of_source_a_drop,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_drop, %function
+list_map_tail_of_source_a_drop:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS12; NB0;
+    movw r10, #0
+    XS32 r10, SFP+12, r11
+    b .Ltco_list_map_tail_of_source_a_drop
+.Lrcl_list_map_tail_of_source_a_drop:
+    ldr r11, [r9, #112]
+    subw r11, r11, #32
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #32
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    mov r8, r11
+    XL32 r10, SFP
+    str r10, [r8, #0]
+    XADDR r10, SFP+12
+    str r10, [r8, #4]
+    movw r10, #:lower16:L_lr_list_map_tail_of_source_a_drop_0
+    movt r10, #:upper16:L_lr_list_map_tail_of_source_a_drop_0
+    str r10, [r8, #8]
+    XL32 r0, 0
+    str r0, [r8, #16]
+    movw r10, #0
+    str r10, [r8, #20]
+    bl silica_rt_loop_reclaim
+    ldr r8, [r9, #136]
+    ldr r0, [r8, #0]
+    XS32 r0, 0, r10
+    ldr r11, [r9, #140]
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+.Ltco_list_map_tail_of_source_a_drop:
+    XL32 r0, 4
+    XL32 r1, 8
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln15e_list_map_tail_of_source_a_drop
+    XL32 r0, 0
+    b .Ln15d_list_map_tail_of_source_a_drop
+.Ln15e_list_map_tail_of_source_a_drop:
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL6
+    XS32 r0, 0, r10
+    XL32 r0, 4
+    XL32 r1, 8
+    subs r0, r0, #1
+    sbcs r1, r1, #0
+    XS32 r0, 4, r10
+    XS32 r1, 8, r10
+    b .Lrcl_list_map_tail_of_source_a_drop
+.Ln15d_list_map_tail_of_source_a_drop:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata
+    .p2align 3
+L_lr_list_map_tail_of_source_a_drop_0:
+    .quad 1, -1
+    .quad 4
+    .word L_lr_list_map_tail_of_source_a_drop_1, 0
+L_lr_list_map_tail_of_source_a_drop_1:
+    .quad 1, -1
+    .quad 7
+    .word L_lr_list_map_tail_of_source_a_drop_2, 0
+L_lr_list_map_tail_of_source_a_drop_2:
+    .quad 1, 4
+    .quad 0, 0
+    .previous
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_drop
+    .p2align 2
+    .word list_map_tail_of_source_a_drop
+    .word L_fname_list_map_tail_of_source_a_drop
+L_fname_list_map_tail_of_source_a_drop:
+    .asciz "list_map_tail_of_source_a_drop"
+    .text
+.purgem NISL6
+
+
+.macro NPOST5
+    .ifndef L_ev_list_map_tail_of_source_a_tail_trial_3_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_a_tail_trial_3_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_a_tail_trial_3_1, 0
+L_ev_list_map_tail_of_source_a_tail_trial_3_1:
+    .quad 1, 4
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_a_tail_trial_3_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_a_tail_trial_3_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NPOST9
+    .ifndef L_ev_list_map_tail_of_source_a_tail_trial_3_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_a_tail_trial_3_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_a_tail_trial_3_1, 0
+L_ev_list_map_tail_of_source_a_tail_trial_3_1:
+    .quad 1, 4
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_a_tail_trial_3_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_a_tail_trial_3_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NPOST13
+    .ifndef L_ev_list_map_tail_of_source_a_tail_trial_13_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_a_tail_trial_13_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_a_tail_trial_13_1, 0
+L_ev_list_map_tail_of_source_a_tail_trial_13_1:
+    .quad 1, 8
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_a_tail_trial_13_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_a_tail_trial_13_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NISL1
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL15
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X28, 48
+    .section .text.list_map_tail_of_source_a_tail_trial,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_tail_trial, %function
+list_map_tail_of_source_a_tail_trial:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r3, 12, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS16; NB0;
+    NISL1
+    mov r2, r0
+    XS32 r2, 16, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 16
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_build
+    NPOST5
+    mov r2, r0
+    XS32 r2, 20, r10
+    # NS24; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    XL32 r2, 8
+    XL32 r3, 12
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_drop
+    NPOST9
+    mov r2, r0
+    XS32 r2, 24, r10
+    # NS28; NB0;
+    XL32 r0, 24
+    movs r1, #0
+    movw r2, #:lower16:list_map_tail_of_source_a_convert
+    movt r2, #:upper16:list_map_tail_of_source_a_convert
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_0
+    NPOST13
+    mov r2, r0
+    XS32 r2, 28, r10
+    # NS32; NB0;
+    XL32 r0, 28
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL15
+    XS32 r0, 32, r10
+    XS32 r1, 36, r10
+    # NS40; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    subs r0, r0, r2
+    sbcs r1, r1, r3
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 28
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r12, 8
+    XL32 r8, 12
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 40, r10
+    XS32 r1, 44, r10
+    # NS48; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_sbad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 32
+    XL32 r1, 36
+    XL32 r2, 0
+    XL32 r3, 4
+    XL32 r12, 8
+    XL32 r8, 12
+    subs r2, r2, r12
+    sbcs r3, r3, r8
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln51e_list_map_tail_of_source_a_tail_trial
+    XL32 r0, 40
+    XL32 r1, 44
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    b .Ln51d_list_map_tail_of_source_a_tail_trial
+.Ln51e_list_map_tail_of_source_a_tail_trial:
+    XL32 r0, 40
+    XL32 r1, 44
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln51d_list_map_tail_of_source_a_tail_trial:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_tail_trial
+    .p2align 2
+    .word list_map_tail_of_source_a_tail_trial
+    .word L_fname_list_map_tail_of_source_a_tail_trial
+L_fname_list_map_tail_of_source_a_tail_trial:
+    .asciz "list_map_tail_of_source_a_tail_trial"
+    .text
+.purgem NPOST5
+.purgem NPOST9
+.purgem NPOST13
+.purgem NISL1
+.purgem NISL15
+
+
+.set SFRAME, 64
+.set SFP, 32
+    .section .text.list_map_tail_of_source_a_sweep,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_a_sweep, %function
+list_map_tail_of_source_a_sweep:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r3, 12, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS16; NB0;
+    XL32 r0, 8
+    XL32 r1, 12
+    XL32 r2, 0
+    XL32 r3, 4
+    subs r10, r2, r0
+    sbcs r10, r3, r1
+    bge .Ln19e_list_map_tail_of_source_a_sweep
+    movs r0, #0
+    movs r1, #0
+    b .Ln19d_list_map_tail_of_source_a_sweep
+.Ln19e_list_map_tail_of_source_a_sweep:
+    XL32 r0, 8
+    XL32 r1, 12
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 0
+    XL32 r1, 4
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_sweep
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 16, r10
+    XS32 r1, 20, r10
+    # NS24; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_tail_trial
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XL32 r12, 16
+    XL32 r8, 20
+    adds r0, r0, r12
+    adcs r1, r1, r8
+.Ln19d_list_map_tail_of_source_a_sweep:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_a_sweep
+    .p2align 2
+    .word list_map_tail_of_source_a_sweep
+    .word L_fname_list_map_tail_of_source_a_sweep
+L_fname_list_map_tail_of_source_a_sweep:
+    .asciz "list_map_tail_of_source_a_sweep"
+    .text
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    movw r10, #4
+    movw r11, #0
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+
+
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    orrs r10, r10, r11
+    bne.w 1f
+    bl silica_rt_badarith
+1:
+    XL32 r8, SVR_X10
+    XL32 r12, SVR_X10+4
+    mov r10, r6
+    mov r11, r7
+    orrs lr, r8, r12
+    beq.w 90f
+    XS32 r0, SVR_LC, lr
+    XS32 r1, SVR_LC+4, lr
+    XS32 r2, SVR_LC+8, lr
+    XS32 r3, SVR_LC+12, lr
+    mov r0, r10
+    mov r1, r11
+    mov r2, r8
+    mov r3, r12
+    bl __aeabi_ldivmod
+    mov r10, r2
+    mov r11, r3
+    XL32 r0, SVR_LC
+    XL32 r1, SVR_LC+4
+    XL32 r2, SVR_LC+8
+    XL32 r3, SVR_LC+12
+    b.w 91f
+90:
+    movw r10, #0
+    movw r11, #0
+91:
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 8
+.set SVR_X28, 16
+.set SVR_LC, 24
+    .section .text.list_map_tail_of_source_b_srcval,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_srcval, %function
+list_map_tail_of_source_b_srcval:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL2
+    mov r2, r1
+    mov r1, r0
+    movw r10, #1
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln14n_list_map_tail_of_source_b_srcval
+    movs r0, #1
+    b .Ln15d_list_map_tail_of_source_b_srcval
+.Ln14n_list_map_tail_of_source_b_srcval:
+    movw r10, #2
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln13n_list_map_tail_of_source_b_srcval
+    movs r0, #2
+    b .Ln15d_list_map_tail_of_source_b_srcval
+.Ln13n_list_map_tail_of_source_b_srcval:
+    movw r10, #3
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln12n_list_map_tail_of_source_b_srcval
+    movs r0, #3
+    b .Ln15d_list_map_tail_of_source_b_srcval
+.Ln12n_list_map_tail_of_source_b_srcval:
+    movs r0, #4
+.Ln15d_list_map_tail_of_source_b_srcval:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_srcval
+    .p2align 2
+    .word list_map_tail_of_source_b_srcval
+    .word L_fname_list_map_tail_of_source_b_srcval
+L_fname_list_map_tail_of_source_b_srcval:
+    .asciz "list_map_tail_of_source_b_srcval"
+    .text
+.purgem NISL2
+
+
+.macro NPOST8
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_b_build,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_build, %function
+list_map_tail_of_source_b_build:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln12e_list_map_tail_of_source_b_build
+    XL32 r0, 8
+    b .Ln12d_list_map_tail_of_source_b_build
+.Ln12e_list_map_tail_of_source_b_build:
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_build_step
+    NPOST8
+.Ln12d_list_map_tail_of_source_b_build:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_build
+    .p2align 2
+    .word list_map_tail_of_source_b_build
+    .word L_fname_list_map_tail_of_source_b_build
+L_fname_list_map_tail_of_source_b_build:
+    .asciz "list_map_tail_of_source_b_build"
+    .text
+.purgem NPOST8
+
+
+.macro NPOST10
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL4
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #1
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.set SFRAME, 80
+.set SFP, 48
+.set SVR_X27, 24
+.set SVR_X28, 32
+    .section .text.list_map_tail_of_source_b_build_step,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_build_step, %function
+list_map_tail_of_source_b_build_step:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_srcval
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 12, r10
+    # NS16; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL4
+    XS32 r0, 16, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    subs r0, r0, #1
+    sbcs r1, r1, #0
+    XL32 r2, 16
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_build
+    NPOST10
+    mov r4, r0
+    mov r0, r4
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_build_step
+    .p2align 2
+    .word list_map_tail_of_source_b_build_step
+    .word L_fname_list_map_tail_of_source_b_build_step
+L_fname_list_map_tail_of_source_b_build_step:
+    .asciz "list_map_tail_of_source_b_build_step"
+    .text
+.purgem NPOST10
+.purgem NISL4
+
+
+.set SFRAME, 32
+.set SFP, 0
+    .section .text.list_map_tail_of_source_b_convert,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_convert, %function
+list_map_tail_of_source_b_convert:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    mov r4, r0
+    # NS0; NB0;
+    cmp r4, #1
+    bne .Ln27e_list_map_tail_of_source_b_convert
+    movs r0, #5
+    b .Ln27d_list_map_tail_of_source_b_convert
+.Ln27e_list_map_tail_of_source_b_convert:
+    cmp r4, #2
+    bne .Ln23e_list_map_tail_of_source_b_convert
+    movs r0, #6
+    b .Ln23d_list_map_tail_of_source_b_convert
+.Ln23e_list_map_tail_of_source_b_convert:
+    cmp r4, #3
+    bne .Ln19e_list_map_tail_of_source_b_convert
+    movs r0, #7
+    b .Ln19d_list_map_tail_of_source_b_convert
+.Ln19e_list_map_tail_of_source_b_convert:
+    movs r0, #8
+.Ln19d_list_map_tail_of_source_b_convert:
+.Ln23d_list_map_tail_of_source_b_convert:
+.Ln27d_list_map_tail_of_source_b_convert:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_convert
+    .p2align 2
+    .word list_map_tail_of_source_b_convert
+    .word L_fname_list_map_tail_of_source_b_convert
+L_fname_list_map_tail_of_source_b_convert:
+    .asciz "list_map_tail_of_source_b_convert"
+    .text
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    movw r10, #4
+    movw r11, #0
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+
+
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    orrs r10, r10, r11
+    bne.w 1f
+    bl silica_rt_badarith
+1:
+    XL32 r8, SVR_X10
+    XL32 r12, SVR_X10+4
+    mov r10, r6
+    mov r11, r7
+    orrs lr, r8, r12
+    beq.w 90f
+    XS32 r0, SVR_LC, lr
+    XS32 r1, SVR_LC+4, lr
+    XS32 r2, SVR_LC+8, lr
+    XS32 r3, SVR_LC+12, lr
+    mov r0, r10
+    mov r1, r11
+    mov r2, r8
+    mov r3, r12
+    bl __aeabi_ldivmod
+    mov r10, r2
+    mov r11, r3
+    XL32 r0, SVR_LC
+    XL32 r1, SVR_LC+4
+    XL32 r2, SVR_LC+8
+    XL32 r3, SVR_LC+12
+    b.w 91f
+90:
+    movw r10, #0
+    movw r11, #0
+91:
+    mov r0, r10
+    mov r1, r11
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 8
+.set SVR_X28, 16
+.set SVR_LC, 24
+    .section .text.list_map_tail_of_source_b_expected,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_expected, %function
+list_map_tail_of_source_b_expected:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL2
+    mov r2, r1
+    mov r1, r0
+    movw r10, #0
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln14n_list_map_tail_of_source_b_expected
+    movs r0, #5
+    b .Ln15d_list_map_tail_of_source_b_expected
+.Ln14n_list_map_tail_of_source_b_expected:
+    movw r10, #1
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln13n_list_map_tail_of_source_b_expected
+    movs r0, #6
+    b .Ln15d_list_map_tail_of_source_b_expected
+.Ln13n_list_map_tail_of_source_b_expected:
+    movw r10, #2
+    movw r11, #0
+    eor r10, r1, r10
+    eor r11, r2, r11
+    orrs r10, r10, r11
+    bne .Ln12n_list_map_tail_of_source_b_expected
+    movs r0, #7
+    b .Ln15d_list_map_tail_of_source_b_expected
+.Ln12n_list_map_tail_of_source_b_expected:
+    movs r0, #8
+.Ln15d_list_map_tail_of_source_b_expected:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_expected
+    .p2align 2
+    .word list_map_tail_of_source_b_expected
+    .word L_fname_list_map_tail_of_source_b_expected
+L_fname_list_map_tail_of_source_b_expected:
+    .asciz "list_map_tail_of_source_b_expected"
+    .text
+.purgem NISL2
+
+
+.set SFRAME, 32
+.set SFP, 0
+    .section .text.list_map_tail_of_source_b_prefix,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_prefix, %function
+list_map_tail_of_source_b_prefix:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    mov r4, r0
+    mov r5, r1
+    # NS0; NB0;
+    movw r10, #0
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln15n_list_map_tail_of_source_b_prefix
+    movs r0, #5
+    b .Ln16d_list_map_tail_of_source_b_prefix
+.Ln15n_list_map_tail_of_source_b_prefix:
+    movw r10, #1
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln14n_list_map_tail_of_source_b_prefix
+    movs r0, #6
+    b .Ln16d_list_map_tail_of_source_b_prefix
+.Ln14n_list_map_tail_of_source_b_prefix:
+    movw r10, #2
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln13n_list_map_tail_of_source_b_prefix
+    movs r0, #7
+    b .Ln16d_list_map_tail_of_source_b_prefix
+.Ln13n_list_map_tail_of_source_b_prefix:
+    movw r10, #3
+    movw r11, #0
+    eor r10, r4, r10
+    eor r11, r5, r11
+    orrs r10, r10, r11
+    bne .Ln12n_list_map_tail_of_source_b_prefix
+    movs r0, #8
+    b .Ln16d_list_map_tail_of_source_b_prefix
+.Ln12n_list_map_tail_of_source_b_prefix:
+    movs r0, #5
+.Ln16d_list_map_tail_of_source_b_prefix:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_prefix
+    .p2align 2
+    .word list_map_tail_of_source_b_prefix
+    .word L_fname_list_map_tail_of_source_b_prefix
+L_fname_list_map_tail_of_source_b_prefix:
+    .asciz "list_map_tail_of_source_b_prefix"
+    .text
+
+
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_b_wanted,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_wanted, %function
+list_map_tail_of_source_b_wanted:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r3, 12, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS16; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    subs r10, r0, r2
+    sbcs r10, r1, r3
+    bge .Ln13e_list_map_tail_of_source_b_wanted
+    XL32 r0, 0
+    XL32 r1, 4
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    b .Ln13d_list_map_tail_of_source_b_wanted
+.Ln13e_list_map_tail_of_source_b_wanted:
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    subs r0, r0, r2
+    sbcs r1, r1, r3
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_expected
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.Ln13d_list_map_tail_of_source_b_wanted:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_wanted
+    .p2align 2
+    .word list_map_tail_of_source_b_wanted
+    .word L_fname_list_map_tail_of_source_b_wanted
+L_fname_list_map_tail_of_source_b_wanted:
+    .asciz "list_map_tail_of_source_b_wanted"
+    .text
+
+
+.macro NPOST5
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NPOST9
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL1
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_b_make,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_make, %function
+list_map_tail_of_source_b_make:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    NISL1
+    XS32 r0, 8, r10
+    # NS12; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_build
+    NPOST5
+    XS32 r0, 12, r10
+    # NS16; NB0;
+    XL32 r0, 12
+    movs r1, #0
+    movw r2, #:lower16:list_map_tail_of_source_b_convert
+    movt r2, #:upper16:list_map_tail_of_source_b_convert
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_1
+    NPOST9
+    mov r4, r0
+    mov r0, r4
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_make
+    .p2align 2
+    .word list_map_tail_of_source_b_make
+    .word L_fname_list_map_tail_of_source_b_make
+L_fname_list_map_tail_of_source_b_make:
+    .asciz "list_map_tail_of_source_b_make"
+    .text
+.purgem NPOST5
+.purgem NPOST9
+.purgem NISL1
+
+
+.macro NPOST3
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_b_remap,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_remap, %function
+list_map_tail_of_source_b_remap:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    # NS4; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    movw r2, #:lower16:list_map_tail_of_source_b_convert
+    movt r2, #:upper16:list_map_tail_of_source_b_convert
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_1
+    NPOST3
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_remap
+    .p2align 2
+    .word list_map_tail_of_source_b_remap
+    .word L_fname_list_map_tail_of_source_b_remap
+L_fname_list_map_tail_of_source_b_remap:
+    .asciz "list_map_tail_of_source_b_remap"
+    .text
+.purgem NPOST3
+
+
+.set SFRAME, 80
+.set SFP, 48
+    .section .text.list_map_tail_of_source_b_bad,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_bad, %function
+list_map_tail_of_source_b_bad:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    ldr r12, [r9, #8]
+    ldr r8, [r9, #12]
+    XS32 r12, 28, r10
+    XS32 r8, 32, r10
+    ldr r12, [r9, #0]
+    ldr r8, [r9, #4]
+    XS32 r12, 20, r10
+    XS32 r8, 24, r10
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS36; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    XL32 r2, 12
+    XL32 r3, 16
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln18e_list_map_tail_of_source_b_bad
+    movs r0, #0
+    movs r1, #0
+    b .Ln18d_list_map_tail_of_source_b_bad
+.Ln18e_list_map_tail_of_source_b_bad:
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    XL32 r4, 12
+    XL32 r5, 16
+    XL32 r12, 20
+    XL32 r8, 24
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    XL32 r12, 28
+    XL32 r8, 32
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_bad_step
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.Ln18d_list_map_tail_of_source_b_bad:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_bad
+    .p2align 2
+    .word list_map_tail_of_source_b_bad
+    .word L_fname_list_map_tail_of_source_b_bad
+L_fname_list_map_tail_of_source_b_bad:
+    .asciz "list_map_tail_of_source_b_bad"
+    .text
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r6, [r11, #0]
+    str r7, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r6, r8
+    mov r7, r12
+    mov r0, r6
+    mov r1, r7
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    mov r2, r10
+    mov r3, r11
+    movw r4, #1
+    movt r4, #16
+    movw r5, #0
+    bl silica_rt_list_at
+    XS32 r0, SVR_X10, r11
+    XS32 r1, SVR_X10+4, r11
+    XL32 r11, SVR_X10
+    ldrsb r8, [r11, #0]
+    mov r0, r8
+    movw r1, #0
+
+.endm
+.set SFRAME, 112
+.set SFP, 80
+.set SVR_X10, 48
+.set SVR_X27, 56
+.set SVR_X28, 64
+    .section .text.list_map_tail_of_source_b_bad_step,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_bad_step, %function
+list_map_tail_of_source_b_bad_step:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    ldr r12, [r9, #8]
+    ldr r8, [r9, #12]
+    XS32 r12, 28, r10
+    XS32 r8, 32, r10
+    ldr r12, [r9, #0]
+    ldr r8, [r9, #4]
+    XS32 r12, 20, r10
+    XS32 r8, 24, r10
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS36; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 4
+    XL32 r1, 8
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL2
+    mov r2, r0
+    XS32 r2, 36, r10
+    # NS40; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    XL32 r2, 20
+    XL32 r3, 24
+    adds r0, r0, r2
+    adcs r1, r1, r3
+    XL32 r2, 28
+    XL32 r3, 32
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_wanted
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 40, r10
+    # NS44; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r4, 12
+    XL32 r5, 16
+    XL32 r12, 20
+    XL32 r8, 24
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    XL32 r12, 28
+    XL32 r8, 32
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 36
+    XL32 r1, 40
+    cmp r0, r1
+    bne .Ln32e_list_map_tail_of_source_b_bad_step
+    mov r0, r4
+    mov r1, r5
+    b .Ln32d_list_map_tail_of_source_b_bad_step
+.Ln32e_list_map_tail_of_source_b_bad_step:
+    mov r0, r4
+    mov r1, r5
+    adds r0, r0, #1
+    adcs r1, r1, #0
+.Ln32d_list_map_tail_of_source_b_bad_step:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_bad_step
+    .p2align 2
+    .word list_map_tail_of_source_b_bad_step
+    .word L_fname_list_map_tail_of_source_b_bad_step
+L_fname_list_map_tail_of_source_b_bad_step:
+    .asciz "list_map_tail_of_source_b_bad_step"
+    .text
+.purgem NISL2
+
+
+.set SFRAME, 64
+.set SFP, 32
+    .section .text.list_map_tail_of_source_b_sbad,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_sbad, %function
+list_map_tail_of_source_b_sbad:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    XL32 r2, 12
+    XL32 r3, 16
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln14e_list_map_tail_of_source_b_sbad
+    movs r0, #0
+    movs r1, #0
+    b .Ln14d_list_map_tail_of_source_b_sbad
+.Ln14e_list_map_tail_of_source_b_sbad:
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    XL32 r4, 12
+    XL32 r5, 16
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_sbad_step
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.Ln14d_list_map_tail_of_source_b_sbad:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_sbad
+    .p2align 2
+    .word list_map_tail_of_source_b_sbad
+    .word L_fname_list_map_tail_of_source_b_sbad
+L_fname_list_map_tail_of_source_b_sbad:
+    .asciz "list_map_tail_of_source_b_sbad"
+    .text
+
+
+.macro NISL2
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r6, [r11, #0]
+    str r7, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r6, r8
+    mov r7, r12
+    mov r0, r6
+    mov r1, r7
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    mov r2, r10
+    mov r3, r11
+    movw r4, #1
+    movt r4, #16
+    movw r5, #0
+    bl silica_rt_list_at
+    XS32 r0, SVR_X10, r11
+    XS32 r1, SVR_X10+4, r11
+    XL32 r11, SVR_X10
+    ldrsb r8, [r11, #0]
+    mov r0, r8
+    movw r1, #0
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 32
+.set SVR_X27, 40
+.set SVR_X28, 48
+    .section .text.list_map_tail_of_source_b_sbad_step,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_sbad_step, %function
+list_map_tail_of_source_b_sbad_step:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 4
+    XL32 r1, 8
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL2
+    mov r2, r0
+    XS32 r2, 20, r10
+    # NS24; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_srcval
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 24, r10
+    # NS28; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r4, 12
+    XL32 r5, 16
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_sbad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 20
+    XL32 r1, 24
+    cmp r0, r1
+    bne .Ln26e_list_map_tail_of_source_b_sbad_step
+    mov r0, r4
+    mov r1, r5
+    b .Ln26d_list_map_tail_of_source_b_sbad_step
+.Ln26e_list_map_tail_of_source_b_sbad_step:
+    mov r0, r4
+    mov r1, r5
+    adds r0, r0, #1
+    adcs r1, r1, #0
+.Ln26d_list_map_tail_of_source_b_sbad_step:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_sbad_step
+    .p2align 2
+    .word list_map_tail_of_source_b_sbad_step
+    .word L_fname_list_map_tail_of_source_b_sbad_step
+L_fname_list_map_tail_of_source_b_sbad_step:
+    .asciz "list_map_tail_of_source_b_sbad_step"
+    .text
+.purgem NISL2
+
+
+.macro NPOST1
+    .ifndef L_ev_list_map_tail_of_source_b_trial_1_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_b_trial_1_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_b_trial_1_1, 0
+L_ev_list_map_tail_of_source_b_trial_1_1:
+    .quad 1, 1
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_b_trial_1_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_b_trial_1_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NISL3
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.set SFRAME, 64
+.set SFP, 32
+.set SVR_X28, 24
+    .section .text.list_map_tail_of_source_b_trial,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_trial, %function
+list_map_tail_of_source_b_trial:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_make
+    NPOST1
+    mov r2, r0
+    XS32 r2, 8, r10
+    # NS12; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL3
+    XS32 r0, 12, r10
+    XS32 r1, 16, r10
+    # NS20; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 12
+    XL32 r1, 16
+    XL32 r2, 0
+    XL32 r3, 4
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln25e_list_map_tail_of_source_b_trial
+    mov r0, r4
+    mov r1, r5
+    b .Ln25d_list_map_tail_of_source_b_trial
+.Ln25e_list_map_tail_of_source_b_trial:
+    mov r0, r4
+    mov r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln25d_list_map_tail_of_source_b_trial:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_trial
+    .p2align 2
+    .word list_map_tail_of_source_b_trial
+    .word L_fname_list_map_tail_of_source_b_trial
+L_fname_list_map_tail_of_source_b_trial:
+    .asciz "list_map_tail_of_source_b_trial"
+    .text
+.purgem NPOST1
+.purgem NISL3
+
+
+.macro NPOST1
+    .ifndef L_ev_list_map_tail_of_source_b_ptrial_1_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_b_ptrial_1_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_b_ptrial_1_1, 0
+L_ev_list_map_tail_of_source_b_ptrial_1_1:
+    .quad 1, 1
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_b_ptrial_1_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_b_ptrial_1_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NISL6
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #1
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL11
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #1
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL16
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #1
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL21
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #1
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL26
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    movw r0, #1
+    movt r0, #16
+    movw r1, #0
+    bl silica_rt_list_prepend
+
+.endm
+.macro NISL28
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL30
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.set SFRAME, 128
+.set SFP, 96
+.set SVR_X27, 80
+.set SVR_X28, 88
+    .section .text.list_map_tail_of_source_b_ptrial,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_ptrial, %function
+list_map_tail_of_source_b_ptrial:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_make
+    NPOST1
+    mov r2, r0
+    XS32 r2, 8, r10
+    # NS12; NB0;
+    movs r0, #4
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 12, r10
+    # NS16; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL6
+    mov r2, r0
+    XS32 r2, 16, r10
+    # NS20; NB0;
+    movs r0, #3
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 20, r10
+    # NS24; NB0;
+    XL32 r0, 16
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 20
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL11
+    mov r2, r0
+    XS32 r2, 24, r10
+    # NS28; NB0;
+    movs r0, #2
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 28, r10
+    # NS32; NB0;
+    XL32 r0, 24
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 28
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL16
+    mov r2, r0
+    XS32 r2, 32, r10
+    # NS36; NB0;
+    movs r0, #1
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 36, r10
+    # NS40; NB0;
+    XL32 r0, 32
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 36
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL21
+    mov r2, r0
+    XS32 r2, 40, r10
+    # NS44; NB0;
+    movs r0, #0
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_prefix
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r0
+    XS32 r2, 44, r10
+    # NS48; NB0;
+    XL32 r0, 40
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 44
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL26
+    mov r2, r0
+    XS32 r2, 48, r10
+    # NS52; NB0;
+    XL32 r0, 48
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL28
+    XS32 r0, 52, r10
+    XS32 r1, 56, r10
+    # NS60; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL30
+    XS32 r0, 60, r10
+    XS32 r1, 64, r10
+    # NS68; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    adds r0, r0, #5
+    adcs r1, r1, #0
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 48
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #5
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 68, r10
+    XS32 r1, 72, r10
+    # NS76; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 52
+    XL32 r1, 56
+    XL32 r2, 0
+    XL32 r3, 4
+    adds r2, r2, #5
+    adcs r3, r3, #0
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln74e_list_map_tail_of_source_b_ptrial
+    XL32 r0, 60
+    XL32 r1, 64
+    XL32 r2, 0
+    XL32 r3, 4
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln74e_list_map_tail_of_source_b_ptrial
+    XL32 r0, 68
+    XL32 r1, 72
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    b .Ln74d_list_map_tail_of_source_b_ptrial
+.Ln74e_list_map_tail_of_source_b_ptrial:
+    XL32 r0, 68
+    XL32 r1, 72
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln74d_list_map_tail_of_source_b_ptrial:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_ptrial
+    .p2align 2
+    .word list_map_tail_of_source_b_ptrial
+    .word L_fname_list_map_tail_of_source_b_ptrial
+L_fname_list_map_tail_of_source_b_ptrial:
+    .asciz "list_map_tail_of_source_b_ptrial"
+    .text
+.purgem NPOST1
+.purgem NISL6
+.purgem NISL11
+.purgem NISL16
+.purgem NISL21
+.purgem NISL26
+.purgem NISL28
+.purgem NISL30
+
+
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL20
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    movw r2, #1
+    movw r3, #0
+    movw r4, #16
+    movw r5, #0
+    bl silica_rt_list_tail
+
+
+.endm
+.set SFRAME, 80
+.set SFP, 48
+.set SVR_X28, 40
+    .section .text.list_map_tail_of_source_b_tails_bad,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_tails_bad, %function
+list_map_tail_of_source_b_tails_bad:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r5, 16, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    XS32 r0, 20, r10
+    XS32 r1, 24, r10
+    # NS28; NB0;
+    XL32 r0, 12
+    XL32 r1, 16
+    XL32 r2, 4
+    XL32 r3, 8
+    subs r0, r0, r2
+    sbcs r1, r1, r3
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 0
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r12, 4
+    XL32 r8, 8
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 28, r10
+    XS32 r1, 32, r10
+    # NS36; NB0;
+    XL32 r4, 4
+    XL32 r5, 8
+    XL32 r2, 12
+    XL32 r3, 16
+    eor r10, r4, r2
+    eor r11, r5, r3
+    orrs r10, r10, r11
+    bne .Ln31e_list_map_tail_of_source_b_tails_bad
+    movs r4, #0
+    movs r5, #0
+    b .Ln31d_list_map_tail_of_source_b_tails_bad
+.Ln31e_list_map_tail_of_source_b_tails_bad:
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL20
+    XS32 r0, 36, r10
+    # NS40; NB0;
+    XL32 r0, 4
+    XL32 r1, 8
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 36
+    movs r1, #0
+    XL32 r4, 12
+    XL32 r5, 16
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_tails_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+.Ln31d_list_map_tail_of_source_b_tails_bad:
+    XL32 r0, 20
+    XL32 r1, 24
+    XL32 r2, 12
+    XL32 r3, 16
+    XL32 r12, 4
+    XL32 r8, 8
+    subs r2, r2, r12
+    sbcs r3, r3, r8
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln49e_list_map_tail_of_source_b_tails_bad
+    XL32 r0, 28
+    XL32 r1, 32
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    b .Ln49d_list_map_tail_of_source_b_tails_bad
+.Ln49e_list_map_tail_of_source_b_tails_bad:
+    XL32 r0, 28
+    XL32 r1, 32
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln49d_list_map_tail_of_source_b_tails_bad:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_tails_bad
+    .p2align 2
+    .word list_map_tail_of_source_b_tails_bad
+    .word L_fname_list_map_tail_of_source_b_tails_bad
+L_fname_list_map_tail_of_source_b_tails_bad:
+    .asciz "list_map_tail_of_source_b_tails_bad"
+    .text
+.purgem NISL1
+.purgem NISL20
+
+
+.macro NPOST1
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source_b_tails,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_tails, %function
+list_map_tail_of_source_b_tails:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_make
+    NPOST1
+    mov r2, r0
+    XS32 r2, 8, r10
+    # NS12; NB0;
+    XL32 r0, 8
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_tails_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    mov r0, r4
+    mov r1, r5
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_tails
+    .p2align 2
+    .word list_map_tail_of_source_b_tails
+    .word L_fname_list_map_tail_of_source_b_tails
+L_fname_list_map_tail_of_source_b_tails:
+    .asciz "list_map_tail_of_source_b_tails"
+    .text
+.purgem NPOST1
+
+
+.macro NISL6
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    movw r2, #1
+    movw r3, #0
+    movw r4, #16
+    movw r5, #0
+    bl silica_rt_list_tail
+
+
+.endm
+.set SFRAME, 64
+.set SFP, 32
+.set SVR_X28, 16
+    .section .text.list_map_tail_of_source_b_drop,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_drop, %function
+list_map_tail_of_source_b_drop:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS12; NB0;
+    movw r10, #0
+    XS32 r10, SFP+12, r11
+    b .Ltco_list_map_tail_of_source_b_drop
+.Lrcl_list_map_tail_of_source_b_drop:
+    ldr r11, [r9, #112]
+    subw r11, r11, #32
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #32
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    mov r8, r11
+    XL32 r10, SFP
+    str r10, [r8, #0]
+    XADDR r10, SFP+12
+    str r10, [r8, #4]
+    movw r10, #:lower16:L_lr_list_map_tail_of_source_b_drop_0
+    movt r10, #:upper16:L_lr_list_map_tail_of_source_b_drop_0
+    str r10, [r8, #8]
+    XL32 r0, 0
+    str r0, [r8, #16]
+    movw r10, #0
+    str r10, [r8, #20]
+    bl silica_rt_loop_reclaim
+    ldr r8, [r9, #136]
+    ldr r0, [r8, #0]
+    XS32 r0, 0, r10
+    ldr r11, [r9, #140]
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+.Ltco_list_map_tail_of_source_b_drop:
+    XL32 r0, 4
+    XL32 r1, 8
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln15e_list_map_tail_of_source_b_drop
+    XL32 r0, 0
+    b .Ln15d_list_map_tail_of_source_b_drop
+.Ln15e_list_map_tail_of_source_b_drop:
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL6
+    XS32 r0, 0, r10
+    XL32 r0, 4
+    XL32 r1, 8
+    subs r0, r0, #1
+    sbcs r1, r1, #0
+    XS32 r0, 4, r10
+    XS32 r1, 8, r10
+    b .Lrcl_list_map_tail_of_source_b_drop
+.Ln15d_list_map_tail_of_source_b_drop:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata
+    .p2align 3
+L_lr_list_map_tail_of_source_b_drop_0:
+    .quad 1, -1
+    .quad 4
+    .word L_lr_list_map_tail_of_source_b_drop_1, 0
+L_lr_list_map_tail_of_source_b_drop_1:
+    .quad 1, -1
+    .quad 7
+    .word L_lr_list_map_tail_of_source_b_drop_2, 0
+L_lr_list_map_tail_of_source_b_drop_2:
+    .quad 1, 1
+    .quad 0, 0
+    .previous
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_drop
+    .p2align 2
+    .word list_map_tail_of_source_b_drop
+    .word L_fname_list_map_tail_of_source_b_drop
+L_fname_list_map_tail_of_source_b_drop:
+    .asciz "list_map_tail_of_source_b_drop"
+    .text
+.purgem NISL6
+
+
+.macro NPOST5
+    .ifndef L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_b_tail_trial_3_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_b_tail_trial_3_1, 0
+L_ev_list_map_tail_of_source_b_tail_trial_3_1:
+    .quad 1, 1
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NPOST9
+    .ifndef L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_b_tail_trial_3_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_b_tail_trial_3_1, 0
+L_ev_list_map_tail_of_source_b_tail_trial_3_1:
+    .quad 1, 1
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NPOST13
+    .ifndef L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    .section .rodata
+    .p2align 3
+L_ev_list_map_tail_of_source_b_tail_trial_3_0:
+    .quad 1, -1
+    .quad 7
+    .word L_ev_list_map_tail_of_source_b_tail_trial_3_1, 0
+L_ev_list_map_tail_of_source_b_tail_trial_3_1:
+    .quad 1, 1
+    .quad 0, 0
+    .previous
+    .endif
+    movw r10, #:lower16:L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    movt r10, #:upper16:L_ev_list_map_tail_of_source_b_tail_trial_3_0
+    ldr r2, [r10, #16]
+    ldr r3, [r10, #20]
+    ldr r4, [r10, #24]
+    ldr r5, [r10, #28]
+    XL32 r10, SFP+8
+    str r10, [r9, #0]
+    XL32 r10, SFP
+    str r10, [r9, #4]
+    bl silica_rt_ev_frame
+.endm
+.macro NISL1
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.macro NISL15
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X28, 48
+    .section .text.list_map_tail_of_source_b_tail_trial,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_tail_trial, %function
+list_map_tail_of_source_b_tail_trial:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r3, 12, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS16; NB0;
+    NISL1
+    mov r2, r0
+    XS32 r2, 16, r10
+    # NS20; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 16
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_build
+    NPOST5
+    mov r2, r0
+    XS32 r2, 20, r10
+    # NS24; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    XL32 r2, 8
+    XL32 r3, 12
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_drop
+    NPOST9
+    mov r2, r0
+    XS32 r2, 24, r10
+    # NS28; NB0;
+    XL32 r0, 24
+    movs r1, #0
+    movw r2, #:lower16:list_map_tail_of_source_b_convert
+    movt r2, #:upper16:list_map_tail_of_source_b_convert
+    movs r3, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_1
+    NPOST13
+    mov r2, r0
+    XS32 r2, 28, r10
+    # NS32; NB0;
+    XL32 r0, 28
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL15
+    XS32 r0, 32, r10
+    XS32 r1, 36, r10
+    # NS40; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    subs r0, r0, r2
+    sbcs r1, r1, r3
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 28
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r12, 8
+    XL32 r8, 12
+    str r12, [r9, #0]
+    str r8, [r9, #4]
+    movw r12, #0
+    movw r8, #0
+    str r12, [r9, #8]
+    str r8, [r9, #12]
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_bad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 40, r10
+    XS32 r1, 44, r10
+    # NS48; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    XL32 r4, 0
+    XL32 r5, 4
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_sbad
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r4, r0
+    mov r5, r1
+    XL32 r0, 32
+    XL32 r1, 36
+    XL32 r2, 0
+    XL32 r3, 4
+    XL32 r12, 8
+    XL32 r8, 12
+    subs r2, r2, r12
+    sbcs r3, r3, r8
+    eor r10, r0, r2
+    eor r11, r1, r3
+    orrs r10, r10, r11
+    bne .Ln51e_list_map_tail_of_source_b_tail_trial
+    XL32 r0, 40
+    XL32 r1, 44
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    b .Ln51d_list_map_tail_of_source_b_tail_trial
+.Ln51e_list_map_tail_of_source_b_tail_trial:
+    XL32 r0, 40
+    XL32 r1, 44
+    adds r0, r0, r4
+    adcs r1, r1, r5
+    movw r10, #1000
+    movw r11, #0
+    adds r0, r0, r10
+    adcs r1, r1, r11
+.Ln51d_list_map_tail_of_source_b_tail_trial:
+
+    XL32 r11, SFP
+    str r11, [r9, #136]
+    bl silica_rt_frame_clear
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_tail_trial
+    .p2align 2
+    .word list_map_tail_of_source_b_tail_trial
+    .word L_fname_list_map_tail_of_source_b_tail_trial
+L_fname_list_map_tail_of_source_b_tail_trial:
+    .asciz "list_map_tail_of_source_b_tail_trial"
+    .text
+.purgem NPOST5
+.purgem NPOST9
+.purgem NPOST13
+.purgem NISL1
+.purgem NISL15
+
+
+.set SFRAME, 64
+.set SFP, 32
+    .section .text.list_map_tail_of_source_b_sweep,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source_b_sweep, %function
+list_map_tail_of_source_b_sweep:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 8, r10
+    XS32 r3, 12, r10
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS16; NB0;
+    XL32 r0, 8
+    XL32 r1, 12
+    XL32 r2, 0
+    XL32 r3, 4
+    subs r10, r2, r0
+    sbcs r10, r3, r1
+    bge .Ln19e_list_map_tail_of_source_b_sweep
+    movs r0, #0
+    movs r1, #0
+    b .Ln19d_list_map_tail_of_source_b_sweep
+.Ln19e_list_map_tail_of_source_b_sweep:
+    XL32 r0, 8
+    XL32 r1, 12
+    adds r0, r0, #1
+    adcs r1, r1, #0
+    mov r2, r0
+    mov r3, r1
+    XL32 r0, 0
+    XL32 r1, 4
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_sweep
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 16, r10
+    XS32 r1, 20, r10
+    # NS24; NB0;
+    XL32 r0, 0
+    XL32 r1, 4
+    XL32 r2, 8
+    XL32 r3, 12
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_tail_trial
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XL32 r12, 16
+    XL32 r8, 20
+    adds r0, r0, r12
+    adcs r1, r1, r8
+.Ln19d_list_map_tail_of_source_b_sweep:
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source_b_sweep
+    .p2align 2
+    .word list_map_tail_of_source_b_sweep
+    .word L_fname_list_map_tail_of_source_b_sweep
+L_fname_list_map_tail_of_source_b_sweep:
+    .asciz "list_map_tail_of_source_b_sweep"
+    .text
+
+
+.macro NPOST0
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+.endm
+.macro NISL3
+    bl silica_rt_wait_for_exit
+
+.endm
+.set SFRAME, 32
+.set SFP, 0
+    .section .text.main,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type main, %function
+main:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    bl silica_pid_registry_init
+    bl silica_dangerous_pid_registry_init
+    bl silica_device_pid_registry_init
+    # native
+    # NS0; NB0;
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 76f
+    XL32 r10, SFP
+    str r10, [r9, #136]
+    bl silica_rt_wl_frame_quiet
+    ldr r10, [r9, #136]
+    cmp r10, #0
+    beq.w 3f
+76:
+    ldr r11, [r9, #140]
+    ldr r10, [r9, #112]
+    cmp r10, r11
+    bne.w 3f
+    XL32 r11, SFP
+    str r11, [r9, #140]
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+3:
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl trial_support_int64_start
+    NPOST0
+    movw r0, #:lower16:list_map_tail_of_source.__lam0
+    movt r0, #:upper16:list_map_tail_of_source.__lam0
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl trial_support_int64_run
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    NISL3
+    mov r4, r0
+    mov r5, r1
+    mov r0, r4
+    mov r1, r5
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, main
+    .p2align 2
+    .word main
+    .word L_fname_main
+L_fname_main:
+    .asciz "main"
+    .text
+.purgem NPOST0
+.purgem NISL3
+
+
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL7
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL11
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL12
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    movw r2, #8
+    movw r3, #0
+    mul r12, r6, r3
+    mla r12, r7, r2, r12
+    umull r10, r11, r6, r2
+    add r11, r11, r12
+    mov r2, r10
+    mov r3, r11
+    movw r4, #15
+    movw r5, #0
+    adds r10, r2, r4
+    adc r11, r3, r5
+    mov r4, r10
+    mov r5, r11
+    lsr r10, r4, #4
+    orr r10, r10, r5, lsl #28
+    lsr r11, r5, #4
+    mov r4, r10
+    mov r5, r11
+    lsl r11, r5, #5
+    orr r11, r11, r4, lsr #27
+    lsl r10, r4, #5
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+    movw r10, #32
+    movw r11, #0
+    XS32 r10, SVR_X11, r12
+    XS32 r11, SVR_X11+4, r12
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    adds r10, r10, r8
+    adc r11, r11, r12
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+    XL32 r10, SVR_X10
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r10, [r9, #136]
+    movw r11, #0
+    mov r0, r10
+    mov r1, r11
+    lsl r11, r5, #4
+    orr r11, r11, r4, lsr #28
+    lsl r10, r4, #4
+    mov r4, r10
+    mov r5, r11
+    subs r10, r4, r2
+    sbc r11, r5, r3
+    mov r4, r10
+    mov r5, r11
+    movw r10, #32
+    movw r11, #0
+    XS32 r10, SVR_X11, r12
+    XS32 r11, SVR_X11+4, r12
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    adds r10, r0, r8
+    adc r11, r1, r12
+    mov r2, r10
+    mov r3, r11
+    movw r10, #0
+    movw r11, #0
+    XS32 r10, SVR_X11, r12
+    XS32 r11, SVR_X11+4, r12
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    str r8, [r0, #0]
+    str r12, [r0, #4]
+    str r2, [r0, #8]
+    str r3, [r0, #12]
+    str r4, [r0, #16]
+    str r5, [r0, #20]
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    str r8, [r2, #16]
+    str r12, [r2, #20]
+    str r4, [r2, #24]
+    str r5, [r2, #28]
+
+.endm
+.macro NISL20
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL24
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    orrs r10, r6, r7
+    beq.w 61f
+    movw r10, #32
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r10, [r9, #136]
+    movw r11, #0
+    mov r0, r10
+    mov r1, r11
+    ldr r8, [r6, #0]
+    ldr r12, [r6, #4]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r0, #0]
+    str r3, [r0, #4]
+    ldr r8, [r6, #8]
+    ldr r12, [r6, #12]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r0, #8]
+    str r3, [r0, #12]
+    ldr r8, [r6, #16]
+    ldr r12, [r6, #20]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r0, #16]
+    str r3, [r0, #20]
+    mov r6, r0
+    mov r7, r1
+61:
+    mov r0, r6
+    mov r1, r7
+
+.endm
+.macro NISL32
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    ldr r8, [r6, #8]
+    ldr r12, [r6, #12]
+    XS32 r8, SVR_X10, r11
+    XS32 r12, SVR_X10+4, r11
+    ldr r8, [r6, #16]
+    ldr r12, [r6, #20]
+    XS32 r8, SVR_X11, r11
+    XS32 r12, SVR_X11+4, r11
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    adds r10, r10, r8
+    adc r11, r11, r12
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+    XL32 r11, SVR_X10
+    ldr r8, [r11, #0]
+    mov r0, r8
+    movw r1, #0
+
+.endm
+.macro NISL35
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    orrs r10, r6, r7
+    beq.w 62f
+    ldr r8, [r6, #0]
+    ldr r12, [r6, #4]
+    mov r0, r8
+    mov r1, r12
+    movw r2, #1
+    movw r3, #0
+    subs r10, r0, r2
+    sbc r11, r1, r3
+    mov r0, r10
+    mov r1, r11
+    orrs r10, r0, r1
+    beq.w 63f
+    str r0, [r6, #0]
+    str r1, [r6, #4]
+    ldr r8, [r6, #16]
+    ldr r12, [r6, #20]
+    mov r0, r8
+    mov r1, r12
+    movw r2, #4
+    movw r3, #0
+    adds r10, r0, r2
+    adc r11, r1, r3
+    mov r0, r10
+    mov r1, r11
+    movw r8, #16
+    movw r12, #0
+    subs r10, r0, r8
+    sbcs r10, r1, r12
+    blo.w 64f
+    ldr r8, [r6, #8]
+    ldr r12, [r6, #12]
+    mov r2, r8
+    mov r3, r12
+    ldr r8, [r2, #16]
+    ldr r12, [r2, #20]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r6, #8]
+    str r3, [r6, #12]
+    movw r0, #0
+    movw r1, #0
+64:
+    str r0, [r6, #16]
+    str r1, [r6, #20]
+    b.w 62f
+63:
+    movw r6, #0
+    movw r7, #0
+62:
+    mov r0, r6
+    mov r1, r7
+
+.endm
+.macro NISL39
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    ldr r8, [r4, #0]
+    ldr r12, [r4, #4]
+    str r8, [r9, #0]
+    str r12, [r9, #4]
+    ldr r8, [r4, #8]
+    ldr r12, [r4, #12]
+    str r8, [r9, #8]
+    str r12, [r9, #12]
+    ldr r8, [r4, #16]
+    ldr r12, [r4, #20]
+    str r8, [r9, #16]
+    str r12, [r9, #20]
+    movw r10, #8
+    movw r11, #0
+    str r10, [r9, #24]
+    str r11, [r9, #28]
+    ldr r10, [r9, #0]
+    ldr r11, [r9, #4]
+    ldr r8, [r9, #24]
+    ldr r12, [r9, #28]
+    mul r12, r10, r12
+    mla r12, r11, r8, r12
+    umull r10, r11, r10, r8
+    add r11, r11, r12
+    str r10, [r9, #24]
+    str r11, [r9, #28]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    ldr r8, [r9, #24]
+    ldr r12, [r9, #28]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #16]
+    str r11, [r9, #20]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    lsr r10, r10, #4
+    orr r10, r10, r11, lsl #28
+    lsr r11, r11, #4
+    str r10, [r9, #24]
+    str r11, [r9, #28]
+    movw r10, #15
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    and r11, r11, r12
+    and r10, r10, r8
+    str r10, [r9, #16]
+    str r11, [r9, #20]
+    ldr r10, [r9, #24]
+    ldr r11, [r9, #28]
+    lsl r11, r11, #5
+    orr r11, r11, r10, lsr #27
+    lsl r10, r10, #5
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #8]
+    ldr r11, [r9, #12]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #8]
+    str r11, [r9, #12]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    orrs r10, r10, r11
+    bne.w 65f
+    ldr r10, [r9, #24]
+    ldr r11, [r9, #28]
+    orrs r10, r10, r11
+    beq.w 65f
+    movw r10, #16
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #8]
+    ldr r11, [r9, #12]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    subs r10, r10, r8
+    sbc r11, r11, r12
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r8, [r9, #8]
+    ldr r12, [r9, #12]
+    ldr r11, [r9, #32]
+    str r8, [r11, #0]
+    str r12, [r11, #4]
+    movw r10, #0
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    ldr r11, [r9, #8]
+    str r8, [r11, #16]
+    str r12, [r11, #20]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    ldr r11, [r9, #8]
+    str r8, [r11, #24]
+    str r12, [r11, #28]
+65:
+    ldr r10, [r9, #8]
+    ldr r11, [r9, #12]
+    ldr r8, [r9, #16]
+    ldr r12, [r9, #20]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #8]
+    str r11, [r9, #12]
+    ldr r11, [r9, #8]
+    str r2, [r11, #0]
+    str r3, [r11, #4]
+    movw r10, #1
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #0]
+    ldr r11, [r9, #4]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #0]
+    str r11, [r9, #4]
+    ldr r8, [r9, #0]
+    ldr r12, [r9, #4]
+    str r8, [r4, #0]
+    str r12, [r4, #4]
+    mov r0, r4
+    mov r1, r5
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 32
+.set SVR_X11, 40
+.set SVR_X27, 48
+.set SVR_X28, 56
+    .section .text.list_map_tail_of_source___silica_map_0_run,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source___silica_map_0_run, %function
+list_map_tail_of_source___silica_map_0_run:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS16; NB0;
+.Ltco_list_map_tail_of_source___silica_map_0_run:
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln49e_list_map_tail_of_source___silica_map_0_run
+    XL32 r0, 12
+    b .Ln49d_list_map_tail_of_source___silica_map_0_run
+.Ln49e_list_map_tail_of_source___silica_map_0_run:
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL7
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln18e_list_map_tail_of_source___silica_map_0_run
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL11
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL12
+    b .Ln18d_list_map_tail_of_source___silica_map_0_run
+.Ln18e_list_map_tail_of_source___silica_map_0_run:
+    XL32 r0, 12
+.Ln18d_list_map_tail_of_source___silica_map_0_run:
+    XS32 r0, 16, r10
+    # NS20; NB0;
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL20
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln30e_list_map_tail_of_source___silica_map_0_run
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL24
+    b .Ln30d_list_map_tail_of_source___silica_map_0_run
+.Ln30e_list_map_tail_of_source___silica_map_0_run:
+    XL32 r0, 0
+.Ln30d_list_map_tail_of_source___silica_map_0_run:
+    XS32 r0, 20, r10
+    # NS24; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL32
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    XL32 r10, 4
+    orr r10, r10, #1
+    blx r10
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    mov r2, r1
+    mov r1, r0
+    XS32 r1, 24, r10
+    XS32 r2, 28, r10
+    # NS32; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL35
+    XS32 r0, 0, r10
+    XL32 r0, 4
+    XL32 r1, 8
+    XS32 r0, 4, r10
+    XS32 r1, 8, r10
+    XL32 r0, 16
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 24
+    XL32 r1, 28
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL39
+    XS32 r0, 12, r10
+    b .Ltco_list_map_tail_of_source___silica_map_0_run
+.Ln49d_list_map_tail_of_source___silica_map_0_run:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source___silica_map_0_run
+    .p2align 2
+    .word list_map_tail_of_source___silica_map_0_run
+    .word L_fname_list_map_tail_of_source___silica_map_0_run
+L_fname_list_map_tail_of_source___silica_map_0_run:
+    .asciz "list_map_tail_of_source___silica_map_0_run"
+    .text
+.purgem NISL1
+.purgem NISL7
+.purgem NISL11
+.purgem NISL12
+.purgem NISL20
+.purgem NISL24
+.purgem NISL32
+.purgem NISL35
+.purgem NISL39
+
+
+.macro NPOST6
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL3
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source___silica_map_0,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source___silica_map_0, %function
+list_map_tail_of_source___silica_map_0:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS12; NB0;
+    NISL3
+    mov r4, r0
+    movs r5, #0
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_0_run
+    NPOST6
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source___silica_map_0
+    .p2align 2
+    .word list_map_tail_of_source___silica_map_0
+    .word L_fname_list_map_tail_of_source___silica_map_0
+L_fname_list_map_tail_of_source___silica_map_0:
+    .asciz "list_map_tail_of_source___silica_map_0"
+    .text
+.purgem NPOST6
+.purgem NISL3
+
+
+.macro NISL1
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL7
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL11
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL12
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    movw r2, #1
+    movw r3, #0
+    mul r12, r6, r3
+    mla r12, r7, r2, r12
+    umull r10, r11, r6, r2
+    add r11, r11, r12
+    mov r2, r10
+    mov r3, r11
+    movw r4, #15
+    movw r5, #0
+    adds r10, r2, r4
+    adc r11, r3, r5
+    mov r4, r10
+    mov r5, r11
+    lsr r10, r4, #4
+    orr r10, r10, r5, lsl #28
+    lsr r11, r5, #4
+    mov r4, r10
+    mov r5, r11
+    lsl r11, r5, #5
+    orr r11, r11, r4, lsr #27
+    lsl r10, r4, #5
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+    movw r10, #32
+    movw r11, #0
+    XS32 r10, SVR_X11, r12
+    XS32 r11, SVR_X11+4, r12
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    adds r10, r10, r8
+    adc r11, r11, r12
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+    XL32 r10, SVR_X10
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r10, [r9, #136]
+    movw r11, #0
+    mov r0, r10
+    mov r1, r11
+    lsl r11, r5, #4
+    orr r11, r11, r4, lsr #28
+    lsl r10, r4, #4
+    mov r4, r10
+    mov r5, r11
+    subs r10, r4, r2
+    sbc r11, r5, r3
+    mov r4, r10
+    mov r5, r11
+    movw r10, #32
+    movw r11, #0
+    XS32 r10, SVR_X11, r12
+    XS32 r11, SVR_X11+4, r12
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    adds r10, r0, r8
+    adc r11, r1, r12
+    mov r2, r10
+    mov r3, r11
+    movw r10, #0
+    movw r11, #0
+    XS32 r10, SVR_X11, r12
+    XS32 r11, SVR_X11+4, r12
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    str r8, [r0, #0]
+    str r12, [r0, #4]
+    str r2, [r0, #8]
+    str r3, [r0, #12]
+    str r4, [r0, #16]
+    str r5, [r0, #20]
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    str r8, [r2, #16]
+    str r12, [r2, #20]
+    str r4, [r2, #24]
+    str r5, [r2, #28]
+
+.endm
+.macro NISL20
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    mov r0, r6
+    mov r1, r7
+    bl silica_rt_list_length
+
+.endm
+.macro NISL24
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    orrs r10, r6, r7
+    beq.w 61f
+    movw r10, #32
+    str r10, [r9, #136]
+    bl silica_rt_dyn_alloc
+    ldr r10, [r9, #136]
+    movw r11, #0
+    mov r0, r10
+    mov r1, r11
+    ldr r8, [r6, #0]
+    ldr r12, [r6, #4]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r0, #0]
+    str r3, [r0, #4]
+    ldr r8, [r6, #8]
+    ldr r12, [r6, #12]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r0, #8]
+    str r3, [r0, #12]
+    ldr r8, [r6, #16]
+    ldr r12, [r6, #20]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r0, #16]
+    str r3, [r0, #20]
+    mov r6, r0
+    mov r7, r1
+61:
+    mov r0, r6
+    mov r1, r7
+
+.endm
+.macro NISL32
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    ldr r8, [r6, #8]
+    ldr r12, [r6, #12]
+    XS32 r8, SVR_X10, r11
+    XS32 r12, SVR_X10+4, r11
+    ldr r8, [r6, #16]
+    ldr r12, [r6, #20]
+    XS32 r8, SVR_X11, r11
+    XS32 r12, SVR_X11+4, r11
+    XL32 r10, SVR_X10
+    XL32 r11, SVR_X10+4
+    XL32 r8, SVR_X11
+    XL32 r12, SVR_X11+4
+    adds r10, r10, r8
+    adc r11, r11, r12
+    XS32 r10, SVR_X10, r12
+    XS32 r11, SVR_X10+4, r12
+    XL32 r11, SVR_X10
+    ldrsb r8, [r11, #0]
+    mov r0, r8
+    movw r1, #0
+
+.endm
+.macro NISL35
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r6, r10
+    mov r7, r11
+
+    orrs r10, r6, r7
+    beq.w 62f
+    ldr r8, [r6, #0]
+    ldr r12, [r6, #4]
+    mov r0, r8
+    mov r1, r12
+    movw r2, #1
+    movw r3, #0
+    subs r10, r0, r2
+    sbc r11, r1, r3
+    mov r0, r10
+    mov r1, r11
+    orrs r10, r0, r1
+    beq.w 63f
+    str r0, [r6, #0]
+    str r1, [r6, #4]
+    ldr r8, [r6, #16]
+    ldr r12, [r6, #20]
+    mov r0, r8
+    mov r1, r12
+    movw r2, #1
+    movw r3, #0
+    adds r10, r0, r2
+    adc r11, r1, r3
+    mov r0, r10
+    mov r1, r11
+    movw r8, #16
+    movw r12, #0
+    subs r10, r0, r8
+    sbcs r10, r1, r12
+    blo.w 64f
+    ldr r8, [r6, #8]
+    ldr r12, [r6, #12]
+    mov r2, r8
+    mov r3, r12
+    ldr r8, [r2, #16]
+    ldr r12, [r2, #20]
+    mov r2, r8
+    mov r3, r12
+    str r2, [r6, #8]
+    str r3, [r6, #12]
+    movw r0, #0
+    movw r1, #0
+64:
+    str r0, [r6, #16]
+    str r1, [r6, #20]
+    b.w 62f
+63:
+    movw r6, #0
+    movw r7, #0
+62:
+    mov r0, r6
+    mov r1, r7
+
+.endm
+.macro NISL39
+    XL32 r10, SVR_X28
+    XL32 r11, SVR_X28+4
+    mov r4, r10
+    mov r5, r11
+
+    ldr r11, [r9, #112]
+    subw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    bhs.w 1f
+    movw r10, #16
+    str r10, [r9, #136]
+    bl silica_rt_aux_grow
+    ldr r11, [r9, #112]
+1:
+    ldr r11, [r9, #112]
+    str r4, [r11, #0]
+    str r5, [r11, #4]
+    XL32 r10, SVR_X27
+    XL32 r11, SVR_X27+4
+    mov r2, r10
+    mov r3, r11
+
+    ldr r11, [r9, #112]
+    ldr r8, [r11, #0]
+    ldr r12, [r11, #4]
+    ldr r11, [r9, #112]
+    addw r11, r11, #16
+    str r11, [r9, #112]
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+    bl silica_rt_aux_release
+1:
+    mov r4, r8
+    mov r5, r12
+    ldr r8, [r4, #0]
+    ldr r12, [r4, #4]
+    str r8, [r9, #0]
+    str r12, [r9, #4]
+    ldr r8, [r4, #8]
+    ldr r12, [r4, #12]
+    str r8, [r9, #8]
+    str r12, [r9, #12]
+    ldr r8, [r4, #16]
+    ldr r12, [r4, #20]
+    str r8, [r9, #16]
+    str r12, [r9, #20]
+    movw r10, #1
+    movw r11, #0
+    str r10, [r9, #24]
+    str r11, [r9, #28]
+    ldr r10, [r9, #0]
+    ldr r11, [r9, #4]
+    ldr r8, [r9, #24]
+    ldr r12, [r9, #28]
+    mul r12, r10, r12
+    mla r12, r11, r8, r12
+    umull r10, r11, r10, r8
+    add r11, r11, r12
+    str r10, [r9, #24]
+    str r11, [r9, #28]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    ldr r8, [r9, #24]
+    ldr r12, [r9, #28]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #16]
+    str r11, [r9, #20]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    lsr r10, r10, #4
+    orr r10, r10, r11, lsl #28
+    lsr r11, r11, #4
+    str r10, [r9, #24]
+    str r11, [r9, #28]
+    movw r10, #15
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    and r11, r11, r12
+    and r10, r10, r8
+    str r10, [r9, #16]
+    str r11, [r9, #20]
+    ldr r10, [r9, #24]
+    ldr r11, [r9, #28]
+    lsl r11, r11, #5
+    orr r11, r11, r10, lsr #27
+    lsl r10, r10, #5
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #8]
+    ldr r11, [r9, #12]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #8]
+    str r11, [r9, #12]
+    ldr r10, [r9, #16]
+    ldr r11, [r9, #20]
+    orrs r10, r10, r11
+    bne.w 65f
+    ldr r10, [r9, #24]
+    ldr r11, [r9, #28]
+    orrs r10, r10, r11
+    beq.w 65f
+    movw r10, #16
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #8]
+    ldr r11, [r9, #12]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    subs r10, r10, r8
+    sbc r11, r11, r12
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r8, [r9, #8]
+    ldr r12, [r9, #12]
+    ldr r11, [r9, #32]
+    str r8, [r11, #0]
+    str r12, [r11, #4]
+    movw r10, #0
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    ldr r11, [r9, #8]
+    str r8, [r11, #16]
+    str r12, [r11, #20]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    ldr r11, [r9, #8]
+    str r8, [r11, #24]
+    str r12, [r11, #28]
+65:
+    ldr r10, [r9, #8]
+    ldr r11, [r9, #12]
+    ldr r8, [r9, #16]
+    ldr r12, [r9, #20]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #8]
+    str r11, [r9, #12]
+    ldr r11, [r9, #8]
+    strb r2, [r11, #0]
+    movw r10, #1
+    movw r11, #0
+    str r10, [r9, #32]
+    str r11, [r9, #36]
+    ldr r10, [r9, #0]
+    ldr r11, [r9, #4]
+    ldr r8, [r9, #32]
+    ldr r12, [r9, #36]
+    adds r10, r10, r8
+    adc r11, r11, r12
+    str r10, [r9, #0]
+    str r11, [r9, #4]
+    ldr r8, [r9, #0]
+    ldr r12, [r9, #4]
+    str r8, [r4, #0]
+    str r12, [r4, #4]
+    mov r0, r4
+    mov r1, r5
+
+.endm
+.set SFRAME, 96
+.set SFP, 64
+.set SVR_X10, 32
+.set SVR_X11, 40
+.set SVR_X27, 48
+.set SVR_X28, 56
+    .section .text.list_map_tail_of_source___silica_map_1_run,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source___silica_map_1_run, %function
+list_map_tail_of_source___silica_map_1_run:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r4, 12, r10
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS16; NB0;
+.Ltco_list_map_tail_of_source___silica_map_1_run:
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL1
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln49e_list_map_tail_of_source___silica_map_1_run
+    XL32 r0, 12
+    b .Ln49d_list_map_tail_of_source___silica_map_1_run
+.Ln49e_list_map_tail_of_source___silica_map_1_run:
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL7
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln18e_list_map_tail_of_source___silica_map_1_run
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL11
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL12
+    b .Ln18d_list_map_tail_of_source___silica_map_1_run
+.Ln18e_list_map_tail_of_source___silica_map_1_run:
+    XL32 r0, 12
+.Ln18d_list_map_tail_of_source___silica_map_1_run:
+    XS32 r0, 16, r10
+    # NS20; NB0;
+    XL32 r0, 12
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL20
+    movw r10, #0
+    movw r11, #0
+    eor r10, r0, r10
+    eor r11, r1, r11
+    orrs r10, r10, r11
+    bne .Ln30e_list_map_tail_of_source___silica_map_1_run
+    XL32 r0, 0
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL24
+    b .Ln30d_list_map_tail_of_source___silica_map_1_run
+.Ln30e_list_map_tail_of_source___silica_map_1_run:
+    XL32 r0, 0
+.Ln30d_list_map_tail_of_source___silica_map_1_run:
+    XS32 r0, 20, r10
+    # NS24; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL32
+    movs r1, #0
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    XL32 r10, 4
+    orr r10, r10, #1
+    blx r10
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP+8
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    b.w 78f
+77:
+    XL32 r11, SFP+8
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 24, r10
+    # NS28; NB0;
+    XL32 r0, 20
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    NISL35
+    XS32 r0, 0, r10
+    XL32 r0, 4
+    XL32 r1, 8
+    XS32 r0, 4, r10
+    XS32 r1, 8, r10
+    XL32 r0, 16
+    movs r1, #0
+    XS32 r0, SVR_X28, r11
+    XS32 r1, SVR_X28+4, r11
+    XL32 r0, 24
+    movs r1, #0
+    XS32 r0, SVR_X27, r11
+    XS32 r1, SVR_X27+4, r11
+    NISL39
+    XS32 r0, 12, r10
+    b .Ltco_list_map_tail_of_source___silica_map_1_run
+.Ln49d_list_map_tail_of_source___silica_map_1_run:
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source___silica_map_1_run
+    .p2align 2
+    .word list_map_tail_of_source___silica_map_1_run
+    .word L_fname_list_map_tail_of_source___silica_map_1_run
+L_fname_list_map_tail_of_source___silica_map_1_run:
+    .asciz "list_map_tail_of_source___silica_map_1_run"
+    .text
+.purgem NISL1
+.purgem NISL7
+.purgem NISL11
+.purgem NISL12
+.purgem NISL20
+.purgem NISL24
+.purgem NISL32
+.purgem NISL35
+.purgem NISL39
+
+
+.macro NPOST6
+    XL32 r11, SFP+8
+    str r11, [r9, #136]
+    bl silica_rt_adopt
+.endm
+.macro NISL3
+    movw r0, #0
+    movw r1, #0
+
+.endm
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source___silica_map_1,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source___silica_map_1, %function
+list_map_tail_of_source___silica_map_1:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    XS32 r2, 4, r10
+    XS32 r3, 8, r10
+    XS32 r0, 0, r10
+    # NS12; NB0;
+    NISL3
+    mov r4, r0
+    movs r5, #0
+    XL32 r0, 0
+    movs r1, #0
+    XL32 r2, 4
+    XL32 r3, 8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP+8, r10
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source___silica_map_1_run
+    NPOST6
+    movs r1, #0
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source___silica_map_1
+    .p2align 2
+    .word list_map_tail_of_source___silica_map_1
+    .word L_fname_list_map_tail_of_source___silica_map_1
+L_fname_list_map_tail_of_source___silica_map_1:
+    .asciz "list_map_tail_of_source___silica_map_1"
+    .text
+.purgem NPOST6
+.purgem NISL3
+
+
+.set SFRAME, 48
+.set SFP, 16
+    .section .text.list_map_tail_of_source.__lam0,"ax",%progbits
+    .align 2
+    .thumb_func
+    .type list_map_tail_of_source.__lam0, %function
+list_map_tail_of_source.__lam0:
+    FRAME_ENTER SFRAME
+    ldr r10, [r9, #140]
+    XS32 r10, SFP+4, r8
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r8
+    str r11, [r9, #140]
+
+    # native
+    # NS0; NB0;
+    movs r0, #35
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_b_sweep
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XS32 r0, 0, r10
+    XS32 r1, 4, r10
+    # NS8; NB0;
+    movs r0, #11
+    movs r1, #0
+    movs r2, #0
+    movs r3, #0
+    movw r10, #0
+    str r10, [r9, #40]
+    str r10, [r9, #44]
+    bl list_map_tail_of_source_a_sweep
+    ldr r10, [r9, #152]
+    cmp r10, #0
+    beq.w 77f
+    XL32 r10, SFP
+    XL32 r11, SFP
+    bl silica_rt_ev_frame_scalar
+    ldr r11, [r9, #112]
+    XS32 r11, SFP, r10
+    b.w 78f
+77:
+    XL32 r11, SFP
+    str r11, [r9, #112]
+    ldr r10, [r9, #120]
+    cmp r11, r10
+    blo.w 2f
+    ldr r10, [r9, #124]
+    cmp r11, r10
+    blo.w 1f
+2:
+    bl silica_rt_aux_release
+1:
+78:
+    XL32 r12, 0
+    XL32 r8, 4
+    adds r0, r0, r12
+    adcs r1, r1, r8
+
+    XL32 r11, SFP+4
+    str r11, [r9, #140]
+.if SFP > 0
+    MOVI32 r12, SFRAME-16
+    bl silica_rt_machine_frame_clear
+.endif
+    FRAME_LEAVE SFRAME
+    .section .rodata.silica_fnames, "ao", %progbits, list_map_tail_of_source.__lam0
+    .p2align 2
+    .word list_map_tail_of_source.__lam0
+    .word L_fname_list_map_tail_of_source.__lam0
+L_fname_list_map_tail_of_source.__lam0:
+    .asciz "list_map_tail_of_source.__lam0"
+    .text
+
+    .align 2
+    .thumb_func
+L_pa_helper:
+    push {lr}
+    cmp r1, #0
+    bne.w L_pa_oob
+    MOVI32 r10, 30
+    cmp r0, r10
+    bhs.w L_pa_oob
+    movw r10, #:lower16:L_pa_table
+    movt r10, #:upper16:L_pa_table
+    add r10, r10, r0, lsl #4
+    ldr r0, [r10, #0]
+    movw r1, #0
+    ldr r2, [r10, #8]
+    movw r3, #0
+    bl silica_rt_write
+L_pa_oob:
+    movw r0, #0
+    movw r1, #0
+    pop {pc}
+
+
+
+    .section .rodata
+    .p2align 3
+L_td_list_map_tail_of_source_0_0:
+    .quad 1, -1
+    .quad 7
+    .word L_td_list_map_tail_of_source_0_1, 0
+L_td_list_map_tail_of_source_0_1:
+    .quad 1, 4
+    .quad 0, 0
+L_td_list_map_tail_of_source_1_0:
+    .quad 1, -1
+    .quad 7
+    .word L_td_list_map_tail_of_source_1_1, 0
+L_td_list_map_tail_of_source_1_1:
+    .quad 1, 8
+    .quad 0, 0
+L_td_list_map_tail_of_source_2_0:
+    .quad 1, -1
+    .quad 7
+    .word L_td_list_map_tail_of_source_2_1, 0
+L_td_list_map_tail_of_source_2_1:
+    .quad 1, 1
+    .quad 0, 0
+    .previous
+.set L_td_list_map_tail_of_source_a_build, L_td_list_map_tail_of_source_0_0
+.set L_td_list_map_tail_of_source_a_build_step, L_td_list_map_tail_of_source_0_0
+.set L_td_list_map_tail_of_source_a_make, L_td_list_map_tail_of_source_1_0
+.set L_td_list_map_tail_of_source_a_remap, L_td_list_map_tail_of_source_1_0
+.set L_td_list_map_tail_of_source_a_drop, L_td_list_map_tail_of_source_0_0
+.set L_td_list_map_tail_of_source_b_build, L_td_list_map_tail_of_source_2_0
+.set L_td_list_map_tail_of_source_b_build_step, L_td_list_map_tail_of_source_2_0
+.set L_td_list_map_tail_of_source_b_make, L_td_list_map_tail_of_source_2_0
+.set L_td_list_map_tail_of_source_b_remap, L_td_list_map_tail_of_source_2_0
+.set L_td_list_map_tail_of_source_b_drop, L_td_list_map_tail_of_source_2_0
+.set L_td_list_map_tail_of_source___silica_map_0_run, L_td_list_map_tail_of_source_1_0
+.set L_td_list_map_tail_of_source___silica_map_0, L_td_list_map_tail_of_source_1_0
+.set L_td_list_map_tail_of_source___silica_map_1_run, L_td_list_map_tail_of_source_2_0
+.set L_td_list_map_tail_of_source___silica_map_1, L_td_list_map_tail_of_source_2_0
+
+
+    .section .rodata
+    .p2align 3
+atom_0:
+    .byte  0x3a, 0x65, 0x66, 0x66, 0x69, 0x63, 0x69, 0x65, 0x6e, 0x63, 0x79, 0
+atom_1:
+    .byte  0x3a, 0x70, 0x65, 0x72, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x6e, 0x63, 0x65, 0
+atom_2:
+    .byte  0x3a, 0x6f, 0x6b, 0
+atom_3:
+    .byte  0x3a, 0x6e, 0x6f, 0x72, 0x6d, 0x61, 0x6c, 0
+atom_4:
+    .byte  0x3a, 0x6c, 0x61, 0x6e, 0x67, 0x75, 0x61, 0x67, 0x65, 0x5f, 0x65, 0x72, 0x72, 0x6f, 0x72, 0
+atom_5:
+    .byte  0x3a, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x5f, 0x66, 0x61, 0x75, 0x6c, 0x74, 0
+atom_6:
+    .byte  0x3a, 0x65, 0x78, 0x70, 0x6c, 0x69, 0x63, 0x69, 0x74, 0
+atom_7:
+    .byte  0x3a, 0x75, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e, 0
+atom_8:
+    .byte  0x3a, 0x6e, 0x6f, 0x70, 0x72, 0x6f, 0x63, 0
+atom_9:
+    .byte  0x3a, 0x70, 0x65, 0x72, 0x6d, 0x61, 0x6e, 0x65, 0x6e, 0x74, 0
+atom_10:
+    .byte  0x3a, 0x74, 0x72, 0x61, 0x6e, 0x73, 0x69, 0x65, 0x6e, 0x74, 0
+atom_11:
+    .byte  0x3a, 0x74, 0x65, 0x6d, 0x70, 0x6f, 0x72, 0x61, 0x72, 0x79, 0
+atom_12:
+    .byte  0x3a, 0x6f, 0x6e, 0x65, 0x5f, 0x66, 0x6f, 0x72, 0x5f, 0x6f, 0x6e, 0x65, 0
+atom_13:
+    .byte  0x3a, 0x6f, 0x6e, 0x65, 0x5f, 0x66, 0x6f, 0x72, 0x5f, 0x61, 0x6c, 0x6c, 0
+atom_14:
+    .byte  0x3a, 0x72, 0x65, 0x73, 0x74, 0x5f, 0x66, 0x6f, 0x72, 0x5f, 0x6f, 0x6e, 0x65, 0
+atom_15:
+    .byte  0x3a, 0x69, 0x6e, 0x73, 0x65, 0x72, 0x74, 0
+atom_16:
+    .byte  0x3a, 0x6c, 0x6f, 0x6f, 0x6b, 0x75, 0x70, 0
+atom_17:
+    .byte  0x3a, 0x64, 0x65, 0x6c, 0x65, 0x74, 0x65, 0
+atom_18:
+    .byte  0x3a, 0x66, 0x6f, 0x75, 0x6e, 0x64, 0
+atom_19:
+    .byte  0x3a, 0x6e, 0x6f, 0x74, 0x5f, 0x66, 0x6f, 0x75, 0x6e, 0x64, 0
+atom_20:
+    .byte  0x3a, 0x75, 0x6e, 0x6b, 0x6e, 0x6f, 0x77, 0x6e, 0x5f, 0x6f, 0x70, 0
+atom_21:
+    .byte  0x3a, 0x70, 0x6c, 0x61, 0x69, 0x6e, 0
+atom_22:
+    .byte  0x3a, 0x64, 0x61, 0x6e, 0x67, 0x65, 0x72, 0x6f, 0x75, 0x73, 0
+atom_23:
+    .byte  0x3a, 0x6e, 0x6f, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x79, 0
+atom_24:
+    .byte  0x3a, 0x74, 0x72, 0x69, 0x61, 0x6c, 0x5f, 0x77, 0x6f, 0x72, 0x6b, 0x65, 0x72, 0
+atom_25:
+    .byte  0x3a, 0x77, 0x6f, 0x72, 0x6b, 0x65, 0x72, 0
+atom_26:
+    .byte  0x3a, 0x6b, 0x65, 0x65, 0x70, 0x5f, 0x73, 0x74, 0x61, 0x74, 0x65, 0x5f, 0x61, 0x72, 0x65, 0x61, 0
+atom_27:
+    .byte  0x3a, 0x74, 0x72, 0x69, 0x61, 0x6c, 0x5f, 0x73, 0x75, 0x70, 0x65, 0x72, 0x76, 0x69, 0x73, 0x6f, 0x72, 0
+atom_28:
+    .byte  0x3a, 0x6b, 0x65, 0x65, 0x70, 0x5f, 0x6c, 0x61, 0x73, 0x74, 0x5f, 0x6d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0
+atom_29:
+    .byte  0x3a, 0x73, 0x75, 0x70, 0x65, 0x72, 0x76, 0x69, 0x73, 0x6f, 0x72, 0
+    .section .rodata
+    .p2align 3
+L_pa_table:
+    .word atom_0, 0
+    .word 11, 0
+    .word atom_1, 0
+    .word 12, 0
+    .word atom_2, 0
+    .word 3, 0
+    .word atom_3, 0
+    .word 7, 0
+    .word atom_4, 0
+    .word 15, 0
+    .word atom_5, 0
+    .word 13, 0
+    .word atom_6, 0
+    .word 9, 0
+    .word atom_7, 0
+    .word 8, 0
+    .word atom_8, 0
+    .word 7, 0
+    .word atom_9, 0
+    .word 10, 0
+    .word atom_10, 0
+    .word 10, 0
+    .word atom_11, 0
+    .word 10, 0
+    .word atom_12, 0
+    .word 12, 0
+    .word atom_13, 0
+    .word 12, 0
+    .word atom_14, 0
+    .word 13, 0
+    .word atom_15, 0
+    .word 7, 0
+    .word atom_16, 0
+    .word 7, 0
+    .word atom_17, 0
+    .word 7, 0
+    .word atom_18, 0
+    .word 6, 0
+    .word atom_19, 0
+    .word 10, 0
+    .word atom_20, 0
+    .word 11, 0
+    .word atom_21, 0
+    .word 6, 0
+    .word atom_22, 0
+    .word 10, 0
+    .word atom_23, 0
+    .word 9, 0
+    .word atom_24, 0
+    .word 13, 0
+    .word atom_25, 0
+    .word 7, 0
+    .word atom_26, 0
+    .word 16, 0
+    .word atom_27, 0
+    .word 17, 0
+    .word atom_28, 0
+    .word 18, 0
+    .word atom_29, 0
+    .word 11, 0
+
+    .section .rodata
+    .p2align 3
+L_i64_0:
+    .quad 10000000001
+
+L_i64_1:
+    .quad 20000000002
+
+L_i64_2:
+    .quad 30000000003
+
+L_i64_3:
+    .quad 40000000004
+

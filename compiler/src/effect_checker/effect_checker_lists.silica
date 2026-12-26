@@ -21,6 +21,7 @@
    - SEQUENCE proc[mem(S)] must USE the same S as every List[T, S] and list primitive
      instantiation in that block (static alignment; not subeffecting).
    Compiler-known primitives: empty, prepend, remove_head, length, map, filter, reduce.
+   map and filter reach this checker as calls of generated functions: see list_builtin_instance_name.
 -}
 
 use parser_ast;
@@ -35,7 +36,9 @@ export extract_space_from_list_type_str/1;
 export extract_space_from_generic_instantiation/1;
 export mem_effects_from_fn_instantiation/3;
 export first_mem_space_from_effects/1;
-export check_list_mem_alignment_in_sequence/2;
+export check_list_mem_alignment_in_sequence/3;
+export list_builtin_instance_name/1;
+export mem_effects_for_list_builtin_instance/3;
 
 fn is_list_primitive_fn(name: string) -> boolean {
     case name of {
@@ -482,11 +485,83 @@ fn first_mem_space_from_effects(effects: List[{ name: string, parameter: string,
     }
 }
 
+{- map, filter and reduce are expanded before parsing (parser/list_map_expand) into calls of generated
+   functions named __silica_map_K, __silica_filter_K and __silica_reduce_K, K a decimal number. A call of
+   one reaches the effect checker as an ordinary call with no generic instantiation, so the memory space S
+   the builtin was instantiated with is read from the generated function's declaration: its first
+   parameter is the source list, List[T, S]. effect_checker_declarations@build_fn_env records mem(S) as
+   that function's effect, which makes a call of it need mem(S) of the enclosing sequence block and count
+   as a use of it, exactly as a call of fast_map[T, S] does. The loop function beside it
+   (__silica_map_K_run) is not an instance: the generated functions hold no sequence block and call only
+   the loop function and the map%... pieces, so nothing in them needs an effect. -}
+fn list_builtin_digits_to_end(s: string, i: int64) -> boolean {
+    case i >= length_bytes(s) of {
+        true -> true;
+        false -> {
+            c: string <- substring(s, i, i + 1);
+            case c == "0" or c == "1" or c == "2" or c == "3" or c == "4" or c == "5" or c == "6" or c == "7" or c == "8" or c == "9" of {
+                true -> list_builtin_digits_to_end(s, i + 1);
+                false -> false
+            }
+        }
+    }
+}
+
+{- builtin when name is __silica_<builtin>_K, otherwise the given other name. -}
+fn list_builtin_instance_name_or(name: string, builtin: string, otherwise: string) -> string {
+    prefix: string <- concat(concat("__silica_", builtin), "_");
+    n: int64 <- length_bytes(prefix);
+    case length_bytes(name) > n of {
+        false -> otherwise;
+        true -> case substring(name, 0, n) == prefix and list_builtin_digits_to_end(name, n) of {
+            true -> builtin;
+            false -> otherwise
+        }
+    }
+}
+
+{- The list builtin a generated function is an instance of ("map", "filter"), or "" for any other name.
+   This is the one list of the builtins that are expanded into generated functions. -}
+fn list_builtin_instance_name(name: string) -> string {
+    list_builtin_instance_name_or(name, "map", list_builtin_instance_name_or(name, "filter", list_builtin_instance_name_or(name, "reduce", "")))
+}
+
+{- mem(S) for the declaration of a generated list builtin instance, S read from the type of its first
+   parameter (the source list); empty for every other function. -}
+fn mem_effects_for_list_builtin_instance(fn_name: string, first_param_type: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    case length_bytes(list_builtin_instance_name(fn_name)) == 0 of {
+        true -> parser_ast@empty_effect_name_list();
+        false -> mem_effects_for_list_literal(first_param_type, location)
+    }
+}
+
+{- E3011 for a call of a generated list builtin instance whose space S (the mem(S) recorded for it in
+   fn_env) is not the space the sequence declares; the message names the builtin the program wrote. -}
+fn check_list_builtin_instance_alignment(name: string, location: { file: string, line: int64, column: int64, offset: int64 }, expected_space: string, fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    builtin: string <- list_builtin_instance_name(name);
+    case length_bytes(builtin) == 0 of {
+        true -> effect_checker_core@effect_check_ok();
+        false -> {
+            (found: boolean, instance_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) <- effect_checker_core@lookup_fn_effects(fn_env, name);
+            sp: string <- first_mem_space_from_effects(instance_effects);
+            case found == false or length_bytes(sp) == 0 or sp == expected_space of {
+                true -> effect_checker_core@effect_check_ok();
+                false -> effect_checker_core@effect_check_err(
+                    "E3011",
+                    location,
+                    concat("List primitive effect space mismatch for ", builtin),
+                    "sect9.3.3"
+                )
+            }
+        }
+    }
+}
+
 fn pattern_text_may_contain_list(pat: string) -> boolean {
     contains_list_prefix(pat)
 }
 
-fn check_alignment_at_expr(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+fn check_alignment_at_expr(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string, fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     case length_bytes(expected_space) == 0 of {
         true -> effect_checker_core@effect_check_ok();
         false -> {
@@ -531,7 +606,7 @@ fn check_alignment_at_expr(expr: { nodes: List[{ kind: int64, value: string, nam
                     false -> case node.kind == 4 of {
                         true -> {
                             case is_list_primitive_fn(node.name) of {
-                                false -> effect_checker_core@effect_check_ok();
+                                false -> check_list_builtin_instance_alignment(node.name, node.location, expected_space, fn_env);
                                 true -> {
                                     (ok3: boolean, sp3: string) <- extract_space_from_generic_instantiation(node.value);
                                     case ok3 of {
@@ -579,84 +654,84 @@ fn check_alignment_at_expr(expr: { nodes: List[{ kind: int64, value: string, nam
     }
 }
 
-fn check_list_mem_alignment_in_sequence(seq_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expanded_declared: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+fn check_list_mem_alignment_in_sequence(seq_expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expanded_declared: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     expected: string <- first_mem_space_from_effects(expanded_declared);
-    check_list_mem_alignment_walk(seq_expr, expected)
+    check_list_mem_alignment_walk(seq_expr, expected, fn_env)
 }
 
 {- Walk body + PRODUCES of a SEQUENCE; skip nested kind 11 (checked separately). -}
-fn check_list_mem_alignment_walk(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+fn check_list_mem_alignment_walk(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string, fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(expr);
     case node.kind == 11 of {
         true -> effect_checker_core@effect_check_ok();
         false -> {
-            at: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_alignment_at_expr(expr, expected_space);
+            at: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_alignment_at_expr(expr, expected_space, fn_env);
             case at.is_ok of {
                 false -> at;
-                true -> check_list_mem_alignment_children(expr, expected_space)
+                true -> check_list_mem_alignment_children(expr, expected_space, fn_env)
             }
         }
     }
 }
 
-fn check_list_mem_alignment_children(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+fn check_list_mem_alignment_children(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string, fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(expr);
     inner_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- parser_ast@expr_at(expr, node.inner);
     right_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- parser_ast@expr_at(expr, node.right_expr);
     case node.kind == 4 of {
         true -> {
-            r1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+            r1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
             case r1.is_ok of {
                 false -> r1;
-                true -> check_list_mem_alignment_walk(right_e, expected_space)
+                true -> check_list_mem_alignment_walk(right_e, expected_space, fn_env)
             }
         };
         false -> case node.kind == 3 of {
             true -> {
-                l3: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+                l3: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                 case l3.is_ok of {
                     false -> l3;
-                    true -> check_list_mem_alignment_walk(right_e, expected_space)
+                    true -> check_list_mem_alignment_walk(right_e, expected_space, fn_env)
                 }
             };
             false -> case node.kind == 6 of {
                 true -> {
-                    r_in: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+                    r_in: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                     case r_in.is_ok of {
                         false -> r_in;
-                        true -> check_list_mem_alignment_walk(right_e, expected_space)
+                        true -> check_list_mem_alignment_walk(right_e, expected_space, fn_env)
                     }
                 };
                 false -> case node.kind == 2 of {
-                    true -> check_list_mem_alignment_walk(inner_e, expected_space);
+                    true -> check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                     false -> case node.kind == 10 of {
                         true -> {
-                            t1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+                            t1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                             case t1.is_ok of {
                                 false -> t1;
-                                true -> check_list_mem_alignment_walk(right_e, expected_space)
+                                true -> check_list_mem_alignment_walk(right_e, expected_space, fn_env)
                             }
                         };
                         false -> case node.kind == 13 of {
                             true -> {
-                                cs: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+                                cs: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                                 case cs.is_ok of {
                                     false -> cs;
-                                    true -> check_case_branch_list_alignment(right_e, expected_space)
+                                    true -> check_case_branch_list_alignment(right_e, expected_space, fn_env)
                                 }
                             };
                             false -> case node.kind == 19 of {
                                 true -> {
-                                    i19: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+                                    i19: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                                     case i19.is_ok of {
                                         false -> i19;
-                                        true -> check_list_mem_alignment_walk(right_e, expected_space)
+                                        true -> check_list_mem_alignment_walk(right_e, expected_space, fn_env)
                                     }
                                 };
                                 false -> case node.kind == 20 of {
-                                    true -> check_list_mem_alignment_walk(inner_e, expected_space);
+                                    true -> check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                                     false -> case node.kind == 9 of {
-                                        true -> check_list_literal_chain_alignment(expr, expected_space);
+                                        true -> check_list_literal_chain_alignment(expr, expected_space, fn_env);
                                         false -> effect_checker_core@effect_check_ok()
                                     }
                                 }
@@ -670,33 +745,33 @@ fn check_list_mem_alignment_children(expr: { nodes: List[{ kind: int64, value: s
 }
 
 {- Right-nested tuple/list literal chain (kind 9 or 20 nodes). -}
-fn check_list_literal_chain_alignment(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+fn check_list_literal_chain_alignment(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string, fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(expr);
     inner_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- parser_ast@expr_at(expr, node.inner);
     right_e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- parser_ast@expr_at(expr, node.right_expr);
     case node.kind == 20 of {
         true -> {
-            at: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_alignment_at_expr(expr, expected_space);
+            at: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_alignment_at_expr(expr, expected_space, fn_env);
             case at.is_ok of {
                 false -> at;
-                true -> check_list_mem_alignment_walk(inner_e, expected_space)
+                true -> check_list_mem_alignment_walk(inner_e, expected_space, fn_env)
             }
         };
         false -> case node.kind == 9 of {
             true -> {
-                a1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+                a1: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                 case a1.is_ok of {
                     false -> a1;
-                    true -> check_list_literal_chain_alignment(right_e, expected_space)
+                    true -> check_list_literal_chain_alignment(right_e, expected_space, fn_env)
                 }
             };
-            false -> check_list_mem_alignment_walk(expr, expected_space)
+            false -> check_list_mem_alignment_walk(expr, expected_space, fn_env)
         }
     }
 }
 
 {- kind 17: branch list; inner = kind 18; right_expr = next 17 or dummy. -}
-fn check_case_branch_list_alignment(branches: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+fn check_case_branch_list_alignment(branches: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, expected_space: string, fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)]) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     case branches.root < 0 of {
         true -> effect_checker_core@effect_check_ok();
         false -> {
@@ -707,13 +782,13 @@ fn check_case_branch_list_alignment(branches: { nodes: List[{ kind: int64, value
                 true -> effect_checker_core@effect_check_ok();
                 false -> case node.kind == 17 of {
                     true -> {
-                        one: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space);
+                        one: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_list_mem_alignment_walk(inner_e, expected_space, fn_env);
                         case one.is_ok of {
                             false -> one;
-                            true -> check_case_branch_list_alignment(right_e, expected_space)
+                            true -> check_case_branch_list_alignment(right_e, expected_space, fn_env)
                         }
                     };
-                    false -> check_list_mem_alignment_walk(branches, expected_space)
+                    false -> check_list_mem_alignment_walk(branches, expected_space, fn_env)
                 }
             }
         }

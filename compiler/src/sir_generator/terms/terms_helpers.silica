@@ -97,11 +97,11 @@ export lookup_function_type_for_call_sir/2;
 export user_call_node_type/3;
 export sir_params_inner_from_func_type/1;
 export user_call_callee_sir_name/2;
-export user_call_expects_single_tuple_param/2;
 export user_call_first_arg_expected_type/3;
 export tuple_first_element_type/1;
 export tuple_rest_element_type/1;
 export tuple_rest_formals/1;
+export tuple_literal_ends_in_tuple/1;
 export extend_context_for_bind/3;
 export sir_case_extend_context_for_pattern/3;
 
@@ -676,13 +676,26 @@ fn user_call_node_type(context: { env: List[{ name: string, type_name: string, d
     }
 }
 
+// The element types of one tuple literal, as type_checker_tuple_decompose_helpers@infer_tuple_chain_elems
+// spells them: a node that continues the literal (parser value ",") adds its elements, a tuple literal
+// written as an element is one element with its own tuple type. `(1, (2, 3))` is (int64,(int64,int64)),
+// not the triple the walk gave until 2026-12-24: lowered with the triple, the literal was built as
+// three flat words where its reader, typed with the pair, took word 1 for the inner pair's address.
 fn sir_infer_tuple_chain(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> string {
     case type_checker_expressions_helpers@expr_kind(expr) == 9 of {
         true -> {
             first_type: string <- sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr));
-            rest: string <- sir_infer_tuple_chain(context, type_checker_expressions_helpers@expr_child_right(expr));
+            rest: string <- sir_infer_tuple_chain_rest(context, type_checker_expressions_helpers@expr_child_right(expr));
             concat(first_type, concat(",", rest))
         };
+        false -> sir_infer_expr_type(context, expr)
+    }
+}
+
+// The right child of a tuple literal's node: the rest of the same literal, or its last element.
+fn sir_infer_tuple_chain_rest(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> string {
+    case type_checker_expressions_helpers@expr_kind(expr) == 9 and type_checker_expressions_helpers@expr_value(expr) == "," of {
+        true -> sir_infer_tuple_chain(context, expr);
         false -> sir_infer_expr_type(context, expr)
     }
 }
@@ -1224,23 +1237,6 @@ fn is_ptr_len_pair_argument_type(t: string) -> boolean {
     }
 }
 
-fn user_call_expects_single_tuple_param(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, name: string) -> boolean {
-    func_type: string <- lookup_function_type_for_call_sir(context.env, name);
-    case length_bytes(func_type) == 0 of {
-        true -> false;
-        false -> {
-            params_inner: string <- sir_params_inner_from_func_type(func_type);
-            case length_bytes(params_inner) < 2 of {
-                true -> false;
-                false -> case substring(params_inner, 0, 1) == "(" and substring(params_inner, length_bytes(params_inner) - 1, length_bytes(params_inner)) == ")" of {
-                    true -> tuple_contains_comma(substring(params_inner, 1, length_bytes(params_inner) - 1));
-                    false -> false
-                }
-            }
-        }
-    }
-}
-
 fn spawn_ref_type_for_base(call_base: string) -> string {
     case call_base of {
         "spawn_device" -> "device_actor_ref";
@@ -1376,13 +1372,13 @@ fn expected_or_inferred_call_arg_type(context: { env: List[{ name: string, type_
     // `(atom, float64)` built a boxed float32 slot the callee read as a float64 word
     // (float64_addition/float_literal_in_tuple_argument). Placeholder
     // and nested formals keep the inferred type as before.
-    // It also takes any concrete tuple formal whose arity the inference got wrong: a tuple literal is
-    // the right-nested chain (a, (b, c)) of parser_ast, so `(:outer, (:pair, s))` -- a pair whose second
-    // element is a pair -- infers as the triple (atom, atom, string). Lowered with that type the caller
-    // built three flat words while the callee, typed (atom, (atom, string)), read word 1 as the pointer
-    // to the inner pair and faulted on the :pair atom
-    // (trials/compile_defects_nested_call_in_tuple_arg_addition/call_nested_two_deep).
-    tuple_literal_takes_formal: boolean <- type_checker_expressions_helpers@expr_kind(expr) == 9 and (formal_is_all_scalar_tuple_type(formal_type) or tuple_formal_fixes_arity(formal_type, inferred));
+    // It also takes any concrete tuple formal when its last element is a tuple literal, `(:outer,
+    // (:pair, s))` against (atom, (atom, string)): until 2026-12-24 the inference flattened such a
+    // literal to the triple (atom, atom, string), and lowered with that the caller built three flat
+    // words while the callee read word 1 as the pointer to the inner pair
+    // (trials/compile_defects_nested_call_in_tuple_arg_addition/call_nested_two_deep). The inference
+    // now gives the pair of a pair; the formal is kept for these so that they lower as they did.
+    tuple_literal_takes_formal: boolean <- type_checker_expressions_helpers@expr_kind(expr) == 9 and (formal_is_all_scalar_tuple_type(formal_type) or tuple_formal_fixes_arity(formal_type, inferred, tuple_literal_ends_in_tuple(expr)));
     // A record literal argument (kind 21) likewise takes an all-scalar record formal: `{ x: 3.5 }`
     // against `{ x: float32 }` must build a float32 field, not the float64 default.
     // The formal must also have the literal's field count (the type checker matched the two).
@@ -1463,16 +1459,43 @@ fn formal_is_all_scalar_record_type(t: string) -> boolean {
 }
 
 // A tuple formal (not a sum) with no type parameter or lifetime name in it (no identifier starting
-// with an upper-case letter) whose top-level arity differs from the inferred tuple's: the inference
-// flattened a nested tuple literal in last position, and the formal, which the type checker matched
-// the literal against, has the true shape.
-fn tuple_formal_fixes_arity(formal: string, inferred: string) -> boolean {
+// with an upper-case letter) for a tuple literal whose last element is itself a tuple literal: the
+// literal is lowered with the formal, which the type checker matched it against. This is the set of
+// arguments that took the formal while the inference flattened such a literal (the formal's arity then
+// differed from the inferred one, which is how they were recognised); the inference now gives the
+// literal's own shape, so the literal is asked directly and these arguments lower as they did. An
+// arity that still differs keeps the formal as well.
+fn tuple_formal_fixes_arity(formal: string, inferred: string, ends_in_tuple: boolean) -> boolean {
     is_tuple: boolean <- length_bytes(formal) >= 2 and substring(formal, 0, 1) == "(" and substring(formal, length_bytes(formal) - 1, length_bytes(formal)) == ")";
     inferred_tuple: boolean <- length_bytes(inferred) >= 2 and substring(inferred, 0, 1) == "(";
     case is_tuple and inferred_tuple and formal_is_one_tuple(formal) and type_text_has_upper_name(formal, 0, true) == false of {
-        true -> tuple_top_level_arity(formal) != tuple_top_level_arity(inferred);
+        true -> ends_in_tuple or tuple_top_level_arity(formal) != tuple_top_level_arity(inferred);
         false -> false
     }
+}
+
+// `right` is the right child of a tuple literal's node: follow the continuation nodes (parser value
+// ",") to the literal's last element and say whether that element is itself a tuple literal.
+// tuple_literal_ends_in_tuple asks it of a literal: `(a, (b, c))` and `(a, b, (c, d))` yes, `(a, b, c)`
+// and `((a, b), c)` no. That is the one case where the tuple_make chain a literal lowers to has the
+// same shape as a longer flat literal's.
+fn tuple_chain_ends_in_tuple(right: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    case type_checker_expressions_helpers@expr_kind(right) == 9 and type_checker_expressions_helpers@expr_value(right) == "," of {
+        true -> tuple_chain_ends_in_tuple(type_checker_expressions_helpers@expr_child_right(right));
+        false -> element_is_tuple_literal(right)
+    }
+}
+
+fn element_is_tuple_literal(e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    case type_checker_expressions_helpers@expr_kind(e) of {
+        9 -> true;
+        2 -> element_is_tuple_literal(type_checker_expressions_helpers@expr_child_inner(e));
+        _: int64 -> false
+    }
+}
+
+fn tuple_literal_ends_in_tuple(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    type_checker_expressions_helpers@expr_kind(expr) == 9 and tuple_chain_ends_in_tuple(type_checker_expressions_helpers@expr_child_right(expr))
 }
 
 // `(a, b)` and not `(a, b) | (c, d)`: the opening parenthesis closes at the end of the text.

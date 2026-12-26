@@ -117,34 +117,42 @@ fn check_tuple_literal_inline_plain(expr: { nodes: List[{ kind: int64, value: st
                         // carries it in that `rec`'s place (unfold_outer_rec).
                         whole_surf: string <- type_checker_expressions_helpers@expect_surf(context, expected_type);
                         inner: string <- substring(whole_surf, 1, length_bytes(whole_surf) - 1);
-                        comma_pos: int64 <- case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_inner(expr)) == 9 of {
-                            true -> tuple_find_last_top_level_comma(inner);
-                            false -> tuple_find_top_level_comma(inner, 0)
-                        };
-                        first_type_raw: string <- substring(inner, 0, comma_pos);
-                        first_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(first_type_raw), whole_surf);
-                        first_type_wrapped: string <- case tuple_find_top_level_comma(first_type, 0) < length_bytes(first_type) of {
-                            true -> concat(concat("(", first_type), ")");
-                            false -> first_type
-                        };
+                        // The parser builds `(a, b, c)` as kind 9 { inner: a, right_expr: kind 9 { inner: b,
+                        // right_expr: c } }; the node that continues the same literal carries the value ","
+                        // (constraint_extract_expr_lits@extract_tuple_elements_tail), a tuple literal written
+                        // as an element, `(a, (b, c))`, does not. `inner` is therefore always the literal's
+                        // first element and is checked against the type's first element; right_expr is either
+                        // the continuation, checked against the tuple of the type's remaining elements, or
+                        // the literal's last element, checked against the type's last element. The two must
+                        // agree on which it is (spec §4.2.2: a tuple type is (T1, ..., Tn), never flattened
+                        // or regrouped; formal verification spec §4.1): before this the remaining types were
+                        // regrouped to fit, so `(1, 2, 3)` was accepted for `(int64, (int64, int64))` and
+                        // `(1, (2, 3))` or `((1, 2), 3)` for `(int64, int64, int64)`.
+                        comma_pos: int64 <- tuple_find_top_level_comma(inner, 0);
+                        first_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(substring(inner, 0, comma_pos)), whole_surf);
                         rest_start: int64 <- comma_pos + 1;
-                        second_type_raw: string <- case rest_start < length_bytes(inner) of {
+                        rest_type_raw: string <- case rest_start < length_bytes(inner) of {
                             true -> substring(inner, rest_start, length_bytes(inner));
                             false -> ""
                         };
-                        second_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(second_type_raw), whole_surf);
-                        second_type_wrapped: string <- case tuple_find_top_level_comma(second_type, 0) < length_bytes(second_type) of {
-                            true -> concat(concat("(", second_type), ")");
-                            false -> second_type
-                        };
-                        first_expect: string <- tuple_elem_type_for_check(first_type_wrapped);
-                        second_expect: string <- tuple_elem_type_for_check(second_type_wrapped);
-                        (first_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), first_expect, context, world);
+                        rest_type: string <- type_checker_recursive_tuples@unfold_outer_rec(tuple_trim_leading(rest_type_raw), whole_surf);
+                        // More than one element type remains after the first.
+                        rest_many: boolean <- tuple_find_top_level_comma(rest_type, 0) < length_bytes(rest_type);
+                        (first_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_inner(expr), tuple_elem_type_for_check(first_type), context, world);
                         case first_result.is_ok of {
                             false -> first_result;
-                            true -> {
-                                (second_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), second_expect, context, world);
-                                second_result
+                            true -> case tuple_literal_continues(type_checker_expressions_helpers@expr_child_right(expr)) == rest_many of {
+                                // The literal continues where the type has one element left, or ends where the
+                                // type has more: the element counts differ at this level (E2005).
+                                false -> type_checker_recursive_tuples@product_intro_count_error(type_checker_expressions_helpers@expr_loc(type_checker_expressions_helpers@expr_child_right(expr)), whole_surf);
+                                true -> {
+                                    second_expect: string <- case rest_many of {
+                                        true -> concat(concat("(", rest_type), ")");
+                                        false -> tuple_elem_type_for_check(rest_type)
+                                    };
+                                    (second_result, _) <- check_surface(type_checker_expressions_helpers@expr_child_right(expr), second_expect, context, world);
+                                    second_result
+                                }
                             }
                         }
                     };
@@ -154,6 +162,13 @@ fn check_tuple_literal_inline_plain(expr: { nodes: List[{ kind: int64, value: st
             }
         }
     }
+}
+
+// True when `e` is the node that continues a tuple literal past its first element (the `b, c` of
+// `(a, b, c)`), false when it is an element of its own, a nested tuple literal `(b, c)` included. The
+// parser marks the continuation with the value "," (constraint_extract_expr_lits@extract_tuple_elements_tail).
+fn tuple_literal_continues(e: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> boolean {
+    type_checker_expressions_helpers@expr_kind(e) == 9 and type_checker_expressions_helpers@expr_value(e) == ","
 }
 
 fn tuple_trim_leading(s: string) -> string {
@@ -206,49 +221,6 @@ fn tc_tuple_find_top_level_comma_from(s: string, i: int64, paren: int64, brace: 
                                             false -> tc_tuple_find_top_level_comma_from(s, i + 1, paren, brace, bracket)
                                         };
                                         false -> tc_tuple_find_top_level_comma_from(s, i + 1, paren, brace, bracket)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Find last comma at top level (over paren/brace/bracket). For right-nested (a,(b,c)),
-// inner has type (A,B), right_expr has type C; record/list components must not confuse the split.
-fn tuple_find_last_top_level_comma(s: string) -> int64 {
-    tc_tuple_find_last_top_level_comma_from(s, 0, 0, 0, 0, -1)
-}
-
-fn tc_tuple_find_last_top_level_comma_from(s: string, i: int64, paren: int64, brace: int64, bracket: int64, last: int64) -> int64 {
-    case i >= length_bytes(s) of {
-        true -> case last < 0 of { true -> length_bytes(s); false -> last };
-        false -> {
-            c: string <- substring(s, i, i + 1);
-            case c == "(" of {
-                true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren + 1, brace, bracket, last);
-                false -> case c == ")" of {
-                    true -> case paren <= 0 and brace == 0 and bracket == 0 of {
-                        true -> case last < 0 of { true -> length_bytes(s); false -> last };
-                        false -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren - 1, brace, bracket, last)
-                    };
-                    false -> case c == "{" of {
-                        true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace + 1, bracket, last);
-                        false -> case c == "}" of {
-                            true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace - 1, bracket, last);
-                            false -> case c == "[" of {
-                                true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket + 1, last);
-                                false -> case c == "]" of {
-                                    true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket - 1, last);
-                                    false -> case c == "," of {
-                                        true -> case paren == 0 and brace == 0 and bracket == 0 of {
-                                            true -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket, i);
-                                            false -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket, last)
-                                        };
-                                        false -> tc_tuple_find_last_top_level_comma_from(s, i + 1, paren, brace, bracket, last)
                                     }
                                 }
                             }

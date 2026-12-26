@@ -62,7 +62,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | --- | --- | --- | --- |
 | [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
 | [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | 5 of 8 done |
-| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 5 of 13 done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 7 of 13 done |
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
@@ -91,7 +91,7 @@ Chunks are not ranked; any can be taken up. The open work the roadmap records, m
 2. Close the ESP32-S3 board gap from chunk 2: decide on acquire mode 2 and add the missing board trial.
 3. Finish chunk 10: `panic`, `register` / `whereis` / `unregister`, the `shutdown` time limit, and the exit-report
    ordering race.
-4. Chunk 3: build list `filter` and `reduce` (`map` and `fast_map` are delivered), and finish the chunk's other open items.
+4. Chunk 3: build list `reduce` (`map`, `fast_map`, `filter` and `fast_filter` are delivered), and finish the chunk's other open items.
 5. Chunk 12: re-creation of composite foreign values.
 6. Chunk 9: many-connection and malformed-packet trials.
 7. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
@@ -265,11 +265,11 @@ path. The ESP32-S3 and the hosted paths meet this; the board gap items remain.
 ### Chunk 3: Immutable lists: map, filter, reduce
 
 **Goal.** `map`, `list_filter` and `list_reduce` over immutable lists, with region-backed chunked storage and
-Collectable elements. `map` is delivered, together with `fast_map`, its vector-unit form; `list_filter` and
-`list_reduce` are open.
+Collectable elements. `map` is delivered, together with `fast_map`, its vector-unit form, and so is `filter`, with `fast_filter`;
+`list_reduce` is open.
 
-**Status (2026-12-25).** Partly done. `map` and `fast_map` are delivered and available to programs; `filter` and `reduce`
-are not. An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong: there is no `list_map`
+**Status (2026-12-25).** Partly done. `map`, `fast_map`, `filter` and `fast_filter` are delivered and available to programs; `reduce`
+is not. An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong: there is no `list_map`
 builtin, the builtin is called `map`, and there is no `list_filter` or `list_reduce` builtin in the type checker and no
 such trial under `trials/list_addition`.
 
@@ -287,24 +287,34 @@ such trial under `trials/list_addition`.
   elsewhere); the specification states it in §5.6.4, "Overflow on the ESP32-S3". The ESP32-S3 `fast_map` passes its trials on the physical ESP32-S3 boards (2026-12-25). The STM32 Nucleo is **not
   applicable**: its processor has no vector unit, so its rejecting `fast_map` is correct and does not count against
   closing this chunk. The UEFI PC target still rejects `fast_map` (open item below).
+- `filter[T, S](xs, f)`, which keeps, in order, the elements for which `f` returns true, for any element type and any
+  function value, on every target (an in-place scalar loop, like `map`); and `fast_filter[T, S](xs, f)`, its
+  vector-unit form: the test runs for a whole 16-byte chunk at a time and the kept lanes are copied to the result.
+  `fast_filter` is delivered on the same four targets as `fast_map` (NEON, SSE2, and the ESP32-S3 for 8-, 16- and 32-bit
+  integer elements) with the same limits, and the STM32 Nucleo is **not applicable** (no vector unit), as for `fast_map`.
+  The UEFI PC target rejects it. Measurements are not yet recorded.
 - Trials: the `map` trials are `list_map_*` in `trials/list_addition`; the `fast_map` trials are in
   `trials/list_fast_map_addition` (the hosts), `trials/list_fast_map_narrow_addition` (the hosts and the ESP32-S3) and
   `trials/list_fast_map_esp32s3_saturation_addition` (the ESP32-S3 only); the compile-failure trials are
   `list_map_errors_trial`, `list_fast_map_errors_trial` and `fast_map_unsupported_target_trial` in
-  `trials/error_enforcement_addition`. They pass on the Mac, Linux AArch64 and Linux x86-64. The `map` trials also pass
+  `trials/error_enforcement_addition`. The `filter` trials are `list_filter_*` in `trials/list_addition`; the `fast_filter`
+  trials are `trials/list_fast_filter_addition` and `trials/list_fast_filter_narrow_addition`, and the compile-failure
+  trials are `list_fast_filter_errors_trial` and `fast_filter_unsupported_target_trial` in `trials/error_enforcement_addition`. They pass on the Mac, Linux AArch64 and Linux x86-64. The `map` trials also pass
   on the ESP32-S3 and Nucleo boards (apart from a few too large for the boards' memory, which are skipped there) and on the UEFI target in QEMU.
+- `map` and `filter` follow the rule of `prepend` and `fast_map`: a call needs `mem(S)` of the enclosing
+  `sequence proc[...]` block. A call in a sequence without it is E3002, a call outside any sequence is E3001, a call
+  whose space differs from the sequence's first declared `mem` space is E3011, and a sequence that declares `mem(S)` only
+  for a `map` or `filter` call is accepted. A type error in a `map` call names `map`, not a generated helper function.
 - A benchmark of `map` and `fast_map`, with its method and results, in `benchmarking/list_map/`.
 - Element trials for records, sums and tuples: `list_of_record_sum_elements`, `list_of_tuple_literals`,
   `list_at_record_elem`. E3011 is registered.
 
 **Open work.**
-- `filter` and `reduce`: no builtin and no trial (TODO M1 to M3).
+- `reduce`: no builtin and no trial (TODO M1 to M3).
 - `fast_map` to a different element type.
-- A `fast_map` lowering for the UEFI target.
+- A `fast_map` and `fast_filter` lowering for the UEFI target.
 - Negative trials for unsupported element shapes.
 - The closing audit against the specification.
-- Known limit: a type error in a `map` call names the generated helper function, not `map`.
-- Known limit: `map` does not require `mem(S)` of the sequence that calls it.
 - Known limit: on a board, a `map` result must fit in one block of the actor's memory.
 
 **Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3.
@@ -683,13 +693,13 @@ Nucleo has no vector unit.
 - Another space is an assembler error naming the board. Atomic reads and writes get a barrier (`memw` on the ESP32-S3,
   `dmb sy` on the Nucleo).
 - Trials: `memory_space_esp32s3_addition`, `memory_space_nucleo_addition`.
-- Vector instructions: on the ESP32-S3 they are used by `fast_map` for 8-, 16- and 32-bit integer elements
+- Vector instructions: on the ESP32-S3 they are used by `fast_map` and `fast_filter` for 8-, 16- and 32-bit integer elements
   ([chunk 3](#chunk-3)), which passes its trials on the physical ESP32-S3 boards (2026-12-25); the Nucleo's Cortex-M4 has no vector unit, so the item is not applicable there.
 - §21 feature detection through `get_core_capabilities`: real capability flags on the Mac and Linux, an empty list on the
   ESP32-S3.
 
 **Open work.**
-- Vector instructions on the raw x86-64 UEFI path: it has SSE2 but no `fast_map` lowering yet, and rejects it with E2220
+- Vector instructions on the raw x86-64 UEFI path: it has SSE2 but no `fast_map` lowering yet, and rejects it (and `fast_filter`) with E2220
   ([chunk 3](#chunk-3)). Not started.
 - MTE: not started. There is no tag instruction anywhere; the string helpers use software bounds checking in its place
   (§21.3).
