@@ -62,7 +62,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | --- | --- | --- | --- |
 | [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
 | [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | 5 of 8 done |
-| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 7 of 13 done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 9 of 12 done |
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
@@ -275,8 +275,9 @@ such trial under `trials/list_addition`.
 
 **Delivered.**
 - `map[T, U, S](xs, f)`, and `map[T, S](xs, f)` when the result element type is T. It applies any function to one
-  element at a time, first element first, on every target. It builds its result in one block, filled first element to
-  last.
+  element at a time, first element first, on every target. It builds its result filled first element to last: in one block on the hosts, and on the raw board targets (ESP32-S3_raw,
+  STM32-L476RG_raw) from several frame blocks, so a `map` or `filter` result no longer has to fit in one contiguous block of the
+  actor's memory.
 - `fast_map[T, S](xs, f)`, which runs a visible, straight-line arithmetic, compare and select function on the
   processor's vector unit, on four targets: NEON on Apple Silicon and Linux AArch64, SSE2 on Linux x86-64, and the
   ESP32-S3's vector instructions for 8-, 16- and 32-bit integer elements. It handles a 16-byte chunk of elements per
@@ -308,14 +309,24 @@ such trial under `trials/list_addition`.
 - A benchmark of `map` and `fast_map`, with its method and results, in `benchmarking/list_map/`.
 - Element trials for records, sums and tuples: `list_of_record_sum_elements`, `list_of_tuple_literals`,
   `list_at_record_elem`. E3011 is registered.
+- Boards: the result of a scalar `map` or `filter` on ESP32-S3_raw and STM32-L476RG_raw is built from several frame blocks
+  and no longer has to fit in one block of the actor's memory (STM32: pieces of 896 bytes; ESP32-S3: 1920 bytes). `fast_map` and
+  `fast_filter` on the ESP32-S3 still need one block. Trials: `list_map_multi_block_int64`, `list_map_multi_block_int8`,
+  `list_map_block_boundary_sizes`, `list_map_multi_block_record_result` and `list_filter_multi_block` in `trials/list_addition`.
+- Element-type rejection: a `List` whose element type is not the type of a value (`discard`, an effect) is E2023 at the
+  declaration or the builtin call. Negative trials: `list_element_errors_trial` in `trials/error_enforcement_addition`; accepted
+  element shapes: `list_of_function_values`, `list_map_function_value_elements`, `list_of_actor_refs`, `list_of_float16`,
+  `list_of_char`, `list_of_unit`, and `list_of_untagged_tuple_sum` in `trials/list_untagged_tuple_sum_element_addition`.
 
 **Open work.**
 - `reduce`: no builtin and no trial (TODO M1 to M3).
-- `fast_map` to a different element type.
 - A `fast_map` and `fast_filter` lowering for the UEFI target.
-- Negative trials for unsupported element shapes.
 - The closing audit against the specification.
-- Known limit: on a board, a `map` result must fit in one block of the actor's memory.
+
+**Decided against (2026-12-26).** `fast_map` to a different element type. `fast_map[T, S]` returns the element type it
+is given: with no type conversions in the language, a function that runs on the vector unit could only pick between
+constants of the other type, and a list is to be given the right element type to begin with. `map[T, U, S]`, which
+applies any function, is the one to use for a result of another type.
 
 **Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3.
 
