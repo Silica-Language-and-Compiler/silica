@@ -7,6 +7,8 @@ Compile-failure trials for the NEON direct vector functions on the compilers tha
 | `neon_vector_unsupported_nested_calls` | `neon_ram_add_int32x4(neon_ram_broadcast_int32x4(1), neon_ram_broadcast_int32x4(2))` in one function; the golden names the outer function (a guess: the reported function may be an inner `neon_ram_broadcast_int32x4`) |
 | `neon_vector_unsupported_single_call` | one call, `neon_ram_broadcast_int32x4(1)`, so the reported function name is unambiguous |
 | `neon_vector_unsupported_load_list` | one memory function, `neon_load_list_int32x4(xs)` in a function `load`: the memory functions are rejected like the arithmetic ones (goldens are guesses derived from the `single_call` goldens: same text with the function name, the vector function name and the position changed) |
+| `neon_vector_unsupported_register_map` | one whole loop, `neon_register_map_buffer_int32x4` with a literal kernel, in a function `run`: the register forms are rejected like the value functions (goldens are guesses: the same text with the loop name, the function `run` and the positions; which function and prim the pre-emit check names for a literal kernel is not known) |
+| `neon_vector_unsupported_register_fused` | one fused function, `neon_register_add_buffers_int32x4`, in a function `run` (goldens are guesses, as above) |
 
 Per target, the text after "`neon_...` is a NEON function and":
 

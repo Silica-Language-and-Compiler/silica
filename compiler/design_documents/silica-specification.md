@@ -214,7 +214,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E1081 | Parser: a malformed `carried_on` declaration | §16.4.9 |
 | E1082, E4027 to E4029, E4035, E4050, E4051 | `inline_fn` | §3.4.1.2 |
 | E1083, E4052 to E4058 | `con_time_fn` | §3.4.1.3 |
-| E4059 | List `fast_map` and `fast_filter`: the function is not visible or not lane-pure | §5.6.4, §5.6.6 |
+| E4059 | List `fast_map` and `fast_filter`: the function is not visible or not lane-pure; a direct vector whole-loop function: the function passed cannot be a kernel | §5.6.4, §5.6.6, §21.2.8 |
 | E2000 to E2023 | Type checker: types, names, arity, literals, operators, declarations, collections | §10.3, §20.1.4 |
 | E2090 to E2095 | Supervisor and FailureReporter traits, child specifications | §15.4.13.1, §15.4.13.2, §15.4.13.4 |
 | E2091, E2007, E2005, E2003 | Actor built-ins: placement, spawn names, argument rules | §15.1.1.3 |
@@ -225,7 +225,7 @@ A code identifies one rule. The first digits give the phase that reports it. Eac
 | E2201 to E2217, E2239 | Device descriptions, peek and poke, device modules | §9.2.2.1 to §9.2.2.3, W2201 in §9.2.2.3 |
 | E2219, E2223 to E2227, E2230 to E2233 | Device actors: placement, spawn, messaging, module names | §9.2.2.1, §9.2.2.4 |
 | E2220 to E2222, E2226, E2227 | Board pin built-ins; E2220 also for every device construct (device prims, `:device` child specs, `register_rwr`, device types and descriptions) on a hosted target, file I/O on a target without a file system, and `fast_map` or `fast_filter` on a target without a lowering, or on the ESP32-S3 for a 64-bit or floating-point element type, a multiplication over 32-bit elements or a kernel deeper than four values (§5.6.4, §5.6.6), and a direct vector function of an instruction set the target lacks (§21.2) | §9.2.2.5, §9.2.2, §5.2, §21.2 |
-| E2228, E2229, E2234 | Direct vector functions: a vector type inside a tuple, record, sum or function type, or as a list element (never allowed); a lane index that is not an integer literal in range; a function name of a set that has no such instruction or lanes | §4.7, §21.2 |
+| E2228, E2229, E2234 | Direct vector functions: a vector type inside a tuple, record, sum or function type, or as a list element (never allowed); a lane index that is not an integer literal in range; a function name of a set that has no such instruction or lanes; a bare unmarked name; a `register_` kernel operation outside a kernel | §4.7, §21.2 |
 | E2235, E2237, E2238, E2240, E2244 | Registry names, call and cast targets, program arguments | §20.3.1, §16.1, §16.2.6, §5.4.1 |
 | E2300 to E2302, E2311 | Region lifetime and move checks | §12.1.4, §26.3.8 |
 | E2313, E2314, E2323 to E2328 | Buffer lengths (including the length argument of a buffer parameter, §4.4.4, and the count of an allocation bound to a literal-length type, §12.3.3: E2327, E2328), offsets, views; E2326 is a view passed to foreign code | §4.4.4, §12.3.3, §22.3.8, §26.3.6 |
@@ -3680,7 +3680,7 @@ The core an actor is spawned on is the core it is pinned to for its whole life, 
 
 ### 4.7 SIMD Vector Types
 
-A program may call a chip's 128-bit vector instructions directly, through vector value types and functions, one function for one processor instruction (§21.2). The functions that take and return vector values carry the marker `ram_` after the set prefix (`neon_ram_add_int32x4`: the vector is held in memory); the forms that keep the work in the vector registers carry `register_` and are being added. The vector types are per instruction set. They are not generic, they have no marker traits, and there is no mask or predicate type.
+A program may call a chip's 128-bit vector instructions directly, through vector value types and functions, one function for one processor instruction (§21.2). The functions that take and return vector values carry the marker `ram_` after the set prefix (`neon_ram_add_int32x4`: the vector is held in memory); the forms that keep the work in the vector registers carry `register_` (§21.2.8). The vector types are per instruction set. They are not generic, they have no marker traits, and there is no mask or predicate type.
 
 **Implementation status (2026-12-26).** Written, not yet verified by trials. Implemented in the compilers on the branch `direct-vector-functions` for three instruction sets: NEON (`apple_silicon_mac`, `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`). The trials are written: `trials/neon_vector_addition`, `trials/sse2_vector_addition`, `trials/pie_vector_addition` and, in `trials/error_enforcement_addition`, `direct_vector_errors_trial`, `neon_vector_errors_trial`, `sse2_vector_errors_trial`, `pie_vector_errors_trial` and the three `*_vector_unsupported_target_trial` directories (their `.golden_fail` files are guesses to be re-derived from the next compiler run after the `ram_` rename). Design: `direct_vector_functions_design.md`. The names `Vec128Int32`, `Vec64Int8`, `Pred`, the marker traits `Vec128Element` and `VecElement`, and the modules `arch.neon` and `arch.sve` that earlier drafts of this section and §21 described were never implemented and are not part of the language.
 
@@ -4036,6 +4036,8 @@ fn fast_map[ElementType, Space](list: List[ElementType, Space], f: fn(ElementTyp
 `fast_map[T, S](xs, f)` returns a new list whose i-th element is `f` applied to the i-th element of `xs`, in order. The source list is unchanged (lists are persistent). Like `prepend`, `fast_map` allocates, so it is used inside a `sequence proc[mem(<space>)]` block. The result element type is the source element type: `f` has the type `fn(T) -> T`.
 
 `fast_map` runs `f` on the processor's vector unit, one list chunk at a time (a chunk holds 16 bytes of elements, so one chunk is one vector operation: 2 x 64-bit, 4 x 32-bit, 8 x 16-bit or 16 x 8-bit lanes). There is never a fallback to an element-by-element call. The rules that follow make that possible.
+
+**`fast_map` and the `register_` whole-loop functions.** `fast_map` works on lists, and the compiler picks the instructions: the program is the same on every target that has a lowering. The direct vector `register_` whole-loop functions (§21.2.8, `<set>_register_map_buffer_<lanes>`) work on buffers, and the programmer names the exact instructions: the program is tied to one chip family.
 
 **`map` and `fast_map` compared.** Both build a new list from a list and a function. They differ in what the function may be, in the element types, and in how the function is applied. `map` is §5.6.5.
 
@@ -14021,7 +14023,7 @@ A direct vector function stands for exactly one processor instruction on a 128-b
                                                   pie_ram_add_int16x8(a, b)
 ```
 
-`<set>` is `neon`, `sse2` or `pie`. **`ram_` is the marker of a function that takes and returns vector values held in memory.** Every vector function name carries exactly one marker, which says where the vector lives: `ram_` (a vector value in memory) or `register_` (the work stays in the vector registers; these forms are being added and are not specified here yet). The five memory functions and the vector type names carry no marker, and a bare name such as `neon_add_int8x16` is not a function. `<operation>` is one of `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, `insert`, `extract`, and the five memory operations `load_buffer`, `store_buffer`, `load_list`, `drop_list` and `to_list` (§21.2.5), which are written `<set>_<operation>_<lane type>x<lane count>` without the marker. `<lane type>x<lane count>` is `int8x16`, `int16x8`, `int32x4`, `int64x2`, `uint8x16`, `uint16x8`, `uint32x4` or `uint64x2`. A function is a builtin: it is called unqualified, it needs no effect (except a memory function, which carries the `mem(S)` effect of the buffer or list it works on, §21.2.5), and the rule of §19.3.3 (E2020) applies to a program function that shares its name. A function exists only where the set has that one instruction; **no function is ever lowered to scalar code, and no function is ever lowered to another instruction set.**
+`<set>` is `neon`, `sse2` or `pie`. **`ram_` is the marker of a function that takes and returns vector values held in memory.** Every vector function name carries exactly one marker, which says where the vector lives: `ram_` (a vector value in memory) or `register_` (the work stays in the vector registers; the whole-loop functions, the fused functions and the kernel operations, §21.2.8). The five memory functions and the vector type names carry no marker, and a bare name such as `neon_add_int8x16` is not a function. `<operation>` is one of `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, `insert`, `extract`, and the five memory operations `load_buffer`, `store_buffer`, `load_list`, `drop_list` and `to_list` (§21.2.5), which are written `<set>_<operation>_<lane type>x<lane count>` without the marker. `<lane type>x<lane count>` is `int8x16`, `int16x8`, `int32x4`, `int64x2`, `uint8x16`, `uint16x8`, `uint32x4` or `uint64x2`. A function is a builtin: it is called unqualified, it needs no effect (except a memory function, which carries the `mem(S)` effect of the buffer or list it works on, §21.2.5), and the rule of §19.3.3 (E2020) applies to a program function that shares its name. A function exists only where the set has that one instruction; **no function is ever lowered to scalar code, and no function is ever lowered to another instruction set.**
 
 | Indicator | Instruction set | Compilers that lower it |
 | --- | --- | --- |
@@ -14154,12 +14156,77 @@ A direct vector function is not allowed in the function of a `fast_map`, `fast_f
 - Floating-point lanes (`float32x4`, `float64x2`); PIE unsigned lanes.
 - Vector literals and a constructor from all lanes.
 - Vectors inside tuples, records, actor state and messages (E2228 today; planned next). A vector as the element type of a list is refused by design and is not on this list (§4.7.3).
-- On the ESP32-S3, the chip's aligned 128-bit load and store used where a buffer or list position is found to be 16-byte aligned (the loads and stores are moves in units of the lane width today).
+- On the ESP32-S3, the chip's aligned 128-bit load and store used by the **memory functions** where a buffer or list position is found to be 16-byte aligned (the memory functions are moves in units of the lane width today; the `register_` forms of §21.2.8 do use the aligned access when their addresses are aligned).
 - `to_list` on the boards makes its result in one frame block; a result in several blocks, as `map` makes it, is not implemented.
 - A list builder filled a vector at a time, and a function that maps a list through a program function from vector to vector.
 - Memory functions on a buffer or view of the `atomic` or `device` space (E2003), and with a memory operand that is not a typed name.
-- Vector values held in vector registers across operations (today each value is a 16-byte block in the frame).
+- Vector values held in vector registers outside a kernel (a vector register class, vector arguments in registers, vectors kept between statements): today every `ram_` value is a 16-byte block in the frame. Inside a kernel (§21.2.8) the values are in registers.
+- A reducing whole-loop function (`<set>_register_reduce_buffer_<lanes>`): designed, not implemented, not a name (E2007).
+- Whole-loop functions over lists (the `register_` forms take buffers).
+- Kernel operations that change the lane type (widening, narrowing).
 - Further instructions (shifts, widening and narrowing, pairwise and across-lane adds, shuffles, table lookups, absolute value, negate, and others), and the startup check that stops a program using an instruction set the chip lacks.
+
+#### 21.2.8 Register Forms: Kernels, Fused Functions and Whole-Loop Functions
+
+**Status (2026-12-26): written, not yet verified by trials** (the trials are written: `trials/<set>_vector_register_addition` and `trials/error_enforcement_addition/<set>_vector_register_errors_trial` for `<set>` in `neon`, `sse2`, `pie`). Design and reasons: `direct_vector_functions_design.md` §14. Guide: `docs/direct-vector-functions.md` ("Whole loops over buffers", "One operation between buffers").
+
+**Naming.** Every vector function name carries exactly one marker after the set prefix: `ram_` (the vector value is held in memory, §21.2.1 to §21.2.5) or `register_` (the work stays in the vector registers). The `register_` names are of three kinds:
+
+```
+<set>_register_<operation>_<lanes>                  a kernel operation (inside a kernel only)
+<set>_register_<operation>_buffers_<lanes>          a fused function
+<set>_register_map_buffer_<lanes>                   a whole-loop function
+<set>_register_map2_buffer_<lanes>                  a whole-loop function over two sources
+```
+
+A bare name without a marker (`neon_add_int8x16`) is not a function (E2234, which names both marked forms). The memory functions and the vector type names carry no marker.
+
+**Fused functions.** `<set>_register_<operation>_buffers_<lanes>(out, oi, a, ai, b, bi)` returns `atom`; `<set>_register_not_buffers_<lanes>(out, oi, a, ai)` (NEON and PIE; SSE2 has no `not`). A fused function exists for each two-operand operation (`add`, `subtract`, `multiply`, `and`, `or`, `xor`, `andnot` on SSE2, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`) wherever the `ram_` function exists in that set and lane type; any other name of this shape is E2234. `out`, `a` and `b` are buffers or buffer views whose element type is the lane type, exactly; `oi`, `ai`, `bi` are `int64` element indexes. It applies the one instruction to the lanes of `a` from element `ai` and of `b` from element `bi` and stores the result in `out` from element `oi`. The three ranges are checked as for `load_buffer` (`count >= lanes` and `index <= count - lanes`, unsigned, so a negative index fails), **all before anything is written**; a failure is the out-of-range failure of `read_buf` (`:buf_bounds`; in `main` the abort with status 71). `out` may be `a` or `b`: both operands are loaded before the store, so any overlap gives the result of the operands as they were. Effect: `mem(S)` of each buffer's space. Atomic and device buffers are E2003. No frame block is allocated and nothing is called.
+
+**Whole-loop functions.**
+
+```
+<set>_register_map_buffer_<lanes>(out, src, n, f[, values...])      -> int64
+<set>_register_map2_buffer_<lanes>(out, a, b, n, f[, values...])    -> int64
+```
+
+`f` is the **kernel**: for `map`, `fn(v: <vector>[, c: <lane type>...]) -> <vector>`; for `map2`, two vector parameters. The function applies `f` to every whole vector of the first `n` elements, in vector registers, and returns the number of elements it processed, `n - n % lanes`. The generated loop has no Silica recursion, no frame block, no call and no allocation. Effect: `mem(S)` of each buffer's space.
+
+- **Tail.** Elements `n - n % lanes` to `n - 1` are neither read nor written; the caller finishes them with ordinary code.
+- **Bounds.** `0 <= n <= count` of every buffer or view, checked once before the loop with one unsigned compare each (a negative `n` fails), else the out-of-range failure; nothing is written first.
+- **Overlap.** `out` may be the same buffer or view as a source (the same address): each vector is loaded before it is stored at the same index. Otherwise `out` lies at least `n` elements from each source, in either direction; if it does not, the call takes the out-of-range failure before anything is written.
+- **Element types.** `out` and the sources have the lane type of the function's name, exactly (E2003 otherwise). No function changes a lane type.
+- **Argument counts.** `map_buffer` takes `out, src, n, f` and one value for each further parameter of `f`; `map2_buffer` takes `out, a, b, n, f` and the further values; any other count is E2005 (`<name> expects 4 arguments (out, src, n, function), then one value for each further parameter of the function`; `5 arguments (out, a, b, n, function), ...` for `map2`; `6 arguments (out, out index, a, a index, b, b index)` and `4 arguments (out, out index, a, a index)` for a fused function and `not`).
+
+**The kernel.** `f` must be visible where the function is called: a function literal, a function of the same module, or an `inline_fn` of another module, as `fast_map` requires; a function held in a binding, a parameter or a record is not (E4059). Its body is built only from:
+
+- its vector parameters;
+- **kernel operations** `<set>_register_<operation>_<lanes>` of the same set and lane type, with the operands and result of the `ram_` function of the same operation and the same one instruction, working on registers: `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, each where the `ram_` function exists (`select` on NEON only; `extract` and `insert` have no register form). Nothing is chosen by the compiler and nothing is synthesised: `neon_register_add` is `ADD`, `neon_register_saturating_add` is `SQADD`, `sse2_register_min_uint8x16` is `PMINUB`, `pie_register_add` is `EE.VADDS` (and saturates);
+- constants `<set>_register_broadcast_<lanes>(c)` where `c` is a literal or a **further value** of the lane type: either a name of the enclosing function used by a function literal (the compiler passes it after the literal; the rule of E1072 does not apply, because the function is not held as a value), or a further parameter of a named kernel, given after the function in the call (`neon_register_map_buffer_int8x16(out, src, n, scale_and_shift, k, c)`). Every constant is loaded into a register once, before the loop; identical constants share one register; a captured vector is E4059;
+- bindings of the above, and calls of functions that can be seen through (functions of the module, `inline_fn` functions of other modules) whose bodies are built the same way.
+
+**Registers.** A kernel holds its loaded vectors, its constants and its intermediate values in the set's vector registers together (a result overwrites a register only when nothing reads it afterwards):
+
+| Set | Registers for a kernel |
+| --- | --- |
+| NEON | 16 (`V16` to `V31`) |
+| SSE2 | 8 (`xmm8` to `xmm15`) |
+| PIE | 7 (`q1` to `q7`) |
+
+A kernel that needs more is **E2220**: `the kernel of <name> holds N vectors at once (P loaded, C constants, T intermediate values) and <SET> has M vector registers for a kernel: use fewer different constants, or split the work into two whole-loop calls`.
+
+**Per-set availability.** The kernel operations and fused functions are those of the `ram_` tables of §21.2.2 to §21.2.4: NEON has all; SSE2 has no `not`, no `select`, no 8-, 32- or 64-bit multiply, no unsigned `greater`, and `min` and `max` only for `int16x8` and `uint8x16`; PIE has signed lanes only, no `saturating_add`, `saturating_subtract`, `andnot` or `select`, `multiply` on `int8x16` and `int16x8` only, and its `add` and `subtract` saturate (so `pie_register_add_int8x16` of 100 and 100 is 127 where `neon_register_add_int8x16` gives -56).
+
+**ESP32-S3.** The loop and each fused function test the buffer addresses (once before the loop, for the loop); when all are on a 16-byte boundary the chip's 128-bit load and store (`ee.vld.128.ip`, `ee.vst.128.ip`) are used, and otherwise the 16 bytes move between each buffer and its vector register in units of the lane width with ordinary instructions. The arithmetic is on the vector unit in both cases, and the result is the same.
+
+**Errors.**
+
+- **E4059** (kernel pass, every target), for anything a kernel may not contain: `function '<caller>': <whole-loop function>: the kernel uses <what> is not allowed in a whole-loop kernel: a kernel is built from the <set>_register_ operations of <lanes> on its parameters and on <set>_register_broadcast_<lanes> constants (a literal, or a value given after the function)`, where `<what>` names a `ram_` function (`'neon_ram_add_int8x16', which keeps its vector in memory; inside a kernel write neon_register_add_int8x16. It`), `extract` or `insert`, a memory function, a fused or whole-loop function, a kernel operation of another set or lane type, a scalar operation (`the operation 'add' (not a vector operation), which`), `'case'`, a call that cannot be seen through, or a name that is neither a parameter nor a binding (a captured vector). When the function itself cannot be seen: `function '<caller>': <whole-loop function>: the function passed cannot be seen from here (a function value held in a binding, a parameter or a record cannot be looked into). A whole-loop function runs its function as generated code in the vector registers, so the function must be visible where it is passed: a function literal, a function of this module or an inline_fn of another module`.
+- **E2234**, a kernel operation outside a kernel: `function '<f>': '<set>_register_<op>_<lanes>' is a register form: it works in the vector registers and can only be used inside the function passed to a <set>_register_ whole-loop function; outside one, write <set>_ram_<op>_<lanes>, which keeps its vector in memory`; an ordinary function that calls a kernel function: `function '<g>' uses '<f>', which is a kernel: its body is built from <set>_register_ operations, so it can only be passed to a whole-loop function (or called by another kernel)`; a bare unmarked name: `'neon_add_int8x16' is not a vector function: write neon_ram_add_int8x16 for a vector value held in memory, or neon_register_add_int8x16 inside the function passed to a neon_register_ function`; an operation the set lacks (`sse2_register_not_buffers_int8x16`, `sse2_register_multiply_buffers_int32x4`).
+- **E2003, E2005.** As above; **E2220** also for every `register_` function on a target without the set (as for a `ram_` function, §21.2.6) and for the register budget.
+- **E2007.** `<set>_register_reduce_buffer_<lanes>` is not implemented and is not a name: `unknown function: <name>`.
+
+**How "inside a kernel" is decided.** A function whose body uses a kernel operation is a *kernel function*. It is accepted when its unit passes it to a whole-loop function, or it is an `inline_fn` (another unit may pass it), or another kernel function calls it; no function that is not a kernel function (or passed as one) may call it or name it. Everything else is E2234 at the function.
 
 ### 21.3 Memory Tagging Extensions (MTE)
 

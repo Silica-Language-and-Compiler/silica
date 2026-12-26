@@ -73,7 +73,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
 | [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
-| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 7 of 28 done |
+| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 7 of 31 done |
 | [14](#chunk-14) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
@@ -700,7 +700,7 @@ differ from chip to chip, and that is expected: each function's name carries the
 (NEON, SSE2, AVX2, AVX-512, SVE, and the ESP32-S3's set). No function is lowered to scalar code. Using a function whose
 instruction set the compiler's chip group does not have is a compile error raised by the emitter (E2220, through the
 same pre-emit pass that rejects `peek` and `poke` on hosted paths). Which compiler accepts which instruction set is
-set by its chip group (see [Chip groups](#chip-groups)). The names are `<set>_ram_<operation>_<lane type>x<lane count>` (`ram_`: the vector value lives in memory; the forms whose work stays in the vector registers will carry `register_` and are being added) with
+set by its chip group (see [Chip groups](#chip-groups)). The names are `<set>_ram_<operation>_<lane type>x<lane count>` (`ram_`: the vector value lives in memory; `register_`: the work stays in the vector registers, in kernels, fused functions and whole-loop functions) with
 the indicators `neon_`, `sse2_` and `pie_` (the ESP32-S3's Processor Instruction Extensions) for the first slice, for example
 `neon_ram_add_int32x4` and `pie_ram_add_int16x8`; the vector types are `<set>_<lane type>x<lane count>`. Design:
 [direct_vector_functions_design.md](compiler/design_documents/direct_vector_functions_design.md).
@@ -714,7 +714,7 @@ the indicators `neon_`, `sse2_` and `pie_` (the ESP32-S3's Processor Instruction
 §21 behaviours, feature detection exists and vector instructions are used by `fast_map` on the ESP32-S3 (see [chunk 3](#chunk-3)); the rest is
 not started (checked in the code on 2026-12-25). The vector item is still open on the raw x86-64 UEFI path, and the
 Nucleo has no vector unit. Direct vector functions named by instruction set: the first slice (NEON, SSE2 and the ESP32-S3's
-PIE), with the memory functions, is written and awaits build and trials; they apply to hosted paths too.
+PIE), with the memory functions and the `register_` forms (kernel operations, fused functions, whole-loop functions), is written and awaits build and trials; they apply to hosted paths too.
 
 **Delivered.**
 - ESP32-S3: `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`.
@@ -727,7 +727,7 @@ PIE), with the memory functions, is written and awaits build and trials; they ap
 - §21 feature detection through `get_core_capabilities`: real capability flags on the Mac and Linux, an empty list on the
   ESP32-S3.
 - Direct vector functions, first slice (written 2026-12-26, awaiting build and trials): vector types and functions named
-  `<set>_ram_<operation>_<lane type>x<lane count>` (marker `ram_`: the vector is a value in memory; `register_` forms are being added), one function for one instruction, for NEON (`apple_silicon_mac`,
+  `<set>_ram_<operation>_<lane type>x<lane count>` (marker `ram_`: the vector is a value in memory), one function for one instruction, for NEON (`apple_silicon_mac`,
   `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`): add, subtract, multiply, the bitwise
   operations, equal, greater, min, max, saturating add and subtract (NEON and SSE2), select (NEON), broadcast, insert and
   extract on integer lanes; `pie_ram_add` and `pie_ram_subtract` saturate. A function of an instruction set the compiler lacks is
@@ -738,10 +738,21 @@ PIE), with the memory functions, is written and awaits build and trials; they ap
   `:buf_bounds`, and aborts in `main`), `<set>_load_list_<lanes>` and `<set>_drop_list_<lanes>` to walk a list a vector at
   a time (the lanes past the list's end are 0), and `<set>_to_list_<lanes>` to make a list from a buffer of results. A
   vector as a list element is refused by design: a list stores a tuple or record element as one pointer per element, so
-  it would not be packed lanes (the packed form is a list of the lane type). Trials written:
+  it would not be packed lanes (the packed form is a list of the lane type). Every vector function name carries one
+  marker: `ram_` (the vector value is in memory) or `register_` (the work stays in the vector registers); a bare unmarked
+  name is E2234. The `register_` forms (written 2026-12-26, awaiting build and trials): a whole-loop function over
+  buffers, `<set>_register_map_buffer_<lanes>(out, src, n, f)` and `<set>_register_map2_buffer_<lanes>(out, a, b, n, f)`,
+  which runs a kernel `f` (built only from `<set>_register_<operation>_<lanes>` kernel operations, constants and
+  bindings, with values of the enclosing function given after the function) on every whole vector in the vector
+  registers, with no call and no allocation in the loop, and returns the number of elements processed (the tail is
+  left to the caller); in-place use, bounds and overlap rules; a kernel that does not follow the rules is E4059, and one
+  that needs more registers than the set has (NEON 16, SSE2 8, PIE 7) is E2220; and the fused functions
+  `<set>_register_<operation>_buffers_<lanes>(out, oi, a, ai, b, bi)` for one operation between buffers at chosen
+  positions (all three ranges checked before anything is written). Trials written:
   `neon_vector_addition`, `sse2_vector_addition`, `pie_vector_addition`, `neon_vector_memory_addition`,
-  `sse2_vector_memory_addition`, `pie_vector_memory_addition` and the vector rejection trials of
-  `error_enforcement_addition`. Design: `compiler/design_documents/direct_vector_functions_design.md`; guide:
+  `sse2_vector_memory_addition`, `pie_vector_memory_addition`, `neon_vector_register_addition`,
+  `sse2_vector_register_addition`, `pie_vector_register_addition` and the vector rejection trials of
+  `error_enforcement_addition` (including `<set>_vector_register_errors_trial`). Design: `compiler/design_documents/direct_vector_functions_design.md`; guide:
   `docs/direct-vector-functions.md`.
 
 **Open work.**
@@ -756,8 +767,9 @@ PIE), with the memory functions, is written and awaits build and trials; they ap
 - Direct vector functions, not yet implemented: vector literals, a constructor from all lanes.
 - Direct vector functions, not yet implemented: vectors inside tuples, records, actor state and messages (planned next;
   E2228 today).
-- Direct vector functions, not yet implemented: on the ESP32-S3, the aligned 128-bit load and store forms for a buffer or
-  list position found to be 16-byte aligned (the memory functions move the data in units of the lane width today).
+- Direct vector functions, not yet implemented: on the ESP32-S3, the aligned 128-bit load and store forms in the memory
+  functions for a buffer or list position found to be 16-byte aligned (the memory functions move the data in units of
+  the lane width today; the `register_` forms use the aligned access when their addresses are aligned).
 - Direct vector functions, not yet implemented: the result of `to_list` in several memory blocks on the boards (one block
   today).
 - Direct vector functions, not yet implemented: a list builder filled a vector at a time, and a function that maps a list
@@ -766,8 +778,12 @@ PIE), with the memory functions, is written and awaits build and trials; they ap
   today).
 - Direct vector functions, not yet implemented: a memory operand that is not a name with a declared type (bind it to a
   name first).
-- Direct vector functions, not yet implemented: vector values held in vector registers (today each value is a 16-byte
-  block in the frame).
+- Direct vector functions, not yet implemented: vector values held in vector registers outside kernels (a vector register
+  class, vector arguments in registers; today each `ram_` value is a 16-byte block in the frame).
+- Direct vector functions, not yet implemented: a reducing whole-loop function, `<set>_register_reduce_buffer_<lanes>`
+  (designed; not a name today).
+- Direct vector functions, not yet implemented: whole-loop functions over lists (the `register_` forms take buffers).
+- Direct vector functions, not yet implemented: kernel operations that change the lane type (widening, narrowing).
 - Direct vector functions, not yet implemented: further instructions (shifts, widening and narrowing, pairwise and
   across-lane adds, shuffles, table lookups, absolute value and negate, and others).
 - Direct vector functions, not yet implemented: the startup check that stops a program on a chip lacking an instruction

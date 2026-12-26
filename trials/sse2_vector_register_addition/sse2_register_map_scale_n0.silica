@@ -1,0 +1,85 @@
+// sse2_register_map_buffer_int16x8 with x * 3 + 1 over 0 elements of a 6-element buffer (n = 0): the function returns 0 (n - n % 8), the 6 elements at and after that index are not written and keep 99.
+// src is 0 1 20000 2 -43 3 and then 7s. Expected (both operations wrap in 16 bits): 0 -> 1, 1 -> 4, 20000 -> 60001 wraps to -5535, 2 -> 7, -43 -> -128, 3 -> 10, 7 -> 22.
+// Expected exit status 0; the expected output lines are in the .scout file.
+use trial_support_int64;
+
+fn show_count(label: string, done: int64) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_string(label);
+        _: atom <- print_string(": ");
+        _: atom <- print_int64(done);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn dump_from(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int16, n)), i: int64, hi: int64) -> int64 {
+    case i >= hi of {
+        true -> 0;
+        false -> dump_step(rm, n, b_pair, i, hi)
+    }
+}
+
+fn dump_step(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int16, n)), i: int64, hi: int64) -> int64 {
+    (_: region(LM, normal), b: buf(LM, normal, int16, n)) <- b_pair;
+    sequence proc[device_io, mem(normal)]
+        x: int16 <- read_buf(b, i);
+        _: atom <- print_int16(x);
+        _: atom <- print_string(" ");
+        out: int64 <- dump_from(rm, n, (rm, b), i + 1, hi)
+    produces
+        pure out
+    end
+}
+
+fn dump_range(label: string, rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int16, n)), lo: int64, hi: int64) -> int64 {
+    (_: region(LM, normal), b: buf(LM, normal, int16, n)) <- b_pair;
+    sequence proc[device_io]
+        _: atom <- print_string(label);
+        _: atom <- print_string(": ");
+        _: int64 <- dump_from(rm, n, (rm, b), lo, hi);
+        _: atom <- println("")
+    produces
+        pure 0
+    end
+}
+
+fn run() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        src: buf(L1, normal, int16, 6) <- alloc_buf(r, 6);
+        out: buf(L1, normal, int16, 6) <- alloc_buf(r, 6);
+        _: atom <- fill_buf(src, 0);
+        _: atom <- write_buf(src, 1, 1);
+        _: atom <- write_buf(src, 2, 20000);
+        _: atom <- write_buf(src, 3, 2);
+        _: atom <- write_buf(src, 4, negate_int16(43));
+        _: atom <- write_buf(src, 5, 3);
+        _: atom <- fill_buf(out, 99);
+        done: int64 <- sse2_register_map_buffer_int16x8(out, src, 0, fn(v: sse2_int16x8) -> sse2_int16x8 { sse2_register_add_int16x8(sse2_register_multiply_int16x8(v, sse2_register_broadcast_int16x8(3)), sse2_register_broadcast_int16x8(1)) });
+        _: atom <- show_count("processed", done);
+        _: int64 <- dump_range("out", r, 6, (r, out), 0, 6)
+    produces
+        pure 0
+    end
+}
+
+fn trial() -> int64 {
+    sequence
+        _: int64 <- run()
+    produces
+        pure 0
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 { trial() });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

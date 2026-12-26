@@ -7,6 +7,8 @@ Compile-failure trials for the PIE direct vector functions on the compilers that
 | `pie_vector_unsupported_nested_calls` | `pie_ram_add_int32x4(pie_ram_broadcast_int32x4(1), pie_ram_broadcast_int32x4(2))` in one function; the golden names the outer function (a guess: the reported function may be an inner `pie_ram_broadcast_int32x4`) |
 | `pie_vector_unsupported_single_call` | one call, `pie_ram_broadcast_int32x4(1)`, so the reported function name is unambiguous |
 | `pie_vector_unsupported_load_list` | one memory function, `pie_load_list_int32x4(xs)` in a function `load`: the memory functions are rejected like the arithmetic ones (goldens are guesses derived from the `single_call` goldens: same text with the function name, the vector function name and the position changed) |
+| `pie_vector_unsupported_register_map` | one whole loop, `pie_register_map_buffer_int32x4` with a literal kernel, in a function `run`: the register forms are rejected like the value functions (goldens are guesses: the same text with the loop name, the function `run` and the positions; which function and prim the pre-emit check names for a literal kernel is not known) |
+| `pie_vector_unsupported_register_fused` | one fused function, `pie_register_add_buffers_int32x4`, in a function `run` (goldens are guesses, as above) |
 
 Per target, the text after "`pie_...` is a PIE function and":
 
