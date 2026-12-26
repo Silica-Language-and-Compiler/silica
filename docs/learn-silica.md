@@ -330,6 +330,8 @@ ys: List[int32, mem(normal)] <- fast_map[int32, mem(normal)](xs, fn(x: int32) ->
 flags: List[boolean, mem(normal)] <- map[int64, boolean, mem(normal)](xs, fn(x: int64) -> boolean { x > 2 })
 ```
 
+Like `fast_map`, `map` allocates its result, so the call sits in a `sequence proc[mem(Space)]` block that declares the space of the list; the line above is one binding of such a block. A call in a sequence without `mem(Space)` is E3002, a call outside any sequence (in the body of an ordinary function) is E3001, and a call whose space differs from the one the sequence declares is E3011. A function that only maps a list wraps the call in its own `sequence proc[mem(normal)] ys: List[int64, mem(normal)] <- map[int64, int64, mem(normal)](xs, f) produces pure ys end`, and its callers need nothing. A type error in a `map` call names `map`.
+
 **Use `fast_map` when the function qualifies, and give the list the narrowest integer type that holds every value the computation produces.** A vector holds 16 bytes of elements, so `fast_map` does 2 `int64` elements per instruction, 4 `int32`, 8 `int16` or 16 `int8`. `map` costs about the same for every type. On an Apple silicon Mac `fast_map` was about 3 to 4 times faster than `map` for 64-bit elements (`int64`, `float64`), about 5 to 6 times for `int32`, about 8 to 11 times for `int16` and roughly 14 to 23 times for `int8`, for kernels such as `x + 1`, `x * 3 + 7` and a select. One machine, under load, and part of every time is allocating the result, so read the ratios as a guide; the method and the caveats are in the [benchmark](https://github.com/Silica-Language-and-Compiler/silica/blob/main/benchmarking/list_map/README.md).
 
 ![Time per element of fast_map and map for int8, int16, int32, int64 and float64](https://raw.githubusercontent.com/Silica-Language-and-Compiler/silica/main/benchmarking/list_map/fast_map_vs_map.svg)
@@ -344,7 +346,7 @@ Working programs: `[list_fast_map_int32_mul_add.silica](https://github.com/Silic
 
 ### Filtering a list: `fast_filter` and `filter`
 
-Two builtins keep, in order, the elements for which a function returns `true`, and return a new list; the source list is unchanged. An empty source, or one with no kept element, gives the empty list. `filter` calls the function once per element, so the function can be anything (a function literal, a named function, or a function held in a binding or parameter) and the elements can be of any type. `fast_filter` evaluates the function for a whole 16-byte chunk of elements at a time on the processor's vector unit (a mask of the lanes to keep), then copies the kept lanes to the result. Both allocate, so they are used inside `sequence proc[mem(Space)]`:
+Two builtins keep, in order, the elements for which a function returns `true`, and return a new list; the source list is unchanged. An empty source, or one with no kept element, gives the empty list. `filter` calls the function once per element, so the function can be anything (a function literal, a named function, or a function held in a binding or parameter) and the elements can be of any type. `fast_filter` evaluates the function for a whole 16-byte chunk of elements at a time on the processor's vector unit (a mask of the lanes to keep), then copies the kept lanes to the result. Both allocate, so they are used inside `sequence proc[mem(Space)]` (for `filter` the rule is the same as for `map`: E3002 without the `mem`, E3001 outside any sequence, E3011 for a different space):
 
 ```silica
 xs: List[int32, mem(normal)] <- [1, 2, 3, 4, 5, 6];

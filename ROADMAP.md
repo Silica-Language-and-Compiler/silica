@@ -62,7 +62,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | --- | --- | --- | --- |
 | [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
 | [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | 5 of 8 done |
-| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 6 of 14 done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 7 of 13 done |
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
@@ -301,6 +301,10 @@ such trial under `trials/list_addition`.
   trials are `trials/list_fast_filter_addition` and `trials/list_fast_filter_narrow_addition`, and the compile-failure
   trials are `list_fast_filter_errors_trial` and `fast_filter_unsupported_target_trial` in `trials/error_enforcement_addition`. They pass on the Mac, Linux AArch64 and Linux x86-64. The `map` trials also pass
   on the ESP32-S3 and Nucleo boards (apart from a few too large for the boards' memory, which are skipped there) and on the UEFI target in QEMU.
+- `map` and `filter` follow the rule of `prepend` and `fast_map`: a call needs `mem(S)` of the enclosing
+  `sequence proc[...]` block. A call in a sequence without it is E3002, a call outside any sequence is E3001, a call
+  whose space differs from the sequence's first declared `mem` space is E3011, and a sequence that declares `mem(S)` only
+  for a `map` or `filter` call is accepted. A type error in a `map` call names `map`, not a generated helper function.
 - A benchmark of `map` and `fast_map`, with its method and results, in `benchmarking/list_map/`.
 - Element trials for records, sums and tuples: `list_of_record_sum_elements`, `list_of_tuple_literals`,
   `list_at_record_elem`. E3011 is registered.
@@ -311,8 +315,6 @@ such trial under `trials/list_addition`.
 - A `fast_map` and `fast_filter` lowering for the UEFI target.
 - Negative trials for unsupported element shapes.
 - The closing audit against the specification.
-- Known limit: a type error in a `map` call names the generated helper function, not `map`.
-- Known limit: `map` does not require `mem(S)` of the sequence that calls it.
 - Known limit: on a board, a `map` result must fit in one block of the actor's memory.
 
 **Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3.
