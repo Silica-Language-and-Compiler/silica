@@ -316,7 +316,7 @@ such trial under `trials/list_addition`.
 - Element-type rejection: a `List` whose element type is not the type of a value (`discard`, an effect) is E2023 at the
   declaration or the builtin call. Negative trials: `list_element_errors_trial` in `trials/error_enforcement_addition`; accepted
   element shapes: `list_of_function_values`, `list_map_function_value_elements`, `list_of_actor_refs`, `list_of_float16`,
-  `list_of_char`, `list_of_unit`, and `list_of_untagged_tuple_sum` in `trials/list_untagged_tuple_sum_element_addition`.
+  `list_of_char` and `list_of_unit`. A sum written tuple first, `(int64, int64) | :none`, is not a type (E2003).
 
 **Open work.**
 - `reduce`: no builtin and no trial (TODO M1 to M3).
