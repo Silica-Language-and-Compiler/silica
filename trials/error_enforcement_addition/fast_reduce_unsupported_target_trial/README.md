@@ -9,6 +9,6 @@ Compile-failure trials for `fast_reduce` on the raw targets `ESP32-S3_raw`, `STM
 
 Each golden is `<stem>.<target>.golden_fail` (the harness takes `$(GOLDEN_FAIL_EXT)` from the compiler's file name, `silica-compiler-<target>`).
 
-**Golden status: GUESSES.** All six goldens were written by hand before `fast_reduce` existed in the compiler, modelled on the `fast_map` ones (position of `fn main`, message texts adapted). Re-derive each from the `.cur_fail` of a real run with the cross compiler.
+**Golden status: GUESSES.** All six goldens were written by hand before `fast_reduce` existed in the compiler, modelled on the `fast_map` ones (position of `fn main`, message texts adapted). The real texts end "use reduce, which combines one element at a time"; the six goldens are guesses to be re-derived from the `.cur_fail` of a real run with the cross compiler.
 
     make -C trials/error_enforcement_addition/fast_reduce_unsupported_target_trial integrate SILICA_COMPILER=<path>/silica-compiler-<target> SILICA_NORMAL_COMPILER=<path>/silica-compiler-<target>
