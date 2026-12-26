@@ -1,6 +1,7 @@
 # Target platform packs: two layers, gated slots, built for AI creation
 
 **Status:** Design, 2026-12-05. Nothing in it is implemented. Measurements are from `origin/main` at `4bd8e65545`.
+Amended 2026-12-26: hosted chip groups (§4.3), which replace the "no compiler per hosted chip" rule of §4.1.
 
 **Scope:** how a compiler target is put together, for hosted targets (an OS runs the program) and raw targets
 (no OS), and how a new chip or board gets a compiler with the least work, most of it done by AI agents.
@@ -39,7 +40,8 @@ A target is one ISA layer plus one platform pack: `aarch64 + macos`, `x86_64 + l
 **Why only two.** The other two candidate layers disappear for good reasons:
 
 - **Chip.** On a hosted target the runtime detects the chip when it starts, as it already does for the DC ZVA
-  block size, so one compiler serves M4, M5 and M6, or every Zen and Intel generation. On a raw target, chip
+  block size, so one compiler serves M4, M5 and M6, or every Zen and Intel generation (amended 2026-12-26: one compiler
+  serves one chip group, §4.3; chips that add no instruction set Silica uses still share a compiler). On a raw target, chip
   facts are tables in the board pack, and code that several boards on one chip share is a module the board
   packs `use`. Differences that change generated code are feature flags the pack hands the ISA layer, not forks.
 - **Board.** On a hosted target the OS hides the motherboard, so no compiler ever sees it. On a raw PC the
@@ -138,9 +140,52 @@ A target is named by its two layers: `aarch64-macos`, `aarch64-linux`, `x86_64-l
   `sysctl` (`hw.optional.arm.*`) on macOS, `getauxval(AT_HWCAP)` / ID-register reads on Linux AArch64,
   `cpuid` on x86-64. The precedent exists: `_silica_rt_zva_block_bytes` is read at startup and the zeroing code
   branches on it.
-- **Using a newer chip's instructions** (SME, AVX-512) means a run-time branch on the detected feature, or a
-  baseline that ignores them. A compiler per hosted chip is not provided: it would multiply binaries, trial runs
-  and fixed points for M4/M5/M6 or Zen 4/Zen 5 for little gain.
+- **Using a newer chip's instructions** (SME, AVX2, AVX-512) means a compiler for that chip group (§4.3). This
+  amends the 2026-12-05 text, which offered a run-time branch on the detected feature or a baseline that ignores
+  the instructions, and provided no compiler per hosted chip. A compiler per chip is still not provided: M4, M5
+  and M6, or Zen 4 and Zen 5, share a compiler unless one adds an instruction set Silica uses.
+
+### 4.3 Hosted chip groups
+
+Decided 2026-12-05 (the groups and the startup check) and 2026-12-26 (the function names, and the x86-64
+groups). Design only.
+
+- **A chip group** is the set of chips that share the instruction sets Silica uses. A hosted compiler serves one
+  chip group. The baseline groups are today's three hosted targets: NEON on `aarch64-macos` and `aarch64-linux`,
+  SSE2 on `x86_64-linux`.
+- **A group with further instruction sets gets its own compiler**, with its own target name, platform pack,
+  goldens and fixed point. It stands beside the baseline compiler; it is not the baseline pack plus a flag, and
+  chips outside the group never use it. When a later chip adds behaviours Silica uses, that chip and the others
+  that have them form a new group, and the earlier group's compiler stays as it is.
+- **Vector functions are named for their instruction set.** A program calls a chip's vector instructions through
+  functions that each stand for one instruction, and each name carries its instruction set's indicator (NEON,
+  SSE2, AVX2, AVX-512, SVE, the ESP32-S3's set). That the functions differ from chip to chip is expected. A lane
+  overflow gives what the chip's instruction gives (wrapping on NEON and SSE2, saturating on the ESP32-S3).
+- **No scalar fallback, and no run-time choice between instruction sets for a named function.** A function whose instruction set the compiler's chip group
+  lacks is a compile error from the emitter: E2220 through `unsupported_prim_reason` and the shared pre-emit pass
+  (`sir_target_verify`), the channel that rejects `peek` and `poke` on hosted targets.
+- **A startup check.** A program checks at startup for the instruction sets of its group that its image uses,
+  and stops with abort 71 on a chip that lacks one. The abort message names the missing instruction set
+  (decided 2026-12-26). Because an application is one compilation unit, the compiler
+  knows which functions are in the image, so the check is emitted only for what the image uses. A program with no
+  such function, and no vector lowering the compiler chose for it, needs nothing beyond the baseline and runs
+  wherever the baseline compiler's programs run. The compiler emits a group's instructions on its own account
+  (in `fast_map`, or in the runtime) only together with the same check.
+
+The planned groups:
+
+| Group | Adds to its baseline | Notes |
+| --- | --- | --- |
+| x86-64 Linux, AVX2 | SSE4.2, AVX, AVX2, FMA (the x86-64 level v3 vector sets) | Intel from 2013, AMD from 2015. The Linux x86-64 build host has it. Safe on cloud machines. |
+| x86-64 Linux, AVX-512 | The AVX-512 core sets (level v4) | Not a ladder: Intel removed AVX-512 from its desktop chips in 2021, so the group is "chips that have it". The build host lacks it, so trials need another machine. Not promised by cloud plans that do not name the chip. After AVX2, when something needs it. |
+| AArch64 macOS, M4 and later | The SVE types, through SME streaming mode | M1 to M3 have no SME: the ordinary macOS compiler rejects the SVE types. |
+
+A group between SSE2 and AVX2 (level v2, SSE4.2 without AVX) is not planned: few chips worth a compiler sit in
+that gap. The raw x86-64 target (`pc_uefi`) takes its level statically as a feature flag (§8), as raw targets do.
+
+**Cost.** Each group is one more compiler to build, one more trial run and one more fixed point. That is the cost
+§4.1 first declined; it is accepted for the groups above, and bounded by making a group only where an
+instruction set Silica uses is added.
 
 ### 4.2 Raw targets
 
@@ -228,8 +273,9 @@ Chip differences that change generated code are values the pack hands the ISA la
 | `red_zone` | off on raw x86-64 (interrupts write below the stack pointer) |
 
 Each new flag is one change in the ISA layer, after which every later chip with that difference is free. Raw
-targets take flags statically (no detection without an OS). Hosted targets take a baseline statically and may
-branch at run time on detected features.
+targets take flags statically (no detection without an OS). Hosted targets take their chip group's instruction
+sets statically (§4.3). The startup check of §4.3 is the only detection that decides whether a program runs. A
+run-time branch inside the runtime's own routines, as the zeroing code already has, stays possible (§15, D3).
 
 ---
 
@@ -269,7 +315,7 @@ not differ at all from the pack's point of view, because the firmware describes 
 
 | New addition | Today | Two-layer design |
 | --- | --- | --- |
-| Hosted chip (M5 after M4, a new Zen) | Nothing | Nothing. A detection entry only to use new instructions |
+| Hosted chip (M5 after M4, a new Zen) | Nothing | Nothing, unless it adds an instruction set Silica uses: then a chip-group compiler (§4.3) |
 | PC motherboard, raw | n/a | Nothing (firmware discovery) |
 | Raw board, known chip | Copy a whole emitter (40,000-70,000 lines) | Board tables plus `use` of the chip module |
 | Raw chip, known instruction set | Copy a whole emitter | Chip module plus board tables |
@@ -363,7 +409,7 @@ conformance trials, registry and docs to lesser models; generated tables need no
 | Wider reach of each change | An ISA-layer fix must be verified on every target using it, with golden refreshes for each | The same fix is already made by hand per copy; CI runs every affected target; per-slot conformance trials localize failures |
 | Interface churn during pilots | Each interface change touches every pack | Defaults for new hooks; two very different pilots first; freeze after them |
 | Compile memory | Shared layers could make units larger | Packs stay small separate modules with `.iface` files; measure per the Pi 5 memory goal before and after |
-| Run-time dispatch on hosted | A branch per use of an optional instruction | Use only where measured to pay; baseline otherwise |
+| Chip-group compilers on hosted (§4.3) | One more compiler, trial run and fixed point per group | A group only where an instruction set Silica uses is added; the startup check is emitted only for what the image uses |
 | Discovered boards (`pc_uefi`) | Compile-time window checks become run-time checks | Precedent in `rt_device.S`; fault 70 / abort 71 reporting unchanged |
 | Renames | Directory and binary renames touch makefiles, goldens, CI | Open decision D1; can be deferred indefinitely |
 
@@ -371,7 +417,8 @@ conformance trials, registry and docs to lesser models; generated tables need no
 
 ## 13. Constraints this design keeps
 
-- One compiler binary per target; the compiler file name sets the target.
+- One compiler binary per target; the compiler file name sets the target. A hosted chip group (§4.3) is a target
+  of its own.
 - An application is one compilation unit; nothing here depends on the one-unit-per-file build.
 - Pack tables are flat `case` tables; no type aliases; no nested lookup tables.
 - Runtime I/O stays in assembly (the IO-in-`.s` rule); code hooks are assembly.
@@ -406,9 +453,11 @@ Each step ends with a gate; no step starts before the previous gate passes.
 | --- | --- | --- |
 | D1 | Rename targets to `<isa>-<platform>`? | Defer; keep current names until step 4 shows the cost |
 | D2 | Where do ISA layers and packs live: `compiler/src/isa/<isa>/` and `compiler/src/platforms/<pack>/`, or stay under `emitter/`? | The two new directories, with `emitter/<TARGET>` reduced to a short file naming its pair |
-| D3 | Hosted run-time dispatch for optional instructions: allowed from the start, or baseline only? | Baseline only until a measurement justifies a specific use |
+| D3 | Hosted run-time dispatch for optional instructions: allowed from the start, or baseline only? | For the vector functions a program names, settled 2026-12-26: chip-group compilers (§4.3), no dispatch. For the runtime's own routines, still open: baseline only until a measurement justifies a specific use |
 | D4 | Port I/O on x86: a `peek`/`poke` access kind, or kept inside the pack's runtime? | Inside the pack until a program needs it |
 | D5 | Which pilot first if not built together? | Together; if not possible, `pico2w` first (smaller), `pc_uefi` immediately after |
+| D6 | Target names of the chip-group compilers, and the spelling of the instruction-set indicator in function names? | Open. The name must tell the group from its baseline (§3.3) |
+| D7 | The x86-64 instructions outside the levels (AES, carry-less multiply, SHA): their own groups, or accepted by the AVX2 compiler? | Accepted by the AVX2 compiler, with the startup check testing exactly the features the image uses; no further compilers |
 
 ---
 
