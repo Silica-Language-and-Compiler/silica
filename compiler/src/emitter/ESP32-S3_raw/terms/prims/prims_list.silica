@@ -60,6 +60,7 @@ export chunk_data_bytes_from_list_t/1;
 export list_elem_is_inline_aggregate/1;
 export emit_list_map_piece/4;
 export list_map_pie_reason/1;
+export list_reduce_pie_reason/1;
 
 
 // Local SIRTerm arena helpers (sir_ast node accessors are not exported).
@@ -111,7 +112,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_list_prim(name: string) -> boolean {
-    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at" or name == "list_map"
+    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at" or name == "list_map" or name == "list_reduce"
 }
 
 fn term_has_list_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
@@ -948,6 +949,218 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
     }
 }
 
+// ---- fast_reduce (list_reduce) on the PIE ----------------------------------------------------------------
+//
+// prim(list_reduce) with value "<element type>;<op>;<kernel>" (sir_inline, fast_reduce): X9 (a4) = the
+// list, X10 (a6) = the initial value. -> dest = init combined with what the kernel makes of every
+// element, op one of add sub mul band bor bxor min max (sub: init minus the sum). 8-, 16- and 32-bit
+// integer lanes (list_reduce_pie_reason says what is rejected).
+// q1 = the value so far, one in each lane, starting as the operation's identity. Each chunk is loaded
+// as one vector (q0), the kernel runs on all its lanes with q1 below it on the stack (so it leaves its
+// value in q2 and may go three deep, q2-q4), the lanes that are not elements of the list take the
+// identity, and q1 = q1 op q2. A chunk's elements are its bytes [lo, hi): lo is the cursor in the
+// first chunk and 0 after it, hi is 16 or where the list's bytes end (a list that filter made has its
+// last chunk filled from the front). For a chunk that is not all elements two 16-byte vectors are
+// written into a 32-byte frame block byte by byte: 0xFF where the byte is an element's and 0 elsewhere,
+// and the identity's byte where it is not an element's and 0 elsewhere; q2 = (q2 and the first) or the
+// second. At the end q1 is stored into the block and its lanes are combined with init one at a time in
+// a general register, which is then cut to the element type's width as a scalar of that type is held.
+// The combining add must wrap: a saturating add gives a different result in a different order. It is
+// the exact construction fast_map uses for unsigned lanes, for signed lanes too; the kernel itself
+// keeps fast_map's arithmetic. The smaller or larger of two lanes is a compare and a select.
+// Registers: a2 = bytes of elements left, a4 = chunk, a5 = lo, a6 = init, a7 = hi, a10 = the block,
+// a12 = the identity as a 32-bit word, a3 a8 a9 a13 = scratch. q3 = a temporary of the compare, q5 q6
+// = scratch, q7 = M. Local labels 66-79.
+
+fn lred_op_of(v: string) -> string {
+    p: int64 <- lmap_semicolon(v, 0);
+    q: int64 <- case p < 0 of {
+        true -> -1;
+        false -> lmap_semicolon(v, p + 1)
+    };
+    case q < 0 of {
+        true -> "@";
+        false -> substring(v, p + 1, q)
+    }
+}
+
+fn lred_kernel_of(v: string) -> string {
+    p: int64 <- lmap_semicolon(v, 0);
+    q: int64 <- case p < 0 of {
+        true -> -1;
+        false -> lmap_semicolon(v, p + 1)
+    };
+    case q < 0 of {
+        true -> "";
+        false -> substring(v, q + 1, length_bytes(v))
+    }
+}
+
+// Why this target cannot compile a fast_reduce of value "<element type>;<op>;<kernel>"; "" when it can.
+fn list_reduce_pie_reason(v: string) -> string {
+    p: int64 <- lmap_semicolon(v, 0);
+    lane: string <- case p < 0 of {
+        true -> v;
+        false -> substring(v, 0, p)
+    };
+    op: string <- lred_op_of(v);
+    k: string <- lred_kernel_of(v);
+    w: int64 <- pie_width(lane);
+    case w == 0 of {
+        true -> concat(concat("ESP32-S3: fast_reduce over ", lane), " elements: this chip's vector instructions work on 8-, 16- and 32-bit integers only, with no 64-bit and no floating-point lanes: use reduce, which combines one element at a time");
+        false -> case w == 32 and (op == "mul" or lmap_has_tok(k, 0, "mul")) of {
+            true -> concat(concat("ESP32-S3: fast_reduce with a multiplication over ", lane), " elements: this chip's vector instructions multiply 8- and 16-bit integers only: use reduce, which combines one element at a time");
+            false -> case lmap_max_depth(k, 0, 0, 0) > 3 of {
+                true -> "ESP32-S3: this fast_reduce function needs more vector registers than this chip's eight: use reduce, which combines one element at a time";
+                false -> ""
+            }
+        }
+    }
+}
+
+// The identity of op repeated over a 32-bit word, as an assembler operand.
+fn lred_identity_word(op: string, w: int64, uns: boolean) -> string {
+    case op of {
+        "mul" -> case w of {
+            8 -> "0x01010101";
+            16 -> "0x00010001";
+            _: int64 -> "1"
+        };
+        "band" -> "-1";
+        "min" -> case uns of {
+            true -> "-1";
+            false -> case w of {
+                8 -> "0x7f7f7f7f";
+                16 -> "0x7fff7fff";
+                _: int64 -> "0x7fffffff"
+            }
+        };
+        "max" -> case uns of {
+            true -> "0";
+            false -> case w of {
+                8 -> "-2139062144";
+                16 -> "-2147450880";
+                _: int64 -> "-2147483648"
+            }
+        };
+        _: string -> "0"
+    }
+}
+
+// q1 = q1 op q2.
+fn lred_combine(op: string, w: int64, uns: boolean) -> string {
+    case op of {
+        "add" -> pie_op("add", 2, w, true);
+        "sub" -> pie_op("add", 2, w, true);
+        "mul" -> pie_op("mul", 2, w, uns);
+        "band" -> pie_op("band", 2, w, uns);
+        "bor" -> pie_op("bor", 2, w, uns);
+        "bxor" -> pie_op("bxor", 2, w, uns);
+        // q3 = q1 < q2 (min) or q1 > q2 (max); q1 keeps its lane where q3 is set and takes q2's elsewhere.
+        "min" -> concat(concat(pie_i3("ee.orq", 3, 1, 1), pie_cmp("ee.vcmp.lt", 3, 2, w, uns)), concat(concat(concat(pie_i3("ee.andq", 5, 1, 3), pie_i2("ee.notq", 6, 3)), pie_i3("ee.andq", 6, 2, 6)), pie_i3("ee.orq", 1, 5, 6)));
+        "max" -> concat(concat(pie_i3("ee.orq", 3, 1, 1), pie_cmp("ee.vcmp.gt", 3, 2, w, uns)), concat(concat(concat(pie_i3("ee.andq", 5, 1, 3), pie_i2("ee.notq", 6, 3)), pie_i3("ee.andq", 6, 2, 6)), pie_i3("ee.orq", 1, 5, 6)));
+        _: string -> concat(concat(".error \"unknown fast_reduce operation: ", op), "\"\n")
+    }
+}
+
+// a8 = the low word of `src` as a value of the lane's type: sign- or zero-extended to 32 bits.
+fn lred_extend(src: string, w: int64, uns: boolean) -> string {
+    case w of {
+        8 -> case uns of {
+            true -> concat(concat("    extui a8, ", src), ", 0, 8\n");
+            false -> concat(concat("    sext a8, ", src), ", 7\n")
+        };
+        16 -> case uns of {
+            true -> concat(concat("    extui a8, ", src), ", 0, 16\n");
+            false -> concat(concat("    sext a8, ", src), ", 15\n")
+        };
+        _: int64 -> concat(concat("    mov a8, ", src), "\n")
+    }
+}
+
+// a9 = the lane at address a9, sign- or zero-extended to 32 bits.
+fn lred_lane_load(w: int64, uns: boolean) -> string {
+    case w of {
+        8 -> case uns of {
+            true -> "    l8ui a9, a9, 0\n";
+            false -> "    l8ui a9, a9, 0\n    sext a9, a9, 7\n"
+        };
+        16 -> case uns of {
+            true -> "    l16ui a9, a9, 0\n";
+            false -> "    l16si a9, a9, 0\n"
+        };
+        _: int64 -> "    l32i a9, a9, 0\n"
+    }
+}
+
+// a8 = a8 op a9, in the general registers.
+fn lred_scalar_op(op: string, uns: boolean) -> string {
+    case op of {
+        "add" -> "    add a8, a8, a9\n";
+        "sub" -> "    add a8, a8, a9\n";
+        "mul" -> "    mull a8, a8, a9\n";
+        "band" -> "    and a8, a8, a9\n";
+        "bor" -> "    or a8, a8, a9\n";
+        "bxor" -> "    xor a8, a8, a9\n";
+        "min" -> case uns of {
+            true -> "    bgeu a9, a8, 76f\n    mov a8, a9\n76:\n";
+            false -> "    bge a9, a8, 76f\n    mov a8, a9\n76:\n"
+        };
+        "max" -> case uns of {
+            true -> "    bgeu a8, a9, 76f\n    mov a8, a9\n76:\n";
+            false -> "    bge a8, a9, 76f\n    mov a8, a9\n76:\n"
+        };
+        _: string -> concat(concat(".error \"unknown fast_reduce operation: ", op), "\"\n")
+    }
+}
+
+// X9 = the list, X10 = the initial value. -> dest = the reduced value.
+fn emit_list_reduce(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    v: string <- sir_term_root_node(term).value;
+    p: int64 <- lmap_semicolon(v, 0);
+    lane: string <- case p < 0 of {
+        true -> "";
+        false -> substring(v, 0, p)
+    };
+    op: string <- lred_op_of(v);
+    k: string <- lred_kernel_of(v);
+    w: int64 <- pie_width(lane);
+    uns: boolean <- pie_unsigned(lane);
+    case substring(op, 0, 1) == "@" or length_bytes(k) == 0 or length_bytes(list_reduce_pie_reason(v)) > 0 of {
+        true -> ".error \"list_reduce this target cannot lower (sir_target_verify did not run, or the operation and kernel are missing)\"\n";
+        false -> {
+            es_s: string <- atom_table@int64_to_decimal_string(w / 8);
+            ident: string <- lred_identity_word(op, w, uns);
+            // a2 = the bytes of the elements, a5 = the cursor, a4 = the first chunk.
+            scale: string <- case w of {
+                8 -> "";
+                16 -> "    slli a2, a2, 1\n";
+                _: int64 -> "    slli a2, a2, 2\n"
+            };
+            head_asm: string <- concat("    bnez a4, 70f\n    j 79f\n70:\n    l32i a2, a4, 0\n    bnez a2, 69f\n    j 79f\n69:\n    l32i a5, a4, 16\n    l32i a4, a4, 8\n", scale);
+            alloc: string <- xt_frame@dyn_alloc_asm("#32", "X0");
+            start: string <- concat(concat(concat("    ssai 0\n", pie_mask_load(w)), concat(concat("    movi a8, ", ident), "\n")), pie_spread_a8(1));
+            load: string <- "71:\n    ee.ld.128.usar.ip q5, a4, 16\n    ee.vld.128.ip q6, a4, -16\n    ee.src.q q0, q5, q6\n";
+            body: string <- pie_body(k, 0, 1, w, uns);
+            // A chunk that is not all elements: q2 keeps its lanes in [lo, hi) and takes the identity elsewhere.
+            mask: string <- concat(concat("    bnez a5, 72f\n    bltui a2, 16, 72f\n    addi a2, a2, -16\n    j 74f\n72:\n    add a7, a5, a2\n    movi a8, 16\n    bltu a7, a8, 66f\n    mov a7, a8\n66:\n    movi a3, 0\n    movi a12, ", ident), "\n67:\n    movi a8, 0\n    mov a9, a12\n    bltu a3, a5, 68f\n    bgeu a3, a7, 68f\n    movi a8, 255\n    movi a9, 0\n68:\n    add a13, a10, a3\n    s8i a8, a13, 0\n    s8i a9, a13, 16\n    srli a13, a12, 8\n    slli a12, a12, 24\n    or a12, a12, a13\n    addi a3, a3, 1\n    bnei a3, 16, 67b\n    ee.vld.128.ip q5, a10, 16\n    ee.vld.128.ip q6, a10, -16\n    ee.andq q2, q2, q5\n    ee.orq q2, q2, q6\n    sub a2, a2, a7\n    add a2, a2, a5\n    movi a5, 0\n74:\n");
+            step: string <- concat(lred_combine(op, w, uns), "    l32i a4, a4, 16\n    beqz a2, 75f\n    j 71b\n75:\n");
+            // The lanes of q1, one at a time, into a8, which starts as init (sub: as 0, the sum).
+            fold_start: string <- case op == "sub" of {
+                true -> "    movi a8, 0\n";
+                false -> lred_extend("a6", w, uns)
+            };
+            fold: string <- concat(concat(concat(concat(concat(concat("    ee.vst.128.ip q1, a10, 0\n", fold_start), "    movi a3, 0\n77:\n    add a9, a10, a3\n"), lred_lane_load(w, uns)), lred_scalar_op(op, uns)), concat(concat("    addi a3, a3, ", es_s), "\n    bnei a3, 16, 77b\n")), case op == "sub" of {
+                true -> "    sub a8, a6, a8\n";
+                false -> ""
+            });
+            // The result in X0 (a10:a11): the value cut to the lane's width, the high word 0.
+            cut: string <- concat(concat("    j 78f\n79:\n    mov a8, a6\n78:\n", lred_extend("a8", w, uns)), "    mov a10, a8\n    movi a11, 0\n");
+            concat(concat(concat(concat(head_asm, alloc), concat(start, load)), concat(concat(body, mask), step)), concat(concat(fold, cut), xt_isa@xt_mov(dest, "X0")))
+        }
+    }
+}
+
 // ---- map: the pieces of parser/list_map_expand --------------------------------------------------------
 //
 // map[T, U, S](xs, f) is a loop written in Silica (list_map_expand) over four prims, which reach this
@@ -1035,6 +1248,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "list_head" -> emit_list_head(term, dest);
         "list_remove_head" -> emit_list_remove_head(term, dest);
         "list_map" -> emit_list_map(term, dest);
+        "list_reduce" -> emit_list_reduce(term, dest);
         _: string -> concat(".error \"unsupported list prim: ", concat(sir_term_root_node(term).name, "\"\n"))
     }
 }
