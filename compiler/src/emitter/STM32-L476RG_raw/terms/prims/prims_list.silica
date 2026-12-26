@@ -604,15 +604,15 @@ fn emit_list_length_helper() -> string {
 // value map_put, so that every pass treats them as the list prims they resemble:
 //   map_begin  X9 = a list            -> a private copy of its handle, or 0 for the empty list
 //   map_next   X9 = that copy         -> the copy stepped to its tail in place, or 0 at the end
-//   map_new    X9 = n (> 0)           -> a handle and the chunks for n elements in one frame block,
-//                                        holding no element yet: length 0
+//   map_new    X9 = n (> 0)           -> a handle and the chunks for n elements, holding no element
+//                                        yet: length 0 (emit_list_map_new, below)
 //   map_put    X1 = element, X2 = it  -> the element stored as the next one, the length one more
 // The result list is filled from its first element to its last, so at every step it is a well-formed
-// list of the elements stored so far: element k is at byte cursor + k * slot of the chunk run, and a
-// chunk is linked to the one before it when its first slot is written. The layout is the runtime's
+// list of the elements stored so far: a chunk is linked to the one before it when its first slot is
+// written, and the last chunk in use has no next chunk. The layout is the runtime's
 // (board/runtime/rt_list.S): 8-byte fields, a chunk is [data][next chunk][claim].
-// Registers: X0-X2 and X9-X11 for the first three (X0-X2 and X9 across the frame allocation), X0 and
-// X3-X7 for map_put. Local labels 61-66 are this code's own.
+// Registers: X0-X2 and X9-X11 for the first three (X0-X2, X9 and X10 across a frame allocation), X2
+// and X3-X7 for map_put. Local labels 60-70 are this code's own.
 
 fn lmp_c(a: string, b: string) -> string {
     concat(a, b)
@@ -631,38 +631,100 @@ fn emit_list_map_piece(what: string, dest: string, es: int64, cd: int64) -> stri
             last_part: string <- lmp_c("64:\n", lmp_c(arm_mem@xt_str("X0", "[X9, #16]"), lmp_c(arm_isa@xt_b("62f"), lmp_c("63:\n", lmp_c(arm_isa@xt_movi("X9", 0), lmp_c("62:\n", arm_isa@xt_mov(dest, "X9")))))));
             lmp_c(first_part, lmp_c(mid_part, last_part))
         };
-        _: string -> case cd == 16 of {
-            // X1 = the bytes of all elements, X2 = chunks, then the cursor of the first chunk.
-            true -> {
-                size: string <- lmp_c(arm_isa@xt_movi("X1", es), lmp_c(arm_isa@xt_mul("X1", "X9", "X1"), lmp_c(arm_isa@xt_movi("X2", 15), lmp_c(arm_isa@xt_add("X2", "X1", "X2"), lmp_c(arm_isa@xt_lsr("X2", "X2", "#4"), lmp_c(arm_isa@xt_lsl("X10", "X2", "#5"), lmp_c(arm_isa@xt_movi("X11", 32), arm_isa@xt_add("X10", "X10", "X11"))))))));
-                made: string <- lmp_c(arm_frame@dyn_alloc_asm("X10", "X0"), lmp_c(arm_isa@xt_lsl("X2", "X2", "#4"), lmp_c(arm_isa@xt_sub("X2", "X2", "X1"), lmp_c(arm_isa@xt_movi("X11", 32), lmp_c(arm_isa@xt_add("X1", "X0", "X11"), arm_isa@xt_movi("X11", 0))))));
-                fill: string <- lmp_c(arm_mem@xt_str("X11", "[X0]"), lmp_c(arm_mem@xt_str("X1", "[X0, #8]"), lmp_c(arm_mem@xt_str("X2", "[X0, #16]"), lmp_c(arm_mem@xt_str("X11", "[X1, #16]"), lmp_c(arm_mem@xt_str("X2", "[X1, #24]"), arm_isa@xt_mov(dest, "X0"))))));
-                lmp_c(size, lmp_c(made, fill))
-            };
-            // One element a chunk: n chunks of cd + 16 bytes, the block rounded to 16.
-            false -> {
-                size: string <- lmp_c(arm_isa@xt_movi("X1", cd + 16), lmp_c(arm_isa@xt_mul("X10", "X9", "X1"), lmp_c(arm_isa@xt_movi("X11", 47), lmp_c(arm_isa@xt_add("X10", "X10", "X11"), lmp_c(arm_isa@xt_lsr("X10", "X10", "#4"), arm_isa@xt_lsl("X10", "X10", "#4"))))));
-                made: string <- lmp_c(arm_frame@dyn_alloc_asm("X10", "X0"), lmp_c(arm_isa@xt_movi("X11", 32), lmp_c(arm_isa@xt_add("X1", "X0", "X11"), arm_isa@xt_movi("X11", 0))));
-                fill: string <- lmp_c(arm_mem@xt_str("X11", "[X0]"), lmp_c(arm_mem@xt_str("X1", "[X0, #8]"), lmp_c(arm_mem@xt_str("X11", "[X0, #16]"), lmp_c(arm_mem@xt_str("X11", lmp_off("X1", cd)), lmp_c(arm_mem@xt_str("X11", lmp_off("X1", cd + 8)), arm_isa@xt_mov(dest, "X0"))))));
-                lmp_c(size, lmp_c(made, fill))
-            }
-        }
+        _: string -> emit_list_map_new(dest, es, cd)
     }
+}
+
+// ---- map_new: the result list, in as many frame blocks as it needs ------------------------------------
+//
+// A frame allocation is one block of the actor's auxiliary stack, and a block that does not fit the
+// stack's current chunk takes a fresh chunk, which is one block of the heap (board/runtime/rt_frame.S
+// silica_rt_dyn_alloc, rt_actors.S silica_rt_chunk_next). A result made as ONE frame block therefore
+// needed one free heap block as large as the whole result, however much memory was free in smaller
+// pieces. So the result is made of several frame blocks, none larger than map_piece_bytes, which is
+// chosen so that two of them fit a stack chunk of the largest ordinary size (ACHUNK_CAP): the result
+// then asks no more of the heap than a list built by prepend does. Every block is taken here, on the
+// loop's first turn and in the loop function's own frame, so memory runs out here or not at all, and
+// the actor then ends with (:explicit, :out_of_memory) (main: the runtime abort) before any element
+// is stored.
+//
+//   the first block   [0] length (0)   [8] the first chunk   [16] the first element's byte cursor
+//                     [24] FILL: the chunk the next element goes into
+//                     [32] SPARE: the first chunk not yet in use, 0 when there is none
+//                     [40] OFFSET: the byte offset in FILL's data of the next element's slot
+//                     [48] chunks
+//   a further block   chunks
+//
+// [0] to [24) is the list's handle, as every list routine and the copier read it; the three words
+// after it are this code's own and only map_put reads them. The chunks not yet in use are a chain
+// through their next-chunk fields, in the order they are used, across the blocks: nothing reaches a
+// chunk before map_put takes it, so the field is free until then. map_put takes the SPARE chunk when
+// FILL is full, links it after FILL and clears its next chunk and claim. So the chunks of one result
+// need not be next to each other in memory, and no address is worked out from the first chunk's:
+// every reader of a list goes by its length and its chunks' links (rt_list.S, the copier in
+// rt_state.S), and the loop that fills the list is never reclaimed (emitter_core
+// lr_fills_list_in_place), so nothing copies the list while SPARE chunks hang off it.
+//
+// With cd == 16 a chunk holds 16 / es elements and the first chunk is the partly filled one: its
+// cursor is the bytes the n elements leave unused, as in a list built by prepend. Otherwise a chunk
+// holds one element. X2 = the chunks still to make, X9 = the chunk being linked, X10 = the chunks of
+// the block in hand, X1 = the cursor and then a chunk, X11 = a size or 0.
+
+// The most bytes one frame block of a map or filter result takes. Two such blocks and the frame's
+// transient part fit the room of a largest ordinary auxiliary chunk (rt_defs.h ACHUNK_CAP 2048: room 1,920).
+fn map_piece_bytes() -> int64 {
+    896
+}
+
+fn lmp_at_least_one(n: int64) -> int64 {
+    case n < 1 of {
+        true -> 1;
+        false -> n
+    }
+}
+
+fn lmp_imm(n: int64) -> string {
+    concat("#", atom_table@int64_to_decimal_string(n))
+}
+
+// X10 = the chunks of the next block: the X2 chunks still to make, kmax at most. X11 = the block's
+// bytes: those chunks and `extra` bytes, rounded up to 16.
+fn lmp_block_size(kmax: int64, cb: int64, extra: int64, label: string) -> string {
+    pick_asm: string <- lmp_c(arm_isa@xt_mov("X10", "X2"), lmp_c(arm_isa@xt_cmp_branch("LO", "X2", lmp_imm(kmax), concat(label, "f")), lmp_c(arm_isa@xt_movi("X10", kmax), concat(label, ":\n"))));
+    size_asm: string <- lmp_c(arm_isa@xt_movi("X11", cb), lmp_c(arm_isa@xt_mul("X11", "X10", "X11"), lmp_c(arm_isa@xt_add("X11", "X11", lmp_imm(extra + 15)), lmp_c(arm_isa@xt_lsr("X11", "X11", "#4"), arm_isa@xt_lsl("X11", "X11", "#4")))));
+    lmp_c(pick_asm, size_asm)
+}
+
+fn emit_list_map_new(dest: string, es: int64, cd: int64) -> string {
+    cb: int64 <- cd + 16;
+    k_first: int64 <- lmp_at_least_one((map_piece_bytes() - 48) / cb);
+    k_more: int64 <- lmp_at_least_one(map_piece_bytes() / cb);
+    // X2 = the chunks, X1 = the cursor of the first element.
+    count_asm: string <- case cd == 16 of {
+        true -> lmp_c(arm_isa@xt_movi("X1", es), lmp_c(arm_isa@xt_mul("X1", "X9", "X1"), lmp_c(arm_isa@xt_add("X2", "X1", "#15"), lmp_c(arm_isa@xt_lsr("X2", "X2", "#4"), lmp_c(arm_isa@xt_lsl("X11", "X2", "#4"), arm_isa@xt_sub("X1", "X11", "X1"))))));
+        false -> lmp_c(arm_isa@xt_mov("X2", "X9"), arm_isa@xt_movi("X1", 0))
+    };
+    // The first block: the handle, its three words and the first chunks. X9 = the first chunk.
+    first_asm: string <- lmp_c(lmp_block_size(k_first, cb, 48, "67"), lmp_c(arm_frame@dyn_alloc_asm("X11", "X0"), lmp_c(arm_isa@xt_movi("X11", 0), lmp_c(arm_mem@xt_str("X11", "[X0]"), lmp_c(arm_mem@xt_str("X1", "[X0, #16]"), lmp_c(arm_mem@xt_str("X1", "[X0, #40]"), lmp_c(arm_isa@xt_add("X9", "X0", "#48"), lmp_c(arm_mem@xt_str("X9", "[X0, #8]"), lmp_c(arm_mem@xt_str("X9", "[X0, #24]"), lmp_c(arm_mem@xt_str("X1", lmp_off("X9", cd + 8)), arm_isa@xt_sub("X2", "X2", "X10")))))))))));
+    // The chunks of the block in hand, each linked to the one after it. X9 = the block's last chunk at 69.
+    link_asm: string <- lmp_c("68:\n", lmp_c(arm_isa@xt_sub("X10", "X10", "#1"), lmp_c(arm_isa@xt_cbz("X10", "69f"), lmp_c(arm_isa@xt_add("X1", "X9", lmp_imm(cb)), lmp_c(arm_mem@xt_str("X1", lmp_off("X9", cd)), lmp_c(arm_isa@xt_movi("X11", 0), lmp_c(arm_mem@xt_str("X11", lmp_off("X1", cd + 8)), lmp_c(arm_isa@xt_mov("X9", "X1"), arm_isa@xt_b("68b")))))))));
+    // A further block while chunks are still to make, linked after the last chunk so far.
+    more_asm: string <- lmp_c("69:\n", lmp_c(arm_isa@xt_cbz("X2", "60f"), lmp_c(lmp_block_size(k_more, cb, 0, "70"), lmp_c(arm_frame@dyn_alloc_asm("X11", "X1"), lmp_c(arm_mem@xt_str("X1", lmp_off("X9", cd)), lmp_c(arm_isa@xt_movi("X11", 0), lmp_c(arm_mem@xt_str("X11", lmp_off("X1", cd + 8)), lmp_c(arm_isa@xt_mov("X9", "X1"), lmp_c(arm_isa@xt_sub("X2", "X2", "X10"), arm_isa@xt_b("68b"))))))))));
+    // The last chunk has no next chunk. The chain is cut after the first chunk: the rest is SPARE.
+    done_asm: string <- lmp_c("60:\n", lmp_c(arm_isa@xt_movi("X11", 0), lmp_c(arm_mem@xt_str("X11", lmp_off("X9", cd)), lmp_c(arm_mem@xt_ldr("X9", "[X0, #8]"), lmp_c(arm_mem@xt_ldr("X1", lmp_off("X9", cd)), lmp_c(arm_mem@xt_str("X1", "[X0, #32]"), lmp_c(arm_mem@xt_str("X11", lmp_off("X9", cd)), arm_isa@xt_mov(dest, "X0"))))))));
+    lmp_c(count_asm, lmp_c(first_asm, lmp_c(link_asm, lmp_c(more_asm, done_asm))))
 }
 
 // X1 = the element (a word, or the address of an element kept inline), X2 = the list map_new made.
 fn emit_list_map_put(et: string, dest: string) -> string {
     es: int64 <- chunk_elem_slot_bytes(et);
     cd: int64 <- chunk_data_bytes(et);
-    // X3 = elements so far, X4 = the slot. A chunk's first slot links it to the chunk before.
-    slot: string <- case cd == 16 of {
-        true -> {
-            pos: string <- lmp_c(arm_mem@xt_ldr("X3", "[X2]"), lmp_c(arm_mem@xt_ldr("X4", "[X2, #8]"), lmp_c(arm_mem@xt_ldr("X5", "[X2, #16]"), lmp_c(arm_isa@xt_movi("X6", es), lmp_c(arm_isa@xt_mul("X6", "X3", "X6"), lmp_c(arm_isa@xt_add("X5", "X5", "X6"), lmp_c(arm_isa@xt_lsr("X6", "X5", "#4"), lmp_c(arm_isa@xt_movi("X7", 15), lmp_c(arm_isa@xt_and("X5", "X5", "X7"), lmp_c(arm_isa@xt_lsl("X7", "X6", "#5"), arm_isa@xt_add("X4", "X4", "X7")))))))))));
-            chain: string <- lmp_c(arm_isa@xt_cbnz("X5", "65f"), lmp_c(arm_isa@xt_cbz("X6", "65f"), lmp_c(arm_isa@xt_movi("X7", 16), lmp_c(arm_isa@xt_sub("X7", "X4", "X7"), lmp_c(arm_mem@xt_str("X4", "[X7]"), lmp_c(arm_isa@xt_movi("X7", 0), lmp_c(arm_mem@xt_str("X7", "[X4, #16]"), lmp_c(arm_mem@xt_str("X7", "[X4, #24]"), lmp_c("65:\n", arm_isa@xt_add("X4", "X4", "X5"))))))))));
-            lmp_c(pos, chain)
-        };
-        false -> lmp_c(arm_mem@xt_ldr("X3", "[X2]"), lmp_c(arm_mem@xt_ldr("X4", "[X2, #8]"), lmp_c(arm_isa@xt_movi("X6", cd + 16), lmp_c(arm_isa@xt_mul("X6", "X3", "X6"), lmp_c(arm_isa@xt_add("X4", "X4", "X6"), lmp_c(arm_isa@xt_movi("X7", 0), lmp_c(arm_mem@xt_str("X7", lmp_off("X4", cd)), lmp_c(arm_mem@xt_str("X7", lmp_off("X4", cd + 8)), lmp_c(arm_isa@xt_cbz("X3", "65f"), lmp_c(arm_isa@xt_movi("X7", 16), lmp_c(arm_isa@xt_sub("X7", "X4", "X7"), lmp_c(arm_mem@xt_str("X4", "[X7]"), "65:\n"))))))))))))
-    };
+    // X3 = OFFSET, X4 = FILL. A full chunk: the SPARE chunk (X5) is linked after it, with no next chunk
+    // and no claim, and is FILL from now on. Then X4 = the slot, and OFFSET is one slot further.
+    pos_asm: string <- lmp_c(arm_mem@xt_ldr("X3", "[X2, #40]"), lmp_c(arm_mem@xt_ldr("X4", "[X2, #24]"), arm_isa@xt_cmp_branch("LO", "X3", lmp_imm(cd), "65f")));
+    take_asm: string <- lmp_c(arm_mem@xt_ldr("X5", "[X2, #32]"), lmp_c(arm_mem@xt_ldr("X6", lmp_off("X5", cd)), lmp_c(arm_mem@xt_str("X6", "[X2, #32]"), lmp_c(arm_mem@xt_str("X5", lmp_off("X4", cd)), lmp_c(arm_isa@xt_movi("X6", 0), lmp_c(arm_mem@xt_str("X6", lmp_off("X5", cd)), lmp_c(arm_mem@xt_str("X6", lmp_off("X5", cd + 8)), lmp_c(arm_mem@xt_str("X5", "[X2, #24]"), lmp_c(arm_isa@xt_mov("X4", "X5"), arm_isa@xt_movi("X3", 0))))))))));
+    step_asm: string <- lmp_c("65:\n", lmp_c(arm_isa@xt_add("X6", "X3", lmp_imm(es)), lmp_c(arm_mem@xt_str("X6", "[X2, #40]"), arm_isa@xt_add("X4", "X4", "X3"))));
+    slot: string <- lmp_c(pos_asm, lmp_c(take_asm, step_asm));
     store: string <- case list_elem_is_inline_aggregate(et) of {
         true -> lmp_c(arm_isa@xt_movi("X5", 0), lmp_c("66:\n", lmp_c(arm_isa@xt_add("X6", "X1", "X5"), lmp_c(arm_mem@xt_ldr("X7", "[X6]"), lmp_c(arm_isa@xt_add("X6", "X4", "X5"), lmp_c(arm_mem@xt_str("X7", "[X6]"), lmp_c(arm_isa@xt_movi("X6", 8), lmp_c(arm_isa@xt_add("X5", "X5", "X6"), arm_isa@xt_cmp_branch("LO", "X5", concat("#", atom_table@int64_to_decimal_string(es)), "66b")))))))));
         false -> case es of {
@@ -672,7 +734,7 @@ fn emit_list_map_put(et: string, dest: string) -> string {
             _: int64 -> arm_mem@xt_str("X1", "[X4]")
         }
     };
-    lmp_c(slot, lmp_c(store, lmp_c(arm_isa@xt_movi("X7", 1), lmp_c(arm_isa@xt_add("X3", "X3", "X7"), lmp_c(arm_mem@xt_str("X3", "[X2]"), arm_isa@xt_mov(dest, "X2"))))))
+    lmp_c(slot, lmp_c(store, lmp_c(arm_mem@xt_ldr("X3", "[X2]"), lmp_c(arm_isa@xt_add("X3", "X3", "#1"), lmp_c(arm_mem@xt_str("X3", "[X2]"), arm_isa@xt_mov(dest, "X2"))))))
 }
 
 fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
