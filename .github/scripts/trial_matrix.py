@@ -94,7 +94,7 @@ def applies(trials: str, suite: str, target: str) -> bool:
             if line.lstrip().startswith("#"):
                 continue
             words.update(line.split())
-    unknown = words - (set(HOSTS) | set(BOARDS) | {"host"})
+    unknown = words - (set(HOSTS) | set(BOARDS) | {"host", "x86_64-pc_uefi"})  # x86_64-pc_uefi runs by hand (no matrix row)
     if unknown or not words:
         raise SystemExit("%s: bad TRIAL_TARGETS (%s)" % (marker, ", ".join(sorted(unknown)) or "empty"))
     return target in words or ("host" in words and target in HOSTS)

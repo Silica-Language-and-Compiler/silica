@@ -1,6 +1,6 @@
 # fast_reduce_unsupported_target_trial
 
-Compile-failure trials for `fast_reduce` on the raw targets `ESP32-S3_raw`, `STM32-L476RG_raw` and `x86_64-pc_uefi`, whose compilers reject these two programs with E2220 ("the prim 'fast_reduce' cannot be compiled for <target>: ... use reduce") before emitting anything. The STM32 Nucleo has no vector unit. UEFI has no `fast_reduce` lowering yet. The ESP32-S3 lowers `fast_reduce` for 8-, 16- and 32-bit integer element types but rejects 64-bit elements and a multiplication over 32-bit elements. The three hosted targets compile these programs, so the directory's `TRIAL_TARGETS` names only the raw targets.
+Compile-failure trials for `fast_reduce` on the raw targets `ESP32-S3_raw` and `STM32-L476RG_raw`, whose compilers reject these two programs with E2220 ("the prim 'fast_reduce' cannot be compiled for <target>: ... use reduce") before emitting anything. The STM32 Nucleo has no vector unit. (`x86_64-pc_uefi` lowers `fast_reduce` like `linux_x86_64`, so it has no rejection trial here.) The ESP32-S3 lowers `fast_reduce` for 8-, 16- and 32-bit integer element types but rejects 64-bit elements and a multiplication over 32-bit elements. The three hosted targets compile these programs, so the directory's `TRIAL_TARGETS` names only the raw targets.
 
 | Trial | Program |
 | --- | --- |
@@ -9,6 +9,6 @@ Compile-failure trials for `fast_reduce` on the raw targets `ESP32-S3_raw`, `STM
 
 Each golden is `<stem>.<target>.golden_fail` (the harness takes `$(GOLDEN_FAIL_EXT)` from the compiler's file name, `silica-compiler-<target>`).
 
-**Golden status: GUESSES.** All six goldens were written by hand before `fast_reduce` existed in the compiler, modelled on the `fast_map` ones (position of `fn main`, message texts adapted). Re-derive each from the `.cur_fail` of a real run with the cross compiler.
+**Golden status: GUESSES.** All four goldens were written by hand before `fast_reduce` existed in the compiler, modelled on the `fast_map` ones (position of `fn main`, message texts adapted). Re-derive each from the `.cur_fail` of a real run with the cross compiler.
 
     make -C trials/error_enforcement_addition/fast_reduce_unsupported_target_trial integrate SILICA_COMPILER=<path>/silica-compiler-<target> SILICA_NORMAL_COMPILER=<path>/silica-compiler-<target>

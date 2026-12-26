@@ -1,5 +1,5 @@
 # Makefile for the fast_filter rejection trials of the raw targets (E2220) in fast_filter_unsupported_target_trial (compile-failure trials, <stem>.<target>.golden_fail compared)
-# A copy of ../fast_map_unsupported_target_trial/Makefile. Run with a cross compiler named silica-compiler-<target> (ESP32-S3_raw, STM32-L476RG_raw, x86_64-pc_uefi): the golden is picked by that name; a hosted compiler has none and would fail.
+# A copy of ../fast_map_unsupported_target_trial/Makefile. Run with a cross compiler named silica-compiler-<target> (ESP32-S3_raw, STM32-L476RG_raw): the golden is picked by that name; a hosted compiler has none and would fail.
 # Files to test: all *.silica directly in this directory (the multi-file trials in
 # SUB_TRIALS use their own Makefile + silica.config).
 # Each single-file trial is compiled in isolation inside a temporary directory: a symlink to
