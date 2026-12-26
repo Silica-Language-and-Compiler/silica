@@ -200,24 +200,30 @@ from all lane values at once.
 
 ## 7. Where a vector value may live, and how it is represented
 
-In the first slice a vector value may be:
+A vector value may be:
 
 - bound to a name,
 - passed as an argument to a function of the program,
 - returned from a function of the program,
-- the result of a `case` arm or a block.
+- the result of a `case` arm or a block,
+- an element of a tuple and a field of a record, nested to any depth, and so
+- part of an actor's state, and
+- part of a message between actors of one machine (a `cast`, `call` or `send` message, a reply, a spawn's initial
+  state).
 
-A vector type inside another type is rejected with E2228: a tuple element, a record field, a list element, a sum's
-variant, a function type. So a vector cannot be actor state, and it cannot be part of a message. Sending a bare vector
-as a message, and comparing two vectors with `==`, are not part of the slice and have no trial; use `equal` and
-`extract`. §13 says which of these are refused on purpose and which are not yet implemented.
+A vector type anywhere else inside another type is rejected with E2228: as the element type of a list or inside one,
+in a variant of a sum, in a function type, as an argument of another type constructor (`ref`, `buf`). A type that
+holds a vector cannot be encoded for a wire protocol (E2401), and no comparison operator is defined on a vector or
+on a tuple or record that holds one (E2003); use `equal` and `extract`. §13 has the rules, the method and what was
+verified.
 
 **Representation.** A vector value is a block of 16 bytes in the frame of the function that made it, lane 0 at the
 lowest address, and the value a register holds is the block's address. That is exactly how a pair `(int64, int64)`
 is held, and the emitters handle a vector as one: just before emit, `sir_generator/direct_vector_lower.silica`
 rewrites every vector type name in the verified SIR to `(int64, int64)`. Until that point the names are kept, so the
 type checker keeps the sets and lane types apart, the interface of a unit publishes the vector types, and the
-pre-emit check names the function as it was written.
+pre-emit check names the function as it was written. A vector inside a tuple or record is rewritten in place, so the
+emitters see a nested pair there: an element or field that points at the 16-byte block (§13).
 
 Each function is then: the operand blocks loaded into vector registers, the function's one instruction, and the
 result stored to a fresh 16-byte frame allocation. The load and the store are moves; the lane computation is done by
@@ -272,8 +278,30 @@ module '<module>', function '<function>': the vector function '<name>' cannot be
 `<targets>` is `apple_silicon_mac and linux_aarch64` for NEON, `linux_x86_64` for SSE2, `ESP32-S3_raw` for PIE. The
 specification section cited is §4.7.
 
-**E2228** (pre-emit pass, every target): `the vector type '<type>' is part of the type '<whole type>': in this
-version a vector value can only be bound to a name, passed as an argument and returned from a function`.
+**E2228** (pre-emit pass, every target): a vector type stands where a vector may not (§13). The message starts
+`the vector type '<type>' is part of the type '<whole type>': ` and ends with the reason:
+
+| Place | Reason text |
+| --- | --- |
+| The element type of a list | `a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List[<lane type>, mem(S)] and load it a vector at a time with <set>_load_list_<lanes>` |
+| Inside the element type of a list or another bracketed collection type | `a tuple or record that holds a vector is not offered as the element type of a list or of another collection in this version. Keep the lanes in a List[<lane type>, mem(S)] and load it a vector at a time with <set>_load_list_<lanes>` |
+| A function type | `a function value that takes or returns a vector is not offered in this version` |
+| A variant of a sum type | `a vector as a variant of a sum type is not offered in this version` |
+| An argument of another type constructor (`ref(..)`, `ref?(..)`, `buf(..)`) | `a vector may be the whole type, an element of a tuple or a field of a record, and nothing else in this version` |
+
+**E2003** (type checker, every target), at a comparison operator with a vector operand, or an operand that is a
+tuple or record holding a vector: `comparison operator <op> is not defined on the vector type <type>: a vector
+function is one instruction, and no instruction of <SET> compares two vectors to one boolean. Compare the lanes with
+<set>_ram_equal_<lanes>, which gives a vector with each lane all ones or zero, and read them with
+<set>_ram_extract_<lanes>`; for a tuple or record, `comparison operator <op> is not defined on <whole type>, which
+holds the vector type <type>: no instruction compares two vectors to one boolean, and a tuple or record is not
+compared as a whole. Compare its other parts one by one. ...`. Where the set has no `equal` for the lane type the
+advice is `Read the lanes with <set>_ram_extract_<lanes> and compare them`.
+
+**E2401** (type checker, every target), at an `encode` or `decode` call whose type holds a vector: `encode of
+<type>: component <vector type> at <path> is a <SET> vector type: a vector belongs to one instruction set, so a
+message that can reach another machine cannot carry it. Send its lanes as <lane type> values, or as a
+List[<lane type>, mem(S)] (direct_vector_functions_design.md §13)`.
 
 **E2229** (pre-emit pass, every target): `<name>: the lane index must be an integer literal from 0 to <last lane>`.
 
@@ -306,8 +334,9 @@ E2228 and E2229 are reported at the function's declaration, as the other pre-emi
 | A list builder filled a vector at a time, and a function that maps a list through a program function from vector to vector | Not yet implemented (§12.4 says why `to_list` was chosen). |
 | The result of `to_list` in several frame blocks on the boards, as `map` makes its result | Not yet implemented: one frame block, as `fast_map` makes its result. |
 | A memory operand that is not a name (the result of a call used directly as the buffer or list) | The type checker needs the operand's type: bind it to a typed name first. |
-| Vectors in tuples and records, in actor state and in messages | Not yet implemented: rejected with E2228 (§13). |
 | A vector as the element type of a list | Refused on purpose (§13). |
+| A tuple or record that holds a vector as the element type of a list or collection; a vector in a sum's variant, in a function type, behind a `ref` or in a `buf` | Not offered in this version: rejected with E2228 (§13). |
+| A vector in a trait method's signature, in a foreign function's signature, in the state a `Supervisor` implementation returns | Not covered: those signatures are module-level texts the lowering does not rewrite (§13). |
 | Vector values held in vector registers (a vector register class, callee-saved vector state, vector arguments in registers) | Not yet implemented. Today every value is a 16-byte block in the frame (§7). |
 | Further instructions of the three sets: shifts, widening and narrowing, pairwise and across-lane adds, shuffles and table lookups, absolute value and negate, NEON `BIC`, `ORN`, `CMGE`, `CMTST`, SSE2 `PMULHW`, `PMULUDQ`, `PMADDWD`, `PAVGB`, `PSADBW`, `PMOVMSKB`, PIE `EE.VMULAS`, `EE.VRELU`, `EE.VZIP`, `EE.VUNZIP`, shifts | Not yet implemented. Each is one row of the table module and one line of an emitter. |
 | The startup check that stops with abort 71 on a chip lacking an instruction set the image uses | Not needed for the three baseline sets (every chip a baseline compiler serves has its set). Needed with the first chip-group compiler. |
@@ -322,8 +351,11 @@ E2228 and E2229 are reported at the function's declaration, as the other pre-emi
 | `compiler/src/type_checker/expressions/type_checker_expressions_transport.silica` | E2234; the section cited for these builtins. |
 | `compiler/src/effect_checker/effect_checker_core.silica` | The functions need no effect. |
 | `compiler/src/sir_generator/terms/terms_helpers.silica` | The result type of a call, for inference. |
-| `compiler/src/sir_generator/sir_target_verify.silica` | E2220 wording for vector functions; E2228; E2229. |
-| `compiler/src/sir_generator/direct_vector_lower.silica`, `compiler/src/main_emit.silica` | The vector type names become the 16-byte pair just before emit. |
+| `compiler/src/sir_generator/sir_target_verify.silica` | E2220 wording for vector functions; E2228 (the places come from `direct_vector_builtins@direct_vector_placement`); E2229. |
+| `compiler/src/sir_generator/direct_vector_lower.silica`, `compiler/src/main_emit.silica` | The vector type names become the 16-byte pair just before emit: in node types, signatures, a case node's scrutinee type and the text of tuple and record patterns. |
+| `compiler/src/parser/parser_tuples.silica` (`extract_tuple_decompose_type_inline`) | A vector type as the annotation of a tuple pattern's element. |
+| `compiler/src/type_checker/expressions/type_checker_expressions_binary_ops.silica` (`comparison_vector_operand`) | E2003 for a comparison on a vector or on an aggregate that holds one. |
+| `compiler/src/type_checker/transport_types.silica` (`transport_problem_at`) | E2401 wording for a vector in a type that is encoded or decoded. |
 | `compiler/src/emitter/<target>/emitter_core.silica` (all six) | `unsupported_prim_reason` answers for vector functions; in the four lowering emitters a vector result counts as a frame allocation. |
 | `compiler/src/emitter/<target>/terms/prims/prims_direct_vector.silica`, `terms/term_emit_kind_compound.silica` (`apple_silicon_mac`, `linux_aarch64`, `linux_x86_64`, `ESP32-S3_raw`) | The lowering of the value and memory functions. |
 | `compiler/src/sir_generator/terms/direct_vector_kernel.silica` | The register forms (§14): the reader of a kernel and the instructions of one loop iteration over abstract registers, shared by the emitters and the pre-emit check. |
@@ -552,31 +584,101 @@ fn doubled(xs: List[int32, mem(normal)], out: buf(L, normal, int32, N)) -> List[
 
 | Where | State | Why |
 | --- | --- | --- |
+| A tuple element, a record field (nested to any depth) | Allowed | The value is the nested pair of §7. |
+| Actor state; a message between actors of one machine; a reply; a spawn's initial state | Allowed | They are tuples and records, copied by value by their type. |
 | The element type of a list (`List[neon_int32x4, mem(S)]`) | Refused on purpose, E2228 | A list holds a tuple or record element as one pointer per element, so it would be a list of pointers to 16-byte blocks and not packed lanes. The packed form is a list of the lane type, loaded and stored a vector at a time (§12). The message says so and names the `load_list` function to use. |
-| A tuple element, a record field (nested too), and so actor state and a message | Not yet implemented, E2228 | See below. |
-| A variant of a sum type | Not offered in this version, E2228 | It does not fall out of the tuple and record work: a sum's layout is decided by its variants' shapes. |
+| Inside the element type of a list or another bracketed collection (`List[(neon_int32x4, int64), mem(S)]`) | Not offered in this version, E2228 | It would follow from the pair model, but the list functions carry their element type in a text of their own and no trial covers it. |
+| A variant of a sum type | Not offered in this version, E2228 | A sum's layout is decided by its variants' shapes. A sum beside the vector is fine: `{ v: neon_int32x4, mode: :a \| :b }`. |
 | A function type (a function value that takes or returns a vector) | Not offered in this version, E2228 | The call through a function value takes its convention from the type text. |
+| An argument of another type constructor (`ref(L, S, neon_int32x4)`, `buf`) | Not offered in this version, E2228 | No trial; a reference cell and a buffer element have layouts of their own. |
+| A type that is encoded for or decoded from a wire protocol | Refused on purpose, E2401 | See "Transports" below. |
+| An operand of `==`, `!=`, `<`, `<=`, `>`, `>=` (the vector, or a tuple or record that holds one) | Refused on purpose, E2003 | See "Equality" below. |
 
-What a vector in a tuple or record needs, as far as it was established by reading (2026-12-26). It was not implemented
-in this pass, because the remaining unknowns produce wrong memory layouts rather than compile errors and could not be
-closed without building.
+### 13.1 The method
 
-- In the emitters a tuple element and a record field are one word each, and a nested tuple is held as a pointer to
-  it. After the lowering a vector element is exactly a nested pair, and the lowering pass already rewrites a vector
-  name wherever it stands inside a type text (it works by whole names), so the emitters would see a consistent type.
-- The open part is the SIR generator, which decides shapes from type text while the type is still the vector's name:
-  tuple decomposition (`tuple_decompose` writes the type of a nested tuple element with an extra pair of
-  parentheses, which a vector name would not get), tuple-pattern bindings, the `(`-prefixed tests in
-  `terms_sequence_lowering`, `terms_tuple_lowering`, `terms_case_lowering` and `terms_helpers`. Each must treat a
-  vector name as it treats a nested pair, or the lowering must run before SIR generation, in which case the type
-  texts SIR generation takes from other units' declarations and from its own inference must be lowered at the same
-  point, and E2228 must move in front of it.
-- Messages and actor state copy a value by its type text, so a nested pair is copied by value; that part follows
-  once the type text is right. It was not verified in the runtimes' copiers.
-- Transports: a vector type belongs to one chip family, so a message type that contains one must be refused where
-  a message can cross to another machine (carrier links and wire formats). Not written.
-- Equality: `==` on a tuple or record that contains a vector should be refused with a clear message, as `==` on a
-  vector has no instruction; `equal` and `extract` compare lanes. Not written.
+A vector inside an aggregate is treated exactly as a nested pair `(int64, int64)` is: the tuple element or record
+field is one word that points at the 16-byte block, and wherever a nested pair is copied by value (a message, a
+reply, an actor's state, a result that leaves its frame) the block is copied with it. Nothing was added to any
+emitter. Two things make it true.
+
+**The SIR generator needs no change (route A, with no decision point to teach).** The SIR generator decides shapes
+from type text while the type is still the vector's name. Every such decision was read, and the generated SIR was
+compared: each of the fourteen programs of `trials/<set>_vector_aggregate_addition` was compiled to its SIR next to
+its pair twin in `trials/vector_aggregate_pair_twin_addition` (the SIR is printed before the pre-emit check), and
+every function outside the leaf functions that make and print the values has the same node structure, node for
+node. The reason is that the decisions on type text are of three kinds:
+
+- "Is this whole type a tuple?" (`terms_sequence_lowering`, `terms_tuple_lowering`, the right side of a tuple
+  decomposition, `tuple_decompose@tuple_rest_type`, `count_tuple_elems`). The whole type is the aggregate, never the
+  vector, so the answer does not depend on the vector.
+- "What is the type of element i?" (`terms_helpers@tuple_first_element_type`, `tuple_rest_element_type`,
+  `tuple_rest_formals`, `tuple_decompose@type_at_path`). The answer is copied into a node's type, where the lowering
+  rewrites it. `tuple_decompose@tuple_element_at_index_inner` wraps a nested tuple element in a second pair of
+  parentheses, but only for the intermediate projection of a pattern that goes on into that element; a pattern cannot
+  go into a vector, so a vector is never that intermediate.
+- "Is every element a scalar?" (`terms_helpers@formal_tuple_elems_all_scalar`, `formal_record_fields_all_scalar`,
+  `literal_type_for_expected`, `tuple_formal_fixes_arity`). A vector name and a nested pair both answer no.
+
+Lowering before SIR generation (route B) was not taken: type text enters the SIR generator from the program's
+annotations, from the type checker's inference and from other units' interfaces, so there is no single point to
+lower at, and the pre-emit checks (E2228, E2229), the kernel pass and the interface publication need the names
+after it.
+
+**The lowering leaves no vector name in any text an emitter reads.** An emitter that met a vector name inside a
+type would take it for a word it cannot follow (in the message copier, KIND 10, which ends the copying actor), so
+this is what the change rests on. `direct_vector_lower` rewrites a node's type, a function's return and parameter
+types, a case node's scrutinee type (the node's value) and the text of a tuple or record pattern (a case branch's
+name, which spells the element types). No other node text holds a type that can name a vector. The name is found
+by whole identifiers; an atom `:neon_int32x4` and a field or parameter label `neon_int32x4:` are not types; a field
+type that stands right behind its colon (`{v:neon_int32x4}`, the spelling without blanks) is one. The pair is
+spelled as the text around the name spells one (`(int64, int64)`, `( int64 , int64 )`, `(int64,int64)`), so the
+lowered text is that of the pair twin up to blanks. The emitters strip blanks from type text before they read it
+(`strip_ty`, `strip_spaces_rt`, `mc_strip`, `strip_spaces_regcv`), and one pair twin already hands them the same
+type in several spellings.
+
+Before the SIR, two places needed the vector type: the parser read the annotation of a tuple pattern's element
+only when it was a keyword type, a tuple, a record, a list or a function type, so `(v: neon_int32x4, n: int64) <- t`
+took the type's name for a third element (`parser_tuples@extract_tuple_decompose_type_inline`); and the comparison
+check (below). The type checker, the effect checker and the region checker already accept the fourteen programs:
+to them a vector type is an opaque named type inside the aggregate.
+
+Not rewritten by the lowering, and so outside this change: the module-level signature texts (a trait's required
+method signatures, a foreign function's signature, the state type a `Supervisor` implementation's `init` returns).
+
+### 13.2 Messages and actor state
+
+A message, a reply and a spawn's initial state are copied by a descriptor built from the value's type text
+(`term_message_copy`: a pointer to a tuple or record is KIND 4 with the inner aggregate's own descriptor), and an
+actor's state is evacuated the same way. After the lowering the type text is the pair twin's, so the 16-byte block
+is copied by value with the tuple or record that points at it; the receiver never holds a pointer into the sender's
+frame. The evidence is the pair twins `pair_actor_state`, `pair_message_with_vector` and
+`pair_message_record_with_vector`, which pass with the compiler as it was before this change. The W2300 analysis
+(`sir_state_release`) runs on the names in `main_compile_pipeline` and on the lowered text in the emitters; a
+vector name and a nested pair both count as a type that may hold a pointer, so both give the same answer.
+
+### 13.3 Transports
+
+A vector type belongs to one chip family, so a value that can reach another machine cannot hold one. A value
+crosses to another machine in one way only: as a frame made by `encode` and read by `decode` (a carrier carries
+strings; `recreate` takes a scalar or a string). The type of every `encode` and `decode` call is walked by
+`type_checker/transport_types.silica`, where a vector component is refused with E2401 and the reason (§9). The
+check is at the call, in the type checker.
+
+### 13.4 Equality
+
+`==` and `!=` (and the ordering operators) are refused on a vector and on a tuple or record that holds one, with
+E2003 at the operator (§9): no instruction compares two vectors to one boolean. Lanes are compared with `equal`,
+which gives a vector, and read with `extract`. A tuple or a record is not compared as a whole in any case; before
+this rule the error for all of them was the scalar check's `type mismatch: a is neon_int32x4, expected boolean`.
+
+### 13.5 Verified, and not
+
+Verified without a build (2026-12-26): the new text functions of `direct_vector_builtins` (lowering in the three
+spellings, pattern text, the placement walk and its messages, the comparison and transport texts) were compiled
+with the host compiler and run on the type texts the fourteen programs produce; `direct_vector_lower`,
+`parser_tuples` and `transport_types` compile with their real dependencies; the SIR comparison above. Not
+verified, because it needs the built compiler: the parser change end to end, the emitted code of the fourteen
+programs on each target, and the three rejection texts as the compiler prints them.
 
 ## 14. Register forms: kernel operations, fused functions and whole-loop functions
 

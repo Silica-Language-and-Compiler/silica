@@ -112,6 +112,11 @@ export tidy_type_text/1;
 export vector_type_lane_type/1;
 export vector_type_load_list_function/1;
 export lower_type_text/1;
+export lower_pattern_text/1;
+export direct_vector_placement/1;
+export direct_vector_placement_error/2;
+export direct_vector_comparison_error/2;
+export direct_vector_transport_error/2;
 export direct_vector_form/1;
 export is_direct_vector_register_name/1;
 export is_direct_vector_register_function/1;
@@ -1199,9 +1204,56 @@ fn identifier_end(text: string, i: int64, n: int64) -> int64 {
     }
 }
 
-// An identifier that starts at i is a type name there unless it is an atom's name (":name").
+// The index of the last character before i that is not a blank, -1 when there is none.
+fn last_non_blank_before(text: string, i: int64) -> int64 {
+    case i <= 0 of {
+        true -> 0 - 1;
+        false -> case substring(text, i - 1, i) == " " of {
+            true -> last_non_blank_before(text, i - 1);
+            false -> i - 1
+        }
+    }
+}
+
+// The index of the first character at or after i that is not a blank, n when there is none.
+fn first_non_blank_from(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case substring(text, i, i + 1) == " " of {
+            true -> first_non_blank_from(text, i + 1, n);
+            false -> i
+        }
+    }
+}
+
+// An identifier that starts at i is a type name there unless it is an atom's name (":name"). A
+// record field's type also stands right behind a colon when the text has no blanks
+// ("{v:neon_int32x4,n:int64}", the spelling strip_spaces_rt gives): there the colon follows the
+// field's name, while an atom's colon follows nothing, a bracket, a comma, a bar or another colon.
 fn follows_colon(text: string, i: int64) -> boolean {
-    i > 0 and substring(text, i - 1, i) == ":"
+    case i > 0 and substring(text, i - 1, i) == ":" of {
+        false -> false;
+        true -> {
+            p: int64 <- last_non_blank_before(text, i - 1);
+            case p < 0 of {
+                true -> true;
+                false -> is_identifier_char(substring(text, p, p + 1)) == false
+            }
+        }
+    }
+}
+
+// An identifier that ends at e is a label there (a record field's name, a parameter's name in a
+// function type, a name in a pattern) when a single colon follows it: "{ neon_int32x4: int64 }"
+// names a field, not a vector type.
+fn is_label_before_colon(text: string, e: int64, n: int64) -> boolean {
+    j: int64 <- first_non_blank_from(text, e, n);
+    j < n and substring(text, j, j + 1) == ":" and (j + 1 >= n or substring(text, j + 1, j + 2) != ":")
+}
+
+// True when the identifier text[i..e) names a vector type there.
+fn names_vector_type_at(text: string, i: int64, e: int64, n: int64) -> boolean {
+    is_direct_vector_type(substring(text, i, e)) and follows_colon(text, i) == false and is_label_before_colon(text, e, n) == false
 }
 
 fn vector_type_from(text: string, i: int64, n: int64) -> string {
@@ -1212,7 +1264,7 @@ fn vector_type_from(text: string, i: int64, n: int64) -> string {
             true -> {
                 e: int64 <- identifier_end(text, i, n);
                 word: string <- substring(text, i, e);
-                case is_direct_vector_type(word) and follows_colon(text, i) == false of {
+                case names_vector_type_at(text, i, e, n) of {
                     true -> word;
                     false -> vector_type_from(text, e, n)
                 }
@@ -1228,7 +1280,7 @@ fn vector_index_from(text: string, i: int64, n: int64) -> int64 {
             false -> vector_index_from(text, i + 1, n);
             true -> {
                 e: int64 <- identifier_end(text, i, n);
-                case is_direct_vector_type(substring(text, i, e)) and follows_colon(text, i) == false of {
+                case names_vector_type_at(text, i, e, n) of {
                     true -> i;
                     false -> vector_index_from(text, e, n)
                 }
@@ -1237,22 +1289,15 @@ fn vector_index_from(text: string, i: int64, n: int64) -> int64 {
     }
 }
 
-// The index of the last character before i that is not a blank, -1 when there is none.
-fn last_non_blank_before(text: string, i: int64) -> int64 {
-    case i <= 0 of {
-        true -> 0 - 1;
-        false -> case substring(text, i - 1, i) == " " of {
-            true -> last_non_blank_before(text, i - 1);
-            false -> i - 1
-        }
-    }
-}
-
 // True when the first vector type named in a type text is the element type of a list there:
 // "List" and "[" stand right in front of it, with or without blanks between them (a type text
 // arrives as its tokens with a blank between each: "List [ neon_int32x4 , mem ( normal ) ]").
 fn vector_is_list_element_in_text(text: string) -> boolean {
-    i: int64 <- vector_index_from(text, 0, length_bytes(text));
+    vector_is_list_element_at(text, vector_index_from(text, 0, length_bytes(text)))
+}
+
+// The same for the vector type name that starts at i.
+fn vector_is_list_element_at(text: string, i: int64) -> boolean {
     j: int64 <- last_non_blank_before(text, i);
     k: int64 <- last_non_blank_before(text, j);
     i >= 0 and j >= 0 and substring(text, j, j + 1) == "[" and k >= 3 and substring(text, k - 3, k + 1) == "List"
@@ -1310,17 +1355,80 @@ fn vector_type_in_text(text: string) -> string {
     }
 }
 
-fn lower_from(text: string, i: int64, n: int64, acc: string) -> string {
+// The pair a vector type name becomes, spelled as the text around the name spells a nested pair, so
+// that a lowered text is what the same program gives with the pair `(int64, int64)` written where
+// the vector type is. A type text reaches the SIR in three spellings: as the program wrote it,
+// "(neon_int32x4, int64)" and "{ v: neon_int32x4, n: int64 }"; as the parser joins a type's tokens,
+// "{v : neon_int32x4 , n : int64 }" and "( v : neon_int32x4 , n : int64 )"; and without blanks,
+// "(neon_int32x4,int64)" and "{v:neon_int32x4,n:int64}" (strip_spaces_rt). The spelling is read from
+// what stands in front of the name (a colon or a comma with a blank before it is the token
+// spelling; one that touches the name is the spelling without blanks) and, for a name that opens a
+// tuple, from the comma behind it. A name that is a whole type, or one of a function's parameter
+// types joined by "|", is the plain "(int64, int64)".
+fn lowered_spelling(text: string, i: int64, e: int64, n: int64) -> string {
+    p: int64 <- last_non_blank_before(text, i);
+    case p < 0 of {
+        true -> direct_vector_lowered_type();
+        false -> {
+            pc: string <- substring(text, p, p + 1);
+            blank_in_front: boolean <- p > 0 and substring(text, p - 1, p) == " ";
+            touches: boolean <- p == i - 1;
+            case pc == ":" or pc == "," of {
+                true -> case blank_in_front of {
+                    true -> "( int64 , int64 )";
+                    false -> case touches of {
+                        true -> "(int64,int64)";
+                        false -> direct_vector_lowered_type()
+                    }
+                };
+                false -> case pc == "(" of {
+                    false -> direct_vector_lowered_type();
+                    true -> case touches of {
+                        false -> "( int64 , int64 )";
+                        true -> case e + 1 < n and substring(text, e, e + 1) == "," and substring(text, e + 1, e + 2) != " " of {
+                            true -> "(int64,int64)";
+                            false -> direct_vector_lowered_type()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The index behind the string literal whose opening quote is at i - 1 (a backslash escapes the next
+// character), n when it is not closed.
+fn string_literal_end(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case substring(text, i, i + 1) == "\\" of {
+            true -> string_literal_end(text, i + 2, n);
+            false -> case substring(text, i, i + 1) == "\"" of {
+                true -> i + 1;
+                false -> string_literal_end(text, i + 1, n)
+            }
+        }
+    }
+}
+
+// skip_strings: the text is a case pattern, which may hold string literals; they are copied as
+// they are.
+fn lower_from(text: string, i: int64, n: int64, acc: string, skip_strings: boolean) -> string {
     case i >= n of {
         true -> acc;
         false -> case is_identifier_char(substring(text, i, i + 1)) of {
-            false -> lower_from(text, i + 1, n, concat(acc, substring(text, i, i + 1)));
+            false -> case skip_strings and substring(text, i, i + 1) == "\"" of {
+                false -> lower_from(text, i + 1, n, concat(acc, substring(text, i, i + 1)), skip_strings);
+                true -> {
+                    q: int64 <- string_literal_end(text, i + 1, n);
+                    lower_from(text, q, n, concat(acc, substring(text, i, q)), skip_strings)
+                }
+            };
             true -> {
                 e: int64 <- identifier_end(text, i, n);
-                word: string <- substring(text, i, e);
-                case is_direct_vector_type(word) and follows_colon(text, i) == false of {
-                    true -> lower_from(text, e, n, concat(acc, direct_vector_lowered_type()));
-                    false -> lower_from(text, e, n, concat(acc, word))
+                case names_vector_type_at(text, i, e, n) of {
+                    true -> lower_from(text, e, n, concat(acc, lowered_spelling(text, i, e, n)), skip_strings);
+                    false -> lower_from(text, e, n, concat(acc, substring(text, i, e)), skip_strings)
                 }
             }
         }
@@ -1331,6 +1439,279 @@ fn lower_from(text: string, i: int64, n: int64, acc: string) -> string {
 fn lower_type_text(text: string) -> string {
     case length_bytes(vector_type_in_text(text)) == 0 of {
         true -> text;
-        false -> lower_from(text, 0, length_bytes(text), "")
+        false -> lower_from(text, 0, length_bytes(text), "", false)
     }
+}
+
+// The same for the text of a case pattern ("( v : neon_int32x4 , n : int64 )"): the types written
+// in it are lowered, its string literals are left as they are.
+fn lower_pattern_text(text: string) -> string {
+    case type_text_mentions_vector(text) of {
+        false -> text;
+        true -> lower_from(text, 0, length_bytes(text), "", true)
+    }
+}
+
+// ---- where a vector type may stand inside another type (design note §13) ---------------------------
+//
+// A vector may be the whole type, an element of a tuple and a field of a record, nested to any
+// depth. Everywhere else it is refused: as the element type of a list, inside the element type of
+// a list or another bracketed collection type, in a function type, in a variant of a sum type, and
+// as an argument of another type constructor (ref, buf, ...).
+
+// The index of the bracket that opens the group holding position i: the nearest "(", "[" or "{" to
+// the left of i that is not closed before i. -1 when i is at the top level. Called with depth 0.
+fn group_open_before(text: string, i: int64, depth: int64) -> int64 {
+    case i <= 0 of {
+        true -> 0 - 1;
+        false -> {
+            c: string <- substring(text, i - 1, i);
+            case is_close_bracket(c) of {
+                true -> group_open_before(text, i - 1, depth + 1);
+                false -> case is_open_bracket(c) of {
+                    false -> group_open_before(text, i - 1, depth);
+                    true -> case depth == 0 of {
+                        true -> i - 1;
+                        false -> group_open_before(text, i - 1, depth - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The index of the bracket that closes the group holding position i: the first ")", "]" or "}" at
+// or after i that was not opened at or after i. n when there is none. Called with depth 0.
+fn group_close_from(text: string, i: int64, n: int64, depth: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> {
+            c: string <- substring(text, i, i + 1);
+            case is_open_bracket(c) of {
+                true -> group_close_from(text, i + 1, n, depth + 1);
+                false -> case is_close_bracket(c) of {
+                    false -> group_close_from(text, i + 1, n, depth);
+                    true -> case depth == 0 of {
+                        true -> i;
+                        false -> group_close_from(text, i + 1, n, depth - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A group's pieces are separated by its commas at depth 0 (a tuple's elements, a record's fields).
+// The start of the piece that holds position lo: behind the last such comma in text[j..lo), `first`
+// when there is none. Called with j the group's first position, depth 0 and first = j.
+fn piece_start_from(text: string, j: int64, lo: int64, depth: int64, first: int64) -> int64 {
+    case j >= lo of {
+        true -> first;
+        false -> {
+            c: string <- substring(text, j, j + 1);
+            case is_open_bracket(c) of {
+                true -> piece_start_from(text, j + 1, lo, depth + 1, first);
+                false -> case is_close_bracket(c) of {
+                    true -> piece_start_from(text, j + 1, lo, depth - 1, first);
+                    false -> case c == "," and depth == 0 of {
+                        true -> piece_start_from(text, j + 1, lo, depth, j + 1);
+                        false -> piece_start_from(text, j + 1, lo, depth, first)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The end of that piece: the first comma at depth 0 in text[j..stop), `stop` when there is none.
+fn piece_stop_from(text: string, j: int64, stop: int64, depth: int64) -> int64 {
+    case j >= stop of {
+        true -> stop;
+        false -> {
+            c: string <- substring(text, j, j + 1);
+            case is_open_bracket(c) of {
+                true -> piece_stop_from(text, j + 1, stop, depth + 1);
+                false -> case is_close_bracket(c) of {
+                    true -> piece_stop_from(text, j + 1, stop, depth - 1);
+                    false -> case c == "," and depth == 0 of {
+                        true -> j;
+                        false -> piece_stop_from(text, j + 1, stop, depth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// True when `needle` stands in text[j..stop) outside every bracket opened in it. Called with depth 0.
+fn depth0_has(text: string, j: int64, stop: int64, depth: int64, needle: string) -> boolean {
+    case j >= stop of {
+        true -> false;
+        false -> {
+            c: string <- substring(text, j, j + 1);
+            case is_open_bracket(c) of {
+                true -> depth0_has(text, j + 1, stop, depth + 1, needle);
+                false -> case is_close_bracket(c) of {
+                    true -> depth0_has(text, j + 1, stop, depth - 1, needle);
+                    false -> case depth == 0 and j + length_bytes(needle) <= stop and substring(text, j, j + length_bytes(needle)) == needle of {
+                        true -> true;
+                        false -> depth0_has(text, j + 1, stop, depth, needle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// What the group opened at `at` is for a vector inside it: "" for a tuple or a record, where a
+// vector may stand; "in_list" for a bracketed type (a list, a collection); "function" for the
+// parameters of a function type; "other" for the arguments of any other type constructor
+// (ref(..), ref?(..), buf(..), ...).
+fn group_kind(text: string, at: int64) -> string {
+    c: string <- substring(text, at, at + 1);
+    case c == "{" of {
+        true -> "";
+        false -> case c == "[" of {
+            true -> "in_list";
+            false -> {
+                q: int64 <- last_non_blank_before(text, at);
+                case q < 0 of {
+                    true -> "";
+                    false -> case substring(text, q, q + 1) == "?" of {
+                        true -> "other";
+                        false -> case is_identifier_char(substring(text, q, q + 1)) of {
+                            false -> "";
+                            true -> case q >= 1 and substring(text, q - 1, q + 1) == "fn" and (q < 2 or is_identifier_char(substring(text, q - 2, q - 1)) == false) of {
+                                true -> "function";
+                                false -> "other"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// text[lo..hi) is the vector type name, then each group that holds it, from the inside out. At each
+// level the piece that holds it must not be a function type ("->" in the piece) or a sum ("|" in
+// the piece), and the group must be a tuple or a record.
+fn placement_walk(text: string, lo: int64, hi: int64, n: int64) -> string {
+    at: int64 <- group_open_before(text, lo, 0);
+    stop_all: int64 <- case at < 0 of {
+        true -> n;
+        false -> group_close_from(text, hi, n, 0)
+    };
+    first: int64 <- piece_start_from(text, at + 1, lo, 0, at + 1);
+    stop: int64 <- piece_stop_from(text, hi, stop_all, 0);
+    case depth0_has(text, first, stop, 0, "->") of {
+        true -> "function";
+        false -> case depth0_has(text, first, stop, 0, "|") of {
+            true -> "sum";
+            false -> case at < 0 of {
+                true -> "";
+                false -> case length_bytes(group_kind(text, at)) == 0 of {
+                    false -> group_kind(text, at);
+                    true -> placement_walk(text, at, case stop_all < n of { true -> stop_all + 1; false -> n }, n)
+                }
+            }
+        }
+    }
+}
+
+fn placement_from(text: string, i: int64, n: int64) -> string {
+    case i >= n of {
+        true -> "";
+        false -> case is_identifier_char(substring(text, i, i + 1)) of {
+            false -> placement_from(text, i + 1, n);
+            true -> {
+                e: int64 <- identifier_end(text, i, n);
+                case names_vector_type_at(text, i, e, n) of {
+                    false -> placement_from(text, e, n);
+                    true -> {
+                        found: string <- case vector_is_list_element_at(text, i) of {
+                            true -> "list";
+                            false -> placement_walk(text, i, e, n)
+                        };
+                        case length_bytes(found) == 0 of {
+                            true -> placement_from(text, e, n);
+                            false -> concat(concat(found, " "), substring(text, i, e))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// "" when every vector type named in a type text stands where a vector may. Otherwise the first
+// place that is refused and the vector type there, as "<place> <vector type>":
+//   list       the element type of a list
+//   in_list    inside the element type of a list or of another bracketed collection type
+//   function   in a function type
+//   sum        in a variant of a sum type
+//   other      an argument of another type constructor
+fn direct_vector_placement(text: string) -> string {
+    case type_text_mentions_vector(text) of {
+        false -> "";
+        true -> placement_from(text, 0, length_bytes(text))
+    }
+}
+
+// The place and the vector type of a direct_vector_placement answer.
+fn placement_place(found: string) -> string {
+    substring(found, 0, first_blank_from(found, 0, length_bytes(found)))
+}
+
+fn placement_vector_type(found: string) -> string {
+    b: int64 <- first_blank_from(found, 0, length_bytes(found));
+    case b >= length_bytes(found) of {
+        true -> "";
+        false -> substring(found, b + 1, length_bytes(found))
+    }
+}
+
+fn first_blank_from(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case substring(text, i, i + 1) == " " of {
+            true -> i;
+            false -> first_blank_from(text, i + 1, n)
+        }
+    }
+}
+
+// E2228: the message for a direct_vector_placement answer about `type_text`.
+fn direct_vector_placement_error(type_text: string, found: string) -> string {
+    vt: string <- placement_vector_type(found);
+    lead: string <- concat(concat(concat(concat("the vector type '", vt), "' is part of the type '"), tidy_type_text(type_text)), "': ");
+    case placement_place(found) of {
+        "list" -> concat(concat(concat(concat(lead, "a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List["), vector_type_lane_type(vt)), ", mem(S)] and load it a vector at a time with "), vector_type_load_list_function(vt));
+        "in_list" -> concat(concat(concat(concat(lead, "a tuple or record that holds a vector is not offered as the element type of a list or of another collection in this version. Keep the lanes in a List["), vector_type_lane_type(vt)), ", mem(S)] and load it a vector at a time with "), vector_type_load_list_function(vt));
+        "function" -> concat(lead, "a function value that takes or returns a vector is not offered in this version");
+        "sum" -> concat(lead, "a vector as a variant of a sum type is not offered in this version");
+        _: string -> concat(lead, "a vector may be the whole type, an element of a tuple or a field of a record, and nothing else in this version")
+    }
+}
+
+// E2003: a comparison operator on a vector, or on a tuple or record that holds one.
+fn direct_vector_comparison_error(op: string, type_text: string) -> string {
+    vt: string <- vector_type_in_text(type_text);
+    shown: string <- tidy_type_text(type_text);
+    extract_name: string <- concat(concat(name_set(vt), "_ram_extract_"), name_rest(vt));
+    equal_name: string <- concat(concat(name_set(vt), "_ram_equal_"), name_rest(vt));
+    how: string <- case is_direct_vector_function(equal_name) of {
+        true -> concat(concat(concat("Compare the lanes with ", equal_name), ", which gives a vector with each lane all ones or zero, and read them with "), extract_name);
+        false -> concat(concat("Read the lanes with ", extract_name), " and compare them")
+    };
+    case vt == shown of {
+        true -> concat(concat(concat(concat(concat(concat("comparison operator ", op), " is not defined on the vector type "), vt), ": a vector function is one instruction, and no instruction of "), direct_vector_set_title(name_set(vt))), concat(" compares two vectors to one boolean. ", how));
+        false -> concat(concat(concat(concat(concat(concat("comparison operator ", op), " is not defined on "), shown), ", which holds the vector type "), vt), concat(": no instruction compares two vectors to one boolean, and a tuple or record is not compared as a whole. Compare its other parts one by one. ", how))
+    }
+}
+
+// E2401: a vector type as a component of a type that is encoded for or decoded from a wire protocol
+// (type_checker/transport_types). `component` is the vector type, without blanks.
+fn direct_vector_transport_error(component: string, path: string) -> string {
+    concat(concat(concat(concat(concat(concat("component ", component), " at "), path), " is a "), direct_vector_set_title(name_set(component))), concat(concat(concat(concat(" vector type: a vector belongs to one instruction set, so a message that can reach another machine cannot carry it. Send its lanes as ", vector_type_lane_type(component)), " values, or as a List["), vector_type_lane_type(component)), ", mem(S)] (direct_vector_functions_design.md §13)"))
 }

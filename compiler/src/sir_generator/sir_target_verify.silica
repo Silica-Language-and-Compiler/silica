@@ -175,59 +175,69 @@ fn verify_nodes(nodes: List[{ kind: int64, type_name: string, value: string, nam
 //   E2229  the lane index of an extract or insert is not an integer literal of a lane the vector has
 //          (transport_calls@build_direct_vector leaves the index in the node's value, "" for a
 //          non-constant);
-//   E2228  a vector type is part of another type (a tuple element, a record field, a list element, a
-//          function type, a sum's variant). In this version a vector value is bound to a name, passed
-//          as an argument and returned from a function, and nothing else: below this check it is a
-//          16-byte block (direct_vector_lower), and only those three uses are lowered.
+//   E2228  a vector type stands where a vector may not: as the element type of a list or inside
+//          one, in a function type, in a variant of a sum type, as an argument of another type
+//          constructor. A vector may be a whole type (bound to a name, passed as an argument,
+//          returned, a case result) and an element of a tuple or a field of a record, nested to
+//          any depth, and so part of an actor's state and of a message (design note §13): below
+//          this check it is a 16-byte block handled as a pair of words is (direct_vector_lower),
+//          and a tuple or record that holds one is handled as one that holds a pair.
 
-// "" when `type_text` names no vector type or is exactly one. Otherwise the vector type is part of
-// another type, and the message says which part and why it is refused:
+// "" when every vector type `type_text` names stands where a vector may
+// (direct_vector_builtins@direct_vector_placement, which walks the brackets around each name).
+// Otherwise the message says which place is refused and why:
 //   the element type of a list   refused on purpose: a list holds a tuple or record element as one
 //                                pointer per element, so it would be a list of pointers to 16-byte
 //                                blocks and not packed lanes; the packed form is a list of the lane
 //                                type, loaded a vector at a time;
-//   a function type, a sum       not offered in this version;
-//   a tuple or a record          not offered in this version.
+//   inside a list's element type, a function type, a sum, another type constructor
+//                                not offered in this version.
 fn direct_vector_type_problem(type_text: string) -> string {
-    vt: string <- direct_vector_builtins@vector_type_in_text(type_text);
-    // The whole-type test and the message use the tidy text: a type text arrives as its tokens with
-    // blanks between them.
-    case vt == "" or vt == type_text or vt == direct_vector_builtins@tidy_type_text(type_text) of {
+    found: string <- direct_vector_builtins@direct_vector_placement(type_text);
+    case found == "" of {
         true -> "";
-        false -> {
-            lead: string <- concat(concat(concat(concat("E2228 the vector type '", vt), "' is part of the type '"), direct_vector_builtins@tidy_type_text(type_text)), "': ");
-            case direct_vector_builtins@vector_is_list_element_in_text(type_text) of {
-                true -> concat(lead, concat(concat(concat(concat("a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List[", direct_vector_builtins@vector_type_lane_type(vt)), ", mem(S)] and load it a vector at a time with "), direct_vector_builtins@vector_type_load_list_function(vt)), ""));
-                false -> case contains(type_text, "->") of {
-                    true -> concat(lead, "a function value that takes or returns a vector is not offered in this version");
-                    false -> case contains(type_text, "|") of {
-                        true -> concat(lead, "a vector as a variant of a sum type is not offered in this version");
-                        false -> concat(lead, "in this version a vector value can only be bound to a name, passed as an argument and returned from a function")
-                    }
-                }
-            }
-        }
+        false -> concat("E2228 ", direct_vector_builtins@direct_vector_placement_error(type_text, found))
     }
 }
 
 fn direct_vector_node_problem(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> string {
     case n.kind == 6 and direct_vector_builtins@direct_vector_takes_lane_index(n.name) and direct_vector_builtins@direct_vector_lane_index_ok(n.name, n.value) == false of {
         true -> concat(concat(concat("E2229 ", n.name), ": the lane index must be an integer literal from 0 to "), direct_vector_builtins@direct_vector_last_lane_text(n.name));
-        false -> direct_vector_type_problem(n.type_name)
+        false -> {
+            by_type: string <- direct_vector_type_problem(n.type_name);
+            // A case node's value is its scrutinee's type (terms_case_lowering@case_expr_to_sir).
+            case by_type == "" and n.kind == 3 of {
+                true -> direct_vector_type_problem(n.value);
+                false -> by_type
+            }
+        }
     }
 }
 
 // The parameter types of a SIR function are joined with "|" (sir_generator/declarations/functions).
-fn direct_vector_params_problem(text: string, start: int64, i: int64, n: int64) -> string {
+// The text is cut at the bars outside every bracket, so a record or tuple parameter with a sum
+// inside it (`{ v: neon_int32x4, mode: :a | :b }`) is checked whole. A parameter that is itself a
+// sum cannot be told from two parameters here; its type is checked at the nodes that name the
+// parameter.
+fn direct_vector_params_problem(text: string, start: int64, i: int64, n: int64, depth: int64) -> string {
     case i >= n of {
         true -> direct_vector_type_problem(substring(text, start, n));
-        false -> case substring(text, i, i + 1) == "|" of {
-            false -> direct_vector_params_problem(text, start, i + 1, n);
-            true -> {
-                p: string <- direct_vector_type_problem(substring(text, start, i));
-                case p == "" of {
-                    true -> direct_vector_params_problem(text, i + 1, i + 1, n);
-                    false -> p
+        false -> {
+            c: string <- substring(text, i, i + 1);
+            case c == "(" or c == "[" or c == "{" of {
+                true -> direct_vector_params_problem(text, start, i + 1, n, depth + 1);
+                false -> case c == ")" or c == "]" or c == "}" of {
+                    true -> direct_vector_params_problem(text, start, i + 1, n, depth - 1);
+                    false -> case c == "|" and depth <= 0 of {
+                        false -> direct_vector_params_problem(text, start, i + 1, n, depth);
+                        true -> {
+                            p: string <- direct_vector_type_problem(substring(text, start, i));
+                            case p == "" of {
+                                true -> direct_vector_params_problem(text, i + 1, i + 1, n, 0);
+                                false -> p
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -240,7 +250,7 @@ fn direct_vector_signature_problem(return_type: string, param_types: string) -> 
         false -> r;
         true -> case direct_vector_builtins@type_text_mentions_vector(param_types) of {
             false -> "";
-            true -> direct_vector_params_problem(param_types, 0, 0, length_bytes(param_types))
+            true -> direct_vector_params_problem(param_types, 0, 0, length_bytes(param_types), 0)
         }
     }
 }

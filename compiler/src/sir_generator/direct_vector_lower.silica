@@ -15,7 +15,7 @@
    limitations under the License.
 -}
 
-// Direct vector values below the pre-emit check (design_documents/direct_vector_functions_design.md §7).
+// Direct vector values below the pre-emit check (design_documents/direct_vector_functions_design.md §7, §13).
 //
 // Up to and including sir_target_verify a vector value has its own type name (neon_int32x4,
 // sse2_uint8x16, pie_int16x8: direct_vector_builtins), so the type checker keeps the sets and the
@@ -23,14 +23,34 @@
 // know those names. In this version a vector value is a block of 16 bytes in the frame of the
 // function that made it, lane 0 at the lowest address, and it is bound, passed and returned exactly
 // as a pair of words is: so this pass, run on the verified module just before emit_module, rewrites
-// every vector type name in a node's type and in a function's signature to "(int64, int64)". The
-// emitters then need no new value class: bindings, spills, arguments, results (the result buffer of
-// a call, adoption and evacuation) are those of a pair, and the only new emitter code is the
-// vector prims themselves (prims_direct_vector), which load the block into a vector register, run
-// the function's one instruction and store the result block.
+// every vector type name to the pair "(int64, int64)". The emitters then need no new value class:
+// bindings, spills, arguments, results (the result buffer of a call, adoption and evacuation) are
+// those of a pair, and the only new emitter code is the vector prims themselves
+// (prims_direct_vector), which load the block into a vector register, run the function's one
+// instruction and store the result block.
 //
-// sir_target_verify has already refused a vector type inside another type (E2228), so every name
-// rewritten here is a whole type. A module that names no vector type is returned as it came.
+// A vector may also be an element of a tuple and a field of a record, nested to any depth, and so
+// part of an actor's state and of a message (§13). There it is rewritten in place, and what the
+// emitters see is the type of the same program with a nested pair where the vector is: a tuple
+// element or record field that points at a 16-byte block, copied by value where a nested pair is
+// (a message, a reply, a state, a result that leaves its frame). That is only true when NO vector
+// name is left in any text an emitter reads: an emitter that met one inside a type would take it
+// for a word it cannot follow (term_message_copy: KIND 10, which ends the actor that copies it).
+// The texts of a SIR function that hold a type are therefore all rewritten here:
+//   - a node's type_name, whatever its kind;
+//   - a function's return type and its parameter types (joined with "|");
+//   - a case node's value: the scrutinee's type (terms_case_lowering@case_expr_to_sir);
+//   - a case branch's name when the branch is a tuple or record pattern: the pattern's text, which
+//     spells the element types ("( v : neon_int32x4 , n : int64 )"); its string literals are kept.
+// No other node text holds a type that can name a vector: a record_make or record_proj value is a
+// field name, a tuple_proj value an element count, a const value the constant, a call or prim value
+// its effects (the direct vector prims: a lane index, a kernel); the list prims carry an element
+// type ("<element type>;@<function>"), and a vector in a list's element type is refused (E2228).
+// The rewrite spells the pair as the text around the name spells one
+// (direct_vector_builtins@lowered_spelling).
+//
+// sir_target_verify has already refused a vector type where one may not stand (E2228). A module
+// that names no vector type is returned as it came.
 
 use sir_ast;
 use direct_vector_builtins;
@@ -53,10 +73,22 @@ fn cons_node(n: { kind: int64, type_name: string, value: string, name: string, i
     end
 }
 
+// A case branch (kind 8) whose name is the text of a tuple or record pattern (terms_case_lowering:
+// the branch's value is the pattern's kind).
+fn is_pattern_text_branch(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    n.kind == 8 and (n.value == "tuple" or n.value == "record")
+}
+
+fn node_mentions_vector(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    direct_vector_builtins@type_text_mentions_vector(n.type_name)
+        or (n.kind == 3 and direct_vector_builtins@type_text_mentions_vector(n.value))
+        or (is_pattern_text_branch(n) and direct_vector_builtins@type_text_mentions_vector(n.name))
+}
+
 fn nodes_mention_vector(nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)]) -> boolean {
     case nodes.is_nil of {
         true -> false;
-        false -> case direct_vector_builtins@type_text_mentions_vector(nodes.head.type_name) of {
+        false -> case node_mentions_vector(nodes.head) of {
             true -> true;
             false -> nodes_mention_vector(nodes.tail)
         }
@@ -78,9 +110,21 @@ fn functions_mention_vector(fns: List[{ name: string, return_type: string, effec
 }
 
 fn lower_node(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } {
-    case direct_vector_builtins@type_text_mentions_vector(n.type_name) of {
+    case node_mentions_vector(n) of {
         false -> n;
-        true -> { kind: n.kind, type_name: direct_vector_builtins@lower_type_text(n.type_name), value: n.value, name: n.name, inner: n.inner, right_expr: n.right_expr }
+        true -> {
+            // A case node's value is its scrutinee's type.
+            lowered_value: string <- case n.kind == 3 of {
+                true -> direct_vector_builtins@lower_type_text(n.value);
+                false -> n.value
+            };
+            // A tuple or record pattern's text spells its element types.
+            lowered_name: string <- case is_pattern_text_branch(n) of {
+                true -> direct_vector_builtins@lower_pattern_text(n.name);
+                false -> n.name
+            };
+            { kind: n.kind, type_name: direct_vector_builtins@lower_type_text(n.type_name), value: lowered_value, name: lowered_name, inner: n.inner, right_expr: n.right_expr }
+        }
     }
 }
 
