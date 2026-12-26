@@ -102,7 +102,7 @@ fn sir_term_at(term: { nodes: List[{ kind: int64, type_name: string, value: stri
 }
 
 fn is_list_prim(name: string) -> boolean {
-    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at" or name == "list_map"
+    name == "list_nil" or name == "list_cons" or name == "list_length" or name == "list_head" or name == "list_remove_head" or name == "list_at" or name == "list_map" or name == "list_reduce"
 }
 
 fn term_has_list_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> boolean {
@@ -914,6 +914,188 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
     }
 }
 
+// ---- fast_reduce (list_reduce) ---------------------------------------------------------------------------
+//
+// prim(list_reduce) with value "<element type>;<op>;<kernel>" (sir_inline, fast_reduce): X9 = the list,
+// X10 = the initial value. -> dest = init combined with what the kernel makes of every element, op one
+// of add sub mul band bor bxor min max (sub: init minus the sum). Integer lanes only. Nothing is
+// allocated.
+// V16 = the value so far, one in each lane: the operation's identity in every lane, and init in lane
+// 0 (sub: only the identity, init is subtracted from at the end). Each chunk is loaded as one vector,
+// the kernel runs on all its lanes with V16 below it on the stack (so it leaves its value in V17),
+// the lanes that are not elements of the list take the identity, and V16 = V16 op V17. A chunk's
+// elements are its bytes [lo, hi): lo is the cursor in the first chunk and 0 after it, hi is 16 or
+// where the list's bytes end (a list that filter made has its last chunk filled from the front). The
+// byte mask of [lo, hi) is two loads from a 48-byte table (16 zero bytes, 16 of 0xFF, 16 zero
+// bytes): bytes from lo up at table + 16 - lo, bytes below hi at table + 32 - hi. A whole chunk is not
+// masked. At the end the lanes are combined into lane 0 by halving (the vector rotated by 8, 4, 2,
+// 1 bytes down to the lane width, combined with itself each time), and lane 0 is cut to the element
+// type's width as a scalar of that type is held.
+// Registers: X1 = bytes of elements left, X2 = chunk, X3 = lo, X4 = hi, X5, X7 scratch, X6 = the
+// table, X11 = init; the kernel uses X7, X10, X16 and V17-V23 (at most 7 deep, sir_inline
+// kern_reduce_depth_limit), V24 and V18 = mask scratch, V25 = the identity, V26-V30 = constants.
+// Local labels 70-75, 78 and 79; 76 and 77 are the kernel's constants.
+
+fn lred_lane_bits(lane: string) -> string {
+    case lmap_arr(lane) of {
+        "16B" -> "7";
+        "8H" -> "15";
+        "4S" -> "31";
+        _: string -> "63"
+    }
+}
+
+// The identity of op in every lane of V25.
+fn lred_identity(op: string, lane: string) -> string {
+    arr: string <- lmap_arr(lane);
+    case op of {
+        "mul" -> lmap_const_into("1", 25, lane);
+        "band" -> "    MOVI V25.16B, #255\n";
+        "min" -> case lmap_is_unsigned(lane) of {
+            true -> "    MOVI V25.16B, #255\n";
+            false -> concat("    MOVI V25.16B, #255\n", concat(concat(concat(concat("    USHR V25.", arr), ", V25."), arr), ", #1\n"))
+        };
+        "max" -> case lmap_is_unsigned(lane) of {
+            true -> "    MOVI V25.16B, #0\n";
+            false -> concat("    MOVI V25.16B, #255\n", concat(concat(concat(concat(concat(concat("    SHL V25.", arr), ", V25."), arr), ", #"), lred_lane_bits(lane)), "\n"))
+        };
+        _: string -> "    MOVI V25.16B, #0\n"
+    }
+}
+
+// V16 = V16 op V17. The smaller or larger of 64-bit lanes has no instruction: a compare and a select.
+fn lred_combine(op: string, lane: string) -> string {
+    arr: string <- lmap_arr(lane);
+    case op of {
+        "add" -> lmap_ins3("ADD", 16, 16, 17, arr);
+        "sub" -> lmap_ins3("ADD", 16, 16, 17, arr);
+        "mul" -> case arr == "2D" of {
+            true -> lmap_mul64(16, 17);
+            false -> lmap_ins3("MUL", 16, 16, 17, arr)
+        };
+        "band" -> lmap_ins3("AND", 16, 16, 17, "16B");
+        "bor" -> lmap_ins3("ORR", 16, 16, 17, "16B");
+        "bxor" -> lmap_ins3("EOR", 16, 16, 17, "16B");
+        "min" -> case arr == "2D" of {
+            true -> concat(concat(lmap_ins3(lmap_gt_op(lane), 24, 17, 16, arr), lmap_ins3("BSL", 24, 16, 17, "16B")), lmap_ins2("MOV", 16, 24, "16B"));
+            false -> lmap_ins3(case lmap_is_unsigned(lane) of { true -> "UMIN"; false -> "SMIN" }, 16, 16, 17, arr)
+        };
+        "max" -> case arr == "2D" of {
+            true -> concat(concat(lmap_ins3(lmap_gt_op(lane), 24, 16, 17, arr), lmap_ins3("BSL", 24, 16, 17, "16B")), lmap_ins2("MOV", 16, 24, "16B"));
+            false -> lmap_ins3(case lmap_is_unsigned(lane) of { true -> "UMAX"; false -> "SMAX" }, 16, 16, 17, arr)
+        };
+        _: string -> concat(concat(".error \"unknown fast_reduce operation: ", op), "\"\n")
+    }
+}
+
+// One halving: V17 = V16 rotated down by `bytes` bytes, V16 = V16 op V17.
+fn lred_fold_step(op: string, lane: string, bytes: string) -> string {
+    concat(concat(concat("    EXT V17.16B, V16.16B, V16.16B, #", bytes), "\n"), lred_combine(op, lane))
+}
+
+// All lanes of V16 combined into lane 0.
+fn lred_fold(op: string, lane: string) -> string {
+    case lmap_arr(lane) of {
+        "2D" -> lred_fold_step(op, lane, "8");
+        "4S" -> concat(lred_fold_step(op, lane, "8"), lred_fold_step(op, lane, "4"));
+        "8H" -> concat(concat(lred_fold_step(op, lane, "8"), lred_fold_step(op, lane, "4")), lred_fold_step(op, lane, "2"));
+        _: string -> concat(concat(concat(lred_fold_step(op, lane, "8"), lred_fold_step(op, lane, "4")), lred_fold_step(op, lane, "2")), lred_fold_step(op, lane, "1"))
+    }
+}
+
+// init (X11) into lane 0 of V16.
+fn lred_init_lane(lane: string) -> string {
+    case lmap_arr(lane) of {
+        "16B" -> "    MOV V16.B[0], W11\n";
+        "8H" -> "    MOV V16.H[0], W11\n";
+        "4S" -> "    MOV V16.S[0], W11\n";
+        _: string -> "    MOV V16.D[0], X11\n"
+    }
+}
+
+// Lane 0 of V16 into X10, its upper bits zero.
+fn lred_lane_out(lane: string) -> string {
+    case lmap_arr(lane) of {
+        "16B" -> "    UMOV W10, V16.B[0]\n";
+        "8H" -> "    UMOV W10, V16.H[0]\n";
+        "4S" -> "    MOV W10, V16.S[0]\n";
+        _: string -> "    MOV X10, V16.D[0]\n"
+    }
+}
+
+// X10 cut to the element type's width into dest, as a scalar of that type is held (emit_list_head: a
+// narrow value in the W register, sign- or zero-extended to 32 bits).
+fn lred_cut(lane: string, dest: string) -> string {
+    dw: string <- case length_bytes(dest) > 0 of {
+        true -> case substring(dest, 0, 1) == "X" of {
+            true -> concat("W", substring(dest, 1, length_bytes(dest)));
+            false -> dest
+        };
+        false -> dest
+    };
+    case lane of {
+        "int8" -> concat(concat("    SXTB ", dw), ", W10\n");
+        "uint8" -> concat(concat("    AND ", dw), ", W10, #0xFF\n");
+        "int16" -> concat(concat("    SXTH ", dw), ", W10\n");
+        "uint16" -> concat(concat("    AND ", dw), ", W10, #0xFFFF\n");
+        "int32" -> concat(concat("    MOV ", dw), ", W10\n");
+        "uint32" -> concat(concat("    MOV ", dw), ", W10\n");
+        _: string -> concat(concat("    MOV ", dest), ", X10\n")
+    }
+}
+
+fn lred_shift(lane: string) -> string {
+    case lmap_arr(lane) of {
+        "16B" -> "0";
+        "8H" -> "1";
+        "4S" -> "2";
+        _: string -> "3"
+    }
+}
+
+// X9 = the list, X10 = the initial value. -> dest = the reduced value.
+fn emit_list_reduce(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
+    v: string <- sir_term_root_node(term).value;
+    p: int64 <- lmap_semicolon(v, 0);
+    lane: string <- case p < 0 of {
+        true -> "";
+        false -> substring(v, 0, p)
+    };
+    q: int64 <- case p < 0 of {
+        true -> -1;
+        false -> lmap_semicolon(v, p + 1)
+    };
+    op: string <- case q < 0 of {
+        true -> "@";
+        false -> substring(v, p + 1, q)
+    };
+    k: string <- case q < 0 of {
+        true -> "";
+        false -> substring(v, q + 1, length_bytes(v))
+    };
+    case q < 0 or substring(op, 0, 1) == "@" or lmap_is_float(lane) or chunk_data_bytes(lane) != 16 or chunk_elem_slot_bytes(lane) > 8 of {
+        true -> ".error \"list_reduce without an operation and a kernel (sir_inline fast_reduce did not run)\"\n";
+        false -> {
+            // X1 = the bytes of the elements, X2 = the first chunk, X3 = its cursor, X6 = the mask table.
+            pre: string <- concat(concat("    MOV X11, X10\n    CBZ X9, 78f\n    LDR X1, [X9]\n    CBZ X1, 78f\n    LDR X2, [X9, #8]\n    LDR X3, [X9, #16]\n    LSL X1, X1, #", lred_shift(lane)), "\n    B 75f\n    .p2align 3\n70:\n    .quad 0, 0, -1, -1, 0, 0\n75:\n    ADR X6, 70b\n");
+            start: string <- concat(concat(lred_identity(op, lane), "    MOV V16.16B, V25.16B\n"), case op == "sub" of {
+                true -> "";
+                false -> lred_init_lane(lane)
+            });
+            hoist: string <- lmap_hoist(k, 0, 0, lane);
+            body: string <- lmap_body(k, 0, 1, 0, lane);
+            // A chunk that is not all elements: V17 keeps its lanes in [lo, hi) and takes the identity elsewhere.
+            mask: string <- "    CBNZ X3, 72f\n    CMP X1, #16\n    B.HS 73f\n72:\n    ADD X4, X3, X1\n    MOV X5, #16\n    CMP X4, X5\n    CSEL X4, X4, X5, LO\n    SUB X7, X6, X3\n    LDR Q24, [X7, #16]\n    SUB X7, X6, X4\n    LDR Q18, [X7, #32]\n    AND V24.16B, V24.16B, V18.16B\n    BSL V24.16B, V17.16B, V25.16B\n    MOV V17.16B, V24.16B\n    SUB X1, X1, X4\n    ADD X1, X1, X3\n    MOV X3, #0\n    B 74f\n73:\n    SUB X1, X1, #16\n74:\n";
+            step: string <- concat(lred_combine(op, lane), "    LDR X2, [X2, #16]\n    CBNZ X1, 71b\n");
+            finish: string <- concat(concat(concat(lred_fold(op, lane), lred_lane_out(lane)), case op == "sub" of {
+                true -> "    SUB X10, X11, X10\n";
+                false -> ""
+            }), "    B 79f\n78:\n    MOV X10, X11\n79:\n");
+            concat(concat(concat(concat(pre, start), hoist), concat(concat(concat("71:\n    LDR Q31, [X2]\n", body), mask), step)), concat(finish, lred_cut(lane, dest)))
+        }
+    }
+}
+
 // ---- map: the pieces of parser/list_map_expand --------------------------------------------------------
 //
 // map[T, U, S](xs, f) is a loop written in Silica (list_map_expand) over four prims, which reach this
@@ -982,6 +1164,7 @@ fn emit_prim_op(term: { nodes: List[{ kind: int64, type_name: string, value: str
         "list_head" -> emit_list_head(term, dest);
         "list_remove_head" -> emit_list_remove_head(term, dest);
         "list_map" -> emit_list_map(term, dest);
+        "list_reduce" -> emit_list_reduce(term, dest);
         _: string -> concat(concat(".error \"unsupported list prim: ", concat(sir_term_root_node(term).name, "\"\n")), "\n")
     }
 }
