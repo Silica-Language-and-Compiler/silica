@@ -1926,7 +1926,7 @@ con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
 | E4055 | The body calls something that is not a `con_time_fn`, an `inline_fn`, an allowed operator or conversion, or a `con_time_*` builtin (for example an ordinary `fn`). |
 | E4056 | The body is not pure: it holds a `sequence proc[...]` block. |
 | E4057 | The body uses `and` or `or`, which are short-circuit operators and compile to a branch. Combine masks with `band` and `bor`. |
-| E4058 | Any other form: float values or operations, strings, tuples, records, function values, generic or overloaded `con_time_fn` functions. |
+| E4058 | Any other form: float values or operations, strings, tuples, records, function values, generic or overloaded `con_time_fn` functions, and the `saturating_*` and `down_on_overflow_*` built-ins (§7.3.3). |
 
 **What the compiler emits.** For an accepted body the compiler emits no conditional branch that depends on a value of the body, on any of the five targets. This is a property of the checked body and of the code the compiler emits for it; the language has no secret or public types, so which parameters hold secrets is for the caller to decide, and the check is the same for all of them. Cryptographic code is written in libraries (BEES), not in the language.
 
@@ -4115,6 +4115,7 @@ On `ESP32-S3_raw` the rejection is by element type and by kernel, and each has i
 - **Visible function.** `f` must be visible where `fast_map` is called: a function literal written as the argument, a named function of the same module, or an `inline_fn` of another module (`module@name`). A function value held in a binding, a parameter or a record field is not visible.
 - **Lane-pure function.** The body of `f` may contain only: the element parameter; constants of the element type; `true` and `false`; `+`, `-`, `*` and negation on elements (negation is `negate_<type>(x)`, for example `negate_int32(x)` or `negate_float64(x)`; it exists for signed integer and float element types only, there is no negate for `uint8` to `uint64`, and a unary minus is **E2013**, §10.3.5); `/` on float elements (integer `/` and `%` can fail and are rejected); `band`, `bor`, `bxor` and `bnot` on integer elements; comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between elements; `and`, `or` and `not` on booleans; selection `case <boolean condition> of { true -> a; false -> b }` (no guards; the patterns are `true`, `false` or `_`); bindings inside a block (`y: int64 <- x * 2;`); and calls to other visible functions that are themselves lane-pure. Calls are looked through up to 16 deep; recursion is rejected. A body nested more than 8 values deep is rejected.
 - **Not allowed.** Calls to builtins such as `print_int64`, calls to functions of other modules that are not `inline_fn`, recursion, integer division and remainder, shifts and rotations (`shl`, `shr`, `sar`, `rotl`, `rotr`), `case` on a value that is not a boolean or with other patterns, allocation (`prepend`, records, strings) and message sends. A function that takes other than one parameter, or that returns a boolean, is also rejected. Every one of these is **E4059**, reported at the function that contains the `fast_map` call.
+- **Saturating and down-on-overflow arithmetic.** Neither family of §7.3.3 (`saturating_*`, `down_on_overflow_*`) is lane-pure: a call to either in the function is **E4059**, with the operation named in the message. `map` takes both.
 - **Captured names.** A function literal captures only names bound to integer literals (§3.10, E1072): `n: int64 <- 3;` followed by `fn(x: int64) -> int64 { x * n }` works.
 
 ```silica
@@ -4595,6 +4596,64 @@ con_time_fn ct_min(a: uint64, b: uint64) -> uint64 {
 ```
 
 **Errors.** A `con_time_eq`, `con_time_lt` or `con_time_select` call with the wrong number of arguments is **E2005** (`con_time_eq expects 2 argument(s)`). Every operand and the result are of one type among `uint8`, `uint16`, `uint32` and `uint64`; any other operand or result type is **E2003** (`con_time_eq works on uint8, uint16, uint32 or uint64 values, every operand and the result of one type`). `to_int64` and `to_uint64` take a named integer value (E2003).
+
+### 7.3.3 Saturating and Down-on-Overflow Arithmetic
+
+The operators `+`, `-` and `*` wrap: a result that does not fit the type is cut to the width of the type, so `127 + 1` on `int8` values is -128 and `0 - 1` on `uint8` values is 255 (the same on every target). Two families of built-in functions give a program the other two answers to "the result does not fit": the largest or smallest value of the type (saturating), or the end of the running actor (down on overflow, with the reason of §15.4.11.2). Both families are pure and need no effect; they are called anywhere an expression is.
+
+Both families are defined for each of the eight integer types `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32` and `uint64`. The name carries the type as a suffix, `saturating_add_int8`, `down_on_overflow_multiply_uint64`; for each type `T` the operations are:
+
+```
+saturating_add_T(a: T, b: T) -> T
+saturating_subtract_T(a: T, b: T) -> T
+saturating_multiply_T(a: T, b: T) -> T
+saturating_negate_T(a: T) -> T                  // signed T only
+
+down_on_overflow_add_T(a: T, b: T) -> T
+down_on_overflow_subtract_T(a: T, b: T) -> T
+down_on_overflow_multiply_T(a: T, b: T) -> T
+down_on_overflow_negate_T(a: T) -> T            // signed T only
+```
+
+That is 56 built-ins: 8 types times three operations, plus the negate of the four signed types, in each family. There is no negate for `uint8` to `uint64` (the ordinary `negate_T` has no unsigned form either, §5.6.4): `saturating_negate_uint8` and `down_on_overflow_negate_uint8` are **E2007** (`unknown function: saturating_negate_uint8`), and so is a name for any other type (`saturating_add_float32`). All operands and the result have the type `T`.
+
+**Results.** Both families return the exact mathematical result when it fits `T`. They differ only when it does not:
+
+| Family | Result too large | Result too small | In an actor | In `main` |
+| --- | --- | --- | --- | --- |
+| `saturating_*` | the largest value of `T` | the smallest value of `T` (0 for an unsigned `T`) | returns that value | returns that value |
+| `down_on_overflow_*` | the actor ends | the actor ends | the running actor ends with `(:explicit, :arithmetic_overflow)` (reason tag 4); its supervisor, the FailureReporter and the report sink see that reason, and the supervisor may restart it (§15.4.12.1) | the process aborts with `[silica] abort: arithmetic overflow at 0x<pc>` and exit status 71 (§15.4.5.5) |
+
+The result of a `down_on_overflow_*` call that does not fit is never produced and nothing after the call in that actor runs. Examples:
+
+| Call | `saturating_` result | `down_on_overflow_` result |
+| --- | --- | --- |
+| `add_int8(127, 1)` | 127 | the actor ends |
+| `add_int8(0 - 128, 0 - 1)` (smallest value, written `0 - 127 - 1`) | -128 | the actor ends |
+| `subtract_int8(0 - 127 - 1, 1)` | -128 | the actor ends |
+| `multiply_int8(64, 0 - 2)` | -128 (exact) | -128 (exact) |
+| `multiply_int8(0 - 127 - 1, 0 - 1)` | 127 | the actor ends |
+| `negate_int8(0 - 127 - 1)` | 127 | the actor ends |
+| `negate_int8(127)` | -127 (exact) | -127 (exact) |
+| `add_int64(9223372036854775807, 1)` | 9223372036854775807 | the actor ends |
+| `subtract_uint8(0, 1)` | 0 | the actor ends |
+| `multiply_uint8(15, 17)` | 255 (exact) | 255 (exact) |
+| `multiply_uint8(16, 16)` | 255 | the actor ends |
+| `multiply_uint64(4294967296, 4294967296)` | 18446744073709551615 | the actor ends |
+
+The smallest signed value has no literal of its own in its type (the literal 128 is out of range for `int8`), so a program writes it as an expression such as `0 - 127 - 1`.
+
+**Narrow operands.** An operand that is itself out of range for `T` is first cut to `T`, as every ordinary operation on `T` does, and the built-in then works on the cut value: `saturating_add_int8(100 + 100, 0)` is -56, because `100 + 100` is 200, cut to -56. The built-in never sees the uncut value, so it neither clamps nor ends the actor for an overflow that already happened in an operand written with an ordinary operator.
+
+**Where they may be used.** Both families may be used in ordinary functions, in `inline_fn` functions and in functions passed to `map` (§5.6.5) and to `filter` and `reduce` where they exist. Neither may be used in a function passed to `fast_map`, `fast_filter` or `fast_reduce`: a saturating call has no vector form there, and a down-on-overflow call can fail, so neither is lane-pure; the function is rejected with **E4059** (§5.6.4). Neither may be used in a `con_time_fn` (§3.4.1.3): the result of either is chosen by a data-dependent test; that is **E4058**.
+
+**Errors.** A call with the wrong number of arguments is **E2005** (`saturating_add_int8 expects 2 argument(s)`). An operand of another type than `T`, including a float and an operand of another integer width, is **E2003**, as is a result bound to another type than `T` (`saturating_add_int8 returns int8, got expected type int16`). The language has no type conversion, so a program that holds values of two widths computes each result in the width it needs.
+
+**Compared with the operators.** `+`, `-` and `*` are unchanged: they wrap, they are the fastest choice, and they are the only one of the three that is allowed in a lane-pure function. A saturating call used as an operand of an ordinary operator is an ordinary value: `saturating_add_int32(a, b) + 1` wraps at the `+` when the saturated value is the largest `int32`.
+
+**Compared with `checked_int64_add` and `checked_int64_mul` (§5.7).** The `checked_int64_*` built-ins exist for `int64` only (addition, multiplication, `checked_int64_add1` and `checked_int64_byte_size`); they have no subtraction or negate and no other width. They never decide what an overflow means: they return `(boolean, int64)`, `true` with the result when it fits and `false` with an unspecified second element when it does not, and the program decides what to do with the answer in place (use another value, try another path, end its actor with `fail_self`). The families of this section decide inside the built-in, with one fixed answer each: the saturating family replaces the unspecified second element with the clamped value, and the down-on-overflow family is a checked operation whose `false` branch ends the actor with `(:explicit, :arithmetic_overflow)`. A program that needs a third answer, or has to continue in the same function after an overflow, uses `checked_int64_add`; one that wants a clamp or an end without writing the test uses these.
+
+**Implementation status (2026-12-26).** Implemented in the compilers on the branch `saturating-arithmetic`; not yet verified by trials on this branch. The trials are written: `trials/saturating_arithmetic_addition`, `trials/down_on_overflow_arithmetic_addition` and `trials/error_enforcement_addition/overflow_arithmetic_errors_trial` (its `.golden_fail` files are guesses to be re-derived from real compiler output). There is no `reduce` in this tree yet, so no trial uses one.
 
 ### 7.4 Comparison Expressions
 Comparison operators return boolean values:
@@ -9632,7 +9691,7 @@ same on every target, hosted or OS-free; only where the report is written differ
 | Class | When | Report (one line) | Exit status |
 |-------|------|-------------------|-------------|
 | **Fatal fault** | A synchronous hardware exception that is not recovered: the containment gate fails (§15.4.4); the fault is outside any actor, including exhausting the stack of `main`, which is not an actor (§15.1.2.2); the fault is in trusted runtime code; a fault in guarded foreign code (§26) when no actor is current; a fault inside the fault handler itself; or debug mode (§15.4.15.1) | `[silica] fault at 0x<pc>` followed, where available, by ` in <symbol>+0x<offset>`, then `  addr=0x<fault address>` and, on targets with actors, `  actor=0x<actor>  sbase=0x<stack base>  ssize=0x<stack size>` | **70** |
-| **Runtime abort** | The runtime detects a condition it cannot continue from: a failed runtime check in `main` (region capacity, buffer validity or bounds, list index, an internal invariant; inside an actor the same failures end the actor instead, with `(:explicit, :region_alloc_failed)`, `:buf_invalid`, `:buf_bounds` or `:list_index`, and reach its supervisor), a resource the runtime cannot obtain, or a containment failure that was not raised by hardware | `[silica] abort: <reason> at 0x<pc>` followed, where available, by ` in <symbol>+0x<offset>` | **71** |
+| **Runtime abort** | The runtime detects a condition it cannot continue from: a failed runtime check in `main` (region capacity, buffer validity or bounds, list index, the overflow of a `down_on_overflow_*` call (§7.3.3; message `arithmetic overflow`), an internal invariant; inside an actor the same failures end the actor instead, with `(:explicit, :region_alloc_failed)`, `:buf_invalid`, `:buf_bounds`, `:list_index` or `:arithmetic_overflow`, and reach its supervisor), a resource the runtime cannot obtain, or a containment failure that was not raised by hardware | `[silica] abort: <reason> at 0x<pc>` followed, where available, by ` in <symbol>+0x<offset>` | **71** |
 | **Language-level failure in `main`** | A pattern-match or arithmetic failure raised in `main`, which has no supervisor; a `call` from `main` to an ended actor (§16.1.4; a `cast` to one returns `false` and is not a failure); a calling-convention mismatch found at run time (§16.2.6.4) | the failure's atom name (`case_clause`, `badarith`, `actor_not_found`, `language_error`) | **1** |
 
 Rules:
@@ -10204,7 +10263,7 @@ The failure reason is an **inline sum type** — a built-in language construct, 
 | `:language_error` | Language-level failure: pattern-match exhaustion, a type mismatch, `panic` (§22.16), or similar |
 | `:memory_fault` | Hardware-detected memory fault (MTE tag mismatch, guard page violation) |
 | `:foreign_fault` | A guarded foreign call faulted inside a dangerous actor (§15.4.13.5); the runtime ends that actor with this reason (reason tag 5) and sends the atom in the exit-report record (Lee, 2026-10-24) |
-| `(:explicit, atom)` | Termination with a reason atom: `fail_self(reason)` or `stop_self((:explicit, reason))` (§15.1.2.3). The runtime uses `(:explicit, :killed)` for `kill_abnormal`, `(:explicit, :reservation_exceeded)` for a stack or state area that reached the cap the program lowered (`:stack_exhausted` stays in the atom table so no atom index moves, but the runtime does not report it), `(:explicit, :out_of_memory)` for a stack growth that could not get a chunk (§15.1.2.2) and `(:explicit, :stack_reserve_failed)`, a defined atom that the runtime never raises (§15.1.2.2), `(:explicit, :thread_limit)` for a spawn of a dangerous actor whose thread the host refused (§15.4.13.5), `(:explicit, :shutdown)` for a supervisor's orderly shutdown (§15.4.12.2), `(:explicit, :restart_intensity_breach)` for a supervisor that ends because it breached its restart intensity (§15.4.13.2), and `(:explicit, :identity_exhausted)` for exhausted identities (§15.1.4), and, for a runtime check that fails inside an actor (the same checks abort the process only in `main`), `(:explicit, :buf_bounds)` for a buffer index out of bounds, `(:explicit, :buf_invalid)` for an invalid buffer size, `(:explicit, :list_index)` for a list index out of range and `(:explicit, :region_alloc_failed)` for a region growth or raw allocation failure (Lee, 2026-10-22 and 2026-10-23; the access or allocation is never performed). These four are runtime atoms appended after the existing ones. `:thread_limit` is a runtime atom appended after `:restart_intensity_breach`, so no program atom moves. |
+| `(:explicit, atom)` | Termination with a reason atom: `fail_self(reason)` or `stop_self((:explicit, reason))` (§15.1.2.3). The runtime uses `(:explicit, :killed)` for `kill_abnormal`, `(:explicit, :reservation_exceeded)` for a stack or state area that reached the cap the program lowered (`:stack_exhausted` stays in the atom table so no atom index moves, but the runtime does not report it), `(:explicit, :out_of_memory)` for a stack growth that could not get a chunk (§15.1.2.2) and `(:explicit, :stack_reserve_failed)`, a defined atom that the runtime never raises (§15.1.2.2), `(:explicit, :thread_limit)` for a spawn of a dangerous actor whose thread the host refused (§15.4.13.5), `(:explicit, :shutdown)` for a supervisor's orderly shutdown (§15.4.12.2), `(:explicit, :restart_intensity_breach)` for a supervisor that ends because it breached its restart intensity (§15.4.13.2), and `(:explicit, :identity_exhausted)` for exhausted identities (§15.1.4), and, for a runtime check that fails inside an actor (the same checks abort the process only in `main`), `(:explicit, :buf_bounds)` for a buffer index out of bounds, `(:explicit, :buf_invalid)` for an invalid buffer size, `(:explicit, :list_index)` for a list index out of range, `(:explicit, :region_alloc_failed)` for a region growth or raw allocation failure (Lee, 2026-10-22 and 2026-10-23; the access or allocation is never performed) and `(:explicit, :arithmetic_overflow)` for a `down_on_overflow_*` call whose result does not fit its type (§7.3.3; the call produces no value). These four are runtime atoms appended after the existing ones. `:thread_limit` is a runtime atom appended after `:restart_intensity_breach`, so no program atom moves. |
 | `:noproc` | In a `DOWN` message: the monitored actor had already ended when `monitor` was called (§15.4.8.6). The `DOWN` arrives once the runtime has recorded that the actor ended, not necessarily before `monitor` returns. As `(:explicit, :noproc)`: the reason with which an actor ends when it calls `link` on an actor that had already ended (§15.4.8.5) |
 | `:limit_reached` | In a `DOWN` message: the monitored actor had reached its watch limit (§15.4.8.7), so it kept no monitor and the `DOWN` was sent at once. Not an exit reason of any actor. |
 | `:unknown` | Runtime could not determine the reason |
@@ -16493,6 +16552,21 @@ checked_int64_byte_size(count: int64, element_size: int64) -> (boolean, int64)
 ```
 
 Pure. `(true, result)` when the result fits in `int64`; `(false, _)` on overflow (§5.7).
+
+Saturating and down-on-overflow arithmetic (§7.3.3), 56 pure built-ins. `T` is one of `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`; `S` is one of `int8`, `int16`, `int32`, `int64`:
+
+```
+saturating_add_T(a: T, b: T) -> T                // T in the eight integer types; clamps to the largest or smallest value of T
+saturating_subtract_T(a: T, b: T) -> T
+saturating_multiply_T(a: T, b: T) -> T
+saturating_negate_S(a: S) -> S                   // signed types only
+down_on_overflow_add_T(a: T, b: T) -> T          // the actor ends with (:explicit, :arithmetic_overflow); in main: abort, status 71
+down_on_overflow_subtract_T(a: T, b: T) -> T
+down_on_overflow_multiply_T(a: T, b: T) -> T
+down_on_overflow_negate_S(a: S) -> S             // signed types only
+```
+
+Not allowed in `fast_map`, `fast_filter` and `fast_reduce` functions (E4059) or in a `con_time_fn` (E4058). Not yet verified by trials on this branch (§7.3.3).
 
 
 ### 22.19 Wire Transport Builtins
