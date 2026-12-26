@@ -1,6 +1,6 @@
 # Programmer-written propositions: design
 
-Status: the owner decisions (a) to (h) were made on 2026-12-24 and are recorded in section 8. The body of this document follows them. This is the Stage 4 document of [formal_verification_plan.md](formal_verification_plan.md). The syntax below is the agreed shape; details that no decision fixed are marked "open detail" where they occur and are listed at the end of section 8. No trials are written yet (section 7 only plans them).
+Status: the owner decisions (a) to (h) were made on 2026-12-24 and (i) to (p) on 2026-12-25; all are recorded in section 8. The body of this document follows them. Section 9 describes the protocol layer, which is planned after Stage 5b and merges the protocols and role rules proposal into this design. This is the Stage 4 document of [formal_verification_plan.md](formal_verification_plan.md). The syntax below is the agreed shape; details that no decision fixed are marked "open detail" where they occur and are listed at the end of section 8. No trials are written yet (section 7 only plans them).
 
 The notation and workflow are shown in [how_to_write_code_with_proofs.md](how_to_write_code_with_proofs.md). The rules the compiler already enforces are in [silica-formal-verification-specification.md](silica-formal-verification-specification.md).
 
@@ -8,16 +8,17 @@ The notation and workflow are shown in [how_to_write_code_with_proofs.md](how_to
 
 **What Part B adds.** Part A makes the compiler enforce the rules of the formal-verification specification (products, recursive types, regions, state release). Part B lets the programmer state their own propositions about a function, an actor behaviour, a message, a supervisor or a trait, and makes the compiler prove them on every compile. The compiler proves; there is no proof file, no external solver and no proof checker to run.
 
-**Intent.** The engineer, working with their LLM, writes the rules first. The LLM generates the code from the rules. The compiler proves the code meets them. So the notation must be exact enough for an LLM to read and write, and every failure must say which premise or conclusion failed and why (section 4.4).
+**Intent.** The engineer oversees the writing of the rules, working with their LLM, and the rules come before the code. The engineer may write any rule; the LLM drafts the rest; the engineer reviews. Typically the engineer writes the protocols and role rules (section 9) and the rules for computation that matters, and the LLM drafts the rules for helper functions together with the code. The LLM generates the code from the rules. The compiler proves the code meets every rule, whoever wrote it. This is a description of oversight, not a compiler or process boundary (decision (i)): the compiler treats all rules alike, nothing marks a rule as engineer-written, and no mechanism protects one except review. So the notation must be exact enough for an LLM to read and write, and every failure must say which premise or conclusion failed and why (section 4.4).
 
 **Long-term target (adopted 2026-12-24).** Every rule is a full functional specification: for a function, the result in terms of the inputs; for a behaviour, the change of state and the reply. The logic that states and proves such rules grows in decidable layers (section 3.2): integers, then records, tuples and sums, then lists and strings as sequences, then region and reference facts. Named predicates and lemmas (section 3.3) let a rule be written once and reused, and give induction without any `assume`. Modules stay independent through the `.iface` (section 5.5). The layers and the predicates come before the large conversion of existing code, so each rule is written once; until the layers exist, the floor rule of section 3.4 applies to new code.
 
-**Every function has a rule.** Every function, including every function literal (lambda), carries a rule. A recursive function carries a termination measure in its rule, so a proof is total correctness. There is no `assume` and no "trust me". Enforcement is switched on only after all existing code has rules (decision (f), scope).
+**Every function has a rule.** Every function, including every function literal (lambda), carries one rule (decision (a); decision (i) does not change this). It does not matter who wrote it. A recursive function carries a termination measure in its rule, so a proof is total correctness. There is no `assume` and no "trust me". Enforcement is switched on only after all existing code has rules (decision (f), scope).
 
 **In scope.**
 - A declaration form for inference rules (section 2).
 - A logic made of decidable layers and a decision procedure inside the compiler (sections 3 and 4).
 - Rules on functions and function literals, actor behaviours and messages, supervisors and child specs, traits and their implementations, and across modules through `.iface` (section 5).
+- The protocol layer (section 9): protocols and role rules, planned after Stage 5b. Stage 5a builds the rule syntax so that this layer can be added without a rewrite (decision (k)).
 - Errors, spec and document changes, and a trials plan (sections 6 and 7).
 
 **Out of scope.**
@@ -25,7 +26,7 @@ The notation and workflow are shown in [how_to_write_code_with_proofs.md](how_to
 - Run-time checks generated from a rule. An unproved rule is a compile error, never a check.
 - An external solver, proof files, tactics, and user-supplied proof hints. (Induction is reached through lemmas, section 3.3, not through tactics.)
 - Non-linear arithmetic, for now (section 3.5).
-- Proofs about time, scheduling, message ordering or memory use. Lifetimes stay the region rules of Part A: a rule does not restate them.
+- Proofs about time, scheduling, message ordering or memory use. Lifetimes stay the region rules of Part A: a rule does not restate them. (The protocol layer may amend the message-ordering part of this line; that is open, section 9.9, item 6.)
 - An escape (axiom, assume, unchecked rule): none, by decision (f).
 
 **Cost rule.** There is no longer a "code with no rule pays nothing" case once enforcement is on, because every function has a rule. The cost is bounded instead by the budgets of section 4.3: a hard limit per proof, and a measured compile-time and memory target per layer for a whole build of the compiler with its own rules.
@@ -53,7 +54,7 @@ Decision (a) fixes these points:
 1. **Premises above the line, conclusion below, the name after the line.** Not function-like clauses or calls.
 2. **Unicode as in the documents, no ASCII spelling.** The rules are generated by LLMs, so a second spelling would only give two ways to write the same rule and a second parser path to test.
 3. **A leading ASCII keyword (`rule`) and a closing `end`.** They tell the lexer where the Unicode region begins and ends (section 2.3), and give the parser a declaration boundary that does not depend on layout. `end` is already a keyword.
-4. **The rule name must equal the name of the function, behaviour or message it binds.** A rule with no such target is an error (P5), and so is a second rule for one target (P6). Rule variables are the target's parameter names (`x`, `lo`, `hi` above); a name that is neither a parameter nor bound inside the rule is an error (P7).
+4. **The rule name must equal the name of the function, behaviour or message it binds** (for a function literal, see section 2.2). A rule with no such target is an error (P5), and so is a second rule for one target (P6). Rule variables are the target's parameter names (`x`, `lo`, `hi` above); a name that is neither a parameter nor bound inside the rule is an error (P7).
 5. **Every judgment, above and below the line, begins with `Γ`.** Inside a rule a judgment is `Γ ⊢ P`, where `Γ` may be extended with facts, as in `Γ, x < 0, x ≥ 0 ⊢ ⊥`. A parser does not depend on runs of spaces. (The guide's Example 1 had a second conclusion without `Γ ⊢`; it is fixed in the guide.)
 6. **The type judgments for parameters are optional.** `Γ ⊢ lo : int64` repeats the function's signature. The compiler checks it against the signature (a mismatch is P8) and accepts the rule without it.
 7. **The symbols are the guide's set minus `rec` and `[x ↦ e]`.** Those two belong to the compiler's own specification, not to program rules.
@@ -62,7 +63,7 @@ Decision (a) fixes these points:
 
 A rule is a separate declaration, not part of the function body, so that the specification can be read and written before the code (spec first). **A rule sits only directly before the function, behaviour or message it describes**: not after it, not elsewhere. The pairing is still by name, so a rule that does not match the declaration that follows it is P5, and a rule followed by no declaration is P14.
 
-For a function literal the rule sits directly before the literal, inside the expression, and ends with `end` like any rule. A literal has no declared name, so its rule name is a label of the author's choosing, unique among the rule names in the enclosing function (open detail: the label is a sketch; the decisions do not say how a lambda's rule is named).
+For a function literal the rule sits directly before the literal, inside the expression, and ends with `end` like any rule. A literal has no declared name, so its rule name is the name of the binding when the literal is bound (`triple: fn(int64) -> int64 <- rule … triple … end fn(x: int64) -> int64 { … };`), and an author's label, unique among the rule names in the enclosing function, when the literal is inline (decision (l)). An error about it prints `enclosing_function/name`, for example `scaled/triple`.
 
 What a rule binds:
 
@@ -86,6 +87,7 @@ What a rule binds:
 - Atoms (`:ok`), integer literals, identifiers, `.`, `,`, `:`, `=`, `+`, `<`, `>`, brackets and braces keep their ordinary tokens. The mode adds tokens; it does not change any existing one. Only `−` (U+2212 minus) and `·` (U+00B7) replace the ASCII `-` and `*` inside a rule, as in the guide; ASCII `-` and `*` in a rule are an error (P2).
 - Any code point outside the set, inside a rule, is a lexical error naming the code point (P1). Invalid UTF-8 stays E0007.
 - `end` inside a rule always closes it. The set has no symbol spelled `end`, so there is no ambiguity.
+- Stage 5a builds the lexer and parser table-driven (decision (k)): the introducer keywords (`rule` now), the symbol set, the attachment kinds (the kinds of declaration a rule may bind) and the region-local words are tables, not code. Decision (a) as written (the closed set of about 30 symbols, a rule only before its target, `rule` as the one introducer) governs Stage 5a. When the protocol layer arrives the owner approves amending decision (a): new symbols (`⇝ ′ ∥`), new keywords, and a second `… end` declaration that is not attached to a function (section 9).
 - The compiler is built by an earlier compiler. The compiler's own source must not contain a `rule` declaration until the compiler that builds it reads them. This is the same bootstrap boundary as for any new syntax; it matters for the conversion stage of the plan, which writes rules for the compiler's own functions only after the compiler that builds it reads them.
 
 The lexer change is the only change outside the type checker and the new prover. The set of symbols is small and closed (about 30 code points), so a table lookup is enough.
@@ -123,11 +125,11 @@ Until layer 3 exists, a list in a rule is only `length(xs)` with those facts, an
 
 ### 3.4 Every function has a rule, termination, and the floor
 
-**Every function has a rule.** A function that has no rule is a compile error (P17 below), including a function literal, a `provided` trait method and an `impl fn`. Builtins and imported function declarations are given their rules by the compiler's own library of rules, not by the programmer (open detail: the decisions do not say how a builtin or a foreign (FFI) declaration gets its rule). Because every callee has a rule, a call always yields the callee's conclusion; there is no case of a call that gives only its type.
+**Every function has a rule.** A function that has no rule is a compile error (P17 below), including a function literal, a `provided` trait method and an `impl fn`. Pure builtins and imported function declarations are given their rules by the compiler's own library of rules, not by the programmer (open detail, narrowed by decision (p): the decisions do not say how a pure builtin or a foreign (FFI) declaration gets its rule). Effectful builtins (`spawn`, `call`, `cast`, `wait_for_exit` and the like) get no rules: they cannot occur in a rule (section 3.5), and their use sites are checked structurally (sections 5.2 and 9). Because every callee has a rule, a call always yields the callee's conclusion; there is no case of a call that gives only its type.
 
 **Termination.** A recursive function (directly, or through a group of functions that call each other) states a termination measure in its rule: an integer term over its parameters, written as the judgment `Γ ⊢ decreases e` among the conclusions (provisional spelling). The compiler proves two things: under the premises, `e ≥ 0`; and at every recursive call, the measure of the actual arguments is smaller than the measure of the current parameters, on the path that leads to the call. A recursive function without a measure is P18; a measure that does not decrease is P19. The proof is then total correctness: the rule holds and the function returns. Open detail: for a group of mutually recursive functions the measures are compared across the group; the exact form is not designed.
 
-**The floor rule, until the layers exist.** Before the layers of section 3.2 and the predicates exist, a rule cannot yet be a full functional specification of most functions. For new code written in that period the floor is: the rule must contain at least one real provable claim, one that is not provable from the types alone (a range of the result, a relation between the result and an input, a property of a new state). A rule whose only conclusion is `⊤`, or a claim valid from the parameter types, is rejected (P20). The floor is not a goal: as each layer lands, rules written for new code should grow toward the full functional specification of the long-term target. (Open detail: how "real" is tested mechanically, and what the real claim is for a function whose result is the unit value, is not fixed; the check proposed is that the conclusion is not valid under the types of the parameters alone.)
+**The floor rule, until the layers exist.** Before the layers of section 3.2 and the predicates exist, a rule cannot yet be a full functional specification of most functions. For new code written in that period the floor is: the rule must contain at least one real provable claim, one that is not provable from the types alone (a range of the result, a relation between the result and an input, a property of a new state). A rule whose only conclusion is `⊤`, or a claim valid from the parameter types, is rejected (P20). The floor applies to every rule, including the rules the LLM drafts for helper functions (decision (n)); full specifications for list and record code wait for layers 5.1 and 5.2. The floor is not a goal: as each layer lands, rules written for new code should grow toward the full functional specification of the long-term target. (Open detail: how "real" is tested mechanically, and what the real claim is for a function whose result is the unit value, is not fixed; the check proposed is that the conclusion is not valid under the types of the parameters alone.)
 
 ### 3.5 What is rejected
 
@@ -138,7 +140,7 @@ Rejected with error P10 (not provable, outside the logic as built so far), whose
 - `list_at(xs, i)` and `∀ y ∈ xs . P` over a list whose length is not known, until layer 3;
 - quantifiers whose bounds are not constants, until layer 3 for sequences;
 - the contents of regions and buffers, and `actor_ref` identity beyond equality (layer 4 adds references and sizes);
-- any builtin that needs an effect (`monotonic_time`, `cast`, and so on) inside a rule. Effects are declared only on sequences, and a rule only calls pure functions.
+- any builtin that needs an effect (`monotonic_time`, `cast`, and so on) inside a rule. Effects are declared only on sequences, and a rule only calls pure functions. These builtins have no rules (decision (p)).
 
 The rejection is the safe side: a proposition is never accepted unchecked.
 
@@ -221,6 +223,8 @@ A behaviour is a function from a message and the old state to a reply and a new 
 
 The invariant holds over the state at every dispatch boundary: at spawn, between dispatches, and after a restart (checked through the child spec). Nothing is claimed within a dispatch. State release (§15.1.1.2), evacuation and compaction move or copy state without changing any value, so invariants over values are unaffected by them. A `hot_swap` keeps the state and replaces the behaviour, so the new behaviour's state premises must follow from the old behaviour's conclusions. The semantics of the state across a swap are to be checked against the `hot_swap` specification before step 5c.
 
+**Plan placement (decisions (j) and (o)).** Step 5c keeps the state invariant at dispatch boundaries, the spawn obligation and the check of restarts through the child spec. The checking of messages (the message-precondition bullet above, the reply assumption at the sender, and the check of message types against behaviours) moves to the protocol layer (section 9), which is built right after 5b, merged with this part of 5c. Decision (e) stands as the recorded rule; how it is checked at each send is built with the protocol layer. Effectful builtins (`spawn`, `call`, `cast`, `wait_for_exit`) have no rules (decision (p)): the checks above are structural checks of the spawn, send and reply sites.
+
 `actor_ref` is untyped today, and nothing in the compiler ties a `cast` target to the behaviour that runs there. The message-type binding does not need it: the rule is checked at the send, by the message's type. When typed actor references are designed, this is revisited.
 
 ### 5.3 Supervisors and child specs (step 5d)
@@ -242,7 +246,7 @@ Decision (h), option C. Every `impl fn` states its own full rule.
 
 ### 5.5 Across modules, through the `.iface` (step 5e)
 
-Decision (d), option A. Each module has an `.iface` file; for `inline_fn` and `con_time_fn` it already carries a record of the body or the kind. Every exported function, message and trait method carries its rule, premises and conclusion, in the `.iface`, as a record the importing module reads. The importing module assumes the conclusion and owes the premises at its call sites, without seeing the body. The termination measure is not exported (an importer needs only that the function returns, which the proof gives). A changed rule changes the `.iface`, which the build already treats as a change of the module's interface, so dependents are rebuilt.
+Decision (d), option A. Each module has an `.iface` file; for `inline_fn` and `con_time_fn` it already carries a record of the body or the kind. Every exported function, message and trait method carries its rule, premises and conclusion, in the `.iface`, as a record the importing module reads. The importing module assumes the conclusion and owes the premises at its call sites, without seeing the body. The termination measure is not exported (an importer needs only that the function returns, which the proof gives). A changed rule changes the `.iface`, which the build already treats as a change of the module's interface, so dependents are rebuilt. The record format is extensible from the start: a protocol record kind (section 9) can be added later without changing the records of rules (decision (o)).
 
 A stale or unreadable record gives the same style of error as an `inline_fn` whose record is missing (P13). The `.iface` is written by the compiler after the module is proved, so what an importer reads has been proved; a hand-edited `.iface` is outside the guarantee, as it is today for types.
 
@@ -305,11 +309,13 @@ Suites are `formal_verification_propositions_*_addition`, grouped by the stage s
 | conversion | a sample of converted code | the compiler's own functions with rules, built by the compiler that reads them | a converted function whose rule the body does not meet |
 | enforcement | the switch | every suite with rules passes with the switch on | a function with no rule (P17) |
 
+The 5c rows about message rules (the `cast` of an atom outside the set, the `call` with `(:withdraw, 50)`, `(:withdraw, n)`) turn green with the protocol layer, which is merged with 5c. The protocol layer's own trials are planned with the revised notation after the second sample round (section 9.8); none are listed here.
+
 Counts are fixed when the trials are written. Each stage is a PLAN_TRACKER row with its trial count and the number passing.
 
 ## 8. Owner decisions
 
-All decided by Lee on 2026-12-24. The options are kept for the record.
+Entries (a) to (h) were decided by Lee on 2026-12-24 and entries (i) to (p) on 2026-12-25. The options are kept for the record. The decisions of 2026-12-25 answer the conflicts between the protocols and role rules proposal and this design; the proposal's own numbering (decisions 1 to 16) is cited as "proposal decision N".
 
 ### (a) The exact symbol set, the keyword and where the rule sits relative to its function — decided (Lee, 2026-12-24)
 
@@ -372,18 +378,205 @@ All decided by Lee on 2026-12-24. The options are kept for the record.
 
 **Options for the record.** A no change to premises, conclusions may be strengthened; B an `impl` has no rule of its own; C an `impl` states its own rule that implies the trait's (chosen).
 
+### (i) Who writes the rules: oversight, one rule per function — decided (Lee, 2026-12-25)
+
+**Decision.** Proposal decision 1 (two tiers), as clarified by the owner: the engineer oversees rule writing; it is not a strict separation of roles. The engineer may write any rule; the LLM drafts the rest; the engineer reviews. There is one rule per function, so decision (a) is unchanged. No mechanism protects engineer-written rules: the compiler treats all rules alike, nothing marks a tier, and the tiers are a description of oversight, not a compiler or process boundary. Every rule is proved, so decision (f) is unchanged. Typically the engineer writes protocols, role rules and the rules for computation that matters, and the LLM drafts the rules for helper functions. "Specification first" holds for the rules the engineer writes; a helper's rule may be drafted with its code.
+
+**Options for the record.** Proposal decision 1: A two tiers with the engineer writing only specification rules and the LLM the function rules (taken as an oversight description, not a boundary); B one tier, the engineer and the LLM write all rules (the nearest to the outcome, with the engineer overseeing); C two tiers for actor code only. Conflict A1, rules per target: (1) one rule per target, the tier decides only the author (chosen); (2) two rules per target, an abstract one and a concrete one, with an implication proof (rejected); (3) the engineer's rules in a separate file; (4) a tier marker on each rule. Conflict A3, the record of authorship: (1) authorship is a process rule, not a compiler rule, and the engineer decides what matters per project (chosen); (2) a compiler marker for the engineer's rules; (3) "matters" defined by a list such as every exported function.
+
+### (j) The protocol layer and when it comes — decided (Lee, 2026-12-25)
+
+**Decision.** Proposal decision 2, option B with two refinements. Protocols and role rules are adopted as a layer after Stage 5b (section 9). (i) The protocol notation revision and a second sample round run now, alongside 5a and 5b; this is design and test work and needs no compiler. (ii) The protocol layer comes right after 5b, merged with 5c's message checking. The order is 5a, then 5b (with the notation revision and second sample round in parallel), then 5c (state invariant and spawn, plus the protocol layer), then 5d, 5e, 5.1 and the rest as planned.
+
+**Options for the record.** A adopt before 5a starts; B adopt after 5b as a later layer (chosen); C do not adopt. For the 9A sample test that informed it, see section 9.7.
+
+### (k) Stage 5a builds the syntax table-driven; decision (a) is amended later — decided (Lee, 2026-12-25)
+
+**Decision.** Conflict A2. Stage 5a keeps decision (a) as it stands for now but builds the rule syntax table-driven: introducer keywords, the symbol set, attachment kinds and region-local words are tables. The owner approves amending decision (a) when the protocol layer arrives: new symbols (`⇝ ′ ∥`), new keywords, and a second `… end` declaration that is not attached to a function.
+
+**Options for the record.** (1) Table-driven now, amend (a) later (chosen); (2) hard-code the closed set and redo it later; (3) put the protocol syntax in 5a (rejected by decision (j)).
+
+### (l) The rule name of a function literal — decided (Lee, 2026-12-25)
+
+**Decision.** The name of the binding when the literal is bound; an author's label, unique in the enclosing function, when the literal is inline. An error prints `enclosing_function/name`. This closes the open detail on how a lambda's rule is named.
+
+**Options for the record.** A the binding's name when bound, a label when inline (chosen); B always an author's label; C a name made by the compiler from the source position.
+
+### (m) Integers under oversight — decided (Lee, 2026-12-25)
+
+**Decision.** Conflict B1. Decision (b) stands: mathematical integers, ranges from the signature, and an overflow obligation on every `+`, `−` and `·`. Proposal decision 4A (unbounded integers in the engineer's tier, with the overflow obligation on the LLM's rule) is withdrawn as unnecessary under one rule per function: the rule is the function's rule, so it already has the ranges of the signature in Γ.
+
+**Options for the record.** (1) Keep (b) (chosen); (2) rules over unbounded integers with a separate refinement proof (needs two rules per target, rejected in (i)); (3) the engineer states widths (proposal decision 4B).
+
+### (n) The floor rule applies to every rule — decided (Lee, 2026-12-25)
+
+**Decision.** Conflict B2. The floor rule (P20) applies to every rule, including those the LLM drafts for helper functions. Full specifications for list and record code wait for layers 5.1 and 5.2.
+
+**Options for the record.** (1) Every rule alike (chosen); (2) the floor for the engineer's rules only, so helper rules could be `⊤` (this is the mechanical `⊤` rule that decision (f) rejected); (3) every rule, with an exemption for helpers that only forward to a function that has a rule.
+
+### (o) Plan order and the `.iface` format — decided (Lee, 2026-12-25)
+
+**Decision.** Conflict B3. Stage 5c is split. It keeps the state invariant, the spawn obligation and the child-spec check. Message checking moves to the protocol layer, which is merged with it right after 5b (decision (j)). The format of the `.iface` rule records (Stage 5e) must allow a protocol record kind to be added later.
+
+**Options for the record.** (1) The notation revision and sample round, the protocol layer, then 5c, 5d, 5e; (2) 5b to 5e as planned and the protocols afterwards, so the message checks of 5c are built twice; (3) split 5c, the invariant and spawn part stays and the message part moves (chosen, with the order of decision (j)).
+
+### (p) Effectful builtins get no rules — decided (Lee, 2026-12-25)
+
+**Decision.** Conflict B4. The effectful builtins (`spawn`, `call`, `cast`, `wait_for_exit`) get no rules. Protocol conformance is a structural check of send, spawn and reply sites against protocol lines (section 9.5). The open detail on builtin rules now covers only pure builtins and FFI declarations. This keeps the logic pure and leaves Stage 5b unchanged.
+
+**Options for the record.** (1) No rules; a structural check at the sites (chosen); (2) an effect-state model in the logic; (3) rules for builtins that give only their types.
+
 ### Open details no decision fixes
 
-These are left for the owner and are marked in the text:
+These are left for the owner and are marked in the text. Nine were listed on 2026-12-24. Decision (l) closes one (the name of a function literal's rule) and decision (p) narrows one (builtin rules), so eight remain:
 
-- How a function literal's rule is named (section 2.2).
 - How a function type carries a rule, for a call through a function value (section 5.1).
-- How a builtin or a foreign declaration gets its rule (section 3.4).
+- How a pure builtin or a foreign declaration gets its rule (section 3.4). Effectful builtins have no rules (decision (p)).
 - The surface syntax of a lemma and of a proposition as a type (section 3.3).
 - The spelling and form of the termination measure for a group of mutually recursive functions (section 3.4).
-- How a message type is named for a rule, and the rule for a message that is a bare atom (section 5.2).
+- How a message type is named for a rule, and the rule for a message that is a bare atom (section 5.2). For a message declared in a protocol the protocol layer settles it (`message T`, section 9.2); the question stays for the rule form before that layer.
 - Code that overflows on purpose (section 3.6).
 - The mechanical test for the floor rule and the real claim for a unit-returning function (section 3.4).
 - The numeric compile-time and memory targets per layer (section 4.3).
 
-Proposal, not a decision: [formal_verification_protocols_and_role_rules_proposal.md](formal_verification_protocols_and_role_rules_proposal.md) (protocols and role rules as the abstract language; two tiers of rules).
+The protocol layer has its own open items (section 9.9).
+
+## 9. The protocol layer (after Stage 5b)
+
+Status: planned, not built. Decisions (i), (j), (k) and (o) fix its place in the plan. Its notation is a draft and is revised first (section 9.8). This section brings in the content of [formal_verification_protocols_and_role_rules_proposal.md](formal_verification_protocols_and_role_rules_proposal.md) (merged 2026-12-25) as the planned later layer. It is condensed: the proposal keeps the full discussion, the options considered and its decisions 1 to 16. The results of the first sample round are in [formal_verification_sample_test_9a_results.md](formal_verification_sample_test_9a_results.md).
+
+### 9.1 Goal and principle
+
+Rules written for functions say what each function computes. They cannot say who sends what to whom, in what order, what is printed or how the program ends. The protocol layer adds a more abstract way to state those facts, so the engineer states them without writing implementation, and the LLM writes the code.
+
+**Principle.** Each fact is stated once, at the most abstract level that can hold it. The specification names no `spawn`, no supervision, no stack or state policy, no `sequence` block, no effect list, no region, no memory class, no function name or signature, no reply-tuple shape and no `main`. The LLM chooses those under the language conventions (the small-`main` rule, the default policies).
+
+The layer adds three things the engineer typically writes: protocols, message rules and role rules. Function rules (sections 2 to 5) stay as they are, one per function, and are proved by the same prover. Under decision (i) the engineer may write any of them and reviews the ones the LLM drafts.
+
+### 9.2 Protocols
+
+A protocol is a new top-level declaration, `protocol … end`, for one conversation. Draft syntax (the notation is revised, section 9.8):
+
+```
+protocol ping_pong
+  roles     client, server, console
+  message   (:ping) replies :pong
+  client  ⇝ server   : (:ping)       by call
+  server  ⇝ console  : ":ping\n"
+  server  ⇝ client   : :pong         as reply
+  client  ⇝ console  : ":pong\n"
+  ends      0
+end
+```
+
+- **Roles.** `roles` names the participants. A role may declare an abstract state with an initial value, `account(balance: int64 = 100)`. Record type and layout are the LLM's choice.
+- **Messages and replies.** `message T` declares a message type once; `message T replies R` declares a message that is called, with its reply type on the same line. Field names come from patterns in the steps and rules, not from the `message` line. Declarations come before the lines that use them. For a bare atom message the form is `message :ping`, which also settles how such a message is named for a rule.
+- **Steps.** `a ⇝ b : m` means role `a` sends `m` to `b`. `by call` waits for a reply, `as reply` marks the reply, `by cast` (the default) sends with no reply. A reply line may bind a name that has the declared reply type. Lines are in order within one causal chain; `∥` marks events that may happen in either order.
+- **Console is a role.** Printing is a message to `console`, whose messages are implicitly strings. The LLM chooses `print_atom`, `println` or `device_io`. Only output that goes through the console role is proved (limit (a), section 9.6).
+- **`ends`.** States how the program ends and with what exit status.
+- **Qualified names.** `module@name` is used for anything that lives in another module, as for qualified calls in code, resolved through the `.iface`: a function inside a rule (`bank@fee(amount)`), a role (`bank@account`), a protocol (`bank@banking`) and a role rule.
+- **Modules.** A protocol is declared at module level and is exportable through the `.iface`. A role may be bound to a behaviour in another module. Each module is checked against the declaring module's `.iface`; a link-time check of the whole application covers every role bound and the end-to-end order.
+- **How many.** A module may declare any number of protocols, each one conversation, kept small. One actor may play roles in several protocols; its behaviour accepts the union of their messages, and two protocols it plays may not declare one message type with different replies.
+- **Every send in some protocol.** The proposal asks that every `call`, `cast` and `send_after` of the application match a step of some declared protocol (checked at link time), which closes the hole that verification would otherwise have. Whether this is required everywhere or only for receivers that have a protocol is open (section 9.9, item 7).
+- **Standard-library protocols.** Common conversations (supervision, timers, failure reporting) come from the standard library as reusable protocols.
+
+### 9.3 Message rules
+
+Message rules stay as decision (e) records them: bound to the message type and checked at every `cast`, `call` and `send_after` of that message. With a protocol, the message type and its reply type come from the `message` line and enter Γ, so a rule does not restate `amount : int64` or `reply : :ok | :refused`. The conformance check enforces the declarations: each send has a declared message type for that pair of roles; the receiving behaviour accepts every declared message type; the reply has the declared reply type and the caller's binding accepts it.
+
+### 9.4 Role rules
+
+A role rule states only what the protocol cannot: how a role chooses its reply and changes its state.
+
+```
+rule
+  Γ ⊢ account receives (:withdraw, amount) in balance b    Γ ⊢ b ≥ 0
+───────────────────────────────────────────────────────────────────── account
+  Γ ⊢ amount ≤ b ⇒ reply = :ok ∧ balance′ = b − amount
+  Γ ⊢ amount > b ⇒ reply = :refused ∧ balance′ = b
+end
+```
+
+`Γ ⊢ account receives m in balance b` reads: in Γ, the role `account` receives `m` while its state is `balance = b`. The prime `′` marks the next state. The reply is checked against the declared reply type before the cases are proved. Where a role rule sits and how it is linked to the behaviour that plays the role is open (section 9.9, item 2).
+
+### 9.5 Conformance, defined by inference rules
+
+A protocol is a declaration, but what it means is defined by inference rules in `silica-formal-verification-specification.md`, in the style of multiparty session types. The protocol (the global type) is projected to each role (its local type, `π(R)`). A role's behaviour conforms when its sends, receives and replies are derived by introduction and elimination rules for `send`, `call`, `reply` and `cast`. A sketch, to be worked out in the specification (projection, `∥`, and the exact judgments are not yet fixed):
+
+```
+rule
+  Γ ⊢ π(R, p) = call S with T replies U    Γ ⊢ m : T
+──────────────────────────────────────────────────── call
+  Γ ⊢ call(s, m) at p : U
+end
+
+rule
+  Γ ⊢ π(R, p) = reply U to S    Γ ⊢ e : U
+──────────────────────────────────────── reply
+  Γ ⊢ (:reply, e, s′) at p
+end
+```
+
+A `cast` rule is the `call` rule without the reply. A protocol line that no rule derives is an unproved conformance, and so a compile error.
+
+The check is structural (decision (p)): it matches send, spawn and reply sites against protocol lines in the front end. It is not a verification condition of the prover, and the effectful builtins have no rules. A protocol runner that computes the expected output of a trial from the protocol is a reference run, not part of compiling, and it never gates a compile.
+
+### 9.6 What keeps conformance decidable, and the two limits
+
+Conformance is decidable only under restrictions the proposal's decisions lean toward. Each is a condition of "this protocol is checked", not a language rule:
+
+- one actor per role (proposal decision 7A);
+- actor references passed only through declared messages, as `actor_ref(role)` (proposal decision 13);
+- defined restart semantics (proposal decision 8);
+- order fixed, or explicitly marked `∥` (proposal decision 5B).
+
+Without them, conformance for actors that pass references freely is undecidable in general.
+
+- **Limit (a).** Only output through the console role is proved. A print outside a protocol is not covered.
+- **Limit (b).** The whole-protocol check needs the whole application, so it runs at link time, not per module.
+
+### 9.7 What the 9A sample test showed
+
+Details are in [formal_verification_sample_test_9a_results.md](formal_verification_sample_test_9a_results.md). Five existing actor trials were specified as protocols and role rules, and as per-function rules, and one blind generator wrote Silica from each. No prover exists, so every check was by hand.
+
+- All five programs compiled and matched the expected output with protocols and role rules, and every role rule written holds on every arm. The notation, not the LLM, was the weak part: of about 62 open choices, about 21 were implementation detail, about 20 real spec gaps and about 21 came from stale docs or the compiler.
+- About 50-80% of the observable behaviour was fixed by checkable text with protocols and role rules, against about 25-45% with per-function rules. Per-function rules were exact for computation and configuration (state transitions, limits, windows, overflow premises) and silent on sends, prints, order, time and exit. The two see what the other cannot, so they are complementary: rules for what functions compute, protocols for what the program shows. This is the combined design that decisions (i) and (j) adopt.
+- The `ends` line prevented the hang in `wait_for_exit` that hit three of five per-function programs.
+- Nothing about proofs was tested. Five small programs, one generator and one sample each; the expected output was visible to the generators.
+
+**Notation changes the sample argues for, ranked:**
+
+1. Separate "what may happen" from "what this run does"; state or derive each role's accepted messages and check "accepts exactly the declared types".
+2. Value binding and state reads in steps, and a frame rule (state unchanged unless a rule says otherwise).
+3. Define `str` and `++`, or replace them with Silica forms; one console line is one atomic message.
+4. Exit and `ends` semantics: who ends the program, what the status means, what a root-supervisor failure does.
+5. Supervision and restart forms, preferably as a standard-library protocol.
+6. Timers (`after N ms as t`, `cancels t`) with a time model.
+7. Total domains for role rules over a message.
+8. Repetition; list types without a memory class; message shapes in protocols stated to be abstract.
+
+Compiler and docs findings from the sample (stale `spawn` form in the docs, `region_dump_limit` for a reporter, the effect rule, `wait_for_exit` hangs) are in section 7 of the results document and are not spec problems.
+
+### 9.8 Place in the plan, and rough cost
+
+Order (decisions (j), (k), (o)): 5a (table-driven) → 5b, with the notation revision and the second sample round in parallel (design and test work, no compiler needed) → 5c (state invariant and spawn, plus the protocol layer with message checking) → 5d → 5e (the `.iface` format extensible) → 5.1 and the rest as planned. The second sample round reruns the five programs with the revised notation (section 9.7, items 1 to 6) and the combined design; its larger variants are listed in section 8 of the results document. The open items of section 9.9 are decided with the revised notation and that round.
+
+Rough cost, from the proposal (sessions, rough): protocol syntax and conformance checker 5-7; console as a role 1-2; role-rule judgments 3-4; a protocol runner 2-3; ordering across actors 3-5 (the largest unknown); restart semantics for roles 2-3; role to instance mapping 3-4; protocol export in `.iface` and the link-time check 4-6; conformance rules in the specification 2-3; qualified names 1-2; several protocols per behaviour 2-3; standard-library protocols 2-4. The sum is about 30-46 sessions on top of the prover stages. This is a sum of rough numbers, not an estimate to plan from before the second sample round. Part of it replaces work in the old 5c, and the proposal's items on tier-to-tier implication proofs and on builtin rules are no longer needed (decisions (i) and (p)), so the net is smaller; by how much is not known.
+
+### 9.9 Still open for the protocol layer
+
+All marked: decide with the revised notation and the second sample round. The numbers L1 to L12 are the conflict list of the 2026-12-25 merge; "proposal N" is a decision of the proposal's section 11.
+
+1. **Symbols and keywords (L1; proposal 11).** A second lexer region introduced by `protocol`, region-local words (`by`, `as`, `message`, `replies`, `ends`, `receives`, `in`) and only `⇝ ′ ∥` added; protocol lines use ASCII punctuation that P2 rejects in a rule; settle `++` and `str` with item 8; grep for `protocol` as an identifier.
+2. **Role rule placement and name (L2).** Recommended: the role name is the behaviour's function name, the rule sits directly before the behaviour, and `receives … in …` introduces the rule's variables (an extension of P7).
+3. **A protocol is a declaration, not an inference rule (L3).** Recommended: accept it, provided the conformance rules of section 9.5 are written and approved before the checker is built.
+4. **Message rules, message types and typed `actor_ref` (L4; proposal 12, 13).** Keep (e) now; message rules move to protocol lines with the layer; `message T replies R` (proposal 12) is recommended; typed `actor_ref` stays a separate type-system decision.
+5. **Initial state, restart, supervision, frame rule, `hot_swap` (L5; proposal 8, 16d).** The initial state is declared twice; recommended: the role's declared value is a premise check against the spawn and child-spec obligations of (c), "after a restart the role meets its premises", supervision stays in 5d's rule form until library protocols exist; the frame rule is decided with the role-rule semantics.
+6. **Ordering, `ends`, time and liveness (L6; proposal 5, 6).** The out-of-scope line of section 1 would be amended: at most the order of sends along a causal chain; `ends` states the exit status; timers and "every line completes before exit" (proposal 6B) wait for that amendment.
+7. **Mandatory coverage (L7; proposal 7, 16).** Recommended: required only where the receiving role has a protocol, and everywhere as its own switch after the conversion; one actor per role and references only through declared messages are conditions of a checked protocol.
+8. **Logic layers the layer assumes (L8).** Strings, `str`, `++`, role state over records; recommended: stateless protocols and string-literal console lines first, stateful roles after 5.1, `str` and `++` after 5.2.
+9. **The conformance checker, runner and link-time check (L9).** Error codes and a budget for the structural pass, and the runner kept outside the compiler.
+10. **Expected output computed from a protocol (L10; proposal 10).** Recommended: an additional check next to the real-output golden, never a replacement; a trial-policy change that needs the owner's explicit decision.
+11. **Protocols in the `.iface` (L11; proposal 14).** A protocol record kind and role records, only for protocols checked per module.
+12. **Conversion and enforcement (L12).** 5.4 stays "a rule for every function"; protocols are added for existing actor code where the engineer wants them; coverage of sends has its own switch.
+13. **Remaining proposal decisions.** 3 (an operation name equals a function name): settled in effect by one rule per function, to be confirmed; 15 (protocol extension): not at first, recommended; 16 (how many protocols and the other parts): as in section 9.2, to be confirmed; 9 (sample test): round 1 done, round 2 is part of decision (j).

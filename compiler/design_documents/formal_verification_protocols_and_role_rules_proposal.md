@@ -1,6 +1,6 @@
 # Proposal: protocols and role rules as the abstract language
 
-Status: PROPOSAL. It awaits the owner's decision. It changes no decision recorded in section 8 of [formal_verification_propositions_design.md](formal_verification_propositions_design.md). Where it would change one, the text says so and asks (section 11). Estimates are rough.
+Status: **Merged into [formal_verification_propositions_design.md](formal_verification_propositions_design.md) (section 9, the protocol layer, and section 8 entries (i) to (p)) on 2026-12-25.** Decisions 1 and 2 are decided, with the owner's clarifications; decision 4A is withdrawn; the other decisions are open for the protocol layer and are decided with the revised notation and the second sample round (design document section 9.9). The rest of this document is kept as the record of the discussion; where it differs from the design document, the design document governs. Estimates are rough.
 
 Related: [formal_verification_propositions_design.md](formal_verification_propositions_design.md) (the design this builds on), [how_to_write_code_with_proofs.md](how_to_write_code_with_proofs.md) (notation and examples), [formal_verification_plan.md](formal_verification_plan.md) (stages).
 
@@ -497,16 +497,28 @@ Costs are in sessions and are rough. "Where" is the place in the current plan.
 
 The total is about 34-52 sessions on top of the prover stages. That is a rough sum of rough numbers. It is not an estimate to plan from until a sample (section 9.1) is done. Part of it replaces work in the current 5c and 5d, so the net is smaller than the sum. How much smaller is not known.
 
+## 10.1 Sample test results (decision 9A)
+
+Full detail, method, per-program checks and the findings for the compiler and docs are in [formal_verification_sample_test_9a_results.md](formal_verification_sample_test_9a_results.md). This section is the summary. The test: five existing trials were specified as protocols and role rules by one agent, then one blind generator each (Sonnet, shown only the spec, the expected output and the language docs) wrote the Silica. No prover exists, so conformance and role rules were checked by hand. The same five programs were then specified with per-function rules (the recorded Stage 4 design) and generated the same way.
+
+**Headline (protocols and role rules).** For these five small programs the answer is yes for behaviour: all five compiled and matched the expected output, and every role rule written holds on every case arm. The notation, not the LLM, was the weak part: of about 62 choices left open, about 21 were implementation detail, about 20 real spec gaps and about 21 came from stale docs or the compiler. The gaps cluster in who accepts which message, state and value binding in protocol lines, console expressions, exit semantics, supervision and timers.
+
+**Headline (comparison).** Per-function rules were exact for computation and configuration (the pushed list, supervisor limits and window, record fields, overflow premises) and silent on sends, prints, order, time and exit. About 25-45% of the generated behaviour was fixed by checkable rules, against about 50-80% with protocols and role rules; the rest was an unchecked prose block. The two notations see what the other cannot, so they look complementary: rules for what functions compute, protocols for what the program shows. Neither run proved anything.
+
+**What the tests do not show.** Nothing about proofs (no prover, so the tier-2 part of decision 1 and "how often it proves" are untested). Five programs of 15 to 90 lines, one generator model and one sample each, the expected output visible to the generators, specs written by an agent who knew the answers, and regression-trial originals whose purpose a spec may not keep.
+
+**Bearing on decisions.** Decision 1: the data favour specification above and function rules below (option A, or C) over function rules alone (B), but the second half of A is untested. Decision 2: the protocol surface was not stable (about eight forms were invented) while the per-function layer is common to both timings, so B (after 5b) is cheaper than the first test alone suggested; the recommendation stands with a second sample round before 5a freezes the grammar. Decisions 5B and 6B hold, with a timer addition; 8A and 10A hold but are not enough alone; 12A worked; 16d moves from "later" to "needed for any realistic sample". The section 11 text is unchanged.
+
 ## 11. Decisions requested
 
 Each is one decision for the owner, with its options. A recommendation follows each.
 
-1. **Tier split.** Does the engineer write only the specification rules, with the LLM writing the per-function rules (the change to "every function has a rule")?
+1. **Tier split. DECIDED 2026-12-25:** the engineer oversees rule writing; it is not a strict separation of roles. The engineer may write any rule; the LLM drafts the rest; the engineer reviews. One rule per function (decision (a) unchanged); no mechanism protects the engineer's rules; every rule is proved. The tiers describe oversight, not a compiler or process boundary. Recorded as (i) in the design document. Original question: does the engineer write only the specification rules, with the LLM writing the per-function rules (the change to "every function has a rule")?
    - A. Two tiers, as proposed.
    - B. Keep one tier: the engineer and the LLM write all rules.
    - C. Two tiers for actor code only. Pure functions keep one tier.
    - Recommendation: A, if the owner accepts the change. B if not.
-2. **Adopt protocols and role rules at all, and when.**
+2. **Adopt protocols and role rules at all, and when. DECIDED 2026-12-25: B with two refinements.** Adopted as a layer after Stage 5b. (i) The notation revision and a second sample round run now, alongside 5a and 5b. (ii) The layer comes right after 5b, merged with 5c's message checking; 5c keeps its state-invariant, spawn and child-spec part. Stage 5a is built table-driven (decision (a) is amended when the layer arrives). Recorded as (j), (k) and (o) in the design document.
    - A. Adopt before 5a starts.
    - B. Adopt after 5b, as a later layer. Stage 5a then does not include protocol syntax.
    - C. Do not adopt.
@@ -515,7 +527,8 @@ Each is one decision for the owner, with its options. A recommendation follows e
    - A. Yes, as today (rule name = function name).
    - B. The engineer names an operation. The compiler binds it to a function by a separate mechanism (an annotation the LLM writes).
    - Recommendation: A for pure functions. B only if the first trials show a need.
-4. **What type do abstract rules use?**
+4. **What type do abstract rules use? 4A WITHDRAWN 2026-12-25** as unnecessary under one rule per function: decision (b) stands (mathematical integers, ranges from the signature, overflow obligation on every `+ − ·`). Recorded as (m) in the design document.
+   Original options:
    - A. Integers are unbounded in tier 1. The overflow obligation falls on the LLM's tier-2 rule and signature.
    - B. The engineer states widths.
    - Recommendation: A.

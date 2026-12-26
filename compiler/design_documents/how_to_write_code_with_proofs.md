@@ -6,11 +6,13 @@ Every Silica compiler does this: the Mac (Apple Silicon), Linux x86-64 and Linux
 
 The notation is a draft, but its main points are decided: a rule is written between `rule` and `end`, directly before the function, behaviour or message it describes; every function has a rule, including every function literal (lambda); a recursive function states a termination measure; and there is no way to assume a rule without proving it. Details that are still open are marked as such. The examples show the intended shape.
 
+Protocols and role rules, a more abstract way to state who sends what to whom and in what order, are planned as a layer after Stage 5b of the plan. They are described in [formal_verification_propositions_design.md](formal_verification_propositions_design.md) section 9; this guide shows function, behaviour, message, supervisor and trait rules only, and has no protocol examples yet.
+
 ## Who writes what
 
-1. **The engineer and their LLM write the rules.** The engineer says what the code must guarantee, and the LLM helps state it as inference rules. The rules are the contract.
+1. **The engineer oversees the rules; the LLM drafts them.** The engineer says what the code must guarantee and may write any rule. The LLM drafts the rest, typically the rules for helper functions, and the engineer reviews them. The engineer usually writes the rules for computation that matters. The rules are the contract. This is oversight, not a strict separation: the compiler treats every rule alike, and there is still one rule per function.
 2. **The LLM writes the code from the rules.** The premises tell it what it may assume about the inputs. The conclusion tells it what the result must satisfy.
-3. **The compiler proves the code meets the rules.** If a premise is not met at a call, or the code does not establish the conclusion, the compile fails. The error names the rule and the premise or conclusion that failed, so the LLM can fix the code, or the engineer can fix the rule.
+3. **The compiler proves the code meets the rules.** If a premise is not met at a call, or the code does not establish the conclusion, the compile fails. The error names the rule and the premise or conclusion that failed, so the LLM can fix the code, or the engineer can review and fix the rule.
 
 Nobody types the Unicode symbols by hand. The LLM writes them, so the rules use the same notation as the formal-verification specification.
 
@@ -371,7 +373,7 @@ A rectangle `r.width * r.height` multiplies two variables, which the prover does
 
 The engineer's request is: "count down to zero, and triple a bounded number with a function literal."
 
-A recursive function states a termination measure in its rule: `Γ ⊢ decreases n`. The compiler proves that the measure is `≥ 0` on entry and smaller at every recursive call, so the function always returns. A function literal is a function, so it carries its own rule, directly before it. It has no name, so its rule uses a label.
+A recursive function states a termination measure in its rule: `Γ ⊢ decreases n`. The compiler proves that the measure is `≥ 0` on entry and smaller at every recursive call, so the function always returns. A function literal is a function, so it carries its own rule, directly before it. A literal that is bound to a name takes that name as its rule name (below, `triple`); an inline literal uses a label of the author's choosing, unique in the enclosing function. An error about the rule prints `enclosing_function/name`, here `scaled/triple`.
 
 ```
 rule
@@ -428,7 +430,8 @@ A rule that needs more than the layers decide is rejected as not provable, rathe
 ## Tips for writing rules with an LLM
 
 - **State the guarantee, not the algorithm.** `lo ≤ result ≤ hi` is a good conclusion. "Compares x with lo first" is not.
-- **Make the rule a real specification.** For new code, write at least one claim that is not true of the types alone, such as a range of the result or how the new state relates to the old. A rule that only says `⊤` is rejected. As the prover gains layers, say more: the result against the inputs, the new state against the old.
+- **Make the rule a real specification.** For new code, write at least one claim that is not true of the types alone, such as a range of the result or how the new state relates to the old. A rule that only says `⊤` is rejected, whoever drafted it: this holds for helper functions too. As the prover gains layers, say more: the result against the inputs, the new state against the old.
 - **Make premises the caller's job.** Anything that must be true of the inputs goes above the line, not into a run-time check. Premises that keep `+`, `−` and `·` inside their width go there too.
 - **Keep one rule per function, behaviour, message or function literal.** The rule name links them, and the rule goes directly before the declaration.
-- **When a compile fails, read which premise, conclusion or measure is named.** Then decide whether the code is wrong (regenerate it) or the rule is wrong (fix it with the engineer).
+- **When a compile fails, read which premise, conclusion or measure is named.** Then decide whether the code is wrong (regenerate it) or the rule is wrong (the engineer reviews and fixes it).
+- **Review the rules the LLM drafts.** The compiler proves whatever rules are there, so a weak drafted rule is proved just as readily as a strong one. The engineer checks that each drafted rule says something worth proving.
