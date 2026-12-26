@@ -1,0 +1,856 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+
+// Functions of one module that share a name and differ in parameter count (silica-specification
+// §19.6.2: only the same name AND the same parameter count is E4015).
+//
+// Every later phase (module checker, type checker, effect, region and FFI taint checkers, interfaces,
+// SIR generator, emitters) finds a function by its name alone. So the two functions are told apart
+// once, here, straight after parsing: a function whose name is shared by more than one parameter
+// count in its module is given the name `<name>.arity<N>` (N its parameter count), in its declaration,
+// in the `export` list, in its inline_fn / con_time_fn marker and in every call that names it, the
+// call's argument count choosing the function (one tuple argument is one argument). "." cannot be
+// written in a name, so the new name never meets a name of the program; it is the assembly symbol
+// `<module>_<name>.arity<N>` on every target, as the lifted function literals `<fn>.__lam<N>` already
+// have a "." in theirs. A function whose name is used with one parameter count keeps its name and its
+// symbol exactly, and a module without such a pair is returned as it was parsed (no node is rebuilt).
+//
+//   resolve_parse_result / resolve_program: the declarations, exports, markers and the unqualified
+//     calls of one parsed unit (parser_runner@parse_program).
+//   resolve_parsed_files: the qualified calls `module@name(...)` of every parsed unit, once all units
+//     are parsed (main_parse): the functions of a module come from its parsed declarations, or from the
+//     export blocks of its published interface when the module was not parsed.
+//
+// A bare name used as a value (`g: fn(int64) -> int64 <- f`) carries no argument count, so it is left
+// as written; with no function of that plain name the type checker reports it
+// (type_checker_expressions_identifiers, E2002, with env_overload_arities). A call whose name is also
+// a parameter or a binding of the calling function is left as written too, so the local name is the
+// one called (type_checker_expressions_user_call_check_defined reports the cases this cannot see).
+
+use parser_ast;
+
+export arity_marker/0;
+export link_name/2;
+export source_name/1;
+export has_arity_suffix/1;
+export env_overload_arities/2;
+export resolve_program/1;
+export resolve_parse_result/1;
+export resolve_parsed_files/2;
+
+fn arity_marker() -> string {
+    ".arity"
+}
+
+fn digit_text(d: int64) -> string {
+    case d of {
+        0 -> "0";
+        1 -> "1";
+        2 -> "2";
+        3 -> "3";
+        4 -> "4";
+        5 -> "5";
+        6 -> "6";
+        7 -> "7";
+        8 -> "8";
+        _: int64 -> "9"
+    }
+}
+
+fn decimal_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit_text(n);
+        false -> concat(decimal_text(n / 10), digit_text(n % 10))
+    }
+}
+
+fn is_digit_text(c: string) -> boolean {
+    case c of {
+        "0" -> true;
+        "1" -> true;
+        "2" -> true;
+        "3" -> true;
+        "4" -> true;
+        "5" -> true;
+        "6" -> true;
+        "7" -> true;
+        "8" -> true;
+        "9" -> true;
+        _: string -> false
+    }
+}
+
+// The first position at or after i where `sub` starts in s, or -1.
+fn find_text(s: string, sub: string, i: int64) -> int64 {
+    case i + length_bytes(sub) > length_bytes(s) of {
+        true -> -1;
+        false -> case substring(s, i, i + length_bytes(sub)) == sub of {
+            true -> i;
+            false -> find_text(s, sub, i + 1)
+        }
+    }
+}
+
+// The position after the digits that start at i.
+fn digits_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case is_digit_text(substring(s, i, i + 1)) of {
+            true -> digits_end(s, i + 1);
+            false -> i
+        }
+    }
+}
+
+// True when position q of `name` ends the function name: the end of the text, or the "[" of a
+// bracket instantiation.
+fn name_ends_at(name: string, q: int64) -> boolean {
+    case q >= length_bytes(name) of {
+        true -> true;
+        false -> substring(name, q, q + 1) == "["
+    }
+}
+
+// Where the arity suffix starts in `name` (a function name, with or without `module@` in front and a
+// bracket instantiation behind), or -1 when it has none: the marker, one digit or more, then the end
+// of the name.
+fn marker_position(name: string) -> int64 {
+    case contains(name, arity_marker()) of {
+        false -> -1;
+        true -> {
+            p: int64 <- find_text(name, arity_marker(), 0);
+            q: int64 <- digits_end(name, p + 6);
+            case q > p + 6 of {
+                false -> -1;
+                true -> case name_ends_at(name, q) of {
+                    true -> p;
+                    false -> -1
+                }
+            }
+        }
+    }
+}
+
+fn has_arity_suffix(name: string) -> boolean {
+    marker_position(name) >= 0
+}
+
+// The name as the program wrote it: `name` without its arity suffix.
+fn source_name(name: string) -> string {
+    p: int64 <- marker_position(name);
+    case p < 0 of {
+        true -> name;
+        false -> concat(substring(name, 0, p), substring(name, digits_end(name, p + 6), length_bytes(name)))
+    }
+}
+
+// The parameter count written in the arity suffix of `name` ("" when it has none).
+fn suffix_arity_text(name: string) -> string {
+    p: int64 <- marker_position(name);
+    case p < 0 of {
+        true -> "";
+        false -> substring(name, p + 6, digits_end(name, p + 6))
+    }
+}
+
+fn bracket_position(name: string, i: int64) -> int64 {
+    case i >= length_bytes(name) of {
+        true -> i;
+        false -> case substring(name, i, i + 1) == "[" of {
+            true -> i;
+            false -> bracket_position(name, i + 1)
+        }
+    }
+}
+
+// The name before any bracket instantiation (`f` for `f[int64, mem(normal)]`).
+fn base_name(name: string) -> string {
+    case contains(name, "[") of {
+        false -> name;
+        true -> substring(name, 0, bracket_position(name, 0))
+    }
+}
+
+// `name` with the arity suffix for `arity_text` parameters, put before any bracket instantiation.
+fn link_name_text(name: string, arity_text: string) -> string {
+    b: string <- base_name(name);
+    concat(concat(b, concat(arity_marker(), arity_text)), substring(name, length_bytes(b), length_bytes(name)))
+}
+
+fn link_name(name: string, arity: int64) -> string {
+    link_name_text(name, decimal_text(arity))
+}
+
+// `main` with no parameter is the program's entry point and keeps its name whatever else is named main.
+fn is_entry_point(base: string, arity_text: string) -> boolean {
+    case base == "main" of {
+        false -> false;
+        true -> arity_text == "0"
+    }
+}
+
+// The parameter counts, "1, 2", of the functions of the unit under check that the program wrote with
+// the name `name` and that were given an arity suffix ("" when there is none): the rows of the type
+// environment without a source module.
+fn env_overload_arities(env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], name: string) -> string {
+    found: string <- env_overload_arities_from(env, name, "");
+    case length_bytes(found) < 2 of {
+        true -> found;
+        false -> substring(found, 0, length_bytes(found) - 2)
+    }
+}
+
+fn env_overload_arities_from(env: List[{ name: string, type_id: int64, surface_type: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)], name: string, acc: string) -> string {
+    case env.is_nil of {
+        true -> acc;
+        false -> case contains(env.head.name, arity_marker()) of {
+            false -> env_overload_arities_from(env.tail, name, acc);
+            true -> case length_bytes(env.head.source_module) == 0 and source_name(env.head.name) == name of {
+                false -> env_overload_arities_from(env.tail, name, acc);
+                true -> {
+                    entry: string <- concat(suffix_arity_text(env.head.name), ", ");
+                    case contains(concat(", ", acc), concat(", ", entry)) of {
+                        true -> env_overload_arities_from(env.tail, name, acc);
+                        false -> env_overload_arities_from(env.tail, name, concat(entry, acc))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn nil_texts() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        result: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure result
+    end
+}
+
+fn cons_text(s: string, rest: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        result: List[string, mem(normal)] <- prepend[string, mem(normal)](s, rest)
+    produces
+        pure result
+    end
+}
+
+fn texts_contain(texts: List[string, mem(normal)], key: string) -> boolean {
+    case texts.is_nil of {
+        true -> false;
+        false -> case contains(texts.head, key) of {
+            true -> true;
+            false -> texts_contain(texts.tail, key)
+        }
+    }
+}
+
+fn param_count(ps: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) -> int64 {
+    sequence proc[mem(normal)]
+        result: int64 <- length[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)](ps)
+    produces
+        pure result
+    end
+}
+
+// A function declaration (tag 0) or a required trait method (tag 7).
+fn is_function_tag(tag: int64) -> boolean {
+    case tag == 0 of {
+        true -> true;
+        false -> tag == 7
+    }
+}
+
+// The names of the unit that more than one parameter count shares, as "\n<name>\n<name>\n" ("\n" when
+// there is none). `cur` and `chunks` hold a line "<name>/<count>" for every function seen so far: the
+// text is cut into chunks of about 2 KB so that adding a line copies one chunk, never the whole text
+// (a unit of two thousand functions would copy tens of megabytes otherwise). A name with a "." is a
+// lifted function literal or its wrapper and is never shared; a bracket instantiation (`f[int64]`) is
+// told apart by its brackets already, in its name and in its symbol, and takes no part either.
+fn shared_names(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], cur: string, chunks: List[string, mem(normal)], shared: string) -> string {
+    case decls.is_nil of {
+        true -> shared;
+        false -> case is_function_tag(decls.head.tag) of {
+            false -> shared_names(decls.tail, cur, chunks, shared);
+            true -> {
+                b: string <- decls.head.name;
+                case contains(b, ".") or contains(b, "[") of {
+                    true -> shared_names(decls.tail, cur, chunks, shared);
+                    false -> {
+                        line: string <- concat(b, concat("/", concat(decimal_text(param_count(decls.head.parameters)), "\n")));
+                        name_key: string <- concat("\n", concat(b, "/"));
+                        line_key: string <- concat("\n", line);
+                        case contains(cur, line_key) or texts_contain(chunks, line_key) of {
+                            true -> shared_names(decls.tail, cur, chunks, shared);
+                            false -> {
+                                shared2: string <- case contains(cur, name_key) or texts_contain(chunks, name_key) of {
+                                    false -> shared;
+                                    true -> case contains(shared, concat("\n", concat(b, "\n"))) of {
+                                        true -> shared;
+                                        false -> concat(shared, concat(b, "\n"))
+                                    }
+                                };
+                                cur2: string <- concat(cur, line);
+                                case length_bytes(cur2) > 2048 of {
+                                    true -> shared_names(decls.tail, "\n", cons_text(cur2, chunks), shared2);
+                                    false -> shared_names(decls.tail, cur2, chunks, shared2)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// "\n<name>/<count>\n..." for every function of a shared name: the functions that take the suffix.
+fn shared_keys(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], shared: string, acc: string) -> string {
+    case decls.is_nil of {
+        true -> acc;
+        false -> case is_function_tag(decls.head.tag) of {
+            false -> shared_keys(decls.tail, shared, acc);
+            true -> {
+                b: string <- decls.head.name;
+                case contains(shared, concat("\n", concat(b, "\n"))) of {
+                    false -> shared_keys(decls.tail, shared, acc);
+                    true -> {
+                        line: string <- concat(b, concat("/", concat(decimal_text(param_count(decls.head.parameters)), "\n")));
+                        case contains(acc, concat("\n", line)) of {
+                            true -> shared_keys(decls.tail, shared, acc);
+                            false -> shared_keys(decls.tail, shared, concat(acc, line))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The inline_fn / con_time_fn markers of the unit (tag 12, named "<keyword> <function>"), as
+// "\n<keyword> <function>\n...".
+fn marker_names(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], acc: string) -> string {
+    case decls.is_nil of {
+        true -> acc;
+        false -> case decls.head.tag == 12 of {
+            true -> marker_names(decls.tail, concat(acc, concat(decls.head.name, "\n")));
+            false -> marker_names(decls.tail, acc)
+        }
+    }
+}
+
+// True when the marker named `marker_name` ("<keyword> <function>") names a function of a shared name.
+fn marker_is_shared(marker_name: string, shared: string) -> boolean {
+    sp: int64 <- find_text(marker_name, " ", 0);
+    case sp < 0 of {
+        true -> false;
+        false -> contains(shared, concat("\n", concat(substring(marker_name, sp + 1, length_bytes(marker_name)), "\n")))
+    }
+}
+
+fn marker_decl(name: string) -> { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } {
+    zero: { file: string, line: int64, column: int64, offset: int64 } <- parser_ast@zero_location();
+    { tag: 12, name: name, parameters: parser_ast@nil_list_param(), return_type_name: "", return_type_location: zero, location: zero, body: parser_ast@dummy_expr(), declared_effects: parser_ast@empty_effect_name_list() }
+}
+
+// `decls` with the marker "<keyword> <new_name>" in front when the unit marked `base` with `keyword`.
+// The marker names the function, not its parameter count, so every function of the name takes it.
+fn with_marker(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], markers: string, keyword: string, base: string, new_name: string) -> List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] {
+    case contains(markers, concat("\n", concat(keyword, concat(" ", concat(base, "\n"))))) of {
+        false -> decls;
+        true -> parser_ast@cons_declaration(marker_decl(concat(keyword, concat(" ", new_name))), decls)
+    }
+}
+
+fn add_local_name(nm: string, shared: string, acc: string) -> string {
+    case length_bytes(nm) == 0 of {
+        true -> acc;
+        false -> case contains(shared, concat("\n", concat(nm, "\n"))) of {
+            true -> concat(acc, concat(nm, "\n"));
+            false -> acc
+        }
+    }
+}
+
+fn param_local_names(ps: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], shared: string, acc: string) -> string {
+    case ps.is_nil of {
+        true -> acc;
+        false -> param_local_names(ps.tail, shared, add_local_name(ps.head.name, shared, acc))
+    }
+}
+
+fn binding_local_names(bs: List[{ name: string, path: string, type_str: string }, mem(normal)], shared: string, acc: string) -> string {
+    case bs.is_nil of {
+        true -> acc;
+        false -> binding_local_names(bs.tail, shared, add_local_name(bs.head.name, shared, acc))
+    }
+}
+
+// The shared names that a function also binds itself, as "\n<name>\n...": its parameters, its bindings
+// (kind 6) and the names of its tuple patterns. A call to such a name is left as written.
+fn node_local_names(nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], shared: string, acc: string) -> string {
+    case nodes.is_nil of {
+        true -> acc;
+        false -> {
+            with_bind: string <- case nodes.head.kind == 6 of {
+                true -> add_local_name(nodes.head.name, shared, acc);
+                false -> acc
+            };
+            node_local_names(nodes.tail, shared, binding_local_names(nodes.head.pattern_bindings, shared, with_bind))
+        }
+    }
+}
+
+// The arguments after the first: one nameless kind-4 node each, chained by right_expr (as
+// type_checker_expressions_user_call_helpers@count_call_args_user_call counts them).
+fn chain_arg_count(nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], idx: int64) -> int64 {
+    case idx < 0 of {
+        true -> 0;
+        false -> {
+            n: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_node_at(nodes, idx);
+            case n.kind == 4 of {
+                true -> 1 + chain_arg_count(nodes, n.right_expr);
+                false -> 0
+            }
+        }
+    }
+}
+
+// The argument count of the call `node` (a tuple written as one argument is one argument).
+fn call_arg_count(nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }) -> int64 {
+    case node.inner < 0 of {
+        true -> 0;
+        false -> 1 + chain_arg_count(nodes, node.right_expr)
+    }
+}
+
+// The name an unqualified call takes: the function of its name with its argument count, when the
+// name is shared, the function exists and the calling function binds no such name itself.
+fn local_call_name(node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, all: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], shared: string, keys: string, locals: string) -> string {
+    case contains(shared, concat("\n", concat(node.name, "\n"))) of {
+        false -> node.name;
+        true -> case contains(locals, concat("\n", concat(node.name, "\n"))) of {
+            true -> node.name;
+            false -> {
+                count_text: string <- decimal_text(call_arg_count(all, node));
+                case contains(keys, concat("\n", concat(node.name, concat("/", concat(count_text, "\n"))))) of {
+                    false -> node.name;
+                    true -> case is_entry_point(node.name, count_text) of {
+                        true -> node.name;
+                        false -> link_name_text(node.name, count_text)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The name a qualified call `module@name` takes: `module@name.arity<N>` when that module has it
+// (`qualified_keys` is "\n<module>@<name>.arity<N>\n...").
+fn qualified_call_name(node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, all: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], qualified_keys: string) -> string {
+    case contains(node.name, arity_marker()) of {
+        true -> node.name;
+        false -> {
+            candidate: string <- concat(node.name, concat(arity_marker(), decimal_text(call_arg_count(all, node))));
+            case contains(qualified_keys, concat("\n", concat(candidate, "\n"))) of {
+                true -> candidate;
+                false -> node.name
+            }
+        }
+    }
+}
+
+fn call_name(node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, all: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], shared: string, keys: string, locals: string, qualified_keys: string) -> string {
+    case node.kind == 4 of {
+        false -> node.name;
+        // A nameless node is one argument of a call; a call with bracket text (`f[int64](x)`) names a
+        // bracket instantiation, which never has the suffix.
+        true -> case length_bytes(node.name) == 0 or length_bytes(node.value) > 0 of {
+            true -> node.name;
+            false -> case contains(node.name, "@") of {
+                true -> case length_bytes(qualified_keys) == 0 of {
+                    true -> node.name;
+                    false -> qualified_call_name(node, all, qualified_keys)
+                };
+                false -> case length_bytes(shared) == 0 of {
+                    true -> node.name;
+                    false -> local_call_name(node, all, shared, keys, locals)
+                }
+            }
+        }
+    }
+}
+
+fn node_with_name(n: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, name: string) -> { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } {
+    sequence
+        result: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- { kind: n.kind, value: n.value, name: name, location: n.location, inner: n.inner, right_expr: n.right_expr, pattern_bindings: n.pattern_bindings, sequence_effects: n.sequence_effects }
+    produces
+        pure result
+    end
+}
+
+// The nodes of one body with every call renamed; the list keeps its order, so every index holds.
+fn rename_nodes(rest: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], all: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], shared: string, keys: string, locals: string, qualified_keys: string) -> List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] {
+    case rest.is_nil of {
+        true -> rest;
+        false -> {
+            hd: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- node_with_name(rest.head, call_name(rest.head, all, shared, keys, locals, qualified_keys));
+            sequence proc[mem(normal)]
+                p_out: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] <- prepend[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)](hd, rename_nodes(rest.tail, all, shared, keys, locals, qualified_keys))
+            produces
+                pure p_out
+            end
+        }
+    }
+}
+
+fn rename_body(d: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, shared: string, keys: string, qualified_keys: string) -> { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } {
+    case d.body.root < 0 of {
+        true -> d.body;
+        false -> {
+            locals: string <- case length_bytes(shared) == 0 of {
+                true -> "";
+                false -> node_local_names(d.body.nodes, shared, param_local_names(d.parameters, shared, "\n"))
+            };
+            new_nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] <- rename_nodes(d.body.nodes, d.body.nodes, shared, keys, locals, qualified_keys);
+            out: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- { nodes: new_nodes, root: d.body.root };
+            out
+        }
+    }
+}
+
+fn decl_with(d: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, name: string, params: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } {
+    eff: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <- d.declared_effects;
+    rtl: { file: string, line: int64, column: int64, offset: int64 } <- d.return_type_location;
+    loc: { file: string, line: int64, column: int64, offset: int64 } <- d.location;
+    {
+        tag: d.tag,
+        name: name,
+        parameters: params,
+        return_type_name: d.return_type_name,
+        return_type_location: rtl,
+        location: loc,
+        body: body,
+        declared_effects: eff
+    }
+}
+
+// The items of an `export` list (name, parameter count as text): an item that names a function given
+// the suffix takes it too.
+fn rename_export_items(items: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], keys: string) -> List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    case items.is_nil of {
+        true -> items;
+        false -> {
+            b: string <- items.head.name;
+            nm: string <- case contains(keys, concat("\n", concat(b, concat("/", concat(items.head.type_name, "\n"))))) of {
+                false -> items.head.name;
+                true -> case is_entry_point(b, items.head.type_name) of {
+                    true -> items.head.name;
+                    false -> link_name_text(items.head.name, items.head.type_name)
+                }
+            };
+            parser_ast@cons_param(parser_ast@rebuild_param(nm, items.head.type_name, items.head.location), rename_export_items(items.tail, keys))
+        }
+    }
+}
+
+fn rename_function_decl(d: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, rest: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], shared: string, keys: string, markers: string) -> List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] {
+    b: string <- d.name;
+    count_text: string <- decimal_text(param_count(d.parameters));
+    renamed: boolean <- case contains(shared, concat("\n", concat(b, "\n"))) of {
+        false -> false;
+        true -> is_entry_point(b, count_text) == false
+    };
+    case renamed of {
+        false -> parser_ast@cons_declaration(decl_with(d, d.name, d.parameters, rename_body(d, shared, keys, "")), rest);
+        true -> {
+            with_fn: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] <- parser_ast@cons_declaration(decl_with(d, link_name_text(d.name, count_text), d.parameters, rename_body(d, shared, keys, "")), rest);
+            with_marker(with_marker(with_fn, markers, "inline_fn", b, link_name_text(b, count_text)), markers, "con_time_fn", b, link_name_text(b, count_text))
+        }
+    }
+}
+
+fn rename_decls(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], shared: string, keys: string, markers: string) -> List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] {
+    case decls.is_nil of {
+        true -> decls;
+        false -> {
+            d: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- decls.head;
+            rest: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] <- rename_decls(decls.tail, shared, keys, markers);
+            case is_function_tag(d.tag) of {
+                true -> rename_function_decl(d, rest, shared, keys, markers);
+                false -> case d.tag == 3 of {
+                    true -> parser_ast@cons_declaration(decl_with(d, d.name, rename_export_items(d.parameters, keys), d.body), rest);
+                    false -> case d.tag == 12 of {
+                        false -> parser_ast@cons_declaration(d, rest);
+                        true -> case marker_is_shared(d.name, shared) of {
+                            true -> rest;
+                            false -> parser_ast@cons_declaration(d, rest)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One parsed unit with its shared names resolved (see the head of this file). A unit without a shared
+// name is returned as it is.
+fn resolve_program(program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }) -> { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } {
+    shared: string <- shared_names(program.declarations, "\n", nil_texts(), "\n");
+    case length_bytes(shared) < 2 of {
+        true -> program;
+        false -> {
+            keys: string <- shared_keys(program.declarations, shared, "\n");
+            markers: string <- marker_names(program.declarations, "\n");
+            new_decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] <- rename_decls(program.declarations, shared, keys, markers);
+            loc: { file: string, line: int64, column: int64, offset: int64 } <- program.location;
+            out: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } <- { declarations: new_decls, location: loc };
+            out
+        }
+    }
+}
+
+fn resolve_parse_result(r: { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string }) -> { is_ok: boolean, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
+    case r.is_ok of {
+        false -> r;
+        true -> { is_ok: r.is_ok, program: resolve_program(r.program), error_code: r.error_code, error_location: r.error_location, error_message: r.error_message, spec_section: r.spec_section }
+    }
+}
+
+// ---- Qualified calls, once every unit is parsed ----
+
+fn last_slash(path: string, i: int64) -> int64 {
+    case i < 0 of {
+        true -> -1;
+        false -> case substring(path, i, i + 1) == "/" of {
+            true -> i;
+            false -> last_slash(path, i - 1)
+        }
+    }
+}
+
+// "dir/unit.silica" -> "unit".
+fn module_stem(path: string) -> string {
+    start: int64 <- last_slash(path, length_bytes(path) - 1) + 1;
+    case ends_with(path, ".silica") of {
+        true -> substring(path, start, length_bytes(path) - 7);
+        false -> substring(path, start, length_bytes(path))
+    }
+}
+
+// True when `path` is the source file of module `mod_name`.
+fn path_is_module(path: string, mod_name: string) -> boolean {
+    file: string <- concat(mod_name, ".silica");
+    case path == file of {
+        true -> true;
+        false -> ends_with(path, concat("/", file))
+    }
+}
+
+// "<module>@<name>.arity<N>\n" added to acc for every function of `decls` that has the suffix.
+fn decl_qualified_keys(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], path: string, acc: string) -> string {
+    case decls.is_nil of {
+        true -> acc;
+        false -> case contains(decls.head.name, arity_marker()) of {
+            false -> decl_qualified_keys(decls.tail, path, acc);
+            true -> case is_function_tag(decls.head.tag) and has_arity_suffix(decls.head.name) of {
+                false -> decl_qualified_keys(decls.tail, path, acc);
+                true -> decl_qualified_keys(decls.tail, path, concat(acc, concat(module_stem(path), concat("@", concat(decls.head.name, "\n")))))
+            }
+        }
+    }
+}
+
+fn parsed_qualified_keys(parsed: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], acc: string) -> string {
+    case parsed.is_nil of {
+        true -> acc;
+        false -> parsed_qualified_keys(parsed.tail, decl_qualified_keys(parsed.head.program.declarations, parsed.head.path, acc))
+    }
+}
+
+fn parsed_has_module(parsed: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], mod_name: string) -> boolean {
+    case parsed.is_nil of {
+        true -> false;
+        false -> case path_is_module(parsed.head.path, mod_name) of {
+            true -> true;
+            false -> parsed_has_module(parsed.tail, mod_name)
+        }
+    }
+}
+
+fn config_path_for_module(mod_name: string, config: List[string, mem(normal)]) -> string {
+    case config.is_nil of {
+        true -> "";
+        false -> case path_is_module(config.head, mod_name) of {
+            true -> config.head;
+            false -> config_path_for_module(mod_name, config.tail)
+        }
+    }
+}
+
+// The export blocks of an interface are "---", then the name on its own line (module_iface
+// write_export_blocks). "<module>@<name>\n" is added to acc for every name with the suffix.
+fn iface_text_keys(text: string, mod_name: string, i: int64, acc: string) -> string {
+    p: int64 <- find_text(text, "\n---\n", i);
+    case p < 0 of {
+        true -> acc;
+        false -> {
+            start: int64 <- p + 5;
+            e: int64 <- find_text(text, "\n", start);
+            case e < 0 of {
+                true -> acc;
+                false -> {
+                    name: string <- substring(text, start, e);
+                    case has_arity_suffix(name) of {
+                        true -> iface_text_keys(text, mod_name, e, concat(acc, concat(mod_name, concat("@", concat(name, "\n")))));
+                        false -> iface_text_keys(text, mod_name, e, acc)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The keys of a module that was not parsed, from the interface published beside its source. The raw
+// text is tested first, so an interface without a suffixed name is read and nothing more.
+fn iface_qualified_keys(mod_name: string, config: List[string, mem(normal)], acc: string) -> string {
+    src: string <- config_path_for_module(mod_name, config);
+    case length_bytes(src) == 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[DeviceIO]
+                ipath: string <- case ends_with(src, ".silica") of {
+                    true -> concat(substring(src, 0, length_bytes(src) - 7), ".iface");
+                    false -> concat(src, ".iface")
+                };
+                present: boolean <- file_exists(ipath);
+                text: string <- case present of {
+                    true -> read_lines(ipath);
+                    false -> ""
+                };
+                result: string <- case contains(text, arity_marker()) of {
+                    false -> acc;
+                    true -> iface_text_keys(text, mod_name, 0, acc)
+                }
+            produces
+                pure result
+            end
+        }
+    }
+}
+
+fn texts_have(texts: List[string, mem(normal)], s: string) -> boolean {
+    case texts.is_nil of {
+        true -> false;
+        false -> case texts.head == s of {
+            true -> true;
+            false -> texts_have(texts.tail, s)
+        }
+    }
+}
+
+// The modules the parsed units `use` that are not parsed themselves, each once.
+fn unparsed_use_params(ps: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], parsed: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case ps.is_nil of {
+        true -> acc;
+        false -> case texts_have(acc, ps.head.name) of {
+            true -> unparsed_use_params(ps.tail, parsed, acc);
+            false -> case parsed_has_module(parsed, ps.head.name) of {
+                true -> unparsed_use_params(ps.tail, parsed, acc);
+                false -> unparsed_use_params(ps.tail, parsed, cons_text(ps.head.name, acc))
+            }
+        }
+    }
+}
+
+fn unparsed_use_decls(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], parsed: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case decls.is_nil of {
+        true -> acc;
+        false -> case decls.head.tag == 2 of {
+            false -> unparsed_use_decls(decls.tail, parsed, acc);
+            true -> unparsed_use_decls(decls.tail, parsed, unparsed_use_params(decls.head.parameters, parsed, acc))
+        }
+    }
+}
+
+fn unparsed_uses(rest: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], parsed: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case rest.is_nil of {
+        true -> acc;
+        false -> unparsed_uses(rest.tail, parsed, unparsed_use_decls(rest.head.program.declarations, parsed, acc))
+    }
+}
+
+fn iface_keys_for_modules(mods: List[string, mem(normal)], config: List[string, mem(normal)], acc: string) -> string {
+    case mods.is_nil of {
+        true -> acc;
+        false -> iface_keys_for_modules(mods.tail, config, iface_qualified_keys(mods.head, config, acc))
+    }
+}
+
+fn qualified_decls(decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], qualified_keys: string) -> List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] {
+    case decls.is_nil of {
+        true -> decls;
+        false -> {
+            d: { tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- decls.head;
+            rest: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] <- qualified_decls(decls.tail, qualified_keys);
+            case d.tag == 0 of {
+                true -> parser_ast@cons_declaration(decl_with(d, d.name, d.parameters, rename_body(d, "", "", qualified_keys)), rest);
+                false -> parser_ast@cons_declaration(d, rest)
+            }
+        }
+    }
+}
+
+fn qualified_program(program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } }, qualified_keys: string) -> { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } {
+    new_decls: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)] <- qualified_decls(program.declarations, qualified_keys);
+    loc: { file: string, line: int64, column: int64, offset: int64 } <- program.location;
+    out: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } <- { declarations: new_decls, location: loc };
+    out
+}
+
+fn qualified_parsed(parsed: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], qualified_keys: string) -> List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)] {
+    case parsed.is_nil of {
+        true -> parsed;
+        false -> {
+            path: string <- parsed.head.path;
+            prog: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } <- qualified_program(parsed.head.program, qualified_keys);
+            rest: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)] <- qualified_parsed(parsed.tail, qualified_keys);
+            sequence proc[mem(normal)]
+                p_out: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)] <- prepend[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)]({ path: path, program: prog }, rest)
+            produces
+                pure p_out
+            end
+        }
+    }
+}
+
+// The parsed units with every qualified call `module@name(...)` to a function that has the arity suffix
+// given that function's name, the call's argument count choosing it. `config` is the unit list of the
+// build, used to find the interface of a module that was not parsed (empty: every unit is parsed).
+// With no suffixed function in any module the list is returned as it is.
+fn resolve_parsed_files(parsed: List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)], config: List[string, mem(normal)]) -> List[{ path: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)] {
+    own_keys: string <- parsed_qualified_keys(parsed, "\n");
+    all_keys: string <- case config.is_nil of {
+        true -> own_keys;
+        false -> iface_keys_for_modules(unparsed_uses(parsed, parsed, nil_texts()), config, own_keys)
+    };
+    case length_bytes(all_keys) < 2 of {
+        true -> parsed;
+        false -> qualified_parsed(parsed, all_keys)
+    }
+}

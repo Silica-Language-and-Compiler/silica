@@ -133,7 +133,8 @@ the hosts:
   StartBeforeFailureReporter**. Every app from `silica_16_device_uart` to `silica_22_device_buzzer` has
   the pattern
   (`start_reporter` first in `main`, then `spawn_registered_supervisor`).
-- When a root actor or the root supervisor ends, the runtime prints the **root note**
+- When the root supervisor ends on a restart-intensity breach, or a root actor or supervisor is ended by
+  `stop_self`, `remove_actor` or `kill_abnormal` (not when it fails where it stands), the runtime prints the **root note**
   `[silica] root actor exited (no supervisor)` before the report reaches the reporter, because the
   reporter may end the program as soon as it has the report. The apps' reporter recognises the root
   supervisor's report (no supervisor, frame #0 `<unknown behavior>`; the board prints a null
