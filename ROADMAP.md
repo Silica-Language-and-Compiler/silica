@@ -62,7 +62,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | --- | --- | --- | --- |
 | [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
 | [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | 5 of 8 done |
-| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 5 of 13 done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 6 of 14 done |
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
