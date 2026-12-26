@@ -275,24 +275,24 @@ The values are `1 2 300 400` and the threshold is 2, so the mask is `0 0 -1 -1`.
 **NEON (`apple_silicon_mac`, `linux_aarch64`)**
 
 ```silica
-fn fold3(a: neon_int32x4, b: neon_int32x4, c: neon_int32x4) -> neon_int32x4 {
-    neon_xor_int32x4(neon_xor_int32x4(a, b), c)
+fn fold3(a: neon_uint32x4, b: neon_uint32x4, c: neon_uint32x4) -> neon_uint32x4 {
+    neon_xor_uint32x4(neon_xor_uint32x4(a, b), c)
 }
 
-fn checksum(v: neon_int32x4) -> int32 {
-    neon_extract_int32x4(v, 0) bxor neon_extract_int32x4(v, 1) bxor neon_extract_int32x4(v, 2) bxor neon_extract_int32x4(v, 3)
+fn checksum(v: neon_uint32x4) -> uint32 {
+    neon_extract_uint32x4(v, 0) bxor neon_extract_uint32x4(v, 1) bxor neon_extract_uint32x4(v, 2) bxor neon_extract_uint32x4(v, 3)
 }
 ```
 
 **SSE2 (`linux_x86_64`)**
 
 ```silica
-fn fold3(a: sse2_int32x4, b: sse2_int32x4, c: sse2_int32x4) -> sse2_int32x4 {
-    sse2_xor_int32x4(sse2_xor_int32x4(a, b), c)
+fn fold3(a: sse2_uint32x4, b: sse2_uint32x4, c: sse2_uint32x4) -> sse2_uint32x4 {
+    sse2_xor_uint32x4(sse2_xor_uint32x4(a, b), c)
 }
 
-fn checksum(v: sse2_int32x4) -> int32 {
-    sse2_extract_int32x4(v, 0) bxor sse2_extract_int32x4(v, 1) bxor sse2_extract_int32x4(v, 2) bxor sse2_extract_int32x4(v, 3)
+fn checksum(v: sse2_uint32x4) -> uint32 {
+    sse2_extract_uint32x4(v, 0) bxor sse2_extract_uint32x4(v, 1) bxor sse2_extract_uint32x4(v, 2) bxor sse2_extract_uint32x4(v, 3)
 }
 ```
 
@@ -304,11 +304,11 @@ fn fold3(a: pie_int32x4, b: pie_int32x4, c: pie_int32x4) -> pie_int32x4 {
 }
 
 fn checksum(v: pie_int32x4) -> int32 {
-    pie_extract_int32x4(v, 0) bxor pie_extract_int32x4(v, 1) bxor pie_extract_int32x4(v, 2) bxor pie_extract_int32x4(v, 3)
+    pie_extract_int32x4(pie_xor_int32x4(pie_xor_int32x4(pie_broadcast_int32x4(pie_extract_int32x4(v, 0)), pie_broadcast_int32x4(pie_extract_int32x4(v, 1))), pie_xor_int32x4(pie_broadcast_int32x4(pie_extract_int32x4(v, 2)), pie_broadcast_int32x4(pie_extract_int32x4(v, 3)))), 0)
 }
 ```
 
-`fold3` is two `xor` instructions on four lanes. `checksum` reads the four lanes through `extract` and combines them with the scalar `bxor`. The blocks are `1 2 4 8`, `16 32 64 128` and `255 255 3 7`.
+`fold3` is two `xor` instructions on four lanes. On NEON and SSE2 the lanes are unsigned (`uint32x4`), because the scalar `bxor` takes operands of one unsigned type (E2003 on a signed one), and `checksum` reads the four lanes through `extract` and combines them with `bxor`. The ESP32-S3 has signed lanes only, so there `checksum` broadcasts each extracted lane and folds them with the vector `xor`, then reads lane 0. The blocks are `1 2 4 8`, `16 32 64 128` and `255 255 3 7`.
 
 **The results**, the same on all three chips:
 
