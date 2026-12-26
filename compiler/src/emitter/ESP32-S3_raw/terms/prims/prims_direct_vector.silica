@@ -16,7 +16,9 @@
 -}
 
 // The PIE direct vector functions (sir_generator/terms/direct_vector_builtins has the table of names;
-// design_documents/direct_vector_functions_design.md): pie_<operation>_<lanes>, on the ESP32-S3's
+// design_documents/direct_vector_functions_design.md): the value functions pie_ram_<operation>_<lanes>
+// and the memory functions (a kernel operation pie_register_<operation>_<lanes> left in a kernel
+// function's own body is lowered as the value function of its word: that body is never run), on the ESP32-S3's
 // vector instructions (Espressif's Processor Instruction Extensions; prims_list has the notes on
 // what the chip has).
 //
@@ -61,6 +63,7 @@ use direct_vector_builtins;
 
 export is_direct_vector_prim/1;
 export emit_direct_vector_prim/5;
+export binary_mnemonic/1;
 
 fn is_direct_vector_prim(name: string) -> boolean {
     direct_vector_builtins@is_direct_vector_function(name)
@@ -128,21 +131,36 @@ fn finish_block(dest: string) -> string {
     concat(concat(block_address(), "    ee.vst.128.ip q1, a8, 0\n"), xt_isa@xt_mov(dest, "X16"))
 }
 
-// The one instruction of a two-operand function: q1 = q1 <op> q2. "" for any other operation.
-fn binary_instruction(name: string) -> string {
+// The mnemonic of a two-operand function, "" for any other operation. The one table of the PIE
+// instructions: the value functions, the kernel operations and the fused functions read it
+// (prims_direct_vector_register by the kernel operation's name). ee.vmul shifts its product right by
+// SAR, so whoever writes it sets SAR to 0 first (ssai 0).
+fn binary_mnemonic(name: string) -> string {
     w: string <- lane_suffix(name);
     case direct_vector_builtins@direct_vector_operation(name) of {
-        "add" -> ins(concat(concat("ee.vadds.", w), " q1, q1, q2"));
-        "subtract" -> ins(concat(concat("ee.vsubs.", w), " q1, q1, q2"));
-        "multiply" -> concat("    ssai 0\n", ins(concat(concat("ee.vmul.", w), " q1, q1, q2")));
-        "and" -> ins("ee.andq q1, q1, q2");
-        "or" -> ins("ee.orq q1, q1, q2");
-        "xor" -> ins("ee.xorq q1, q1, q2");
-        "equal" -> ins(concat(concat("ee.vcmp.eq.", w), " q1, q1, q2"));
-        "greater" -> ins(concat(concat("ee.vcmp.gt.", w), " q1, q1, q2"));
-        "min" -> ins(concat(concat("ee.vmin.", w), " q1, q1, q2"));
-        "max" -> ins(concat(concat("ee.vmax.", w), " q1, q1, q2"));
+        "add" -> concat("ee.vadds.", w);
+        "subtract" -> concat("ee.vsubs.", w);
+        "multiply" -> concat("ee.vmul.", w);
+        "and" -> "ee.andq";
+        "or" -> "ee.orq";
+        "xor" -> "ee.xorq";
+        "equal" -> concat("ee.vcmp.eq.", w);
+        "greater" -> concat("ee.vcmp.gt.", w);
+        "min" -> concat("ee.vmin.", w);
+        "max" -> concat("ee.vmax.", w);
         _: string -> ""
+    }
+}
+
+// The one instruction of a two-operand function: q1 = q1 <op> q2. "" for any other operation.
+fn binary_instruction(name: string) -> string {
+    mnemonic: string <- binary_mnemonic(name);
+    case length_bytes(mnemonic) == 0 of {
+        true -> "";
+        false -> case direct_vector_builtins@direct_vector_operation(name) == "multiply" of {
+            true -> concat("    ssai 0\n", ins(concat(mnemonic, " q1, q1, q2")));
+            false -> ins(concat(mnemonic, " q1, q1, q2"))
+        }
     }
 }
 

@@ -1,7 +1,8 @@
 # Direct vector functions
 
-Status: the first slice (§1 to §11) is built; the memory functions (§12) are written and not yet built or run. Decided 2026-12-26 (ROADMAP chunk 13; target_platform_packs_design.md
-§4.3). This note records the surface, the names, the inventory of the first slice, how a vector value is represented,
+Status: the first slice (§1 to §11) was built under its first names; the memory functions (§12) are written. The
+`ram_` / `register_` markers (§2) and the register forms (§14: the kernel operations, the fused functions,
+`map_buffer` and `map2_buffer`) are written and not yet built or run. Decided 2026-12-26 (ROADMAP chunk 13; target_platform_packs_design.md §4.3). This note records the surface, the names, the inventory of the first slice, how a vector value is represented,
 and what is not yet implemented.
 
 ## 1. The rule
@@ -25,15 +26,25 @@ is written for it, so it rejects every vector function too. AVX2, AVX-512 and SV
 
 ## 2. Names
 
-Decided by the owner: the prefix form.
+Decided by the owner: the prefix form, with a marker that says where the vector lives.
 
 ```
-<set>_<operation>_<lane type>x<lane count>        neon_add_int32x4(a, b)
-                                                  sse2_add_int32x4(a, b)
-                                                  pie_add_int16x8(a, b)
+<set>_<marker>_<operation>_<lane type>x<lane count>   neon_ram_add_int32x4(a, b)
+                                                      sse2_ram_add_int32x4(a, b)
+                                                      pie_ram_add_int16x8(a, b)
+                                                      neon_register_add_int32x4(a, b)      (in a kernel, §14)
+<set>_<operation>_<lane type>x<lane count>            neon_load_buffer_int32x4(b, i)       (a memory function, §12)
 ```
 
 - `<set>` is `neon`, `sse2` or `pie`.
+- `<marker>` is `ram` or `register`. **`ram_` means the vector value lives in memory** (a 16-byte block, §7): the
+  value functions of §5, usable wherever a value expression is. **`register_` means the work stays in the vector
+  registers** (§14): the kernel operations `<set>_register_<operation>_<lanes>`, legal only inside the function passed
+  to a whole-loop function; the fused functions `<set>_register_<operation>_buffers_<lanes>`; and the whole-loop
+  functions `<set>_register_map_buffer_<lanes>` and `<set>_register_map2_buffer_<lanes>`. The set prefix says these
+  exact instructions; the marker says where the vector is. There is no unmarked value function: `neon_add_int32x4`
+  is not a function, and the error names both marked forms (§9). The memory functions (`load_buffer`, `store_buffer`,
+  `load_list`, `drop_list`, `to_list`) and the vector type names carry no marker.
 - `<operation>` is a full word in the style of the saturating builtins: `add`, `subtract`, `multiply`, `and`, `or`,
   `xor`, `not`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`,
   `extract`. Two words were added while writing the slice: `insert` (the counterpart of `extract`; without it a
@@ -89,7 +100,7 @@ need no entry there.
 - The lane index of `extract` and `insert` is an integer literal from 0 to the lane count minus 1. Lane 0 is the lowest
   lane. Any other index is E2229.
 - A name with the three parts of a vector function's name whose set has no such instruction
-  (`sse2_multiply_int32x4`, `pie_add_int64x2`, `sse2_not_int8x16`) is not a function: E2234, with the reason. Nothing
+  (`sse2_ram_multiply_int32x4`, `pie_ram_add_int64x2`, `sse2_ram_not_int8x16`) is not a function: E2234, with the reason. Nothing
   is built from other instructions.
 - The functions are pure: they need no effect and can be called anywhere.
 
@@ -102,23 +113,23 @@ types. `arr` is the NEON arrangement (16B, 8H, 4S, 2D) and `b/w/d/q` the SSE2 wi
 
 | Function | Lane types | Instruction | Operands, result |
 | --- | --- | --- | --- |
-| `neon_add_<lanes>(a, b)` | all | `ADD Vd.arr` (wraps) | vector, vector → vector |
-| `neon_subtract_<lanes>(a, b)` | all | `SUB Vd.arr` (wraps) | vector, vector → vector |
-| `neon_multiply_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `MUL Vd.arr` (low bits) | vector, vector → vector |
-| `neon_and_<lanes>(a, b)` | all | `AND Vd.16B` | vector, vector → vector |
-| `neon_or_<lanes>(a, b)` | all | `ORR Vd.16B` | vector, vector → vector |
-| `neon_xor_<lanes>(a, b)` | all | `EOR Vd.16B` | vector, vector → vector |
-| `neon_not_<lanes>(a)` | all | `MVN Vd.16B` | vector → vector |
-| `neon_equal_<lanes>(a, b)` | all | `CMEQ Vd.arr` | vector, vector → vector of all-ones or zero lanes |
-| `neon_greater_<lanes>(a, b)` | all | `CMGT` (signed lanes), `CMHI` (unsigned lanes) | the same |
-| `neon_min_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `SMIN` / `UMIN` | vector, vector → vector |
-| `neon_max_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `SMAX` / `UMAX` | vector, vector → vector |
-| `neon_saturating_add_<lanes>(a, b)` | all | `SQADD` / `UQADD` | vector, vector → vector |
-| `neon_saturating_subtract_<lanes>(a, b)` | all | `SQSUB` / `UQSUB` | vector, vector → vector |
-| `neon_select_<lanes>(mask, a, b)` | all | `BSL Vd.16B`: each bit from `a` where the mask bit is 1, else from `b` | vector, vector, vector → vector |
-| `neon_broadcast_<lanes>(x)` | all | `DUP Vd.arr, Wn` (`Xn` for 64-bit lanes) | lane value → vector |
-| `neon_insert_<lanes>(v, i, x)` | all | `INS Vd.<B/H/S/D>[i], Wn` | vector, literal, lane value → vector |
-| `neon_extract_<lanes>(v, i)` | all | one load of lane `i` (see §6) | vector, literal → lane value |
+| `neon_ram_add_<lanes>(a, b)` | all | `ADD Vd.arr` (wraps) | vector, vector → vector |
+| `neon_ram_subtract_<lanes>(a, b)` | all | `SUB Vd.arr` (wraps) | vector, vector → vector |
+| `neon_ram_multiply_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `MUL Vd.arr` (low bits) | vector, vector → vector |
+| `neon_ram_and_<lanes>(a, b)` | all | `AND Vd.16B` | vector, vector → vector |
+| `neon_ram_or_<lanes>(a, b)` | all | `ORR Vd.16B` | vector, vector → vector |
+| `neon_ram_xor_<lanes>(a, b)` | all | `EOR Vd.16B` | vector, vector → vector |
+| `neon_ram_not_<lanes>(a)` | all | `MVN Vd.16B` | vector → vector |
+| `neon_ram_equal_<lanes>(a, b)` | all | `CMEQ Vd.arr` | vector, vector → vector of all-ones or zero lanes |
+| `neon_ram_greater_<lanes>(a, b)` | all | `CMGT` (signed lanes), `CMHI` (unsigned lanes) | the same |
+| `neon_ram_min_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `SMIN` / `UMIN` | vector, vector → vector |
+| `neon_ram_max_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `SMAX` / `UMAX` | vector, vector → vector |
+| `neon_ram_saturating_add_<lanes>(a, b)` | all | `SQADD` / `UQADD` | vector, vector → vector |
+| `neon_ram_saturating_subtract_<lanes>(a, b)` | all | `SQSUB` / `UQSUB` | vector, vector → vector |
+| `neon_ram_select_<lanes>(mask, a, b)` | all | `BSL Vd.16B`: each bit from `a` where the mask bit is 1, else from `b` | vector, vector, vector → vector |
+| `neon_ram_broadcast_<lanes>(x)` | all | `DUP Vd.arr, Wn` (`Xn` for 64-bit lanes) | lane value → vector |
+| `neon_ram_insert_<lanes>(v, i, x)` | all | `INS Vd.<B/H/S/D>[i], Wn` | vector, literal, lane value → vector |
+| `neon_ram_extract_<lanes>(v, i)` | all | one load of lane `i` (see §6) | vector, literal → lane value |
 
 NEON has no 64-bit `MUL`, `SMIN`/`UMIN` or `SMAX`/`UMAX`, so those functions do not exist.
 
@@ -126,22 +137,22 @@ NEON has no 64-bit `MUL`, `SMIN`/`UMIN` or `SMAX`/`UMAX`, so those functions do 
 
 | Function | Lane types | Instruction | Operands, result |
 | --- | --- | --- | --- |
-| `sse2_add_<lanes>(a, b)` | all | `PADDB/W/D/Q` (wraps) | vector, vector → vector |
-| `sse2_subtract_<lanes>(a, b)` | all | `PSUBB/W/D/Q` (wraps) | vector, vector → vector |
-| `sse2_multiply_<lanes>(a, b)` | `int16x8`, `uint16x8` | `PMULLW` (low bits) | vector, vector → vector |
-| `sse2_and_<lanes>(a, b)` | all | `PAND` | vector, vector → vector |
-| `sse2_or_<lanes>(a, b)` | all | `POR` | vector, vector → vector |
-| `sse2_xor_<lanes>(a, b)` | all | `PXOR` | vector, vector → vector |
-| `sse2_andnot_<lanes>(a, b)` | all | `PANDN`: (not `a`) and `b` | vector, vector → vector |
-| `sse2_equal_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `PCMPEQB/W/D` | vector, vector → vector of all-ones or zero lanes |
-| `sse2_greater_<lanes>(a, b)` | `int8x16`, `int16x8`, `int32x4` | `PCMPGTB/W/D` | the same |
-| `sse2_min_<lanes>(a, b)` | `int16x8`, `uint8x16` | `PMINSW`, `PMINUB` | vector, vector → vector |
-| `sse2_max_<lanes>(a, b)` | `int16x8`, `uint8x16` | `PMAXSW`, `PMAXUB` | vector, vector → vector |
-| `sse2_saturating_add_<lanes>(a, b)` | 8- and 16-bit lanes | `PADDSB/W` (signed), `PADDUSB/W` (unsigned) | vector, vector → vector |
-| `sse2_saturating_subtract_<lanes>(a, b)` | 8- and 16-bit lanes | `PSUBSB/W` (signed), `PSUBUSB/W` (unsigned) | vector, vector → vector |
-| `sse2_broadcast_<lanes>(x)` | all | moves only (see §6) | lane value → vector |
-| `sse2_insert_<lanes>(v, i, x)` | all | moves only (see §6) | vector, literal, lane value → vector |
-| `sse2_extract_<lanes>(v, i)` | all | one load of lane `i` (see §6) | vector, literal → lane value |
+| `sse2_ram_add_<lanes>(a, b)` | all | `PADDB/W/D/Q` (wraps) | vector, vector → vector |
+| `sse2_ram_subtract_<lanes>(a, b)` | all | `PSUBB/W/D/Q` (wraps) | vector, vector → vector |
+| `sse2_ram_multiply_<lanes>(a, b)` | `int16x8`, `uint16x8` | `PMULLW` (low bits) | vector, vector → vector |
+| `sse2_ram_and_<lanes>(a, b)` | all | `PAND` | vector, vector → vector |
+| `sse2_ram_or_<lanes>(a, b)` | all | `POR` | vector, vector → vector |
+| `sse2_ram_xor_<lanes>(a, b)` | all | `PXOR` | vector, vector → vector |
+| `sse2_ram_andnot_<lanes>(a, b)` | all | `PANDN`: (not `a`) and `b` | vector, vector → vector |
+| `sse2_ram_equal_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `PCMPEQB/W/D` | vector, vector → vector of all-ones or zero lanes |
+| `sse2_ram_greater_<lanes>(a, b)` | `int8x16`, `int16x8`, `int32x4` | `PCMPGTB/W/D` | the same |
+| `sse2_ram_min_<lanes>(a, b)` | `int16x8`, `uint8x16` | `PMINSW`, `PMINUB` | vector, vector → vector |
+| `sse2_ram_max_<lanes>(a, b)` | `int16x8`, `uint8x16` | `PMAXSW`, `PMAXUB` | vector, vector → vector |
+| `sse2_ram_saturating_add_<lanes>(a, b)` | 8- and 16-bit lanes | `PADDSB/W` (signed), `PADDUSB/W` (unsigned) | vector, vector → vector |
+| `sse2_ram_saturating_subtract_<lanes>(a, b)` | 8- and 16-bit lanes | `PSUBSB/W` (signed), `PSUBUSB/W` (unsigned) | vector, vector → vector |
+| `sse2_ram_broadcast_<lanes>(x)` | all | moves only (see §6) | lane value → vector |
+| `sse2_ram_insert_<lanes>(v, i, x)` | all | moves only (see §6) | vector, literal, lane value → vector |
+| `sse2_ram_extract_<lanes>(v, i)` | all | one load of lane `i` (see §6) | vector, literal → lane value |
 
 SSE2 has no NOT, no select, no 8-, 32- or 64-bit multiply, no 64-bit compare, no unsigned greater-than, and min and
 max only for `int16` and `uint8` lanes. Those functions do not exist.
@@ -150,24 +161,24 @@ max only for `int16` and `uint8` lanes. Those functions do not exist.
 
 | Function | Lane types | Instruction | Operands, result |
 | --- | --- | --- | --- |
-| `pie_add_<lanes>(a, b)` | all | `EE.VADDS.S8/S16/S32` (saturates) | vector, vector → vector |
-| `pie_subtract_<lanes>(a, b)` | all | `EE.VSUBS.S8/S16/S32` (saturates) | vector, vector → vector |
-| `pie_multiply_<lanes>(a, b)` | `int8x16`, `int16x8` | `EE.VMUL.S8/S16` with the shift register SAR set to 0 (low bits) | vector, vector → vector |
-| `pie_and_<lanes>(a, b)` | all | `EE.ANDQ` | vector, vector → vector |
-| `pie_or_<lanes>(a, b)` | all | `EE.ORQ` | vector, vector → vector |
-| `pie_xor_<lanes>(a, b)` | all | `EE.XORQ` | vector, vector → vector |
-| `pie_not_<lanes>(a)` | all | `EE.NOTQ` | vector → vector |
-| `pie_equal_<lanes>(a, b)` | all | `EE.VCMP.EQ.S8/S16/S32` | vector, vector → vector of all-ones or zero lanes |
-| `pie_greater_<lanes>(a, b)` | all | `EE.VCMP.GT.S8/S16/S32` | the same |
-| `pie_min_<lanes>(a, b)` | all | `EE.VMIN.S8/S16/S32` | vector, vector → vector |
-| `pie_max_<lanes>(a, b)` | all | `EE.VMAX.S8/S16/S32` | vector, vector → vector |
-| `pie_broadcast_<lanes>(x)` | all | moves only (see §6) | lane value → vector |
-| `pie_insert_<lanes>(v, i, x)` | all | moves only (see §6) | vector, literal, lane value → vector |
-| `pie_extract_<lanes>(v, i)` | all | one load of lane `i` (see §6) | vector, literal → lane value |
+| `pie_ram_add_<lanes>(a, b)` | all | `EE.VADDS.S8/S16/S32` (saturates) | vector, vector → vector |
+| `pie_ram_subtract_<lanes>(a, b)` | all | `EE.VSUBS.S8/S16/S32` (saturates) | vector, vector → vector |
+| `pie_ram_multiply_<lanes>(a, b)` | `int8x16`, `int16x8` | `EE.VMUL.S8/S16` with the shift register SAR set to 0 (low bits) | vector, vector → vector |
+| `pie_ram_and_<lanes>(a, b)` | all | `EE.ANDQ` | vector, vector → vector |
+| `pie_ram_or_<lanes>(a, b)` | all | `EE.ORQ` | vector, vector → vector |
+| `pie_ram_xor_<lanes>(a, b)` | all | `EE.XORQ` | vector, vector → vector |
+| `pie_ram_not_<lanes>(a)` | all | `EE.NOTQ` | vector → vector |
+| `pie_ram_equal_<lanes>(a, b)` | all | `EE.VCMP.EQ.S8/S16/S32` | vector, vector → vector of all-ones or zero lanes |
+| `pie_ram_greater_<lanes>(a, b)` | all | `EE.VCMP.GT.S8/S16/S32` | the same |
+| `pie_ram_min_<lanes>(a, b)` | all | `EE.VMIN.S8/S16/S32` | vector, vector → vector |
+| `pie_ram_max_<lanes>(a, b)` | all | `EE.VMAX.S8/S16/S32` | vector, vector → vector |
+| `pie_ram_broadcast_<lanes>(x)` | all | moves only (see §6) | lane value → vector |
+| `pie_ram_insert_<lanes>(v, i, x)` | all | moves only (see §6) | vector, literal, lane value → vector |
+| `pie_ram_extract_<lanes>(v, i)` | all | one load of lane `i` (see §6) | vector, literal → lane value |
 
-The chip's only add and subtract saturate, so `pie_add` and `pie_subtract` saturate where `neon_add` and `sse2_add`
+The chip's only add and subtract saturate, so `pie_ram_add` and `pie_ram_subtract` saturate where `neon_ram_add` and `sse2_ram_add`
 wrap: a lane overflow gives what the chip's instruction gives (target_platform_packs_design.md §4.3). There is
-therefore no `pie_saturating_add`: it would be a second name for the same instruction. The chip's lane arithmetic and
+therefore no `pie_ram_saturating_add`: it would be a second name for the same instruction. The chip's lane arithmetic and
 compares are signed, so the first slice has the three signed lane types only. It has no 32-bit multiply and no select.
 
 ## 6. Getting values in and out
@@ -268,7 +279,14 @@ version a vector value can only be bound to a name, passed as an argument and re
 
 **E2234** (type checker, every target): `'<name>' is not a vector function: <SET> has no single instruction for
 <operation> on <lanes> lanes, and a vector function is never built from other instructions`, or
-`... <SET> has no <lanes> vectors`.
+`... <SET> has no <lanes> vectors`. A value function written without its marker is the same code:
+`'neon_add_int8x16' is not a vector function: write neon_ram_add_int8x16 for a vector value held in memory, or
+neon_register_add_int8x16 inside the function passed to a neon_register_ function` (for `extract` and `insert`, which
+have no register form: `... write neon_ram_extract_int32x4 (the vector value is held in memory)`). E2234 is also the
+code of a kernel operation outside a kernel (§14.2), which is reported by the kernel pass at the function.
+
+**E4059** (kernel pass `sir_inline`, every target; the code of `fast_map`'s kernel errors): the function passed to a
+whole-loop function cannot be made a kernel (§14.2).
 
 E2228 and E2229 are reported at the function's declaration, as the other pre-emit diagnostics are.
 
@@ -307,7 +325,12 @@ E2228 and E2229 are reported at the function's declaration, as the other pre-emi
 | `compiler/src/sir_generator/sir_target_verify.silica` | E2220 wording for vector functions; E2228; E2229. |
 | `compiler/src/sir_generator/direct_vector_lower.silica`, `compiler/src/main_emit.silica` | The vector type names become the 16-byte pair just before emit. |
 | `compiler/src/emitter/<target>/emitter_core.silica` (all six) | `unsupported_prim_reason` answers for vector functions; in the four lowering emitters a vector result counts as a frame allocation. |
-| `compiler/src/emitter/<target>/terms/prims/prims_direct_vector.silica`, `terms/term_emit_kind_compound.silica` (`apple_silicon_mac`, `linux_aarch64`, `linux_x86_64`, `ESP32-S3_raw`) | The lowering. |
+| `compiler/src/emitter/<target>/terms/prims/prims_direct_vector.silica`, `terms/term_emit_kind_compound.silica` (`apple_silicon_mac`, `linux_aarch64`, `linux_x86_64`, `ESP32-S3_raw`) | The lowering of the value and memory functions. |
+| `compiler/src/sir_generator/terms/direct_vector_kernel.silica` | The register forms (§14): the reader of a kernel and the instructions of one loop iteration over abstract registers, shared by the emitters and the pre-emit check. |
+| `compiler/src/emitter/<target>/terms/prims/prims_direct_vector_register.silica` (the same four targets) | The register forms: the fused sequences and the whole loops. |
+| `compiler/src/sir_generator/sir_inline.silica` ("vector kernels") | The kernel pass: E4059, and E2234 for a kernel operation outside a kernel. |
+| `compiler/src/parser/constraint_extract_hof_wrap.silica` (`wrap_kernel_args`) | A function literal passed as a kernel may capture scalars: they become further arguments of the call. |
+| `compiler/src/type_checker/expressions/type_checker_expressions_transport.silica` (`check_register_vector_call`), `compiler/src/sir_generator/terms/terms.silica` (`lower_register_vector_call`), `compiler/src/effect_checker/effect_checker_propagation.silica` (`register_vector_buffer_effects`) | The register forms' own call check, lowering and effects. |
 
 Specification statements to change when the slice is built and passing: §4.7 (the marker traits and the `Vec128`,
 `Vec64`, `Vec` and `Pred` types are replaced by §3 of this note), §21.1 and §21.2 (the `arch.sve` and `arch.neon`
@@ -461,7 +484,7 @@ fn sum_from(b: buf(L, normal, int32, N), i: int64, n: int64, acc: neon_int32x4) 
             next: neon_int32x4 <- sequence proc[mem(normal)]
                 v: neon_int32x4 <- neon_load_buffer_int32x4(b, i)
             produces
-                pure neon_add_int32x4(acc, v)
+                pure neon_ram_add_int32x4(acc, v)
             end;
             sum_from(b, i + 4, n, next)
         }
@@ -469,8 +492,8 @@ fn sum_from(b: buf(L, normal, int32, N), i: int64, n: int64, acc: neon_int32x4) 
 }
 
 fn sum(b: buf(L, normal, int32, N), n: int64) -> int32 {
-    s: neon_int32x4 <- sum_from(b, 0, n, neon_broadcast_int32x4(0));
-    neon_extract_int32x4(s, 0) + neon_extract_int32x4(s, 1) + neon_extract_int32x4(s, 2) + neon_extract_int32x4(s, 3)
+    s: neon_int32x4 <- sum_from(b, 0, n, neon_ram_broadcast_int32x4(0));
+    neon_ram_extract_int32x4(s, 0) + neon_ram_extract_int32x4(s, 1) + neon_ram_extract_int32x4(s, 2) + neon_ram_extract_int32x4(s, 3)
 }
 ```
 
@@ -484,7 +507,7 @@ fn add_into(a: buf(L, normal, int32, N), b: buf(L, normal, int32, N), out: buf(L
             _: atom <- sequence proc[mem(normal)]
                 va: neon_int32x4 <- neon_load_buffer_int32x4(a, i);
                 vb: neon_int32x4 <- neon_load_buffer_int32x4(b, i);
-                done: atom <- neon_store_buffer_int32x4(out, i, neon_add_int32x4(va, vb))
+                done: atom <- neon_store_buffer_int32x4(out, i, neon_ram_add_int32x4(va, vb))
             produces
                 pure done
             end;
@@ -504,7 +527,7 @@ fn double_into(xs: List[int32, mem(normal)], out: buf(L, normal, int32, N), i: i
         false -> {
             rest: List[int32, mem(normal)] <- sequence proc[mem(normal)]
                 v: neon_int32x4 <- neon_load_list_int32x4(xs);
-                _: atom <- neon_store_buffer_int32x4(out, i, neon_add_int32x4(v, v));
+                _: atom <- neon_store_buffer_int32x4(out, i, neon_ram_add_int32x4(v, v));
                 r: List[int32, mem(normal)] <- neon_drop_list_int32x4(xs)
             produces
                 pure r
@@ -555,111 +578,194 @@ closed without building.
 - Equality: `==` on a tuple or record that contains a vector should be refused with a clear message, as `==` on a
   vector has no instruction; `equal` and `extract` compare lanes. Not written.
 
-## 14. Register forms: fused functions and whole-loop functions (designed 2026-12-26; not implemented)
+## 14. Register forms: kernel operations, fused functions and whole-loop functions
 
-The value-producing functions of §5 and §12 hold every vector as 16 bytes of memory, so each one costs a load and a
-store beside its instruction. Two further kinds keep the lanes in vector registers. They are named differently, so the
-programmer picks. Nothing in this section is written in the compiler yet; §14.5 says what the implementation needs.
+Status (2026-12-26): implemented in the compiler source for all four lowering targets and not yet built or run:
+the kernel operations, the fused functions, `map_buffer` and `map2_buffer`. `reduce_buffer` is designed (§14.6) and
+not implemented: it is not a name, so a call to it is an ordinary unknown function.
+
+The value functions of §5 hold every vector as 16 bytes of memory, so each one costs a load and a store beside its
+instruction. The register forms keep the lanes in vector registers. They are named differently, so the programmer
+picks: `ram_` means the vector value lives in memory; `register_` means the work stays in the vector registers; the
+`neon_` / `sse2_` / `pie_` prefix means these exact instructions.
 
 | Kind | Use it when | Shape |
 | --- | --- | --- |
-| Value-producing (§5, §12) | a vector is needed as data: bound, passed, returned, inspected a lane at a time | `neon_add_int32x4(a, b)` |
-| Fused | one operation over memory, at chosen positions | `neon_add_buffers_int32x4(out, oi, a, ai, b, bi)` |
-| Whole-loop | speed over a block: a chain of operations on every vector of a buffer | `neon_map_buffer_int8x16(out, src, n, f)` |
+| Value function (§5), memory function (§12) | a vector is needed as data: bound, passed, returned, inspected a lane at a time | `neon_ram_add_int32x4(a, b)` |
+| Fused | one operation over memory, at chosen positions | `neon_register_add_buffers_int32x4(out, oi, a, ai, b, bi)` |
+| Whole-loop | speed over a block: a chain of operations on every vector of a buffer | `neon_register_map_buffer_int8x16(out, src, n, f)` |
+| Kernel operation | inside the function `f` passed to a whole-loop function, and nowhere else | `neon_register_add_int8x16(a, b)` |
 
 ### 14.1 Fused functions
 
-`<set>_<operation>_buffers_<lanes>(out, oi, a, ai, b, bi)` for the two-operand operations the set has for that lane type
-(add, subtract, multiply, and, or, xor, andnot on SSE2, equal, greater, min, max, saturating_add, saturating_subtract),
-and `<set>_not_buffers_<lanes>(out, oi, a, ai)`. The inventory is exactly that of §5: a function exists where its
-value-producing twin exists. `out`, `a` and `b` are buffers or views whose element type is the lane type; the indexes
-are `int64`. The result is `atom`, as `write_buf`. Effect: `mem(S)` of each buffer's space. Atomic and device buffers
-are refused as in §12.
+`<set>_register_<operation>_buffers_<lanes>(out, oi, a, ai, b, bi)` for the two-operand operations the set has for that
+lane type (add, subtract, multiply, and, or, xor, andnot on SSE2, equal, greater, min, max, saturating_add,
+saturating_subtract), and `<set>_register_not_buffers_<lanes>(out, oi, a, ai)` (NEON and PIE). The inventory is exactly
+that of §5: a function exists where the value function of its operation exists; any other name of this shape is E2234.
+`out`, `a` and `b` are buffers or views whose element type is the lane type, exactly (E2003 otherwise); the indexes are
+`int64`. The result is `atom`, as `write_buf`. Effect: `mem(S)` of each buffer's space. Atomic and device buffers are
+refused as in §12 (E2003). A wrong argument count is E2005.
 
 Semantics: lanes of `a` from element `ai`, lanes of `b` from element `bi`, the one instruction, the result to `out` from
-element `oi`. All three ranges are checked (the rule of §12.1) before anything is written; a failure is the
-out-of-range path of `read_buf`. `out` may be `a` or `b`: both operands are loaded before the store, so any overlap,
-whole or partial, gives the result of the operands as they were.
+element `oi`. All three ranges are checked (the rule of §12.1: `count >= lanes` and `index <= count - lanes`, unsigned)
+before anything is written; a failure is the out-of-range path of `read_buf` (`:buf_bounds`). `out` may be `a` or `b`:
+both operands are loaded before the store, so any overlap, whole or partial, gives the result of the operands as they
+were.
 
-Emitted: the bounds checks; two loads into scratch vector registers (V16, V17; xmm8, xmm9; q1, q2); the instruction; one
-store. No frame allocation and no call, so nothing is live in a vector register across anything. On PIE the loads and
-the store are the lane-width moves of §12.5 between the buffers and a 16-byte aligned frame slot pair, unless all three
-addresses are tested and found 16-byte aligned, in which case `EE.VLD.128.IP` and `EE.VST.128.IP` are used.
+Emitted (no frame allocation, no call):
 
-### 14.2 Whole-loop functions
+| | NEON | SSE2 | PIE |
+| --- | --- | --- | --- |
+| a | bounds; `LDR Q16, [a + ai * size]` | bounds; `movdqu xmm8, [r10 + r11*size]` | bounds; q1 = the 16 bytes |
+| b | bounds; `LDR Q17, [b + bi * size]` | bounds; `movdqu xmm9, [...]` | bounds; q2 = the 16 bytes |
+| out | bounds | bounds | bounds |
+| the operation | the instruction on V16, V16, V17 | the instruction on xmm8, xmm9 | the instruction on q1, q1, q2 (`ssai 0` first for a multiply) |
+| store | `STR Q16, [out + oi * size]` | `movdqu [...], xmm8` | the 16 bytes = q1 |
+
+On PIE each of the three addresses is tested: one found on a 16-byte boundary is read with `ee.vld.128.ip` or written
+with `ee.vst.128.ip`; any other is moved between the buffer and the vector register in units of the lane width
+(`l8ui` / `l16ui` / `l32i` and `ee.movi.32.q` in; `ee.movi.32.a` and `s8i` / `s16i` / `s32i` out). No frame slot is
+used (the first design moved through one; moving straight to and from the register needs no memory at all).
+
+### 14.2 Whole-loop functions and kernel operations
 
 ```
-<set>_map_buffer_<lanes>(out, src, n, f)        f: fn(v) -> vector          returns int64
-<set>_map2_buffer_<lanes>(out, a, b, n, f)      f: fn(x, y) -> vector       returns int64
-<set>_reduce_buffer_<lanes>(src, n, init, f)    f: fn(acc, v) -> vector     returns the vector
+<set>_register_map_buffer_<lanes>(out, src, n, f)        f: fn(v) -> vector          returns int64
+<set>_register_map2_buffer_<lanes>(out, a, b, n, f)      f: fn(x, y) -> vector       returns int64
 ```
 
 The loop is generated code: for each whole vector of the first `n` elements, the lanes are loaded into a register, the
-kernel `f` runs with every value in a vector register, and the result is stored (map, map2) or kept as the next `acc`
-(reduce). No Silica recursion, no frame block, no call inside the loop.
+kernel `f` runs with every value in a vector register, and the result is stored. No Silica recursion, no frame block,
+no call and no allocation inside the loop.
 
 - **Tail.** The loop processes `n / lanes` whole vectors and the function returns the number of elements processed,
   `n - n % lanes`. The elements after that are neither read nor written. The caller finishes them with the scalar
-  built-ins, or with one more step at `n - lanes` when `n >= lanes`. This is exact, touches nothing outside the first
-  `n` elements, and never applies the kernel twice to an element. `reduce_buffer` returns the accumulator vector; the
-  processed count is `n - n % lanes` by the same rule.
-- **Bounds.** `0 <= n <= count` of every buffer, checked once before the loop, else the out-of-range path.
-- **Overlap.** `out` may be the same buffer or view as a source: each vector is loaded before it is stored at the same
-  index. Two different views of one buffer that overlap partly are refused at run time by the distance test `copy_buf`
-  already makes (the out-of-range path), because a later vector would read what an earlier one stored.
-- **Element types.** `out` and the sources have the lane type of the name. No function changes a lane type (a
-  comparison returns its operands' type), so the kernel's parameter and result types are the vector type of the name.
+  built-ins, or with one more step at `n - lanes` when `n >= lanes`.
+- **Bounds.** `0 <= n <= count` of every buffer (one unsigned compare each, so a negative `n` fails), checked once
+  before the loop, else the out-of-range path.
+- **Overlap.** `out` may be the same buffer or view as a source (the same address): each vector is loaded before it is
+  stored at the same index. Otherwise `out` must lie at least `n` elements away from each source, in either direction;
+  if it does not, the call takes the out-of-range path before anything is written.
+- **Element types.** `out` and the sources have the lane type of the name. No function changes a lane type, so the
+  kernel's vector parameters and its result have the vector type of the name.
 - **Effects.** `mem(S)` of each buffer. Atomic and device buffers are refused.
 
-The kernel `f` must be visible where the function is called: a function literal, a function of the same module, or an
-`inline_fn` of another module, as `fast_map` requires. It may contain only:
+**The kernel.** `f` must be visible where the function is called: a function literal, a function of the same module,
+or an `inline_fn` of another module, as `fast_map` requires. Its body is built from **kernel operations** only:
 
-- its parameters;
-- direct vector functions of the same set and lane type that have two vector operands or one (`not`), applied to
-  parameters, constants and each other;
-- `select` on NEON;
-- constants: `<set>_broadcast_<lanes>(c)` where `c` is a literal, or a scalar parameter or binding of the enclosing
-  function (a captured scalar). Every constant is loaded into a register once, before the loop;
-- bindings of the above.
+```
+<set>_register_<operation>_<lanes>      operation: add subtract multiply and or xor not andnot equal greater
+                                        min max saturating_add saturating_subtract select broadcast
+```
 
-Anything else is a compile error that names the operation and says what is allowed: a call that cannot be seen
-through, a scalar operation, a function of another set or lane type, a memory function, `extract`, `insert`, a
-captured vector (bind it outside and pass its lanes as a scalar constant, or use `reduce_buffer`'s `init`). The code is
-E4059, the code of `fast_map`'s kernel errors, with the wording
-`<function>: the kernel uses '<operation>', which is not allowed in a whole-loop kernel: a kernel is built from <set> vector functions of <lanes> on its parameters and on <set>_broadcast_<lanes> constants`.
-Each kernel step is the instruction the programmer named: `neon_add` is `ADD`, `neon_saturating_add` is `SQADD`,
-`sse2_min_uint8x16` is `PMINUB`, `pie_add` is `EE.VADDS`. Nothing is chosen by the compiler and nothing is synthesised.
+A kernel operation exists where the value function of its operation exists (§5), has the same operands and result
+type, and stands for the same one instruction; in a kernel that instruction works on registers. A kernel may contain:
+
+- its vector parameters;
+- kernel operations of the same set and lane type, applied to parameters, constants and each other (`select` on NEON);
+- constants: `<set>_register_broadcast_<lanes>(c)`, where `c` is a literal (a negated literal too) or a **further
+  value**; every constant is loaded into a register once, before the loop;
+- bindings of the above, and calls of functions that can be seen through (functions of the module, `inline_fn`
+  functions of other modules) whose bodies are built the same way.
+
+**Further values (captured scalars).** A kernel may take further parameters of the lane type after its vector
+parameters; their values are given after `f` in the call:
+`neon_register_map_buffer_int8x16(out, src, n, scale_and_shift, k, c)` with
+`fn scale_and_shift(v: neon_int8x16, k: int8, c: int8) -> neon_int8x16`. A function literal that uses a name of the
+function it is written in gets this for free: the parser (`constraint_extract_hof_wrap`) passes each captured name
+after the literal, so `fn(v: neon_int8x16) -> neon_int8x16 { neon_register_add_int8x16(v, neon_register_broadcast_int8x16(k)) }`
+works for any `k: int8` in scope, a parameter included. The rule of E1072 (a function literal may capture only names
+bound to integer literals) does not apply here, because the function is not held as a value: its body becomes the
+loop. A captured name must have the lane type; a captured vector is E4059.
+
+**Errors.**
+
+- E4059, anything else in a kernel: `function '<caller>': <whole-loop function>: the kernel uses <what>, which is not
+  allowed in a whole-loop kernel: a kernel is built from the <set>_register_ operations of <lanes> on its parameters
+  and on <set>_register_broadcast_<lanes> constants (a literal, or a value given after the function)`. `<what>` names
+  the thing: a value function (`'neon_ram_add_int8x16', which keeps its vector in memory; inside a kernel write
+  neon_register_add_int8x16. It is not allowed ...`), `'neon_ram_extract_int8x16'`, a memory function, a fused or
+  whole-loop function, a kernel operation of another set or lane type, a scalar operation (`the operation 'add' (not a
+  vector operation)`), `'case'`, a call that cannot be seen through, a name that is neither a parameter nor a binding
+  (a captured vector).
+- E4059, the function itself: `... the function passed cannot be seen from here ...` (a function value in a binding,
+  a parameter or a record), or its parameters do not match.
+- E2234, a kernel operation outside a kernel: `function '<f>': '<set>_register_<op>_<lanes>' is a register form: it
+  works in the vector registers and can only be used inside the function passed to a <set>_register_ whole-loop
+  function; outside one, write <set>_ram_<op>_<lanes>, which keeps its vector in memory`.
+- E2234, a kernel used as an ordinary function: `function '<g>' uses '<f>', which is a kernel: its body is built from
+  <set>_register_ operations, so it can only be passed to a whole-loop function (or called by another kernel)`.
+
+**How "inside a kernel" is decided.** A function literal is a function of its unit by the time types are checked, and
+a named function or `inline_fn` may be a kernel too, so the type checker cannot know whether a kernel operation is in
+a kernel. The kernel pass can: it runs on the unit's SIR after the `inline_fn` expansion. A function whose body uses a
+kernel operation is a *kernel function*. It is accepted when the unit passes it to a whole-loop function, or it is an
+`inline_fn` (another unit may pass it), or another kernel function calls it; and no function that is not a kernel
+function (or passed as one) may call it or name it. Everything else is E2234 at the function. A function that calls
+an `inline_fn` kernel receives its kernel operations by the expansion and is judged by the same rule. A kernel
+function's own code is still emitted, as that of the value functions of the same operations, and is never run.
+
+Each kernel step is the instruction the programmer named: `neon_register_add` is `ADD`, `neon_register_saturating_add`
+is `SQADD`, `sse2_register_min_uint8x16` is `PMINUB`, `pie_register_add` is `EE.VADDS`. Nothing is chosen by the
+compiler and nothing is synthesised. The only other instructions in a loop are loads, stores, register moves and the
+loop's own count and branch.
 
 ### 14.3 What the loop is
 
-Registers: the kernel is a postfix program over a register stack, as `fast_map`'s is (`sir_inline` `kern_*`), on V16 up
-(NEON), xmm8 up (SSE2: xmm8 to xmm15 are saved in a frame block before the loop and restored after it, as the
-`fast_map` lowering does), q1 up (PIE: q0 is the runtime's, and the depth limit is that of the `fast_map` lowering,
-with E2220 for a kernel too deep for the chip's registers). Constants take the registers above the stack limit.
+The kernel pass leaves the kernel in the prim's value in postfix: `p0` `p1` the loaded vectors, `c<lexeme>` a literal
+constant, `s<i>` the i-th further value, and the name of a kernel operation for its instruction. `x * 3 + 1` is
+`p0 c3 neon_register_multiply_int8x16 c1 neon_register_add_int8x16`. `direct_vector_kernel@kernel_steps` turns it into
+the instructions of one iteration over abstract registers, and each emitter maps those to its own:
+
+| | NEON | SSE2 | PIE |
+| --- | --- | --- | --- |
+| Kernel registers (loaded vectors, then constants, then intermediate values) | V16 to V31 (16) | xmm8 to xmm15 (8) | q1 to q7 (7; q0 is the runtime's) |
+| Why they are free | caller-saved, never the home of a float value, live across no call | xmm8 and xmm9 are helper scratch, xmm10 to xmm15 are no home and no scratch; xmm0 to xmm7 (float homes) are untouched, so nothing is saved | the runtime uses q0 only; nothing preempts an actor |
+| General registers | X9 out, X10 src, X11 b, X16 n, X17 count | r10 out, r11 src, r12 b, r13 n, rax count | a4 out, a3 src, a5 b, a7 n, a6 count; a2, a8, a9 scratch |
+
+A result overwrites a register only when nothing reads that register's value afterwards: an intermediate value, or a
+loaded vector at its last use (it is loaded again in the next iteration). A constant's register is never written in
+the loop. On SSE2, whose instructions overwrite their first operand, a first operand that is still wanted is moved to
+a fresh register first (`movdqa`), or the operands are exchanged when the operation gives the same lanes either way.
+A kernel that needs more registers than its set has is E2220: `the kernel of <name> holds N vectors at once (P loaded,
+C constants, T intermediate values) and <SET> has M vector registers for a kernel: use fewer different constants, or
+split the work into two whole-loop calls`. Identical constants share one register.
 
 ```
-    bounds checks, overlap test
+    every operand evaluated and parked; no argument register is written
+    n <= the element count of every buffer; out is a source, or n elements away from it
     constants into their registers
-    count = n / lanes;  if count = 0 goto done
+    count = n / lanes;  operands dropped;  if count = 0 goto done
 loop:
-    load 16 bytes of src (and of b) at the cursor
+    load 16 bytes of src (and of b) at the cursor, cursor on by 16
     the kernel's instructions, in order
-    store 16 bytes to out at the cursor
-    advance the cursors; count - 1; if count != 0 goto loop
+    store 16 bytes to out at the cursor, cursor on by 16
+    count - 1; if count != 0 goto loop
 done:
     result = n - n % lanes
 ```
 
-NEON uses `LDR Q` with post-index and `STR Q` with post-index; SSE2 `movdqu`. On PIE alignment is tested once before
-the loop: when every buffer address is 16-byte aligned (the element addresses then stay aligned, a vector being 16
-bytes), the loop uses `EE.VLD.128.IP` and `EE.VST.128.IP` with post-increment; otherwise it uses the lane-width moves
-of §12.5 through a 16-byte aligned frame slot. No aligned access is emitted on an address that was not tested.
+`x * 3 + 1` on `int8x16`, the loop as emitted:
 
-Projection for `x * 3 + 1` on `int8x16`, per 16 elements, NEON: `LDR Q` + `MUL` + `ADD` + `STR Q` + count and branch =
-6 instructions. `fast_map`'s loop for the same kernel does one load, the same two operations and one store per chunk,
-plus the chunk link, claim and cursor bookkeeping of a list (about 10 more instructions per chunk and a 32-byte chunk
-per 16 elements). The buffer loop should therefore run at roughly the memory-bandwidth limit for large buffers, with
-half the memory traffic of the list form. This is a projection from the designed loop, not a measurement.
+| NEON | SSE2 (`int16x8`: SSE2 has no 8-bit multiply) | PIE, every buffer 16-byte aligned |
+| --- | --- | --- |
+| `LDR Q16, [X10], #16` | `movdqu xmm8, [r11]` | `ee.vld.128.ip q1, a3, 16` |
+| `MUL V16.16B, V16.16B, V17.16B` | `pmullw xmm8, xmm9` | `ee.vmul.s8 q1, q1, q2` |
+| `ADD V16.16B, V16.16B, V18.16B` | `paddw xmm8, xmm10` | `ee.vadds.s8 q1, q1, q3` |
+| `STR Q16, [X9], #16` | `movdqu [r10], xmm8` | `ee.vst.128.ip q1, a4, 16` |
+| `SUBS X17, X17, #1` | `lea r11, [r11 + 16]`; `lea r10, [r10 + 16]`; `sub rax, 1` | `addi a6, a6, -1` |
+| `B.NE` | `jnz` | `bnez a6` |
+
+Six instructions per 16 `int8` elements on NEON. `fast_map`'s NEON loop for the same kernel is sixteen per chunk
+(a load, two register copies of constants and one of the element, the two operations, a store, and ten of chunk link,
+claim and cursor bookkeeping), with a 32-byte chunk per 16 elements. These are counts from the emitters' text, not
+measurements.
+
+PIE alignment: the buffer addresses are tested together, once, before the loop (a vector is 16 bytes, so aligned
+addresses stay aligned). When all are on a 16-byte boundary the loop is the one above. Otherwise a second loop moves
+the 16 bytes between each buffer and its vector register in units of the lane width, as the fused functions do. No
+128-bit access is made on an address that was not tested. `ee.vmul` shifts its product right by SAR, which is set to 0
+once before the loop; the loop changes SAR nowhere.
 
 ### 14.4 Example, in the buffer syntax the trials use
 
@@ -668,8 +774,8 @@ fn times3_plus1(n: int64, src_pair: (region(LM, normal), buf(LM, normal, int8, n
     (_: region(LM, normal), src: buf(LM, normal, int8, n)) <- src_pair;
     (_: region(LM, normal), out: buf(LM, normal, int8, n)) <- out_pair;
     sequence proc[mem(normal)]
-        done: int64 <- neon_map_buffer_int8x16(out, src, n, fn(v: neon_int8x16) -> neon_int8x16 {
-            neon_add_int8x16(neon_multiply_int8x16(v, neon_broadcast_int8x16(3)), neon_broadcast_int8x16(1))
+        done: int64 <- neon_register_map_buffer_int8x16(out, src, n, fn(v: neon_int8x16) -> neon_int8x16 {
+            neon_register_add_int8x16(neon_register_multiply_int8x16(v, neon_register_broadcast_int8x16(3)), neon_register_broadcast_int8x16(1))
         })
     produces
         pure done
@@ -679,15 +785,26 @@ fn times3_plus1(n: int64, src_pair: (region(LM, normal), buf(LM, normal, int8, n
 
 The caller finishes elements `done` to `n - 1` with `read_buf` and `write_buf`.
 
-### 14.5 What the implementation needs
+### 14.5 How it is built
 
-- The builtin machinery these functions share with the saturating builtins takes at most three arguments. The fused
-  functions take four or six and the whole-loop functions four or five, one of them a function. They need their own
-  call checking and lowering (as `fast_map` has in the list primitives), not the three-argument path.
-- The kernel pass: a sibling of `sir_inline`'s map-kernel pass that sees through the visible function and writes a
-  postfix kernel whose tokens are the vector functions' own names, constants as `c<lexeme>` or as captured-scalar
-  slots, and rejects everything else with E4059.
-- Each lowering emitter: the loop of §14.3 with a token-to-instruction step that reuses the first slice's
-  `binary_instruction` tables, and the fused sequences of §14.1.
-- The effect rule: `mem(S)` of every buffer argument, not only the first (`copy_buf` has the two-buffer form).
-- E2220 for a target without the set is unchanged: the prim carries the function's name.
+- Names: one table, `direct_vector_builtins` (`name_form`: `ram`, `kernel`, `fused`, `loop`, `memory`, `bare`).
+- The call check and the lowering are the register forms' own (`check_register_vector_call`,
+  `lower_register_vector_call`): the three-argument machinery of the value functions is not widened. The SIR prim is
+  named as the function is written; its operands are every argument but `f`, chained in `direct_vector_pair` nodes; a
+  whole-loop prim's value is `@<function>` until the kernel pass replaces it with the kernel.
+- Effects: `mem(S)` of the first buffer by the rule of `read_buf`, of every other buffer argument by
+  `effect_checker_propagation@register_vector_buffer_effects` (the `copy_buf` precedent).
+- E2220: the prim carries the function's name, so a target without the set refuses it as it refuses a value function
+  (`STM32-L476RG_raw` and `x86_64-pc_uefi` refuse everything). The register budget of a kernel is checked by the same
+  pass from the set's register count.
+- Operands: evaluated one at a time into X9 and parked, the rule of §8. On the ESP32-S3 they are popped one at a time
+  and used or put away before the next pop, and every bounds failure is collected and reported after the last pop,
+  before anything is stored.
+
+### 14.6 Not implemented: reduce_buffer
+
+`<set>_register_reduce_buffer_<lanes>(src, n, init, f)`, `f: fn(acc, v) -> vector`, returning the accumulator vector
+(the processed count is `n - n % lanes`). The kernel machinery would carry it (the accumulator is a register that the
+result is moved into at the end of each iteration), but its result is a vector value, so it needs a 16-byte frame
+block allocated before the loop in each emitter and a place in each emitter's list of frame-allocating prims. It was
+left out of this pass so that nothing lowered here allocates; it is not registered as a name.

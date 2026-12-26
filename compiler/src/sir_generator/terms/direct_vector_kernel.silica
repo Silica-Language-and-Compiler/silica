@@ -1,0 +1,473 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The kernel of a whole-loop direct vector function (direct_vector_builtins, "the register forms";
+// design_documents/direct_vector_functions_design.md §14), read by every emitter that lowers one and
+// by the pre-emit check.
+//
+// sir_inline (vector kernels) leaves the kernel in the prim's value in postfix, one token a blank:
+//     p0 p1        the kernel's vector parameters (the vector loaded from each source buffer)
+//     c<lexeme>    a literal constant, in every lane
+//     s<i>         the i-th further argument of the call (from 0), in every lane
+//     <set>_register_<word>_<lanes>   the instruction of that kernel operation
+//
+// kernel_steps turns it into the instructions of one loop iteration, one a line, over abstract
+// registers. Every line but a move and the last is ONE kernel operation, named as the program named
+// it, so an emitter writes exactly that instruction and chooses nothing:
+//     <operation> <d> <a> <b>     d = a <operation> b      (not: <operation> <d> <a>;
+//                                 select: d holds the mask before and the result after)
+//     mov <d> <a>                 a register move, where the result must not overwrite a
+//     ret <r>                     the kernel's value is in r
+// The abstract registers:
+//     p<i>   parameter i: loaded from its buffer at the start of every iteration
+//     k<j>   constant j (kernel_const_at): loaded once, before the loop, and never written in it
+//     t<i>   an intermediate value
+// A result overwrites a register only when nothing reads that register's value afterwards: an
+// intermediate value, or a parameter at its last use (it is loaded again in the next iteration).
+// With two_operand (SSE2, whose instructions overwrite their first operand) a line's d is always
+// its a: the first operand is moved to a fresh register first when it must be kept, or the operands
+// are exchanged when the operation gives the same lanes either way.
+//
+// kernel_register_index gives each abstract register a number from 0 (parameters, then constants,
+// then intermediate values); an emitter adds its first register (V16, xmm8, q1).
+
+use direct_vector_builtins;
+
+export kernel_const_count/1;
+export kernel_const_at/2;
+export kernel_steps/2;
+export kernel_temp_count/1;
+export kernel_register_index/3;
+export kernel_registers_needed/3;
+export kernel_budget_reason/2;
+export kernel_uses_operation/2;
+export step_count/1;
+export step_at/2;
+export step_field/2;
+
+fn nil_strings() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure r
+    end
+}
+
+fn cons_string(s: string, rest: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        r: List[string, mem(normal)] <- prepend[string, mem(normal)](s, rest)
+    produces
+        pure r
+    end
+}
+
+fn list_has(xs: List[string, mem(normal)], s: string) -> boolean {
+    case xs.is_nil of {
+        true -> false;
+        false -> case xs.head == s of {
+            true -> true;
+            false -> list_has(xs.tail, s)
+        }
+    }
+}
+
+fn list_count(xs: List[string, mem(normal)], acc: int64) -> int64 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> list_count(xs.tail, acc + 1)
+    }
+}
+
+fn digit_text(d: int64) -> string {
+    case d of {
+        0 -> "0"; 1 -> "1"; 2 -> "2"; 3 -> "3"; 4 -> "4";
+        5 -> "5"; 6 -> "6"; 7 -> "7"; 8 -> "8"; _: int64 -> "9"
+    }
+}
+
+// The decimal text of a number that is not negative.
+fn number_text(n: int64) -> string {
+    case n < 10 of {
+        true -> digit_text(n);
+        false -> concat(number_text(n / 10), digit_text(n % 10))
+    }
+}
+
+fn digit_value(c: string) -> int64 {
+    case c of {
+        "0" -> 0; "1" -> 1; "2" -> 2; "3" -> 3; "4" -> 4;
+        "5" -> 5; "6" -> 6; "7" -> 7; "8" -> 8; "9" -> 9;
+        _: string -> 0 - 1
+    }
+}
+
+// The number written from position i of s to its end, -1 when a character there is no digit or
+// there is none.
+fn number_from(s: string, i: int64, acc: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> {
+            d: int64 <- digit_value(substring(s, i, i + 1));
+            case d < 0 of {
+                true -> 0 - 1;
+                false -> number_from(s, i + 1, acc * 10 + d)
+            }
+        }
+    }
+}
+
+fn number_after_first(s: string) -> int64 {
+    case length_bytes(s) < 2 of {
+        true -> 0 - 1;
+        false -> number_from(s, 1, 0)
+    }
+}
+
+// The end of the token that starts at i: the next blank, or the end of the text.
+fn token_end(k: string, i: int64) -> int64 {
+    case i >= length_bytes(k) of {
+        true -> i;
+        false -> case substring(k, i, i + 1) == " " of {
+            true -> i;
+            false -> token_end(k, i + 1)
+        }
+    }
+}
+
+// "operation" (a kernel operation's name), "param" (p<i>) or "const" (c<lexeme>, s<i>).
+fn token_class(tok: string) -> string {
+    case direct_vector_builtins@direct_vector_form(tok) == "kernel" of {
+        true -> "operation";
+        false -> case substring(tok, 0, 1) == "p" of {
+            true -> "param";
+            false -> "const"
+        }
+    }
+}
+
+// The constants of a kernel, each once, in the order they first appear (latest first in `acc`).
+fn consts_from(k: string, i: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= length_bytes(k) of {
+        true -> acc;
+        false -> {
+            e: int64 <- token_end(k, i);
+            tok: string <- substring(k, i, e);
+            case token_class(tok) == "const" and list_has(acc, tok) == false of {
+                true -> consts_from(k, e + 1, cons_string(tok, acc));
+                false -> consts_from(k, e + 1, acc)
+            }
+        }
+    }
+}
+
+fn kernel_const_count(k: string) -> int64 {
+    list_count(consts_from(k, 0, nil_strings()), 0)
+}
+
+// Element `back` from the head of a list, "" when it has none.
+fn list_from_head(xs: List[string, mem(normal)], back: int64) -> string {
+    case xs.is_nil of {
+        true -> "";
+        false -> case back <= 0 of {
+            true -> xs.head;
+            false -> list_from_head(xs.tail, back - 1)
+        }
+    }
+}
+
+// Constant j (from 0, in order of first appearance): "c<lexeme>" or "s<i>".
+fn kernel_const_at(k: string, j: int64) -> string {
+    cs: List[string, mem(normal)] <- consts_from(k, 0, nil_strings());
+    list_from_head(cs, list_count(cs, 0) - 1 - j)
+}
+
+// The number of a constant token among the kernel's constants.
+fn const_index(k: string, tok: string, j: int64) -> int64 {
+    c: string <- kernel_const_at(k, j);
+    case length_bytes(c) == 0 or c == tok of {
+        true -> j;
+        false -> const_index(k, tok, j + 1)
+    }
+}
+
+// True when the token `tok` appears in k at or after position i.
+fn token_later(k: string, i: int64, tok: string) -> boolean {
+    case i >= length_bytes(k) of {
+        true -> false;
+        false -> {
+            e: int64 <- token_end(k, i);
+            case substring(k, i, e) == tok of {
+                true -> true;
+                false -> token_later(k, e + 1, tok)
+            }
+        }
+    }
+}
+
+// May the instruction at hand overwrite register r? An intermediate value: yes. A parameter: when
+// no later token reads it and no value still on the stack is it. A constant: never.
+fn overwritable(r: string, k: string, from: int64, rest: List[string, mem(normal)]) -> boolean {
+    case substring(r, 0, 1) of {
+        "t" -> true;
+        "p" -> list_has(rest, r) == false and token_later(k, from, r) == false;
+        _: string -> false
+    }
+}
+
+// The lowest intermediate register that holds no value on the stack and is neither x nor y.
+fn fresh_from(rest: List[string, mem(normal)], x: string, y: string, i: int64) -> string {
+    t: string <- concat("t", number_text(i));
+    case list_has(rest, t) or t == x or t == y of {
+        true -> fresh_from(rest, x, y, i + 1);
+        false -> t
+    }
+}
+
+fn line2(op: string, d: string, a: string) -> string {
+    concat(concat(concat(concat(concat(op, " "), d), " "), a), "\n")
+}
+
+fn line3(op: string, d: string, a: string, b: string) -> string {
+    concat(concat(concat(concat(concat(concat(concat(op, " "), d), " "), a), " "), b), "\n")
+}
+
+// One operation token with the stack as it is before it: (the lines, the stack after).
+fn operation_step(tok: string, k: string, from: int64, stack: List[string, mem(normal)], two_operand: boolean) -> (string, List[string, mem(normal)]) {
+    case direct_vector_builtins@direct_vector_operation(tok) of {
+        "not" -> {
+            a: string <- stack.head;
+            rest: List[string, mem(normal)] <- stack.tail;
+            d: string <- case overwritable(a, k, from, rest) of {
+                true -> a;
+                false -> fresh_from(rest, "", "", 0)
+            };
+            (line2(tok, d, a), cons_string(d, rest))
+        };
+        // select(mask, a, b): the mask is the deepest of the three, and the instruction leaves its
+        // result where the mask was.
+        "select" -> {
+            b: string <- stack.head;
+            a: string <- stack.tail.head;
+            m: string <- stack.tail.tail.head;
+            rest: List[string, mem(normal)] <- stack.tail.tail.tail;
+            case overwritable(m, k, from, cons_string(a, cons_string(b, rest))) of {
+                true -> (line3(tok, m, a, b), cons_string(m, rest));
+                false -> {
+                    d: string <- fresh_from(rest, a, b, 0);
+                    (concat(line2("mov", d, m), line3(tok, d, a, b)), cons_string(d, rest))
+                }
+            }
+        };
+        _: string -> {
+            b: string <- stack.head;
+            a: string <- stack.tail.head;
+            rest: List[string, mem(normal)] <- stack.tail.tail;
+            a_free: boolean <- overwritable(a, k, from, cons_string(b, rest)) or (a == b and overwritable(a, k, from, rest));
+            b_free: boolean <- overwritable(b, k, from, cons_string(a, rest));
+            case a_free of {
+                true -> (line3(tok, a, a, b), cons_string(a, rest));
+                false -> case two_operand of {
+                    false -> {
+                        d: string <- case b_free of {
+                            true -> b;
+                            false -> fresh_from(rest, "", "", 0)
+                        };
+                        (line3(tok, d, a, b), cons_string(d, rest))
+                    };
+                    true -> case b_free and direct_vector_builtins@direct_vector_operation_is_commutative(tok) of {
+                        true -> (line3(tok, b, b, a), cons_string(b, rest));
+                        false -> {
+                            d: string <- fresh_from(rest, b, "", 0);
+                            (concat(line2("mov", d, a), line3(tok, d, d, b)), cons_string(d, rest))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn steps_from(k: string, i: int64, stack: List[string, mem(normal)], two_operand: boolean, acc: string) -> string {
+    case i >= length_bytes(k) of {
+        true -> case stack.is_nil of {
+            true -> acc;
+            false -> concat(concat(concat(acc, "ret "), stack.head), "\n")
+        };
+        false -> {
+            e: int64 <- token_end(k, i);
+            tok: string <- substring(k, i, e);
+            case token_class(tok) of {
+                "param" -> steps_from(k, e + 1, cons_string(tok, stack), two_operand, acc);
+                "const" -> steps_from(k, e + 1, cons_string(concat("k", number_text(const_index(k, tok, 0))), stack), two_operand, acc);
+                _: string -> {
+                    (lines: string, after: List[string, mem(normal)]) <- operation_step(tok, k, e + 1, stack, two_operand);
+                    steps_from(k, e + 1, after, two_operand, concat(acc, lines))
+                }
+            }
+        }
+    }
+}
+
+// The instructions of one iteration (the head comment has the form of a line).
+fn kernel_steps(k: string, two_operand: boolean) -> string {
+    steps_from(k, 0, nil_strings(), two_operand, "")
+}
+
+// ---- reading the steps ------------------------------------------------------------------------------
+
+fn line_end(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> i;
+        false -> case substring(s, i, i + 1) == "\n" of {
+            true -> i;
+            false -> line_end(s, i + 1)
+        }
+    }
+}
+
+fn count_lines(s: string, i: int64, acc: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> acc;
+        false -> count_lines(s, line_end(s, i) + 1, acc + 1)
+    }
+}
+
+fn step_count(steps: string) -> int64 {
+    count_lines(steps, 0, 0)
+}
+
+fn line_from(s: string, i: int64, n: int64) -> string {
+    case i >= length_bytes(s) of {
+        true -> "";
+        false -> {
+            e: int64 <- line_end(s, i);
+            case n <= 0 of {
+                true -> substring(s, i, e);
+                false -> line_from(s, e + 1, n - 1)
+            }
+        }
+    }
+}
+
+// Line n (from 0) of the steps, "" when there is none.
+fn step_at(steps: string, n: int64) -> string {
+    line_from(steps, 0, n)
+}
+
+fn field_from(line: string, i: int64, n: int64) -> string {
+    case i >= length_bytes(line) of {
+        true -> "";
+        false -> {
+            e: int64 <- token_end(line, i);
+            case n <= 0 of {
+                true -> substring(line, i, e);
+                false -> field_from(line, e + 1, n - 1)
+            }
+        }
+    }
+}
+
+// Field n (from 0) of a line: 0 the operation, 1 d, 2 a, 3 b; "" when the line has none.
+fn step_field(line: string, n: int64) -> string {
+    field_from(line, 0, n)
+}
+
+fn max_of(a: int64, b: int64) -> int64 {
+    case a > b of {
+        true -> a;
+        false -> b
+    }
+}
+
+// The intermediate registers a line names: one more than the highest t<i>.
+fn line_temps(line: string, n: int64, acc: int64) -> int64 {
+    f: string <- step_field(line, n);
+    case length_bytes(f) == 0 of {
+        true -> acc;
+        false -> case n > 0 and substring(f, 0, 1) == "t" of {
+            true -> line_temps(line, n + 1, max_of(acc, number_after_first(f) + 1));
+            false -> line_temps(line, n + 1, acc)
+        }
+    }
+}
+
+fn temps_from(steps: string, n: int64, total: int64, acc: int64) -> int64 {
+    case n >= total of {
+        true -> acc;
+        false -> temps_from(steps, n + 1, total, line_temps(step_at(steps, n), 0, acc))
+    }
+}
+
+// How many intermediate registers the steps use.
+fn kernel_temp_count(steps: string) -> int64 {
+    temps_from(steps, 0, step_count(steps), 0)
+}
+
+// The number of an abstract register among the kernel's registers: the `params` parameters first,
+// then the `consts` constants, then the intermediate values.
+fn kernel_register_index(reg: string, params: int64, consts: int64) -> int64 {
+    n: int64 <- number_after_first(reg);
+    case substring(reg, 0, 1) of {
+        "p" -> n;
+        "k" -> params + n;
+        _: string -> params + consts + n
+    }
+}
+
+// The vector registers the kernel holds at once.
+fn kernel_registers_needed(k: string, params: int64, two_operand: boolean) -> int64 {
+    params + kernel_const_count(k) + kernel_temp_count(kernel_steps(k, two_operand))
+}
+
+// True when a token of the kernel is a kernel operation of the given word ("multiply").
+fn uses_from(k: string, i: int64, word: string) -> boolean {
+    case i >= length_bytes(k) of {
+        true -> false;
+        false -> {
+            e: int64 <- token_end(k, i);
+            tok: string <- substring(k, i, e);
+            case token_class(tok) == "operation" and direct_vector_builtins@direct_vector_operation(tok) == word of {
+                true -> true;
+                false -> uses_from(k, e + 1, word)
+            }
+        }
+    }
+}
+
+fn kernel_uses_operation(k: string, word: string) -> boolean {
+    uses_from(k, 0, word)
+}
+
+// Why the kernel `k` of the whole-loop function `name` cannot be compiled by the compiler that
+// lowers the function's set (pre-emit check, E2220): it holds more values at once than the set has
+// registers for a kernel. "" when it fits, and for a prim whose kernel is not in place.
+fn kernel_budget_reason(name: string, k: string) -> string {
+    set: string <- direct_vector_builtins@direct_vector_set(name);
+    case direct_vector_builtins@direct_vector_form(name) != "loop" or length_bytes(k) == 0 or substring(k, 0, 1) == "@" of {
+        true -> "";
+        false -> {
+            params: int64 <- direct_vector_builtins@direct_vector_register_kernel_params(name);
+            consts: int64 <- kernel_const_count(k);
+            temps: int64 <- kernel_temp_count(kernel_steps(k, set == "sse2"));
+            have: int64 <- direct_vector_builtins@direct_vector_set_register_count(set);
+            case params + consts + temps > have of {
+                false -> "";
+                true -> concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("the kernel of ", name), " holds "), number_text(params + consts + temps)), " vectors at once ("), number_text(params)), " loaded, "), number_text(consts)), " constants, "), number_text(temps)), " intermediate values) and "), direct_vector_builtins@direct_vector_set_title(set)), " has "), concat(number_text(have), " vector registers for a kernel: use fewer different constants, or split the work into two whole-loop calls"))
+            }
+        }
+    }
+}

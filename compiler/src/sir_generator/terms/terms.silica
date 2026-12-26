@@ -32,6 +32,7 @@ use ordering_identity_calls;
 use sir_ast;
 use string_calls;
 use transport_calls;
+use direct_vector_builtins;
 use transport_types;
 use transport_derive;
 use type_checker_expressions_wire;
@@ -155,8 +156,12 @@ fn expr_to_sir_in_let_body_direct(context: { env: List[{ name: string, type_name
                         }
                     }
                 };
+                // The register forms of the direct vector functions (fused and whole-loop): their own
+                // lowering, every argument but the function an operand (lower_register_vector_call).
                 false -> case transport_calls@is_transport_builtin(call_base) of {
-                true -> {
+                true -> case direct_vector_builtins@is_direct_vector_register_function(call_base) of {
+                true -> lower_register_vector_call(context, expr, bound_name, bound_type, true);
+                false -> {
                     tr_n: int64 <- transport_calls@transport_arg_count(call_base);
                     tr_ot: string <- transport_calls@con_time_operand_type(call_base, expected_type, terms_helpers@sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr)));
                     tr_a1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- expr_to_sir_in_let_body(context, type_checker_expressions_helpers@expr_child_inner(expr), bound_name, bound_type, transport_calls@transport_arg_type(call_base, 1, tr_ot));
@@ -173,6 +178,7 @@ fn expr_to_sir_in_let_body_direct(context: { env: List[{ name: string, type_name
                         true -> transport_calls@build_con_time_select(tr_ot, short_circuit_label_id(expr), tr_a1, tr_a2, tr_a3);
                         false -> transport_calls@build_transport_prim(call_base, tr_ot, tr_a1, tr_a2, tr_a3)
                     }
+                }
                 };
                 false -> case terms_helpers@is_float_special_const_name(call_base) of {
                 true -> terms_helpers@build_float_special_const(call_base);
@@ -287,6 +293,82 @@ fn expr_to_sir_in_let_body_direct(context: { env: List[{ name: string, type_name
         _: int64 -> sir_ast@dummy_sir_term();
         }
     }
+}
+
+// ---- the register forms of the direct vector functions (direct_vector_builtins) ----------------------
+//
+// One prim (kind 6) named as the function is written. Its operands are every argument but the
+// kernel function of a whole-loop call: the first is the prim's inner, the rest hang off its right
+// in direct_vector_pair nodes, the last one bare. A buffer is lowered with its own type (the
+// emitters read a view's literal length from it), an index or the count as int64, a further value
+// as the lane type. A fused function has no value (type unit, as store_buffer); a whole-loop
+// function is an int64 and its value names the kernel function, "@<name>", which is not evaluated:
+// sir_inline (vector kernels) puts the kernel there.
+
+fn register_vector_arg(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, i: int64) -> { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } {
+    case i <= 1 of {
+        true -> type_checker_expressions_helpers@expr_child_inner(expr);
+        false -> register_vector_arg(type_checker_expressions_helpers@expr_child_right(expr), i - 1)
+    }
+}
+
+// How many arguments hang off a call node or one of its argument pairs.
+fn register_vector_arg_count(expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }) -> int64 {
+    case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_inner(expr)) == 0 - 1 of {
+        true -> 0;
+        false -> case type_checker_expressions_helpers@expr_kind(type_checker_expressions_helpers@expr_child_right(expr)) == 0 - 1 of {
+            true -> 1;
+            false -> 1 + register_vector_arg_count(type_checker_expressions_helpers@expr_child_right(expr))
+        }
+    }
+}
+
+fn lower_register_vector_operand(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, i: int64, name: string, bound_name: string, bound_type: string, in_body: boolean) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    arg: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 } <- register_vector_arg(expr, i);
+    t: string <- case direct_vector_builtins@direct_vector_register_arg_kind(name, i) of {
+        "buffer" -> terms_helpers@sir_infer_expr_type(context, arg);
+        "scalar" -> direct_vector_builtins@direct_vector_lane_type(name);
+        _: string -> "int64"
+    };
+    case in_body of {
+        true -> expr_to_sir_in_let_body(context, arg, bound_name, bound_type, t);
+        false -> expr_to_sir_with_expected(context, arg, t)
+    }
+}
+
+// The operands from argument i to argument `last`, the function left out.
+fn lower_register_vector_rest(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, i: int64, last: int64, name: string, bound_name: string, bound_type: string, in_body: boolean) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    case direct_vector_builtins@direct_vector_register_arg_kind(name, i) == "function" of {
+        true -> lower_register_vector_rest(context, expr, i + 1, last, name, bound_name, bound_type, in_body);
+        false -> {
+            t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- lower_register_vector_operand(context, expr, i, name, bound_name, bound_type, in_body);
+            case i >= last of {
+                true -> t;
+                false -> sir_ast@make_sir_term(6, "unit", "", direct_vector_builtins@direct_vector_pair_prim(), t, lower_register_vector_rest(context, expr, i + 1, last, name, bound_name, bound_type, in_body))
+            }
+        }
+    }
+}
+
+fn lower_register_vector_call(context: { env: List[{ name: string, type_name: string, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], is_effect_alias: boolean, source_module: string }, mem(normal)] }, expr: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, bound_name: string, bound_type: string, in_body: boolean) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    name: string <- type_checker_expressions_helpers@expr_name(expr);
+    ac: int64 <- register_vector_arg_count(expr);
+    n: int64 <- direct_vector_builtins@direct_vector_register_arg_count(name);
+    is_loop: boolean <- direct_vector_builtins@direct_vector_form(name) == "loop";
+    // The last operand: the last argument, or the one before it when the function is last.
+    last: int64 <- case direct_vector_builtins@direct_vector_register_arg_kind(name, ac) == "function" of {
+        true -> ac - 1;
+        false -> ac
+    };
+    value: string <- case is_loop of {
+        true -> concat("@", type_checker_expressions_helpers@expr_name(register_vector_arg(expr, n)));
+        false -> ""
+    };
+    rt: string <- case is_loop of {
+        true -> types@type_name_to_sir("int64");
+        false -> "unit"
+    };
+    sir_ast@make_sir_term(6, rt, value, name, lower_register_vector_operand(context, expr, 1, name, bound_name, bound_type, in_body), lower_register_vector_rest(context, expr, 2, last, name, bound_name, bound_type, in_body))
 }
 
 // True when a call expression is lowered as a builtin by expr_to_sir_with_expected's kind-4
@@ -417,8 +499,12 @@ fn expr_to_sir_with_expected_direct(context: { env: List[{ name: string, type_na
                         }
                     }
                 };
+                // The register forms of the direct vector functions (fused and whole-loop): their own
+                // lowering, every argument but the function an operand (lower_register_vector_call).
                 false -> case transport_calls@is_transport_builtin(call_base) of {
-                true -> {
+                true -> case direct_vector_builtins@is_direct_vector_register_function(call_base) of {
+                true -> lower_register_vector_call(context, expr, "", "", false);
+                false -> {
                     tr_n: int64 <- transport_calls@transport_arg_count(call_base);
                     tr_ot: string <- transport_calls@con_time_operand_type(call_base, expected_type, terms_helpers@sir_infer_expr_type(context, type_checker_expressions_helpers@expr_child_inner(expr)));
                     tr_a1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- expr_to_sir_with_expected(context, type_checker_expressions_helpers@expr_child_inner(expr), transport_calls@transport_arg_type(call_base, 1, tr_ot));
@@ -435,6 +521,7 @@ fn expr_to_sir_with_expected_direct(context: { env: List[{ name: string, type_na
                         true -> transport_calls@build_con_time_select(tr_ot, short_circuit_label_id(expr), tr_a1, tr_a2, tr_a3);
                         false -> transport_calls@build_transport_prim(call_base, tr_ot, tr_a1, tr_a2, tr_a3)
                     }
+                }
                 };
                 false -> case terms_helpers@is_float_special_const_name(call_base) of {
                 true -> terms_helpers@build_float_special_const(call_base);

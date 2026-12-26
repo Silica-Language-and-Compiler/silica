@@ -20,15 +20,24 @@
 // check and the emitters. A rename of a set indicator, an operation word or a lane suffix is a change
 // to this file only: no other module spells a function or a vector type name.
 //
-// A function name is  <set>_<operation>_<lanes>:
+// A function name is  <set>_<marker>_<operation>_<lanes>  or, for a memory function,
+// <set>_<operation>_<lanes>:
 //
 //   <set>        neon   the AArch64 Advanced SIMD instructions (apple_silicon_mac, linux_aarch64)
 //                sse2   the x86-64 baseline vector instructions (linux_x86_64)
 //                pie    the ESP32-S3's vector instructions, Espressif's Processor Instruction
 //                       Extensions (ESP32-S3_raw)
+//   <marker>     ram       the vector value lives in memory (a 16-byte block): the value functions,
+//                          usable wherever a value expression is
+//                register  the work stays in the vector registers: the kernel operations (legal only
+//                          inside the function passed to a whole-loop function), the fused functions
+//                          <operation>_buffers and the whole-loop functions map_buffer, map2_buffer
+//                No value function is written without a marker (name_form "bare": E2234 names both
+//                marked forms). The memory functions carry none.
 //   <operation>  add subtract multiply and or xor not andnot equal greater min max
 //                saturating_add saturating_subtract select broadcast extract insert
 //                load_buffer store_buffer load_list drop_list to_list (the memory functions, below)
+//                <operation>_buffers, map_buffer, map2_buffer (the register forms, further below)
 //   <lanes>      <lane type>x<lane count>, 128 bits in all: int8x16 int16x8 int32x4 int64x2
 //                uint8x16 uint16x8 uint32x4 uint64x2 (pie: int8x16 int16x8 int32x4 only)
 //
@@ -42,16 +51,18 @@
 // code. broadcast, extract and insert are how values get in and out: they move lane values and
 // compute nothing.
 //
-//   <set>_add_<lanes>(a, b)       <set>_subtract_<lanes>(a, b)     <set>_multiply_<lanes>(a, b)
-//   <set>_and_<lanes>(a, b)       <set>_or_<lanes>(a, b)           <set>_xor_<lanes>(a, b)
-//   <set>_not_<lanes>(a)          sse2_andnot_<lanes>(a, b)        (not a) and b, the PANDN instruction
-//   <set>_equal_<lanes>(a, b)     <set>_greater_<lanes>(a, b)      a lane of all ones or all zeros
-//   <set>_min_<lanes>(a, b)       <set>_max_<lanes>(a, b)
-//   <set>_saturating_add_<lanes>(a, b)                             <set>_saturating_subtract_<lanes>(a, b)
-//   neon_select_<lanes>(mask, a, b)        each bit from a where the mask bit is 1, else from b
-//   <set>_broadcast_<lanes>(x)             x in every lane
-//   <set>_extract_<lanes>(v, i)            lane i of v; i is an integer literal, 0 the lowest lane
-//   <set>_insert_<lanes>(v, i, x)          v with lane i replaced by x; i is an integer literal
+// The value functions (<m> is ram; the kernel operations are the same list with <m> register,
+// without extract and insert):
+//   <set>_<m>_add_<lanes>(a, b)   <set>_<m>_subtract_<lanes>(a, b) <set>_<m>_multiply_<lanes>(a, b)
+//   <set>_<m>_and_<lanes>(a, b)   <set>_<m>_or_<lanes>(a, b)       <set>_<m>_xor_<lanes>(a, b)
+//   <set>_<m>_not_<lanes>(a)      sse2_<m>_andnot_<lanes>(a, b)    (not a) and b, the PANDN instruction
+//   <set>_<m>_equal_<lanes>(a, b) <set>_<m>_greater_<lanes>(a, b)  a lane of all ones or all zeros
+//   <set>_<m>_min_<lanes>(a, b)   <set>_<m>_max_<lanes>(a, b)
+//   <set>_<m>_saturating_add_<lanes>(a, b)                         <set>_<m>_saturating_subtract_<lanes>(a, b)
+//   neon_<m>_select_<lanes>(mask, a, b)    each bit from a where the mask bit is 1, else from b
+//   <set>_<m>_broadcast_<lanes>(x)         x in every lane
+//   <set>_ram_extract_<lanes>(v, i)        lane i of v; i is an integer literal, 0 the lowest lane
+//   <set>_ram_insert_<lanes>(v, i, x)      v with lane i replaced by x; i is an integer literal
 //
 // Every vector operand and every vector result has the type <set>_<lanes> of the name; x and the
 // result of extract have the lane type. A comparison's result has the operands' type.
@@ -101,6 +112,24 @@ export tidy_type_text/1;
 export vector_type_lane_type/1;
 export vector_type_load_list_function/1;
 export lower_type_text/1;
+export direct_vector_form/1;
+export is_direct_vector_register_name/1;
+export is_direct_vector_register_function/1;
+export direct_vector_register_arg_count/1;
+export direct_vector_register_arg_kind/2;
+export direct_vector_register_result_type/1;
+export direct_vector_register_kernel_params/1;
+export direct_vector_register_signature/1;
+export direct_vector_kernel_function_type/2;
+export direct_vector_kernel_twin/1;
+export direct_vector_ram_twin/1;
+export direct_vector_register_twin/1;
+export direct_vector_kernel_error/2;
+export direct_vector_kernel_use_text/1;
+export direct_vector_outside_kernel_error/1;
+export direct_vector_kernel_callee_error/2;
+export direct_vector_set_register_count/1;
+export direct_vector_operation_is_commutative/1;
 
 fn name_has_prefix(name: string, prefix: string) -> boolean {
     length_bytes(name) > length_bytes(prefix) and substring(name, 0, length_bytes(prefix)) == prefix
@@ -258,7 +287,7 @@ fn sse2_has(op: string, lanes: string) -> boolean {
 }
 
 // PIE (signed 8-, 16- and 32-bit lanes): EE.VADDS / EE.VSUBS are the set's only add and subtract
-// and they saturate, so pie_add and pie_subtract saturate and there is no pie_saturating_add;
+// and they saturate, so the pie add and subtract functions saturate and there is no pie saturating_add;
 // EE.VMUL has no 32-bit lanes; no and-not and no select instruction.
 fn pie_has(op: string, lanes: string) -> boolean {
     case op of {
@@ -308,56 +337,219 @@ fn name_rest(name: string) -> string {
     }
 }
 
-fn name_operation(name: string) -> string {
-    operation_from(name_rest(name), 0)
+// The words of the value functions, of the memory functions, of the kernel operations (the value
+// functions that work on vectors only: extract and insert move a lane to or from a general register)
+// and of the fused functions (the kernel operations with two vector operands, and not).
+fn is_value_word(w: string) -> boolean {
+    case w of {
+        "saturating_add" -> true; "saturating_subtract" -> true; "add" -> true; "subtract" -> true;
+        "multiply" -> true; "andnot" -> true; "and" -> true; "or" -> true; "xor" -> true; "not" -> true;
+        "equal" -> true; "greater" -> true; "min" -> true; "max" -> true; "select" -> true;
+        "broadcast" -> true; "extract" -> true; "insert" -> true;
+        _: string -> false
+    }
 }
 
-// The text after "<set>_<operation>_" (a lane suffix when the name is a vector function's), else "".
+fn is_memory_word(w: string) -> boolean {
+    w == "load_buffer" or w == "store_buffer" or w == "load_list" or w == "drop_list" or w == "to_list"
+}
+
+fn is_kernel_word(w: string) -> boolean {
+    is_value_word(w) and w != "extract" and w != "insert"
+}
+
+fn is_fused_word(w: string) -> boolean {
+    is_kernel_word(w) and w != "select" and w != "broadcast"
+}
+
+// "ram", "register" or "" (no marker): what follows the set indicator.
+fn name_marker(name: string) -> string {
+    rest: string <- name_rest(name);
+    case starts_with(rest, "ram_") of {
+        true -> "ram";
+        false -> case starts_with(rest, "register_") of {
+            true -> "register";
+            false -> ""
+        }
+    }
+}
+
+// The text after the set indicator and the marker.
+fn name_body(name: string) -> string {
+    rest: string <- name_rest(name);
+    case name_marker(name) of {
+        "ram" -> substring(rest, 4, length_bytes(rest));
+        "register" -> substring(rest, 9, length_bytes(rest));
+        _: string -> rest
+    }
+}
+
+// The whole-loop words. (reduce_buffer is designed and not implemented: it is no name.)
+fn loop_word_of(body: string) -> string {
+    case name_has_prefix(body, "map_buffer_") of {
+        true -> "map_buffer";
+        false -> case name_has_prefix(body, "map2_buffer_") of {
+            true -> "map2_buffer";
+            false -> ""
+        }
+    }
+}
+
+// What kind of name the set, marker and operation make ("" for a text that is none):
+//   "ram"     <set>_ram_<value word>_...        a value function
+//   "kernel"  <set>_register_<kernel word>_...  a kernel operation
+//   "fused"   <set>_register_<fused word>_buffers_...
+//   "loop"    <set>_register_map_buffer_... / <set>_register_map2_buffer_...
+//   "memory"  <set>_<memory word>_...
+//   "bare"    <set>_<value word>_...            no function: a value function without its marker
+fn name_form(name: string) -> string {
+    case length_bytes(name_set(name)) == 0 of {
+        true -> "";
+        false -> {
+            body: string <- name_body(name);
+            w: string <- operation_from(body, 0);
+            case name_marker(name) of {
+                "ram" -> case is_value_word(w) of {
+                    true -> "ram";
+                    false -> ""
+                };
+                "register" -> case length_bytes(loop_word_of(body)) > 0 of {
+                    true -> "loop";
+                    false -> case is_kernel_word(w) of {
+                        false -> "";
+                        true -> case name_has_prefix(substring(body, length_bytes(w) + 1, length_bytes(body)), "buffers_") of {
+                            true -> case is_fused_word(w) of {
+                                true -> "fused";
+                                false -> ""
+                            };
+                            false -> "kernel"
+                        }
+                    }
+                };
+                _: string -> case is_memory_word(w) of {
+                    true -> "memory";
+                    false -> case is_value_word(w) of {
+                        true -> "bare";
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The word of the name: add for neon_ram_add_..., neon_register_add_... and
+// neon_register_add_buffers_...; map_buffer for a whole-loop function.
+fn name_base_word(name: string) -> string {
+    body: string <- name_body(name);
+    case name_form(name) of {
+        "" -> "";
+        "loop" -> loop_word_of(body);
+        _: string -> operation_from(body, 0)
+    }
+}
+
+// The operation the tables are read with: the word, and <word>_buffers for a fused function.
+fn name_operation(name: string) -> string {
+    case name_form(name) of {
+        "" -> "";
+        "fused" -> concat(name_base_word(name), "_buffers");
+        _: string -> name_base_word(name)
+    }
+}
+
+// The text after the operation and its "_" (a lane suffix when the name is a vector function's), else "".
 fn name_lanes(name: string) -> string {
     op: string <- name_operation(name);
     case length_bytes(op) == 0 of {
         true -> "";
         false -> {
-            rest: string <- name_rest(name);
-            substring(rest, length_bytes(op) + 1, length_bytes(rest))
+            body: string <- name_body(name);
+            substring(body, length_bytes(op) + 1, length_bytes(body))
         }
     }
 }
 
-// A name with the three parts of a vector function's name, whether or not the set has the
-// instruction: sse2_multiply_int32x4 is one, and the type checker says why it does not exist
-// (direct_vector_missing_reason).
-fn is_direct_vector_name(name: string) -> boolean {
+// A name with every part of a vector function's name, of any form.
+fn is_vector_shaped(name: string) -> boolean {
     case length_bytes(name_set(name)) == 0 of {
         true -> false;
         false -> lane_bits_of_lanes(name_lanes(name)) > 0
     }
 }
 
-fn is_direct_vector_function(name: string) -> boolean {
-    case is_direct_vector_name(name) of {
-        false -> false;
-        true -> function_exists(name_set(name), name_operation(name), name_lanes(name))
+// "" for a text that is no vector function name, else its form (name_form).
+fn direct_vector_form(name: string) -> string {
+    case is_vector_shaped(name) of {
+        true -> name_form(name);
+        false -> ""
     }
 }
 
-// "neon", "sse2" or "pie" for a vector function, "" for any other name.
-fn direct_vector_set(name: string) -> string {
+// A name the one-, two- and three-argument machinery takes (transport_calls): a value function, a
+// kernel operation, a memory function, or a value function written without its marker. It is one
+// whether or not the set has the instruction: sse2_ram_multiply_int32x4 is one, and the type checker
+// says why it does not exist (direct_vector_missing_reason).
+fn is_direct_vector_name(name: string) -> boolean {
+    case is_vector_shaped(name) of {
+        false -> false;
+        true -> {
+            form: string <- name_form(name);
+            form == "ram" or form == "kernel" or form == "memory" or form == "bare"
+        }
+    }
+}
+
+// A value function, a kernel operation or a memory function the set has. A kernel operation is one
+// here because a function whose body uses kernel operations is still a function of its unit: its
+// own code (never run: sir_inline allows it only as a kernel) is that of the value functions.
+fn is_direct_vector_function(name: string) -> boolean {
     case is_direct_vector_name(name) of {
+        false -> false;
+        true -> name_form(name) != "bare" and function_exists(name_set(name), name_operation(name), name_lanes(name))
+    }
+}
+
+// A fused or whole-loop name, whether or not the set has the instruction.
+fn is_direct_vector_register_name(name: string) -> boolean {
+    case is_vector_shaped(name) of {
+        false -> false;
+        true -> {
+            form: string <- name_form(name);
+            form == "fused" or form == "loop"
+        }
+    }
+}
+
+// A fused function exists where the value function of its word exists; a whole-loop function for
+// every lane type of its set.
+fn is_direct_vector_register_function(name: string) -> boolean {
+    case is_direct_vector_register_name(name) of {
+        false -> false;
+        true -> case name_form(name) of {
+            "fused" -> function_exists(name_set(name), name_base_word(name), name_lanes(name));
+            _: string -> set_has_lanes(name_set(name), name_lanes(name))
+        }
+    }
+}
+
+// "neon", "sse2" or "pie" for a vector function name of any form, "" for any other name.
+fn direct_vector_set(name: string) -> string {
+    case is_vector_shaped(name) of {
         true -> name_set(name);
         false -> ""
     }
 }
 
 fn direct_vector_operation(name: string) -> string {
-    case is_direct_vector_name(name) of {
+    case is_vector_shaped(name) of {
         true -> name_operation(name);
         false -> ""
     }
 }
 
 fn direct_vector_lanes(name: string) -> string {
-    case is_direct_vector_name(name) of {
+    case is_vector_shaped(name) of {
         true -> name_lanes(name);
         false -> ""
     }
@@ -385,7 +577,7 @@ fn direct_vector_lane_is_unsigned(name: string) -> boolean {
 
 // The vector type of a function's vector operands and vector result: "<set>_<lanes>".
 fn direct_vector_type(name: string) -> string {
-    case is_direct_vector_name(name) of {
+    case is_vector_shaped(name) of {
         true -> concat(concat(name_set(name), "_"), name_lanes(name));
         false -> ""
     }
@@ -730,22 +922,38 @@ fn set_article(set: string) -> string {
     }
 }
 
-// Why a name with the parts of a vector function's name is no function (type checker, E2234).
+// Why a name with the parts of a vector function's name is no function (type checker, E2234): the
+// set has no such vectors, or no such instruction, or the name is a value function without its marker.
 fn direct_vector_missing_reason(name: string) -> string {
     set: string <- name_set(name);
     title: string <- direct_vector_set_title(set);
     lanes: string <- name_lanes(name);
+    word: string <- name_base_word(name);
     case set_has_lanes(set, lanes) of {
         false -> concat(concat(concat(concat(concat(concat("'", name), "' is not a vector function: "), title), " has no "), lanes), " vectors");
-        true -> concat(concat(concat(concat(concat(concat(concat(concat("'", name), "' is not a vector function: "), title), " has no single instruction for "), name_operation(name)), " on "), lanes), " lanes, and a vector function is never built from other instructions")
+        true -> case name_form(name) == "bare" and function_exists(set, word, lanes) of {
+            false -> concat(concat(concat(concat(concat(concat(concat(concat("'", name), "' is not a vector function: "), title), " has no single instruction for "), word), " on "), lanes), " lanes, and a vector function is never built from other instructions");
+            true -> {
+                ram: string <- marked_name(set, "ram", word, lanes);
+                case is_kernel_word(word) of {
+                    true -> concat(concat(concat(concat(concat(concat(concat(concat("'", name), "' is not a vector function: write "), ram), " for a vector value held in memory, or "), marked_name(set, "register", word, lanes)), " inside the function passed to a "), set), "_register_ function");
+                    false -> concat(concat(concat(concat("'", name), "' is not a vector function: write "), ram), " (the vector value is held in memory)")
+                }
+            }
+        }
     }
+}
+
+// "<set>_<marker>_<word>_<lanes>"
+fn marked_name(set: string, marker: string, word: string, lanes: string) -> string {
+    concat(concat(concat(concat(concat(concat(set, "_"), marker), "_"), word), "_"), lanes)
 }
 
 // Why the emitter of a target cannot compile a vector function (pre-emit target check, E2220), ""
 // when it can or when `name` is no vector function. `target_set` is the set the asking emitter
 // lowers ("" for none); `target_note` says what the target has instead.
 fn direct_vector_target_reason(name: string, target_set: string, target_note: string) -> string {
-    case is_direct_vector_function(name) of {
+    case is_direct_vector_function(name) or is_direct_vector_register_function(name) of {
         false -> "";
         true -> {
             set: string <- name_set(name);
@@ -756,6 +964,199 @@ fn direct_vector_target_reason(name: string, target_set: string, target_note: st
             }
         }
     }
+}
+
+// ---- the register forms: fused functions and whole-loop functions -----------------------------------
+//
+// (design_documents/direct_vector_functions_design.md §14.) The work stays in the vector registers:
+// nothing is a 16-byte block of memory, and no frame memory is allocated.
+//
+//   <set>_register_<word>_buffers_<lanes>(out, oi, a, ai, b, bi)   lanes of a from element ai, lanes
+//          of b from element bi, the ONE instruction of <word>, the result to out from element oi.
+//          <word> is every two-operand word the set has for the lane type. Result: atom.
+//   <set>_register_not_buffers_<lanes>(out, oi, a, ai)             the same with one source.
+//   <set>_register_map_buffer_<lanes>(out, src, n, f)              f: fn(vector) -> vector
+//   <set>_register_map2_buffer_<lanes>(out, a, b, n, f)            f: fn(vector, vector) -> vector
+//          A generated loop over the whole vectors of the first n elements: load, the kernel f with
+//          every value in a vector register, store. Result: int64, the elements processed
+//          (n - n % lane count). f is named, not evaluated: sir_inline (vector kernels) turns it
+//          into the prim's kernel. Its body is built from the kernel operations
+//          <set>_register_<word>_<lanes> on its parameters and on <set>_register_broadcast_<lanes>
+//          constants. A kernel may take further parameters of the lane type after its vector
+//          parameters: their values are given after f in the call, and each is loaded into a
+//          register once, before the loop. That is how a function literal's captured scalars reach
+//          the loop: constraint_extract_hof_wrap adds them to the call.
+// out, src, a and b are buffers or views whose element type is the lane type; the indexes and n are
+// int64.
+//
+// The SIR prim (kind 6) is named as the function is written. Its operands are every argument but
+// f, the first as the node's inner and the rest chained in direct_vector_pair nodes off its right.
+// A whole-loop prim's value is "@<function name>" until sir_inline puts the kernel there: the
+// kernel in postfix, one token a blank (direct_vector_kernel has the reader):
+//     p0 p1        the kernel's vector parameters
+//     c<lexeme>    a literal constant, in every lane
+//     s<i>         the i-th further argument (from 0), in every lane
+//     <set>_register_<word>_<lanes>   the instruction of that kernel operation
+
+// 6, 4 (not_buffers), 4 (map_buffer), 5 (map2_buffer): the arguments of the written signature. A
+// whole-loop call may have more: the values of its kernel's further parameters.
+fn direct_vector_register_arg_count(name: string) -> int64 {
+    case name_form(name) of {
+        "fused" -> case name_base_word(name) == "not" of {
+            true -> 4;
+            false -> 6
+        };
+        _: string -> case name_base_word(name) == "map2_buffer" of {
+            true -> 5;
+            false -> 4
+        }
+    }
+}
+
+// What the i-th argument (1-based) is: "buffer" (a buf or buf_view of the lane type), "int64" (an
+// index or the count), "function" (the kernel), "scalar" (a value of the lane type for a further
+// kernel parameter).
+fn direct_vector_register_arg_kind(name: string, i: int64) -> string {
+    case name_form(name) of {
+        "fused" -> case i % 2 == 1 of {
+            true -> "buffer";
+            false -> "int64"
+        };
+        _: string -> {
+            buffers: int64 <- direct_vector_register_arg_count(name) - 2;
+            case i <= buffers of {
+                true -> "buffer";
+                false -> case i == buffers + 1 of {
+                    true -> "int64";
+                    false -> case i == buffers + 2 of {
+                        true -> "function";
+                        false -> "scalar"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn direct_vector_register_result_type(name: string) -> string {
+    case name_form(name) of {
+        "fused" -> "atom";
+        _: string -> "int64"
+    }
+}
+
+// How many vector parameters the kernel of a whole-loop function has (0 for a fused function).
+fn direct_vector_register_kernel_params(name: string) -> int64 {
+    case name_form(name) of {
+        "loop" -> direct_vector_register_arg_count(name) - 3;
+        _: string -> 0
+    }
+}
+
+// The argument list as a message writes it.
+fn direct_vector_register_signature(name: string) -> string {
+    case name_form(name) of {
+        "fused" -> case name_base_word(name) == "not" of {
+            true -> "4 arguments (out, out index, a, a index)";
+            false -> "6 arguments (out, out index, a, a index, b, b index)"
+        };
+        _: string -> case name_base_word(name) == "map2_buffer" of {
+            true -> "5 arguments (out, a, b, n, function), then one value for each further parameter of the function";
+            false -> "4 arguments (out, src, n, function), then one value for each further parameter of the function"
+        }
+    }
+}
+
+fn repeat_param(t: string, n: int64) -> string {
+    case n <= 0 of {
+        true -> "";
+        false -> concat(concat(", ", t), repeat_param(t, n - 1))
+    }
+}
+
+// The type of the kernel of a whole-loop function whose call gives `extra` further values:
+// fn(vector[, vector][, lane type ...]) -> vector.
+fn direct_vector_kernel_function_type(name: string, extra: int64) -> string {
+    v: string <- direct_vector_type(name);
+    vectors: string <- case direct_vector_register_kernel_params(name) == 2 of {
+        true -> concat(concat(v, ", "), v);
+        false -> v
+    };
+    concat(concat(concat(concat("fn(", vectors), repeat_param(direct_vector_lane_type(name), extra)), ") -> "), v)
+}
+
+// The kernel operation of a fused function's word: neon_register_add_int8x16 for
+// neon_register_add_buffers_int8x16 (the emitters read their instruction tables by it).
+fn direct_vector_kernel_twin(name: string) -> string {
+    case is_vector_shaped(name) of {
+        false -> "";
+        true -> marked_name(name_set(name), "register", name_base_word(name), name_lanes(name))
+    }
+}
+
+// The value function of a kernel operation: neon_ram_add_int8x16 for neon_register_add_int8x16.
+fn direct_vector_ram_twin(name: string) -> string {
+    case is_vector_shaped(name) of {
+        false -> "";
+        true -> marked_name(name_set(name), "ram", name_base_word(name), name_lanes(name))
+    }
+}
+
+// The kernel operation of a value function, "" when it has none (extract, insert) or `name` is no
+// value function.
+fn direct_vector_register_twin(name: string) -> string {
+    case is_vector_shaped(name) and name_form(name) == "ram" and is_kernel_word(name_base_word(name)) of {
+        true -> marked_name(name_set(name), "register", name_base_word(name), name_lanes(name));
+        false -> ""
+    }
+}
+
+// The vector registers a kernel of the set may hold at once (parameters, constants and intermediate
+// values together): V16 to V31; xmm8 to xmm15; q1 to q7 (q0 is the runtime's).
+fn direct_vector_set_register_count(set: string) -> int64 {
+    case set of {
+        "neon" -> 16;
+        "sse2" -> 8;
+        "pie" -> 7;
+        _: string -> 0
+    }
+}
+
+// True when the operation of a kernel operation gives the same lanes with its operands exchanged
+// (an emitter whose instruction overwrites its first operand may then overwrite the second instead).
+fn direct_vector_operation_is_commutative(name: string) -> boolean {
+    case name_base_word(name) of {
+        "add" -> true; "multiply" -> true; "and" -> true; "or" -> true; "xor" -> true;
+        "equal" -> true; "min" -> true; "max" -> true; "saturating_add" -> true;
+        _: string -> false
+    }
+}
+
+// What a kernel error says of a value function it found in a kernel (sir_inline, vector kernels):
+// `prim` is the SIR prim's name. The text is completed by direct_vector_kernel_error.
+fn direct_vector_kernel_use_text(prim: string) -> string {
+    case length_bytes(direct_vector_register_twin(prim)) > 0 of {
+        true -> concat(concat(concat(concat("'", prim), "', which keeps its vector in memory; inside a kernel write "), direct_vector_register_twin(prim)), ". It");
+        false -> concat(concat("'", prim), "', which")
+    }
+}
+
+// E4059 (sir_inline): `used` is what the kernel uses, as direct_vector_kernel_use_text or the kernel
+// pass words it ("'<operation>', which").
+fn direct_vector_kernel_error(loop_name: string, used: string) -> string {
+    set: string <- name_set(loop_name);
+    lanes: string <- name_lanes(loop_name);
+    concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(loop_name, ": the kernel uses "), used), " is not allowed in a whole-loop kernel: a kernel is built from the "), set), "_register_ operations of "), lanes), " on its parameters and on "), marked_name(set, "register", "broadcast", lanes)), " constants (a literal, or a value given after the function)"), "")
+}
+
+// E4059 (sir_inline): the function passed cannot be made a kernel for a reason that is not one use.
+fn direct_vector_kernel_callee_error(loop_name: string, why: string) -> string {
+    concat(concat(concat(loop_name, ": the function passed "), why), ". A whole-loop function runs its function as generated code in the vector registers, so the function must be visible where it is passed: a function literal, a function of this module or an inline_fn of another module")
+}
+
+// E2234 (sir_inline): a kernel operation in a function that is not a kernel.
+fn direct_vector_outside_kernel_error(prim: string) -> string {
+    concat(concat(concat(concat(concat(concat("'", prim), "' is a register form: it works in the vector registers and can only be used inside the function passed to a "), name_set(prim)), "_register_ whole-loop function; outside one, write "), direct_vector_ram_twin(prim)), ", which keeps its vector in memory")
 }
 
 // ---- vector types -----------------------------------------------------------------------------------
