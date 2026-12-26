@@ -832,6 +832,52 @@ fn lmap_body(k: string, i: int64, depth: int64, cidx: int64, lane: string) -> st
     }
 }
 
+// fast_filter: the kernel `k` (a fast_map kernel that leaves a boolean) says which elements are kept.
+// X9 = the list. -> dest = a new list of the kept elements in their order (0 when none is kept).
+// The result block has room for every element of the source (how many are kept is not known until the
+// end): a handle and the source's number of chunks. Each source chunk is loaded as one vector and the
+// kernel leaves all ones in the lanes to keep; those 16 bytes are parked in the handle's first two
+// words, which are not written until the end. Then each element of the chunk that belongs to the list
+// (from the cursor in the first chunk, and no further than the length) is copied to the next free slot
+// of the result, and the slot is taken only when the element's lane says keep, without a branch. The
+// result is filled from byte 0 of its first chunk (cursor 0); its chunks are linked at the end, as many
+// as the kept elements fill.
+// X0 = the handle, X1 = elements left, X2 = source chunk, X3 = the byte of the element in it,
+// X4 = result chunk, X5 = the free byte in it, X6 = kept; X7, X10, X11 scratch (the kernel uses X7, X10
+// and X16). Local labels 71-75, 78 and 79; 76 and 77 are the kernel's constants.
+fn emit_list_filter(lane: string, k: string, dest: string) -> string {
+    es: int64 <- chunk_elem_slot_bytes(lane);
+    es_s: string <- atom_table@int64_to_decimal_string(es);
+    pre: string <- concat(concat("    CBZ X9, 79f\n    LDR X1, [X9]\n    CBZ X1, 79f\n    LDR X2, [X9, #8]\n    LDR X3, [X9, #16]\n    MOV X4, #", es_s), "\n    MADD X4, X1, X4, X3\n    ADD X4, X4, #15\n    LSR X4, X4, #4\n    LSL X16, X4, #5\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n    MOV X0, X16\n    ADD X4, X16, #32\n    MOV X5, #0\n    MOV X6, #0\n");
+    hoist: string <- lmap_hoist(k, 0, 0, lane);
+    body: string <- lmap_body(k, 0, 0, 0, lane);
+    copy: string <- case es of {
+        1 -> "    LDRB W10, [X2, X3]\n    LDRB W11, [X0, X3]\n    STRB W10, [X4, X5]\n";
+        2 -> "    LDRH W10, [X2, X3]\n    LDRH W11, [X0, X3]\n    STRH W10, [X4, X5]\n";
+        4 -> "    LDR W10, [X2, X3]\n    LDR W11, [X0, X3]\n    STR W10, [X4, X5]\n";
+        _: int64 -> "    LDR X10, [X2, X3]\n    LDR X11, [X0, X3]\n    STR X10, [X4, X5]\n"
+    };
+    step: string <- concat(concat(concat(concat("    CMP X11, #0\n    CINC X6, X6, NE\n    ADD X7, X5, #", es_s), "\n    CSEL X5, X7, X5, NE\n    AND X7, X5, #16\n    ADD X4, X4, X7, LSL #1\n    AND X5, X5, #15\n    SUBS X1, X1, #1\n    B.EQ 73f\n    ADD X3, X3, #"), es_s), "\n    CMP X3, #16\n    B.LO 72b\n    LDR X2, [X2, #16]\n    MOV X3, #0\n    B 71b\n");
+    finish: string <- concat(concat("73:\n    CBZ X6, 79f\n    ADD X4, X0, #32\n    STP X6, X4, [X0]\n    STP XZR, XZR, [X0, #16]\n    MOV X5, #", es_s), "\n    MUL X5, X6, X5\n    ADD X5, X5, #15\n    LSR X5, X5, #4\n74:\n    STR XZR, [X4, #24]\n    SUBS X5, X5, #1\n    B.EQ 75f\n    ADD X7, X4, #32\n    STR X7, [X4, #16]\n    MOV X4, X7\n    B 74b\n75:\n    STR XZR, [X4, #16]\n    B 78f\n79:\n    MOV X0, #0\n78:\n");
+    mov_d: string <- case dest == "X0" of {
+        true -> "";
+        false -> concat(concat("    MOV ", dest), ", X0\n")
+    };
+    concat(concat(concat(concat(pre, hoist), concat(concat("71:\n    LDR Q31, [X2]\n", body), "    STR Q16, [X0]\n72:\n")), concat(concat(copy, step), finish)), mov_d)
+}
+
+// The kernel of a fast_filter ends with the token `keep`: where that token starts, or -1 for a fast_map.
+fn lmap_keep_at(k: string) -> int64 {
+    n: int64 <- length_bytes(k);
+    case n > 5 of {
+        false -> -1;
+        true -> case substring(k, n - 5, n) == " keep" of {
+            true -> n - 5;
+            false -> -1
+        }
+    }
+}
+
 // X9 = the list. -> dest = the mapped list (0 for the empty list).
 fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string) -> string {
     v: string <- sir_term_root_node(term).value;
@@ -846,7 +892,9 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
     };
     case substring(k, 0, 1) == "@" or chunk_data_bytes(lane) != 16 or chunk_elem_slot_bytes(lane) > 8 of {
         true -> ".error \"list_map without a kernel (sir_inline map kernels did not run)\"\n";
-        false -> {
+        false -> case lmap_keep_at(k) >= 0 of {
+          true -> emit_list_filter(lane, substring(k, 0, lmap_keep_at(k)), dest);
+          false -> {
             es_s: string <- atom_table@int64_to_decimal_string(chunk_elem_slot_bytes(lane));
             // X1 = length, X2 = source chunk, X3 = cursor, X4 = chunks = (cursor + length * slot + 15) / 16.
             pre: string <- concat(concat("    CBZ X9, 79f\n    LDR X1, [X9]\n    LDR X2, [X9, #8]\n    LDR X3, [X9, #16]\n    MOV X4, #", es_s), "\n    MADD X4, X1, X4, X3\n    ADD X4, X4, #15\n    LSR X4, X4, #4\n    LSL X16, X4, #5\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n");
@@ -861,6 +909,7 @@ fn emit_list_map(term: { nodes: List[{ kind: int64, type_name: string, value: st
                 false -> concat(concat("    MOV ", dest), ", X0\n")
             };
             concat(concat(concat(concat(pre, handle), hoist), concat(concat("71:\n    LDR Q31, [X2]\n", body), post)), mov_d)
+          }
         }
     }
 }
