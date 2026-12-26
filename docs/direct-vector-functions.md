@@ -10,9 +10,18 @@ permalink: /direct-vector-functions/
 
 Copyright © 2026 Lee Scott Barney
 
-A vector instruction does the same operation on several values at once. A 128-bit register holds sixteen 8-bit values, eight 16-bit values, four 32-bit values or two 64-bit values, and one instruction adds, compares or combines all of them. A **direct vector function** is a Silica function that stands for exactly one such instruction. `neon_add_int32x4(a, b)` is one NEON `ADD` on four `int32` lanes; `sse2_saturating_add_uint8x16(a, b)` is one SSE2 `PADDUSB` on sixteen `uint8` lanes; `pie_min_int16x8(a, b)` is one ESP32-S3 `EE.VMIN.S16` on eight `int16` lanes.
+A vector instruction does the same operation on several values at once. A 128-bit register holds sixteen 8-bit values, eight 16-bit values, four 32-bit values or two 64-bit values, and one instruction adds, compares or combines all of them. A **direct vector function** is a Silica function that stands for exactly one such instruction. `neon_ram_add_int32x4(a, b)` is one NEON `ADD` on four `int32` lanes; `sse2_ram_saturating_add_uint8x16(a, b)` is one SSE2 `PADDUSB` on sixteen `uint8` lanes; `pie_ram_min_int16x8(a, b)` is one ESP32-S3 `EE.VMIN.S16` on eight `int16` lanes.
 
 This page says when to use them, what they are good for, and how to write programs that use them. The recommended way is to work through data in memory, a vector at a time ("Working through data in memory"); the lane-by-lane examples after it show what each instruction does. The normative text is the [language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md) §4.7 and §21.2; the reasons for each choice are in [direct_vector_functions_design.md](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/direct_vector_functions_design.md). **Status:** the first slice is written and not yet verified by trials (the trials are written: `trials/neon_vector_addition`, `trials/sse2_vector_addition`, `trials/pie_vector_addition` for the arithmetic, and `trials/neon_vector_memory_addition`, `trials/sse2_vector_memory_addition`, `trials/pie_vector_memory_addition` for the memory functions). Every code block below is also a trial in the suite of its instruction set, named `<set>_doc_example_<topic>`, so the page cannot show code that does not build once those suites pass.
+
+## Reading the names
+
+Every vector function name carries one marker right after the instruction-set prefix. The marker says where the vector lives while the function works, so the cost is visible in the name:
+
+- **`ram_`**: the vector is a value held in memory. `neon_ram_add_int32x4(a, b)` takes two vector values and returns a vector value; each call may load its operands from memory and store its result back. This is the family this page describes.
+- **`register_`**: the work stays in the vector registers (a loop that keeps its vector in a register from one step to the next, with no store between). These functions are being added now and are not described here yet.
+
+The memory functions (`<set>_load_buffer_<lanes>`, `<set>_store_buffer_<lanes>`, `<set>_load_list_<lanes>`, `<set>_drop_list_<lanes>`, `<set>_to_list_<lanes>`) and the vector type names (`neon_int32x4`) carry no marker and keep their names. A bare name such as `neon_add_int8x16` is not a function. The marker exists so that you can pick the form that matches the cost you want and read that choice back in the code. (The list builtins `fast_map`, `fast_filter` and `fast_reduce` are a different feature, described below.)
 
 ## When to use them, and when not to
 
@@ -23,7 +32,7 @@ This page says when to use them, what they are good for, and how to write progra
 ## The names
 
 ```
-<set>_<operation>_<lane type>x<lane count>        neon_add_int32x4(a, b)
+<set>_ram_<operation>_<lane type>x<lane count>    neon_ram_add_int32x4(a, b)
 ```
 
 | Set | Chip | Compilers |
@@ -32,7 +41,7 @@ This page says when to use them, what they are good for, and how to write progra
 | `sse2_` | x86-64 SSE2 | `linux_x86_64` |
 | `pie_` | ESP32-S3 Processor Instruction Extensions | `ESP32-S3_raw` |
 
-Operations: `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot` (SSE2 only), `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select` (NEON only), `broadcast`, `insert`, `extract`. Lane types: `int8x16`, `int16x8`, `int32x4`, `int64x2` and the `uint` forms on NEON and SSE2; `int8x16`, `int16x8` and `int32x4` on PIE. A vector value has the type `<set>_<lane type>x<lane count>`, for example `neon_int32x4`. A function exists only where the chip has that one instruction: `sse2_multiply_int32x4` is E2234, because SSE2 has no 32-bit multiply. The complete inventory is in specification §21.2. Nothing is ever built from other instructions and nothing falls back to scalar code.
+Operations: `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot` (SSE2 only), `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select` (NEON only), `broadcast`, `insert`, `extract`. Lane types: `int8x16`, `int16x8`, `int32x4`, `int64x2` and the `uint` forms on NEON and SSE2; `int8x16`, `int16x8` and `int32x4` on PIE. A vector value has the type `<set>_<lane type>x<lane count>`, for example `neon_int32x4`. A function exists only where the chip has that one instruction: `sse2_ram_multiply_int32x4` is E2234, because SSE2 has no 32-bit multiply. The complete inventory is in specification §21.2. Nothing is ever built from other instructions and nothing falls back to scalar code.
 
 Direct functions need no effect and can be called anywhere.
 
@@ -40,9 +49,9 @@ Direct functions need no effect and can be called anywhere.
 
 A vector is made from lane values and read back one lane at a time:
 
-- `neon_broadcast_int32x4(7)` is a vector with 7 in every lane.
-- `neon_insert_int32x4(v, 2, 9)` is `v` with lane 2 replaced by 9. The index must be an integer literal (E2229 otherwise).
-- `neon_extract_int32x4(v, 2)` is lane 2 as an `int32`.
+- `neon_ram_broadcast_int32x4(7)` is a vector with 7 in every lane.
+- `neon_ram_insert_int32x4(v, 2, 9)` is `v` with lane 2 replaced by 9. The index must be an integer literal (E2229 otherwise).
+- `neon_ram_extract_int32x4(v, 2)` is lane 2 as an `int32`.
 
 **Lane 0 is the lowest lane.** `insert(insert(insert(broadcast(1), 1, 2), 2, 3), 3, 4)` on `int32x4` has lanes 1, 2, 3, 4, and `extract(v, 0)` is 1.
 
@@ -89,15 +98,15 @@ fn sum_step(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(L
     (_: region(LM, normal), b: buf(LM, normal, int32, n)) <- b_pair;
     sequence proc[mem(normal)]
         v: neon_int32x4 <- neon_load_buffer_int32x4(b, i);
-        out: neon_int32x4 <- sum_from(rm, n, (rm, b), i + 4, neon_add_int32x4(acc, v))
+        out: neon_int32x4 <- sum_from(rm, n, (rm, b), i + 4, neon_ram_add_int32x4(acc, v))
     produces
         pure out
     end
 }
 
 fn buffer_sum(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n))) -> int32 {
-    s: neon_int32x4 <- sum_from(rm, n, b_pair, 0, neon_broadcast_int32x4(0));
-    neon_extract_int32x4(s, 0) + neon_extract_int32x4(s, 1) + neon_extract_int32x4(s, 2) + neon_extract_int32x4(s, 3)
+    s: neon_int32x4 <- sum_from(rm, n, b_pair, 0, neon_ram_broadcast_int32x4(0));
+    neon_ram_extract_int32x4(s, 0) + neon_ram_extract_int32x4(s, 1) + neon_ram_extract_int32x4(s, 2) + neon_ram_extract_int32x4(s, 3)
 }
 ```
 
@@ -120,7 +129,7 @@ fn add_step(rm: region(LM, normal), n: int64, a_pair: (region(LM, normal), buf(L
     sequence proc[mem(normal)]
         va: neon_int32x4 <- neon_load_buffer_int32x4(a, i);
         vb: neon_int32x4 <- neon_load_buffer_int32x4(b, i);
-        _: atom <- neon_store_buffer_int32x4(out, i, neon_add_int32x4(va, vb));
+        _: atom <- neon_store_buffer_int32x4(out, i, neon_ram_add_int32x4(va, vb));
         done: int64 <- add_into(rm, n, (rm, a), (rm, b), (rm, out), i + 4)
     produces
         pure done
@@ -148,7 +157,7 @@ fn double_step(rm: region(LM, normal), m: int64, out_pair: (region(LM, normal), 
     (_: region(LM, normal), out: buf(LM, normal, int32, m)) <- out_pair;
     sequence proc[mem(normal)]
         v: neon_int32x4 <- neon_load_list_int32x4(xs);
-        _: atom <- neon_store_buffer_int32x4(out, i, neon_add_int32x4(v, v));
+        _: atom <- neon_store_buffer_int32x4(out, i, neon_ram_add_int32x4(v, v));
         rest: List[int32, mem(normal)] <- neon_drop_list_int32x4(xs);
         done: int64 <- double_into(rm, m, (rm, out), rest, i + 4)
     produces
@@ -196,14 +205,14 @@ fn smaller(a: int32, b: int32) -> int32 {
 }
 
 fn lane_min(v: neon_int32x4) -> int32 {
-    smaller(smaller(neon_extract_int32x4(v, 0), neon_extract_int32x4(v, 1)), smaller(neon_extract_int32x4(v, 2), neon_extract_int32x4(v, 3)))
+    smaller(smaller(neon_ram_extract_int32x4(v, 0), neon_ram_extract_int32x4(v, 1)), smaller(neon_ram_extract_int32x4(v, 2), neon_ram_extract_int32x4(v, 3)))
 }
 
 fn tail_min(v: neon_int32x4, n: int64) -> int32 {
     case n of {
-        1 -> neon_extract_int32x4(v, 0);
-        2 -> smaller(neon_extract_int32x4(v, 0), neon_extract_int32x4(v, 1));
-        _: int64 -> smaller(smaller(neon_extract_int32x4(v, 0), neon_extract_int32x4(v, 1)), neon_extract_int32x4(v, 2))
+        1 -> neon_ram_extract_int32x4(v, 0);
+        2 -> smaller(neon_ram_extract_int32x4(v, 0), neon_ram_extract_int32x4(v, 1));
+        _: int64 -> smaller(smaller(neon_ram_extract_int32x4(v, 0), neon_ram_extract_int32x4(v, 1)), neon_ram_extract_int32x4(v, 2))
     }
 }
 
@@ -249,7 +258,7 @@ fn zero_padding(target: int32, n: int64) -> int32 {
 }
 
 fn lane_sum(v: neon_int32x4) -> int32 {
-    neon_extract_int32x4(v, 0) + neon_extract_int32x4(v, 1) + neon_extract_int32x4(v, 2) + neon_extract_int32x4(v, 3)
+    neon_ram_extract_int32x4(v, 0) + neon_ram_extract_int32x4(v, 1) + neon_ram_extract_int32x4(v, 2) + neon_ram_extract_int32x4(v, 3)
 }
 
 fn count_matches(xs: List[int32, mem(normal)], target: int32, acc: int32) -> int32 {
@@ -264,7 +273,7 @@ fn count_step(xs: List[int32, mem(normal)], target: int32, acc: int32) -> int32 
         n: int64 <- length[int32, mem(normal)](xs);
         v: neon_int32x4 <- neon_load_list_int32x4(xs);
         rest: List[int32, mem(normal)] <- neon_drop_list_int32x4(xs);
-        flags: neon_int32x4 <- neon_and_int32x4(neon_equal_int32x4(v, neon_broadcast_int32x4(target)), neon_broadcast_int32x4(1));
+        flags: neon_int32x4 <- neon_ram_and_int32x4(neon_ram_equal_int32x4(v, neon_ram_broadcast_int32x4(target)), neon_ram_broadcast_int32x4(1));
         out: int32 <- count_matches(rest, target, acc + lane_sum(flags) - zero_padding(target, n))
     produces
         pure out
@@ -290,25 +299,25 @@ NEON, with the two input blocks (eight lanes each; lanes 4 to 7 keep the broadca
 
 ```silica
 fn mix(a: neon_int16x8, b: neon_int16x8) -> neon_int16x8 {
-    neon_saturating_add_int16x8(a, b)
+    neon_ram_saturating_add_int16x8(a, b)
 }
 
 fn block_a() -> neon_int16x8 {
-    neon_insert_int16x8(neon_insert_int16x8(neon_insert_int16x8(neon_broadcast_int16x8(1000), 1, 20000), 2, 30000), 3, 32767)
+    neon_ram_insert_int16x8(neon_ram_insert_int16x8(neon_ram_insert_int16x8(neon_ram_broadcast_int16x8(1000), 1, 20000), 2, 30000), 3, 32767)
 }
 
 fn block_b() -> neon_int16x8 {
-    neon_insert_int16x8(neon_insert_int16x8(neon_insert_int16x8(neon_broadcast_int16x8(500), 1, 20000), 2, 5000), 3, 1)
+    neon_ram_insert_int16x8(neon_ram_insert_int16x8(neon_ram_insert_int16x8(neon_ram_broadcast_int16x8(500), 1, 20000), 2, 5000), 3, 1)
 }
 ```
 
-On SSE2 only the function changes: `sse2_saturating_add_int16x8`. On the ESP32-S3 it is `pie_add_int16x8`, because the chip's add **is** the saturating add:
+On SSE2 only the function changes: `sse2_ram_saturating_add_int16x8`. On the ESP32-S3 it is `pie_ram_add_int16x8`, because the chip's add **is** the saturating add:
 
 **SSE2 (`linux_x86_64`)**
 
 ```silica
 fn mix(a: sse2_int16x8, b: sse2_int16x8) -> sse2_int16x8 {
-    sse2_saturating_add_int16x8(a, b)
+    sse2_ram_saturating_add_int16x8(a, b)
 }
 ```
 
@@ -316,7 +325,7 @@ fn mix(a: sse2_int16x8, b: sse2_int16x8) -> sse2_int16x8 {
 
 ```silica
 fn mix(a: pie_int16x8, b: pie_int16x8) -> pie_int16x8 {
-    pie_add_int16x8(a, b)
+    pie_ram_add_int16x8(a, b)
 }
 ```
 
@@ -338,11 +347,11 @@ On NEON `greater` compares unsigned lanes:
 
 ```silica
 fn brighten(row: neon_uint8x16) -> neon_uint8x16 {
-    neon_saturating_add_uint8x16(row, neon_broadcast_uint8x16(100))
+    neon_ram_saturating_add_uint8x16(row, neon_ram_broadcast_uint8x16(100))
 }
 
 fn whiten_above(row: neon_uint8x16) -> neon_uint8x16 {
-    neon_or_uint8x16(row, neon_greater_uint8x16(row, neon_broadcast_uint8x16(150)))
+    neon_ram_or_uint8x16(row, neon_ram_greater_uint8x16(row, neon_ram_broadcast_uint8x16(150)))
 }
 ```
 
@@ -350,11 +359,11 @@ SSE2 has no unsigned compare and its `greater` is signed, so the test "at or abo
 
 ```silica
 fn brighten(row: sse2_uint8x16) -> sse2_uint8x16 {
-    sse2_saturating_add_uint8x16(row, sse2_broadcast_uint8x16(100))
+    sse2_ram_saturating_add_uint8x16(row, sse2_ram_broadcast_uint8x16(100))
 }
 
 fn whiten_above(row: sse2_uint8x16) -> sse2_uint8x16 {
-    sse2_or_uint8x16(row, sse2_equal_uint8x16(sse2_max_uint8x16(row, sse2_broadcast_uint8x16(151)), row))
+    sse2_ram_or_uint8x16(row, sse2_ram_equal_uint8x16(sse2_ram_max_uint8x16(row, sse2_ram_broadcast_uint8x16(151)), row))
 }
 ```
 
@@ -377,7 +386,7 @@ whiten_above:  10 100 255 255 255 0 10 10 10 10 10 10 10 10 10 10
 
 ```silica
 fn clamp(v: neon_int16x8, low: neon_int16x8, high: neon_int16x8) -> neon_int16x8 {
-    neon_max_int16x8(low, neon_min_int16x8(v, high))
+    neon_ram_max_int16x8(low, neon_ram_min_int16x8(v, high))
 }
 ```
 
@@ -385,7 +394,7 @@ fn clamp(v: neon_int16x8, low: neon_int16x8, high: neon_int16x8) -> neon_int16x8
 
 ```silica
 fn clamp(v: sse2_int16x8, low: sse2_int16x8, high: sse2_int16x8) -> sse2_int16x8 {
-    sse2_max_int16x8(low, sse2_min_int16x8(v, high))
+    sse2_ram_max_int16x8(low, sse2_ram_min_int16x8(v, high))
 }
 ```
 
@@ -393,11 +402,11 @@ fn clamp(v: sse2_int16x8, low: sse2_int16x8, high: sse2_int16x8) -> sse2_int16x8
 
 ```silica
 fn clamp(v: pie_int16x8, low: pie_int16x8, high: pie_int16x8) -> pie_int16x8 {
-    pie_max_int16x8(low, pie_min_int16x8(v, high))
+    pie_ram_max_int16x8(low, pie_ram_min_int16x8(v, high))
 }
 ```
 
-The `min` and `max` of 16-bit signed lanes exist on all three chips. The readings are `500, -300, 1500, 4000, 0, 500, 500, 500`; `clamp` is called as `clamp(readings(), neon_broadcast_int16x8(0), neon_broadcast_int16x8(1023))`.
+The `min` and `max` of 16-bit signed lanes exist on all three chips. The readings are `500, -300, 1500, 4000, 0, 500, 500, 500`; `clamp` is called as `clamp(readings(), neon_ram_broadcast_int16x8(0), neon_ram_broadcast_int16x8(1023))`.
 
 **The result**, the same on all three chips:
 
@@ -415,12 +424,12 @@ The `min` and `max` of 16-bit signed lanes exist on all three chips. The reading
 
 ```silica
 fn match_flags(a: neon_int8x16, b: neon_int8x16) -> neon_int8x16 {
-    neon_and_int8x16(neon_equal_int8x16(a, b), neon_broadcast_int8x16(1))
+    neon_ram_and_int8x16(neon_ram_equal_int8x16(a, b), neon_ram_broadcast_int8x16(1))
 }
 
 fn match_count(a: neon_int8x16, b: neon_int8x16) -> int8 {
     f: neon_int8x16 <- match_flags(a, b);
-    neon_extract_int8x16(f, 0) + neon_extract_int8x16(f, 1) + neon_extract_int8x16(f, 2) + neon_extract_int8x16(f, 3) + neon_extract_int8x16(f, 4) + neon_extract_int8x16(f, 5) + neon_extract_int8x16(f, 6) + neon_extract_int8x16(f, 7) + neon_extract_int8x16(f, 8) + neon_extract_int8x16(f, 9) + neon_extract_int8x16(f, 10) + neon_extract_int8x16(f, 11) + neon_extract_int8x16(f, 12) + neon_extract_int8x16(f, 13) + neon_extract_int8x16(f, 14) + neon_extract_int8x16(f, 15)
+    neon_ram_extract_int8x16(f, 0) + neon_ram_extract_int8x16(f, 1) + neon_ram_extract_int8x16(f, 2) + neon_ram_extract_int8x16(f, 3) + neon_ram_extract_int8x16(f, 4) + neon_ram_extract_int8x16(f, 5) + neon_ram_extract_int8x16(f, 6) + neon_ram_extract_int8x16(f, 7) + neon_ram_extract_int8x16(f, 8) + neon_ram_extract_int8x16(f, 9) + neon_ram_extract_int8x16(f, 10) + neon_ram_extract_int8x16(f, 11) + neon_ram_extract_int8x16(f, 12) + neon_ram_extract_int8x16(f, 13) + neon_ram_extract_int8x16(f, 14) + neon_ram_extract_int8x16(f, 15)
 }
 ```
 
@@ -428,12 +437,12 @@ fn match_count(a: neon_int8x16, b: neon_int8x16) -> int8 {
 
 ```silica
 fn match_flags(a: sse2_int8x16, b: sse2_int8x16) -> sse2_int8x16 {
-    sse2_and_int8x16(sse2_equal_int8x16(a, b), sse2_broadcast_int8x16(1))
+    sse2_ram_and_int8x16(sse2_ram_equal_int8x16(a, b), sse2_ram_broadcast_int8x16(1))
 }
 
 fn match_count(a: sse2_int8x16, b: sse2_int8x16) -> int8 {
     f: sse2_int8x16 <- match_flags(a, b);
-    sse2_extract_int8x16(f, 0) + sse2_extract_int8x16(f, 1) + sse2_extract_int8x16(f, 2) + sse2_extract_int8x16(f, 3) + sse2_extract_int8x16(f, 4) + sse2_extract_int8x16(f, 5) + sse2_extract_int8x16(f, 6) + sse2_extract_int8x16(f, 7) + sse2_extract_int8x16(f, 8) + sse2_extract_int8x16(f, 9) + sse2_extract_int8x16(f, 10) + sse2_extract_int8x16(f, 11) + sse2_extract_int8x16(f, 12) + sse2_extract_int8x16(f, 13) + sse2_extract_int8x16(f, 14) + sse2_extract_int8x16(f, 15)
+    sse2_ram_extract_int8x16(f, 0) + sse2_ram_extract_int8x16(f, 1) + sse2_ram_extract_int8x16(f, 2) + sse2_ram_extract_int8x16(f, 3) + sse2_ram_extract_int8x16(f, 4) + sse2_ram_extract_int8x16(f, 5) + sse2_ram_extract_int8x16(f, 6) + sse2_ram_extract_int8x16(f, 7) + sse2_ram_extract_int8x16(f, 8) + sse2_ram_extract_int8x16(f, 9) + sse2_ram_extract_int8x16(f, 10) + sse2_ram_extract_int8x16(f, 11) + sse2_ram_extract_int8x16(f, 12) + sse2_ram_extract_int8x16(f, 13) + sse2_ram_extract_int8x16(f, 14) + sse2_ram_extract_int8x16(f, 15)
 }
 ```
 
@@ -441,12 +450,12 @@ fn match_count(a: sse2_int8x16, b: sse2_int8x16) -> int8 {
 
 ```silica
 fn match_flags(a: pie_int8x16, b: pie_int8x16) -> pie_int8x16 {
-    pie_and_int8x16(pie_equal_int8x16(a, b), pie_broadcast_int8x16(1))
+    pie_ram_and_int8x16(pie_ram_equal_int8x16(a, b), pie_ram_broadcast_int8x16(1))
 }
 
 fn match_count(a: pie_int8x16, b: pie_int8x16) -> int8 {
     f: pie_int8x16 <- match_flags(a, b);
-    pie_extract_int8x16(f, 0) + pie_extract_int8x16(f, 1) + pie_extract_int8x16(f, 2) + pie_extract_int8x16(f, 3) + pie_extract_int8x16(f, 4) + pie_extract_int8x16(f, 5) + pie_extract_int8x16(f, 6) + pie_extract_int8x16(f, 7) + pie_extract_int8x16(f, 8) + pie_extract_int8x16(f, 9) + pie_extract_int8x16(f, 10) + pie_extract_int8x16(f, 11) + pie_extract_int8x16(f, 12) + pie_extract_int8x16(f, 13) + pie_extract_int8x16(f, 14) + pie_extract_int8x16(f, 15)
+    pie_ram_extract_int8x16(f, 0) + pie_ram_extract_int8x16(f, 1) + pie_ram_extract_int8x16(f, 2) + pie_ram_extract_int8x16(f, 3) + pie_ram_extract_int8x16(f, 4) + pie_ram_extract_int8x16(f, 5) + pie_ram_extract_int8x16(f, 6) + pie_ram_extract_int8x16(f, 7) + pie_ram_extract_int8x16(f, 8) + pie_ram_extract_int8x16(f, 9) + pie_ram_extract_int8x16(f, 10) + pie_ram_extract_int8x16(f, 11) + pie_ram_extract_int8x16(f, 12) + pie_ram_extract_int8x16(f, 13) + pie_ram_extract_int8x16(f, 14) + pie_ram_extract_int8x16(f, 15)
 }
 ```
 
@@ -467,8 +476,8 @@ On NEON `select(mask, a, b)` takes each bit from `a` where the mask bit is 1 and
 
 ```silica
 fn limit_above(v: neon_int32x4, threshold: neon_int32x4) -> neon_int32x4 {
-    m: neon_int32x4 <- neon_greater_int32x4(v, threshold);
-    neon_select_int32x4(m, neon_broadcast_int32x4(100), v)
+    m: neon_int32x4 <- neon_ram_greater_int32x4(v, threshold);
+    neon_ram_select_int32x4(m, neon_ram_broadcast_int32x4(100), v)
 }
 ```
 
@@ -476,8 +485,8 @@ SSE2 has no select. The same blend is `(mask and a) or (not mask and b)`, and SS
 
 ```silica
 fn limit_above(v: sse2_int32x4, threshold: sse2_int32x4) -> sse2_int32x4 {
-    m: sse2_int32x4 <- sse2_greater_int32x4(v, threshold);
-    sse2_or_int32x4(sse2_and_int32x4(m, sse2_broadcast_int32x4(100)), sse2_andnot_int32x4(m, v))
+    m: sse2_int32x4 <- sse2_ram_greater_int32x4(v, threshold);
+    sse2_ram_or_int32x4(sse2_ram_and_int32x4(m, sse2_ram_broadcast_int32x4(100)), sse2_ram_andnot_int32x4(m, v))
 }
 ```
 
@@ -485,8 +494,8 @@ The ESP32-S3 has `not` but no `andnot` and no select:
 
 ```silica
 fn limit_above(v: pie_int32x4, threshold: pie_int32x4) -> pie_int32x4 {
-    m: pie_int32x4 <- pie_greater_int32x4(v, threshold);
-    pie_or_int32x4(pie_and_int32x4(m, pie_broadcast_int32x4(100)), pie_and_int32x4(pie_not_int32x4(m), v))
+    m: pie_int32x4 <- pie_ram_greater_int32x4(v, threshold);
+    pie_ram_or_int32x4(pie_ram_and_int32x4(m, pie_ram_broadcast_int32x4(100)), pie_ram_and_int32x4(pie_ram_not_int32x4(m), v))
 }
 ```
 
@@ -504,11 +513,11 @@ The values are `1 2 300 400` and the threshold is 2, so the mask is `0 0 -1 -1`.
 
 ```silica
 fn fold3(a: neon_uint32x4, b: neon_uint32x4, c: neon_uint32x4) -> neon_uint32x4 {
-    neon_xor_uint32x4(neon_xor_uint32x4(a, b), c)
+    neon_ram_xor_uint32x4(neon_ram_xor_uint32x4(a, b), c)
 }
 
 fn checksum(v: neon_uint32x4) -> uint32 {
-    neon_extract_uint32x4(v, 0) bxor neon_extract_uint32x4(v, 1) bxor neon_extract_uint32x4(v, 2) bxor neon_extract_uint32x4(v, 3)
+    neon_ram_extract_uint32x4(v, 0) bxor neon_ram_extract_uint32x4(v, 1) bxor neon_ram_extract_uint32x4(v, 2) bxor neon_ram_extract_uint32x4(v, 3)
 }
 ```
 
@@ -516,11 +525,11 @@ fn checksum(v: neon_uint32x4) -> uint32 {
 
 ```silica
 fn fold3(a: sse2_uint32x4, b: sse2_uint32x4, c: sse2_uint32x4) -> sse2_uint32x4 {
-    sse2_xor_uint32x4(sse2_xor_uint32x4(a, b), c)
+    sse2_ram_xor_uint32x4(sse2_ram_xor_uint32x4(a, b), c)
 }
 
 fn checksum(v: sse2_uint32x4) -> uint32 {
-    sse2_extract_uint32x4(v, 0) bxor sse2_extract_uint32x4(v, 1) bxor sse2_extract_uint32x4(v, 2) bxor sse2_extract_uint32x4(v, 3)
+    sse2_ram_extract_uint32x4(v, 0) bxor sse2_ram_extract_uint32x4(v, 1) bxor sse2_ram_extract_uint32x4(v, 2) bxor sse2_ram_extract_uint32x4(v, 3)
 }
 ```
 
@@ -528,11 +537,11 @@ fn checksum(v: sse2_uint32x4) -> uint32 {
 
 ```silica
 fn fold3(a: pie_int32x4, b: pie_int32x4, c: pie_int32x4) -> pie_int32x4 {
-    pie_xor_int32x4(pie_xor_int32x4(a, b), c)
+    pie_ram_xor_int32x4(pie_ram_xor_int32x4(a, b), c)
 }
 
 fn checksum(v: pie_int32x4) -> int32 {
-    pie_extract_int32x4(pie_xor_int32x4(pie_xor_int32x4(pie_broadcast_int32x4(pie_extract_int32x4(v, 0)), pie_broadcast_int32x4(pie_extract_int32x4(v, 1))), pie_xor_int32x4(pie_broadcast_int32x4(pie_extract_int32x4(v, 2)), pie_broadcast_int32x4(pie_extract_int32x4(v, 3)))), 0)
+    pie_ram_extract_int32x4(pie_ram_xor_int32x4(pie_ram_xor_int32x4(pie_ram_broadcast_int32x4(pie_ram_extract_int32x4(v, 0)), pie_ram_broadcast_int32x4(pie_ram_extract_int32x4(v, 1))), pie_ram_xor_int32x4(pie_ram_broadcast_int32x4(pie_ram_extract_int32x4(v, 2)), pie_ram_broadcast_int32x4(pie_ram_extract_int32x4(v, 3)))), 0)
 }
 ```
 
@@ -547,7 +556,7 @@ checksum:  251
 
 ## Saturation on the ESP32-S3
 
-`neon_add` and `sse2_add` wrap: 100 + 100 in an `int8` lane is -56. The ESP32-S3's vector add and subtract are the saturating forms and it has no wrapping add, so **`pie_add` and `pie_subtract` saturate**: 100 + 100 in an `int8` lane is 127, and -100 - 100 is -128. There is no `pie_saturating_add`; it would be a second name for the same instruction. A program that needs the wrapped result on the ESP32-S3 has to use the scalar `+` on one lane at a time. Code that must give the same answer on every chip should use values that cannot overflow, or use the saturating forms on NEON and SSE2 and `pie_add` on the ESP32-S3, as the audio example does.
+`neon_ram_add` and `sse2_ram_add` wrap: 100 + 100 in an `int8` lane is -56. The ESP32-S3's vector add and subtract are the saturating forms and it has no wrapping add, so **`pie_ram_add` and `pie_ram_subtract` saturate**: 100 + 100 in an `int8` lane is 127, and -100 - 100 is -128. There is no `pie_ram_saturating_add`; it would be a second name for the same instruction. A program that needs the wrapped result on the ESP32-S3 has to use the scalar `+` on one lane at a time. Code that must give the same answer on every chip should use values that cannot overflow, or use the saturating forms on NEON and SSE2 and `pie_ram_add` on the ESP32-S3, as the audio example does.
 
 ## Where a vector may live
 
@@ -581,7 +590,7 @@ and when the results are wanted as a list, store each result vector into a buffe
 A program that calls `neon_` functions cannot be compiled by the x86-64 or ESP32-S3 compiler, and the compiler says so, before it writes any assembly:
 
 ```
-module 'mixer', function 'mix': the vector function 'neon_saturating_add_int16x8' cannot be compiled for linux_x86_64: neon_saturating_add_int16x8 is a NEON function and this compiler's instruction set is SSE2. NEON functions compile for apple_silicon_mac and linux_aarch64. A vector function is never lowered to another instruction set or to scalar code
+module 'mixer', function 'mix': the vector function 'neon_ram_saturating_add_int16x8' cannot be compiled for linux_x86_64: neon_ram_saturating_add_int16x8 is a NEON function and this compiler's instruction set is SSE2. NEON functions compile for apple_silicon_mac and linux_aarch64. A vector function is never lowered to another instruction set or to scalar code
 ```
 
 So keep the vector code in one module per instruction set, with functions of your own that have the same names and the same types, and choose the module in one place, the `use` line of the module that calls them: `mixer_neon`, `mixer_sse2` and `mixer_pie`, each exporting `mix`. The rest of the program calls `mix` and never sees a `neon_` name. The error above is also what you see if the wrong module is chosen for a chip, and `STM32-L476RG_raw` (no vector unit) and `x86_64-pc_uefi` (no lowering yet) reject every vector function, so a program for them has a fourth module with a plain scalar `mix`.
@@ -597,11 +606,11 @@ So keep the vector code in one module per instruction set, with functions of you
 
 | Code | Cause |
 | --- | --- |
-| E2003, E2005 | A wrong operand type (a `neon_int16x8` given to `neon_add_int32x4`) or a wrong number of arguments. For the memory functions: `<name> takes a buf or a buf_view of <lane> elements: the element type is the lane type, exactly; got <type>` (a buffer of another element type, or a list, given to `load_buffer`, `store_buffer` or `to_list`), `<name> takes a List[<lane>, mem(S)]: the element type is the lane type, exactly; got <type>` (a list of another element type, or a buffer, given to `load_list` or `drop_list`), `<name> is not offered on a buffer of the atomic|device space in this version`, and a memory operand that is not a name with a declared type. |
+| E2003, E2005 | A wrong operand type (a `neon_int16x8` given to `neon_ram_add_int32x4`) or a wrong number of arguments. For the memory functions: `<name> takes a buf or a buf_view of <lane> elements: the element type is the lane type, exactly; got <type>` (a buffer of another element type, or a list, given to `load_buffer`, `store_buffer` or `to_list`), `<name> takes a List[<lane>, mem(S)]: the element type is the lane type, exactly; got <type>` (a list of another element type, or a buffer, given to `load_list` or `drop_list`), `<name> is not offered on a buffer of the atomic|device space in this version`, and a memory operand that is not a name with a declared type. |
 | E2220 | The function belongs to an instruction set the compiler does not have (above). |
 | E2228 | A vector type inside a tuple, record, sum or function type (not yet implemented), or as the element type of a list (never allowed: "Why a vector cannot be a list element"). |
 | E2229 | The lane index of `insert` or `extract` is not an integer literal from 0 to the last lane. |
-| E2234 | The name looks like a vector function but the chip has no such instruction or no such lanes (`sse2_multiply_int32x4`, `pie_add_int64x2`). |
+| E2234 | The name looks like a vector function but the chip has no such instruction or no such lanes (`sse2_ram_multiply_int32x4`, `pie_ram_add_int64x2`). |
 
 ## Not yet implemented
 

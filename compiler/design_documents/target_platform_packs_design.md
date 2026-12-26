@@ -161,10 +161,10 @@ groups). Design only.
   functions that each stand for one instruction, and each name carries its instruction set's indicator (NEON,
   SSE2, AVX2, AVX-512, SVE, the ESP32-S3's set). That the functions differ from chip to chip is expected. A lane
   overflow gives what the chip's instruction gives (wrapping on NEON and SSE2, saturating on the ESP32-S3).
-  **The spelling is decided (2026-12-26):** `<set>_<operation>_<lane type>x<lane count>`, with the indicators `neon_`,
+  **The spelling is decided (2026-12-26):** `<set>_ram_<operation>_<lane type>x<lane count>` (the marker `ram_` says the vector value lives in memory; the forms whose work stays in the vector registers will carry `register_` and are being added), with the indicators `neon_`,
   `sse2_` and `pie_` (Espressif's Processor Instruction Extensions) written for the first slice; the chip-group
   compilers will follow the same rule with `avx2_`, `avx512_` and `sve_`, which are not yet implemented and have no
-  registered names (`neon_add_int32x4`, `pie_add_int16x8`); the vector types are
+  registered names (`neon_ram_add_int32x4`, `pie_ram_add_int16x8`); the vector types are
   `<set>_<lane type>x<lane count>`. The first slice, its inventory and what is not yet implemented are in
   `direct_vector_functions_design.md`; the specification text is §4.7 and §21.2.
 - **No scalar fallback, and no run-time choice between instruction sets for a named function.** A function whose instruction set the compiler's chip group

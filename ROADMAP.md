@@ -700,9 +700,9 @@ differ from chip to chip, and that is expected: each function's name carries the
 (NEON, SSE2, AVX2, AVX-512, SVE, and the ESP32-S3's set). No function is lowered to scalar code. Using a function whose
 instruction set the compiler's chip group does not have is a compile error raised by the emitter (E2220, through the
 same pre-emit pass that rejects `peek` and `poke` on hosted paths). Which compiler accepts which instruction set is
-set by its chip group (see [Chip groups](#chip-groups)). The names are `<set>_<operation>_<lane type>x<lane count>` with
+set by its chip group (see [Chip groups](#chip-groups)). The names are `<set>_ram_<operation>_<lane type>x<lane count>` (`ram_`: the vector value lives in memory; the forms whose work stays in the vector registers will carry `register_` and are being added) with
 the indicators `neon_`, `sse2_` and `pie_` (the ESP32-S3's Processor Instruction Extensions) for the first slice, for example
-`neon_add_int32x4` and `pie_add_int16x8`; the vector types are `<set>_<lane type>x<lane count>`. Design:
+`neon_ram_add_int32x4` and `pie_ram_add_int16x8`; the vector types are `<set>_<lane type>x<lane count>`. Design:
 [direct_vector_functions_design.md](compiler/design_documents/direct_vector_functions_design.md).
 
 | Feature | Spec | What the path delivers |
@@ -727,10 +727,10 @@ PIE), with the memory functions, is written and awaits build and trials; they ap
 - §21 feature detection through `get_core_capabilities`: real capability flags on the Mac and Linux, an empty list on the
   ESP32-S3.
 - Direct vector functions, first slice (written 2026-12-26, awaiting build and trials): vector types and functions named
-  `<set>_<operation>_<lane type>x<lane count>`, one function for one instruction, for NEON (`apple_silicon_mac`,
+  `<set>_ram_<operation>_<lane type>x<lane count>` (marker `ram_`: the vector is a value in memory; `register_` forms are being added), one function for one instruction, for NEON (`apple_silicon_mac`,
   `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`): add, subtract, multiply, the bitwise
   operations, equal, greater, min, max, saturating add and subtract (NEON and SSE2), select (NEON), broadcast, insert and
-  extract on integer lanes; `pie_add` and `pie_subtract` saturate. A function of an instruction set the compiler lacks is
+  extract on integer lanes; `pie_ram_add` and `pie_ram_subtract` saturate. A function of an instruction set the compiler lacks is
   E2220 through the emitter (`STM32-L476RG_raw` and `x86_64-pc_uefi` reject all of them), and E2228, E2229 and E2234 cover
   vectors in aggregates, bad lane indexes and names the set has no instruction for. Memory functions (written
   2026-12-26, awaiting build and trials), for every lane type of each set: `<set>_load_buffer_<lanes>` and

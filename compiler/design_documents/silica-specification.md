@@ -3680,9 +3680,9 @@ The core an actor is spawned on is the core it is pinned to for its whole life, 
 
 ### 4.7 SIMD Vector Types
 
-A program may call a chip's 128-bit vector instructions directly, through vector value types and functions, one function for one processor instruction (§21.2). The vector types are per instruction set. They are not generic, they have no marker traits, and there is no mask or predicate type.
+A program may call a chip's 128-bit vector instructions directly, through vector value types and functions, one function for one processor instruction (§21.2). The functions that take and return vector values carry the marker `ram_` after the set prefix (`neon_ram_add_int32x4`: the vector is held in memory); the forms that keep the work in the vector registers carry `register_` and are being added. The vector types are per instruction set. They are not generic, they have no marker traits, and there is no mask or predicate type.
 
-**Implementation status (2026-12-26).** Written, not yet verified by trials. Implemented in the compilers on the branch `direct-vector-functions` for three instruction sets: NEON (`apple_silicon_mac`, `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`). The trials are written: `trials/neon_vector_addition`, `trials/sse2_vector_addition`, `trials/pie_vector_addition` and, in `trials/error_enforcement_addition`, `direct_vector_errors_trial`, `neon_vector_errors_trial`, `sse2_vector_errors_trial`, `pie_vector_errors_trial` and the three `*_vector_unsupported_target_trial` directories (their `.golden_fail` files are guesses to be re-derived from real compiler output). Design: `direct_vector_functions_design.md`. The names `Vec128Int32`, `Vec64Int8`, `Pred`, the marker traits `Vec128Element` and `VecElement`, and the modules `arch.neon` and `arch.sve` that earlier drafts of this section and §21 described were never implemented and are not part of the language.
+**Implementation status (2026-12-26).** Written, not yet verified by trials. Implemented in the compilers on the branch `direct-vector-functions` for three instruction sets: NEON (`apple_silicon_mac`, `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`). The trials are written: `trials/neon_vector_addition`, `trials/sse2_vector_addition`, `trials/pie_vector_addition` and, in `trials/error_enforcement_addition`, `direct_vector_errors_trial`, `neon_vector_errors_trial`, `sse2_vector_errors_trial`, `pie_vector_errors_trial` and the three `*_vector_unsupported_target_trial` directories (their `.golden_fail` files are guesses to be re-derived from the next compiler run after the `ram_` rename). Design: `direct_vector_functions_design.md`. The names `Vec128Int32`, `Vec64Int8`, `Pred`, the marker traits `Vec128Element` and `VecElement`, and the modules `arch.neon` and `arch.sve` that earlier drafts of this section and §21 described were never implemented and are not part of the language.
 
 #### 4.7.1 Vector Types by Instruction Set
 
@@ -3698,7 +3698,7 @@ A vector type is named `<set>_<lane type>x<lane count>`. Every vector is 128 bit
 
 #### 4.7.2 Lanes
 
-A vector has `N` lanes of one integer type; lane 0 is the lowest. A lane is read with `<set>_extract_<lanes>(v, i)` and written (producing a new vector) with `<set>_insert_<lanes>(v, i, x)`, where `i` is an integer literal from 0 to `N - 1` (E2229 otherwise, §21.2.6). `<set>_broadcast_<lanes>(x)` makes a vector with `x` in every lane.
+A vector has `N` lanes of one integer type; lane 0 is the lowest. A lane is read with `<set>_ram_extract_<lanes>(v, i)` and written (producing a new vector) with `<set>_ram_insert_<lanes>(v, i, x)`, where `i` is an integer literal from 0 to `N - 1` (E2229 otherwise, §21.2.6). `<set>_ram_broadcast_<lanes>(x)` makes a vector with `x` in every lane.
 
 There is no mask type. A comparison (`equal`, `greater`) returns a vector of its operands' own type in which each lane is all ones where the comparison holds and all zeros where it does not: `-1` or `0` in a signed lane, the type's largest value or `0` in an unsigned lane. The result is an operand of `and`, `or`, `xor`, `not`, `andnot` and `select` with values of the same type.
 
@@ -14016,12 +14016,12 @@ A direct vector function stands for exactly one processor instruction on a 128-b
 #### 21.2.1 The Naming Rule and the Instruction Sets
 
 ```
-<set>_<operation>_<lane type>x<lane count>        neon_add_int32x4(a, b)
-                                                  sse2_add_int32x4(a, b)
-                                                  pie_add_int16x8(a, b)
+<set>_ram_<operation>_<lane type>x<lane count>    neon_ram_add_int32x4(a, b)
+                                                  sse2_ram_add_int32x4(a, b)
+                                                  pie_ram_add_int16x8(a, b)
 ```
 
-`<set>` is `neon`, `sse2` or `pie`. `<operation>` is one of `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, `insert`, `extract`, and the five memory operations `load_buffer`, `store_buffer`, `load_list`, `drop_list` and `to_list` (§21.2.5). `<lane type>x<lane count>` is `int8x16`, `int16x8`, `int32x4`, `int64x2`, `uint8x16`, `uint16x8`, `uint32x4` or `uint64x2`. A function is a builtin: it is called unqualified, it needs no effect (except a memory function, which carries the `mem(S)` effect of the buffer or list it works on, §21.2.5), and the rule of §19.3.3 (E2020) applies to a program function that shares its name. A function exists only where the set has that one instruction; **no function is ever lowered to scalar code, and no function is ever lowered to another instruction set.**
+`<set>` is `neon`, `sse2` or `pie`. **`ram_` is the marker of a function that takes and returns vector values held in memory.** Every vector function name carries exactly one marker, which says where the vector lives: `ram_` (a vector value in memory) or `register_` (the work stays in the vector registers; these forms are being added and are not specified here yet). The five memory functions and the vector type names carry no marker, and a bare name such as `neon_add_int8x16` is not a function. `<operation>` is one of `add`, `subtract`, `multiply`, `and`, `or`, `xor`, `not`, `andnot`, `equal`, `greater`, `min`, `max`, `saturating_add`, `saturating_subtract`, `select`, `broadcast`, `insert`, `extract`, and the five memory operations `load_buffer`, `store_buffer`, `load_list`, `drop_list` and `to_list` (§21.2.5), which are written `<set>_<operation>_<lane type>x<lane count>` without the marker. `<lane type>x<lane count>` is `int8x16`, `int16x8`, `int32x4`, `int64x2`, `uint8x16`, `uint16x8`, `uint32x4` or `uint64x2`. A function is a builtin: it is called unqualified, it needs no effect (except a memory function, which carries the `mem(S)` effect of the buffer or list it works on, §21.2.5), and the rule of §19.3.3 (E2020) applies to a program function that shares its name. A function exists only where the set has that one instruction; **no function is ever lowered to scalar code, and no function is ever lowered to another instruction set.**
 
 | Indicator | Instruction set | Compilers that lower it |
 | --- | --- | --- |
@@ -14037,53 +14037,53 @@ In the tables below `<lanes>` is `<lane type>x<lane count>`, "all" means the eig
 
 | Function | Lane types | Instruction |
 | --- | --- | --- |
-| `neon_add_<lanes>(a, b)` | all | `ADD Vd.<arr>` (wraps) |
-| `neon_subtract_<lanes>(a, b)` | all | `SUB Vd.<arr>` (wraps) |
-| `neon_multiply_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `MUL Vd.<arr>` (low bits of each product) |
-| `neon_and_<lanes>(a, b)`, `neon_or_<lanes>(a, b)`, `neon_xor_<lanes>(a, b)` | all | `AND`, `ORR`, `EOR Vd.16B` |
-| `neon_not_<lanes>(a)` | all | `MVN Vd.16B` |
-| `neon_equal_<lanes>(a, b)` | all | `CMEQ Vd.<arr>` |
-| `neon_greater_<lanes>(a, b)` | all | `CMGT` (signed lanes), `CMHI` (unsigned lanes) |
-| `neon_min_<lanes>(a, b)`, `neon_max_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `SMIN`/`UMIN`, `SMAX`/`UMAX` |
-| `neon_saturating_add_<lanes>(a, b)`, `neon_saturating_subtract_<lanes>(a, b)` | all | `SQADD`/`UQADD`, `SQSUB`/`UQSUB` |
-| `neon_select_<lanes>(mask, a, b)` | all | `BSL Vd.16B`: each bit comes from `a` where the mask bit is 1, else from `b` |
-| `neon_broadcast_<lanes>(x)` | all | `DUP Vd.<arr>, Wn` (`Xn` for 64-bit lanes) |
-| `neon_insert_<lanes>(v, i, x)` | all | `INS Vd.<B/H/S/D>[i], Wn` |
-| `neon_extract_<lanes>(v, i)` | all | one load of lane `i` |
+| `neon_ram_add_<lanes>(a, b)` | all | `ADD Vd.<arr>` (wraps) |
+| `neon_ram_subtract_<lanes>(a, b)` | all | `SUB Vd.<arr>` (wraps) |
+| `neon_ram_multiply_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `MUL Vd.<arr>` (low bits of each product) |
+| `neon_ram_and_<lanes>(a, b)`, `neon_ram_or_<lanes>(a, b)`, `neon_ram_xor_<lanes>(a, b)` | all | `AND`, `ORR`, `EOR Vd.16B` |
+| `neon_ram_not_<lanes>(a)` | all | `MVN Vd.16B` |
+| `neon_ram_equal_<lanes>(a, b)` | all | `CMEQ Vd.<arr>` |
+| `neon_ram_greater_<lanes>(a, b)` | all | `CMGT` (signed lanes), `CMHI` (unsigned lanes) |
+| `neon_ram_min_<lanes>(a, b)`, `neon_ram_max_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `SMIN`/`UMIN`, `SMAX`/`UMAX` |
+| `neon_ram_saturating_add_<lanes>(a, b)`, `neon_ram_saturating_subtract_<lanes>(a, b)` | all | `SQADD`/`UQADD`, `SQSUB`/`UQSUB` |
+| `neon_ram_select_<lanes>(mask, a, b)` | all | `BSL Vd.16B`: each bit comes from `a` where the mask bit is 1, else from `b` |
+| `neon_ram_broadcast_<lanes>(x)` | all | `DUP Vd.<arr>, Wn` (`Xn` for 64-bit lanes) |
+| `neon_ram_insert_<lanes>(v, i, x)` | all | `INS Vd.<B/H/S/D>[i], Wn` |
+| `neon_ram_extract_<lanes>(v, i)` | all | one load of lane `i` |
 
-NEON has no 64-bit `MUL`, `SMIN`/`UMIN` or `SMAX`/`UMAX`, so `neon_multiply`, `neon_min` and `neon_max` on `int64x2` and `uint64x2` do not exist. `neon_add` and `neon_subtract` wrap; `neon_saturating_add` and `neon_saturating_subtract` stop at the lane type's limits.
+NEON has no 64-bit `MUL`, `SMIN`/`UMIN` or `SMAX`/`UMAX`, so `neon_ram_multiply`, `neon_ram_min` and `neon_ram_max` on `int64x2` and `uint64x2` do not exist. `neon_ram_add` and `neon_ram_subtract` wrap; `neon_ram_saturating_add` and `neon_ram_saturating_subtract` stop at the lane type's limits.
 
 #### 21.2.3 SSE2 Functions
 
 | Function | Lane types | Instruction |
 | --- | --- | --- |
-| `sse2_add_<lanes>(a, b)`, `sse2_subtract_<lanes>(a, b)` | all | `PADDB/W/D/Q`, `PSUBB/W/D/Q` (wrap) |
-| `sse2_multiply_<lanes>(a, b)` | `int16x8`, `uint16x8` | `PMULLW` (low bits) |
-| `sse2_and_<lanes>(a, b)`, `sse2_or_<lanes>(a, b)`, `sse2_xor_<lanes>(a, b)` | all | `PAND`, `POR`, `PXOR` |
-| `sse2_andnot_<lanes>(a, b)` | all | `PANDN`: (not `a`) and `b` |
-| `sse2_equal_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `PCMPEQB/W/D` |
-| `sse2_greater_<lanes>(a, b)` | `int8x16`, `int16x8`, `int32x4` | `PCMPGTB/W/D` (signed only) |
-| `sse2_min_<lanes>(a, b)`, `sse2_max_<lanes>(a, b)` | `int16x8`, `uint8x16` | `PMINSW`/`PMINUB`, `PMAXSW`/`PMAXUB` |
-| `sse2_saturating_add_<lanes>(a, b)`, `sse2_saturating_subtract_<lanes>(a, b)` | 8- and 16-bit lanes | `PADDSB/W`/`PADDUSB/W`, `PSUBSB/W`/`PSUBUSB/W` |
-| `sse2_broadcast_<lanes>(x)`, `sse2_insert_<lanes>(v, i, x)` | all | a short run of moves (`MOVD`/`MOVQ`, `PUNPCK*`, `PSHUFD`) |
-| `sse2_extract_<lanes>(v, i)` | all | one load of lane `i` |
+| `sse2_ram_add_<lanes>(a, b)`, `sse2_ram_subtract_<lanes>(a, b)` | all | `PADDB/W/D/Q`, `PSUBB/W/D/Q` (wrap) |
+| `sse2_ram_multiply_<lanes>(a, b)` | `int16x8`, `uint16x8` | `PMULLW` (low bits) |
+| `sse2_ram_and_<lanes>(a, b)`, `sse2_ram_or_<lanes>(a, b)`, `sse2_ram_xor_<lanes>(a, b)` | all | `PAND`, `POR`, `PXOR` |
+| `sse2_ram_andnot_<lanes>(a, b)` | all | `PANDN`: (not `a`) and `b` |
+| `sse2_ram_equal_<lanes>(a, b)` | 8-, 16-, 32-bit lanes | `PCMPEQB/W/D` |
+| `sse2_ram_greater_<lanes>(a, b)` | `int8x16`, `int16x8`, `int32x4` | `PCMPGTB/W/D` (signed only) |
+| `sse2_ram_min_<lanes>(a, b)`, `sse2_ram_max_<lanes>(a, b)` | `int16x8`, `uint8x16` | `PMINSW`/`PMINUB`, `PMAXSW`/`PMAXUB` |
+| `sse2_ram_saturating_add_<lanes>(a, b)`, `sse2_ram_saturating_subtract_<lanes>(a, b)` | 8- and 16-bit lanes | `PADDSB/W`/`PADDUSB/W`, `PSUBSB/W`/`PSUBUSB/W` |
+| `sse2_ram_broadcast_<lanes>(x)`, `sse2_ram_insert_<lanes>(v, i, x)` | all | a short run of moves (`MOVD`/`MOVQ`, `PUNPCK*`, `PSHUFD`) |
+| `sse2_ram_extract_<lanes>(v, i)` | all | one load of lane `i` |
 
-SSE2 has no NOT (use `sse2_andnot` with an all-ones operand, or `sse2_xor`), no select (combine `and`, `andnot` and `or`), no 8-, 32- or 64-bit multiply, no 64-bit compare, no unsigned greater-than, and min and max for `int16` and `uint8` lanes only. Those functions do not exist. `sse2_add` and `sse2_subtract` wrap.
+SSE2 has no NOT (use `sse2_ram_andnot` with an all-ones operand, or `sse2_ram_xor`), no select (combine `and`, `andnot` and `or`), no 8-, 32- or 64-bit multiply, no 64-bit compare, no unsigned greater-than, and min and max for `int16` and `uint8` lanes only. Those functions do not exist. `sse2_ram_add` and `sse2_ram_subtract` wrap.
 
 #### 21.2.4 PIE Functions
 
 | Function | Lane types | Instruction |
 | --- | --- | --- |
-| `pie_add_<lanes>(a, b)`, `pie_subtract_<lanes>(a, b)` | all | `EE.VADDS.S8/S16/S32`, `EE.VSUBS.S8/S16/S32` (**saturate**) |
-| `pie_multiply_<lanes>(a, b)` | `int8x16`, `int16x8` | `EE.VMUL.S8/S16` with the shift register SAR at 0 (low bits) |
-| `pie_and_<lanes>(a, b)`, `pie_or_<lanes>(a, b)`, `pie_xor_<lanes>(a, b)` | all | `EE.ANDQ`, `EE.ORQ`, `EE.XORQ` |
-| `pie_not_<lanes>(a)` | all | `EE.NOTQ` |
-| `pie_equal_<lanes>(a, b)`, `pie_greater_<lanes>(a, b)` | all | `EE.VCMP.EQ.S8/S16/S32`, `EE.VCMP.GT.S8/S16/S32` (signed) |
-| `pie_min_<lanes>(a, b)`, `pie_max_<lanes>(a, b)` | all | `EE.VMIN.S8/S16/S32`, `EE.VMAX.S8/S16/S32` |
-| `pie_broadcast_<lanes>(x)`, `pie_insert_<lanes>(v, i, x)` | all | a short run of moves (the value repeated over a word, `EE.MOVI.32.Q`) |
-| `pie_extract_<lanes>(v, i)` | all | one load of lane `i` |
+| `pie_ram_add_<lanes>(a, b)`, `pie_ram_subtract_<lanes>(a, b)` | all | `EE.VADDS.S8/S16/S32`, `EE.VSUBS.S8/S16/S32` (**saturate**) |
+| `pie_ram_multiply_<lanes>(a, b)` | `int8x16`, `int16x8` | `EE.VMUL.S8/S16` with the shift register SAR at 0 (low bits) |
+| `pie_ram_and_<lanes>(a, b)`, `pie_ram_or_<lanes>(a, b)`, `pie_ram_xor_<lanes>(a, b)` | all | `EE.ANDQ`, `EE.ORQ`, `EE.XORQ` |
+| `pie_ram_not_<lanes>(a)` | all | `EE.NOTQ` |
+| `pie_ram_equal_<lanes>(a, b)`, `pie_ram_greater_<lanes>(a, b)` | all | `EE.VCMP.EQ.S8/S16/S32`, `EE.VCMP.GT.S8/S16/S32` (signed) |
+| `pie_ram_min_<lanes>(a, b)`, `pie_ram_max_<lanes>(a, b)` | all | `EE.VMIN.S8/S16/S32`, `EE.VMAX.S8/S16/S32` |
+| `pie_ram_broadcast_<lanes>(x)`, `pie_ram_insert_<lanes>(v, i, x)` | all | a short run of moves (the value repeated over a word, `EE.MOVI.32.Q`) |
+| `pie_ram_extract_<lanes>(v, i)` | all | one load of lane `i` |
 
-**`pie_add` and `pie_subtract` saturate.** The chip's only add and subtract are the saturating ones, so a lane that overflows holds the lane type's limit (`pie_add_int8x16` of 100 and 100 is 127), where `neon_add` and `sse2_add` wrap. There is therefore no `pie_saturating_add`: it would be a second name for the same instruction. The chip's lane arithmetic and compares are signed, so the first slice has the three signed lane types only; it has no 32-bit multiply and no select.
+**`pie_ram_add` and `pie_ram_subtract` saturate.** The chip's only add and subtract are the saturating ones, so a lane that overflows holds the lane type's limit (`pie_ram_add_int8x16` of 100 and 100 is 127), where `neon_ram_add` and `sse2_ram_add` wrap. There is therefore no `pie_ram_saturating_add`: it would be a second name for the same instruction. The chip's lane arithmetic and compares are signed, so the first slice has the three signed lane types only; it has no 32-bit multiply and no select.
 
 #### 21.2.5 Values In and Out
 
@@ -14113,12 +14113,12 @@ The loops that use these functions, with worked examples, are in `docs/direct-ve
 
 #### 21.2.6 Errors
 
-- **E2003, E2005.** A wrong operand type (for example a `neon_int16x8` given to `neon_add_int32x4`) or a wrong number of arguments (`<name> expects N argument(s)`), as for every builtin. A comparison returns the operands' type, so `neon_equal_int32x4` returns a `neon_int32x4`. For the memory functions (§21.2.5) the E2003 messages are:
+- **E2003, E2005.** A wrong operand type (for example a `neon_int16x8` given to `neon_ram_add_int32x4`) or a wrong number of arguments (`<name> expects N argument(s)`), as for every builtin. A comparison returns the operands' type, so `neon_ram_equal_int32x4` returns a `neon_int32x4`. For the memory functions (§21.2.5) the E2003 messages are:
   - `<name> takes a buf or a buf_view of <lane> elements: the element type is the lane type, exactly; got <type>`: `load_buffer`, `store_buffer` or `to_list` on a buffer or view of another element type, or on a list;
   - `<name> takes a List[<lane>, mem(S)]: the element type is the lane type, exactly; got <type>`: `load_list` or `drop_list` on a list of another element type, or on a buffer;
   - `<name> is not offered on a buffer of the atomic|device space in this version`: a buffer or view of the `atomic` or `device` space;
   - a memory operand that is not a name with a declared type (the result of a call used directly as the buffer or list) is E2003 as well; bind it to a name first.
-- **E2234.** A name with the three parts of a vector function's name whose set has no such instruction or no such lanes (`sse2_multiply_int32x4`, `pie_add_int64x2`, `sse2_not_int8x16`) is not a function: `'<name>' is not a vector function: <SET> has no single instruction for <operation> on <lanes> lanes, and a vector function is never built from other instructions` or `... <SET> has no <lanes> vectors`. Raised by the type checker on every target.
+- **E2234.** A name with the three parts of a vector function's name whose set has no such instruction or no such lanes (`sse2_ram_multiply_int32x4`, `pie_ram_add_int64x2`, `sse2_ram_not_int8x16`) is not a function: `'<name>' is not a vector function: <SET> has no single instruction for <operation> on <lanes> lanes, and a vector function is never built from other instructions` or `... <SET> has no <lanes> vectors`. Raised by the type checker on every target.
 - **E2229.** The lane index of `extract` or `insert` is not an integer literal from 0 to the last lane: `<name>: the lane index must be an integer literal from 0 to <last lane>`. Raised before emit on every target, at the function's declaration.
 - **E2228.** A vector type is part of a tuple, record, sum or function type: `the vector type '<type>' is part of the type '<whole type>': in this version a vector value can only be bound to a name, passed as an argument and returned from a function`. Raised before emit on every target (§4.7.3). For a list the message is `the vector type '<vt>' is part of the type '<type>': a vector is never the element type of a list. A list holds a tuple or record element as one pointer per element, so this would be a list of pointers to 16-byte blocks and not packed lanes. Use a List[<lane type>, mem(S)] and load it a vector at a time with <set>_load_list_<lanes>`: this refusal is permanent.
 - **E2220.** The function's instruction set is not the compiler's target's. Raised through the emitter, before any assembly is written, by the check that rejects device constructs on a hosted target:

@@ -1,8 +1,11 @@
 # pie_vector_errors_trial
 
-Compile-failure trials for the places a PIE vector value may not be (E2228) and for the lane index rule of `pie_extract_*` and `pie_insert_*` (E2229); `compiler/design_documents/direct_vector_functions_design.md` §7 and §9, specification §4.7 and §21.2. Both errors are raised in the pre-emit pass and reported at the function's declaration. They run on ESP32-S3_raw only (`TRIAL_TARGETS`): a compiler without the PIE set may report the E2220 for the pie_ function first, and which comes first there is not known.
+Compile-failure trials for the places a PIE vector value may not be (E2228) and for the lane index rule of `pie_ram_extract_*` and `pie_ram_insert_*` (E2229); `compiler/design_documents/direct_vector_functions_design.md` §7 and §9, specification §4.7 and §21.2. Both errors are raised in the pre-emit pass and reported at the function's declaration. They run on ESP32-S3_raw only (`TRIAL_TARGETS`): a compiler without the PIE set may report the E2220 for the pie_ function first, and which comes first there is not known.
 
 **Golden status: every golden is a GUESS**, written from the design note's message formats with the positions computed from the sources (the declaration's name). Re-derive them from real compiler output after the first build. The same text is the golden of every listed compiler (`<stem>.golden_fail` for apple_silicon_mac, `<stem>.<target>.golden_fail` for the others), because the messages name no target.
+
+**After the `ram_` rename (2026-12-26) every golden in this suite counts as a GUESS again, including those that were real compiler output before it: the function names in the messages and the file-name lines were renamed by hand, and the column and byte offset were recomputed from the renamed source (4 characters more per renamed name earlier on the line, 4 bytes more per renamed name earlier in the file). Re-derive each golden from the next run after the `ram_` rename; the stale `.cur_fail` files were deleted.**
+
 
 | Trial | Rule | Expected |
 | --- | --- | --- |
