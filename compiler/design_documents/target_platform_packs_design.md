@@ -161,6 +161,12 @@ groups). Design only.
   functions that each stand for one instruction, and each name carries its instruction set's indicator (NEON,
   SSE2, AVX2, AVX-512, SVE, the ESP32-S3's set). That the functions differ from chip to chip is expected. A lane
   overflow gives what the chip's instruction gives (wrapping on NEON and SSE2, saturating on the ESP32-S3).
+  **The spelling is decided (2026-12-26):** `<set>_<operation>_<lane type>x<lane count>`, with the indicators `neon_`,
+  `sse2_` and `pie_` (Espressif's Processor Instruction Extensions) written for the first slice; the chip-group
+  compilers will follow the same rule with `avx2_`, `avx512_` and `sve_`, which are not yet implemented and have no
+  registered names (`neon_add_int32x4`, `pie_add_int16x8`); the vector types are
+  `<set>_<lane type>x<lane count>`. The first slice, its inventory and what is not yet implemented are in
+  `direct_vector_functions_design.md`; the specification text is §4.7 and §21.2.
 - **No scalar fallback, and no run-time choice between instruction sets for a named function.** A function whose instruction set the compiler's chip group
   lacks is a compile error from the emitter: E2220 through `unsupported_prim_reason` and the shared pre-emit pass
   (`sir_target_verify`), the channel that rejects `peek` and `poke` on hosted targets.
@@ -456,7 +462,7 @@ Each step ends with a gate; no step starts before the previous gate passes.
 | D3 | Hosted run-time dispatch for optional instructions: allowed from the start, or baseline only? | For the vector functions a program names, settled 2026-12-26: chip-group compilers (§4.3), no dispatch. For the runtime's own routines, still open: baseline only until a measurement justifies a specific use |
 | D4 | Port I/O on x86: a `peek`/`poke` access kind, or kept inside the pack's runtime? | Inside the pack until a program needs it |
 | D5 | Which pilot first if not built together? | Together; if not possible, `pico2w` first (smaller), `pc_uefi` immediately after |
-| D6 | Target names of the chip-group compilers, and the spelling of the instruction-set indicator in function names? | Open. The name must tell the group from its baseline (§3.3) |
+| D6 | Target names of the chip-group compilers, and the spelling of the instruction-set indicator in function names? | The indicator and the function names are decided (§4.3, `direct_vector_functions_design.md` §2). The target names of the chip-group compilers are open: the name must tell the group from its baseline (§3.3) |
 | D7 | The x86-64 instructions outside the levels (AES, carry-less multiply, SHA): their own groups, or accepted by the AVX2 compiler? | Accepted by the AVX2 compiler, with the startup check testing exactly the features the image uses; no further compilers |
 
 ---

@@ -73,7 +73,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
 | [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
-| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 6 of 12 done |
+| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 7 of 23 done |
 | [14](#chunk-14) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
@@ -694,13 +694,16 @@ paths only: on hosted paths the memory spaces are a discipline without guarantee
 chip lacks is recorded in the port notes as not applicable rather than left open. Prerequisite: peek and poke, which
 define the `device` space.
 
-Direct vector functions (decided 2026-12-26; design only, nothing is built). A program may call a chip's vector
+Direct vector functions (decided 2026-12-26; the first slice is written and awaits build and trials). A program may call a chip's vector
 instructions directly, through vector value types and functions that each stand for one instruction. The functions
 differ from chip to chip, and that is expected: each function's name carries the indicator of its instruction set
 (NEON, SSE2, AVX2, AVX-512, SVE, and the ESP32-S3's set). No function is lowered to scalar code. Using a function whose
 instruction set the compiler's chip group does not have is a compile error raised by the emitter (E2220, through the
 same pre-emit pass that rejects `peek` and `poke` on hosted paths). Which compiler accepts which instruction set is
-set by its chip group (see [Chip groups](#chip-groups)). The spelling of the names is not decided.
+set by its chip group (see [Chip groups](#chip-groups)). The names are `<set>_<operation>_<lane type>x<lane count>` with
+the indicators `neon_`, `sse2_` and `pie_` (the ESP32-S3's Processor Instruction Extensions) for the first slice, for example
+`neon_add_int32x4` and `pie_add_int16x8`; the vector types are `<set>_<lane type>x<lane count>`. Design:
+[direct_vector_functions_design.md](compiler/design_documents/direct_vector_functions_design.md).
 
 | Feature | Spec | What the path delivers |
 | --- | --- | --- |
@@ -710,8 +713,8 @@ set by its chip group (see [Chip groups](#chip-groups)). The spelling of the nam
 **Status (2026-12-25).** Partly done (numbered 14 until 2026-12-25). Memory spaces are delivered on both boards. Of the
 §21 behaviours, feature detection exists and vector instructions are used by `fast_map` on the ESP32-S3 (see [chunk 3](#chunk-3)); the rest is
 not started (checked in the code on 2026-12-25). The vector item is still open on the raw x86-64 UEFI path, and the
-Nucleo has no vector unit. Direct vector functions named by instruction set are designed and not started; they
-apply to hosted paths too.
+Nucleo has no vector unit. Direct vector functions named by instruction set: the first slice (NEON, SSE2 and the ESP32-S3's
+PIE) is written and awaits build and trials; they apply to hosted paths too.
 
 **Delivered.**
 - ESP32-S3: `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`.
@@ -723,12 +726,35 @@ apply to hosted paths too.
   ([chunk 3](#chunk-3)), which passes its trials on the physical ESP32-S3 boards (2026-12-25); the Nucleo's Cortex-M4 has no vector unit, so the item is not applicable there.
 - §21 feature detection through `get_core_capabilities`: real capability flags on the Mac and Linux, an empty list on the
   ESP32-S3.
+- Direct vector functions, first slice (written 2026-12-26, awaiting build and trials): vector types and functions named
+  `<set>_<operation>_<lane type>x<lane count>`, one function for one instruction, for NEON (`apple_silicon_mac`,
+  `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`): add, subtract, multiply, the bitwise
+  operations, equal, greater, min, max, saturating add and subtract (NEON and SSE2), select (NEON), broadcast, insert and
+  extract on integer lanes; `pie_add` and `pie_subtract` saturate. A function of an instruction set the compiler lacks is
+  E2220 through the emitter (`STM32-L476RG_raw` and `x86_64-pc_uefi` reject all of them), and E2228, E2229 and E2234 cover
+  vectors in aggregates, bad lane indexes and names the set has no instruction for. Trials written:
+  `neon_vector_addition`, `sse2_vector_addition`, `pie_vector_addition` and the vector rejection trials of
+  `error_enforcement_addition`. Design: `compiler/design_documents/direct_vector_functions_design.md`; guide:
+  `docs/direct-vector-functions.md`.
 
 **Open work.**
-- Direct vector functions named by instruction set, on every path with a vector unit, hosted paths included: the
-  vector types of specification §4.7 and the functions of §21.1 and §21.2 renamed to carry their instruction set, the
-  x86-64 sets, and a trial suite for each instruction set with a compile-failure trial on each compiler that must
-  reject it. Not started; the AVX2, AVX-512 and SVE functions also wait on their [chip-group](#chip-groups) compilers.
+- Direct vector functions, not yet implemented: AVX2 functions and 256-bit types (waits on the Linux x86-64 AVX2
+  [chip-group](#chip-groups) compiler).
+- Direct vector functions, not yet implemented: AVX-512 functions, 512-bit types and mask registers (waits on the AVX-512
+  chip-group compiler).
+- Direct vector functions, not yet implemented: SVE (waits on the Apple Silicon M4-and-later chip-group compiler).
+- Direct vector functions, not yet implemented: the SSE2 functions on `x86_64-pc_uefi` (rejected with E2220 today).
+- Direct vector functions, not yet implemented: floating-point lanes (`float32x4`, `float64x2`) on NEON and SSE2.
+- Direct vector functions, not yet implemented: PIE unsigned lanes.
+- Direct vector functions, not yet implemented: loading a vector from and storing it to memory, and vector literals.
+- Direct vector functions, not yet implemented: vectors inside records, tuples, lists, actor state and messages (E2228
+  today).
+- Direct vector functions, not yet implemented: vector values held in vector registers (today each value is a 16-byte
+  block in the frame).
+- Direct vector functions, not yet implemented: further instructions (shifts, widening and narrowing, pairwise and
+  across-lane adds, shuffles, table lookups, absolute value and negate, and others).
+- Direct vector functions, not yet implemented: the startup check that stops a program on a chip lacking an instruction
+  set its image uses (not needed for the three baseline sets; needed with the first chip-group compiler).
 - Vector instructions on the raw x86-64 UEFI path: it has SSE2 but no `fast_map` lowering yet, and rejects it (and `fast_filter`) with E2220
   ([chunk 3](#chunk-3)). Not started.
 - MTE: not started. There is no tag instruction anywhere; the string helpers use software bounds checking in its place
