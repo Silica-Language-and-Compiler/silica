@@ -1,6 +1,6 @@
 # Direct vector functions
 
-Status: first slice written, not yet built or run. Decided 2026-12-26 (ROADMAP chunk 13; target_platform_packs_design.md
+Status: the first slice (§1 to §11) is built; the memory functions (§12) are written and not yet built or run. Decided 2026-12-26 (ROADMAP chunk 13; target_platform_packs_design.md
 §4.3). This note records the surface, the names, the inventory of the first slice, how a vector value is represented,
 and what is not yet implemented.
 
@@ -184,9 +184,8 @@ and PIE have no single instruction for them, so there they are a short run of mo
 `PUNPCKLBW`, `PUNPCKLWD`, `PSHUFD` or `PUNPCKLQDQ`; PIE: the lane value repeated over a word, then `EE.MOVI.32.Q`
 into the four words). `extract` is one load of the lane on every set, because the value is in memory (§7).
 
-Not in the first slice: a vector literal, a constructor from all lane values at once, and loading from and storing to
-memory (a list's 16-byte chunks, a `buf`, a region). Loading and storing need a decision on which memory a vector may
-be read from, and with which bounds and alignment rules; nothing here depends on that decision.
+Loading from and storing to memory (buffers, views and lists) is §12. Not offered: a vector literal and a constructor
+from all lane values at once.
 
 ## 7. Where a vector value may live, and how it is represented
 
@@ -200,7 +199,7 @@ In the first slice a vector value may be:
 A vector type inside another type is rejected with E2228: a tuple element, a record field, a list element, a sum's
 variant, a function type. So a vector cannot be actor state, and it cannot be part of a message. Sending a bare vector
 as a message, and comparing two vectors with `==`, are not part of the slice and have no trial; use `equal` and
-`extract`.
+`extract`. §13 says which of these are refused on purpose and which are not yet implemented.
 
 **Representation.** A vector value is a block of 16 bytes in the frame of the function that made it, lane 0 at the
 lowest address, and the value a register holds is the block's address. That is exactly how a pair `(int64, int64)`
@@ -283,8 +282,14 @@ E2228 and E2229 are reported at the function's declaration, as the other pre-emi
 | SSE2 functions on `x86_64-pc_uefi` | Not yet implemented: rejected with E2220. The SSE2 lowering of `linux_x86_64` is the starting point. |
 | Float lanes: `float32x4` and `float64x2` on NEON and SSE2 | Not yet implemented. The vector instructions are simple; passing a float lane value in and out of `broadcast`, `insert` and `extract` needs each emitter's float register rules. |
 | PIE unsigned lanes (`EE.VMUL.U8/U16` and the unsigned forms) | Not yet implemented. |
-| Loading a vector from and storing it to memory (list chunks, `buf`, regions); vector literals; a constructor from all lanes | Not yet implemented. Needs the decision of §6. |
-| Vectors in records, tuples, lists, actor state and messages | Not yet implemented: rejected with E2228. |
+| Vector literals; a constructor from all lanes | Not yet implemented. |
+| Loading from and storing to a buffer of the `atomic` or `device` space | Not offered: refused by the type checker (E2003). Those spaces have access rules of their own. |
+| On PIE, the chip's 128-bit load and store instructions for a buffer or list position that is 16-byte aligned | Not yet implemented: loads and stores there are moves in units of the lane width (§12.5). |
+| A list builder filled a vector at a time, and a function that maps a list through a program function from vector to vector | Not yet implemented (§12.4 says why `to_list` was chosen). |
+| The result of `to_list` in several frame blocks on the boards, as `map` makes its result | Not yet implemented: one frame block, as `fast_map` makes its result. |
+| A memory operand that is not a name (the result of a call used directly as the buffer or list) | The type checker needs the operand's type: bind it to a typed name first. |
+| Vectors in tuples and records, in actor state and in messages | Not yet implemented: rejected with E2228 (§13). |
+| A vector as the element type of a list | Refused on purpose (§13). |
 | Vector values held in vector registers (a vector register class, callee-saved vector state, vector arguments in registers) | Not yet implemented. Today every value is a 16-byte block in the frame (§7). |
 | Further instructions of the three sets: shifts, widening and narrowing, pairwise and across-lane adds, shuffles and table lookups, absolute value and negate, NEON `BIC`, `ORN`, `CMGE`, `CMTST`, SSE2 `PMULHW`, `PMULUDQ`, `PMADDWD`, `PAVGB`, `PSADBW`, `PMOVMSKB`, PIE `EE.VMULAS`, `EE.VRELU`, `EE.VZIP`, `EE.VUNZIP`, shifts | Not yet implemented. Each is one row of the table module and one line of an emitter. |
 | The startup check that stops with abort 71 on a chip lacking an instruction set the image uses | Not needed for the three baseline sets (every chip a baseline compiler serves has its set). Needed with the first chip-group compiler. |
@@ -309,3 +314,243 @@ Specification statements to change when the slice is built and passing: §4.7 (t
 modules and their `load_128_`, `add_128_`, `extract_lane_128_` functions are replaced by §5; SVE becomes a "not yet
 implemented" entry), the error table (E2228, E2229, E2234 added; E2220 gains the vector-function case), and §5 of the
 specification's builtin list.
+
+## 12. Memory functions: buffers, views and lists
+
+Written 2026-12-26, not yet built or run. Five operation words join the table, for every lane type of each set
+(95 more names: 40 for NEON, 40 for SSE2, 15 for PIE).
+
+| Function | Operands | Result | Effect |
+| --- | --- | --- | --- |
+| `<set>_load_buffer_<lanes>(b, i)` | `b`: `buf(L, S, T, N)` or `buf_view(L, S, T, N)`; `i`: `int64` | the vector type | `mem(S)`, as `read_buf` |
+| `<set>_store_buffer_<lanes>(b, i, v)` | the same `b` and `i`; `v`: the vector type | `atom`, as `write_buf` | `mem(S)`, as `write_buf` |
+| `<set>_load_list_<lanes>(xs)` | `xs`: `List[T, mem(S)]` | the vector type | `mem(S)` |
+| `<set>_drop_list_<lanes>(xs)` | `xs`: `List[T, mem(S)]` | `List[T, mem(S)]` | `mem(S)` |
+| `<set>_to_list_<lanes>(b, n)` | `b`: a buffer or view; `n`: `int64` | `List[T, mem(S)]`, `S` the buffer's space | `mem(S)` |
+
+`T` must be the lane type of the name, exactly: `neon_load_buffer_int32x4` needs `int32` elements. Nothing is
+converted. Any other element type, and an operand that is neither a buffer, a view nor a list, is E2003. A buffer of
+the `atomic` or `device` space is refused (E2003): those spaces have their own access rules (barriers, register
+access), which a 16-byte access does not keep. The index and the count are ordinary `int64` expressions.
+
+### 12.1 Buffers and views
+
+`load_buffer(b, i)` is the vector of elements `i` to `i + lanes - 1`; `store_buffer(b, i, v)` writes the lanes of `v`
+to those elements. Lane 0 is element `i`. Both work on a view exactly as on a buffer: a view is the address of its
+first element like a buffer, and only where the element count comes from differs (a buffer's length word, a view's
+literal length), which is the one difference the existing buffer built-ins have too.
+
+Bounds. The whole vector must lie inside the buffer or view: the access is in range when
+`count >= lanes` and `i <= count - lanes`, both compared unsigned, so a negative index is refused with the rest. This
+is the check the byte-order word built-ins (`read_buf_le32` and the others) make for their width. A failure takes
+the path of an out-of-range `read_buf` or `write_buf`: the actor ends with `:buf_bounds`, and in `main` it is the
+existing abort. The check is made before anything is allocated or written.
+
+### 12.2 Lists: loading
+
+A list's elements are packed into chunks of 16 data bytes, so one vector's worth of elements is exactly one chunk's
+worth of bytes. Two functions walk a list a vector at a time, and neither depends on how the list was built:
+
+- `load_list(xs)` is the vector of the first `lanes` elements of `xs`. Lane 0 is the first element. A lane past the
+  end of the list is 0; the empty list gives the zero vector.
+- `drop_list(xs)` is `xs` without its first `lanes` elements, and the empty list when `xs` has that many or fewer.
+
+Both are O(1). A loop that loads and drops walks the list in time proportional to its length; `length(xs)` says
+how many of the last vector's lanes are elements. Loading by element index was not chosen: a list is reached from
+its head, so a load at index `i` walks `i / lanes` chunks and a loop over it is quadratic.
+
+How it works. A list handle is (length, first chunk, cursor): the cursor is the byte offset of the first element in
+the first chunk. Only the first chunk may start late (a list built by `prepend`, or by `map`), and only the last may
+end early (a list built by `filter`, `fast_filter` or `to_list`). The first 16 bytes of the list therefore lie in at
+most two chunks: bytes `cursor` to 15 of the first, then bytes 0 to `cursor - 1` of the second. `load_list` reads the
+16 data bytes of the first chunk and, when there is one, of the second, and nothing else: never a chunk's link words
+and never past a chunk. `drop_list` makes a new 32-byte handle: the length less `lanes`, the next chunk, and the same
+cursor (16 bytes further on is the same offset in the next chunk). It shares the chunks with `xs` as a tail does and
+writes nothing of `xs`, so `xs` is unchanged. A later `prepend` to the dropped list does not write into the shared
+chunk: the chunk's claim word is not the dropped list's cursor unless the cursor is 0, and at cursor 0 there is no
+free slot.
+
+Worked example: `xs = [1, 2, 3, 4, 5]` of `int32`, built by five prepends (5 first). A chunk holds four elements and
+is filled from the back. The first four prepends fill chunk B: 5 at bytes 12 to 15, then 4, 3 and 2 down to byte 0.
+The fifth prepend (1) starts chunk A, at bytes 12 to 15, with B as its next chunk. The handle is (5, A, 12).
+
+| Call | What is read | Result |
+| --- | --- | --- |
+| `load_list(xs)` | A's bytes 12 to 15 (1), then B's bytes 0 to 11 (2, 3, 4) | (1, 2, 3, 4) |
+| `drop_list(xs)` | nothing but the handle and A's link | the handle (1, B, 12) |
+| `load_list(drop_list(xs))` | B's bytes 12 to 15 (5); the list ends there | (5, 0, 0, 0) |
+| `drop_list(drop_list(xs))` | | the empty list |
+
+The same five elements in a list made by `filter` or `to_list` lie as chunk A = 1, 2, 3, 4 and chunk B = 5 at bytes 0
+to 3, with the handle (5, A, 0). The four calls give the same four results.
+
+### 12.3 Lists: building
+
+`to_list(b, n)` is a new list of the first `n` elements of the buffer or view `b`. `n` must not exceed the element
+count of `b` (the out-of-range path of §12.1; a negative `n` is refused by the same unsigned compare); `n = 0` is the
+empty list. The list is new memory, a frame allocation of the function that calls `to_list` like every list result,
+and it shares nothing with `b`: writing `b` afterwards does not change the list. So a program fills a list with vector
+results by storing the results into a buffer with `store_buffer` and calling `to_list` once.
+
+The result is one frame block: a 32-byte handle and one 32-byte chunk per 16 bytes of elements, as `fast_map` and
+`fast_filter` make their results. It is filled from byte 0 of its first chunk (cursor 0), so only its last chunk may
+be partly filled. Each whole chunk is one vector load from the buffer and one store. The bytes of a last partial
+chunk are moved one at a time into a zeroed chunk, so nothing past element `n - 1` of the buffer is read.
+
+### 12.4 Why a buffer and `to_list`, and not a builder or a mapping function
+
+Three forms were weighed for filling a list.
+
+- A builder value (`new`, `append` a vector, `finish`). A list under construction is mutable memory. The existing
+  `map` builds its result that way, but privately: its loop is generated by the compiler, the unfinished list never
+  escapes, and the emitters exempt that loop from the frame reclaim of loops and never copy the unfinished list
+  (on the ESP32-S3 its unused chunks hang off it by a private chain that a copy would lose). A builder in a
+  program's hands is filled in a loop, and a loop in Silica is a function calling itself, so the builder is passed,
+  returned and evacuated between frames as a value of its type. Typed as a list it would be copied as the list of
+  what is stored so far, losing the room for the rest; typed as a word its frame block would be released under it.
+  It cannot be made sound without a new kind of value in every runtime's copier, so it is not offered.
+- A function that maps a list through a program function from vector to vector. That is a higher-order builtin:
+  the lowering would call a program function, with a 16-byte argument and result, once per chunk from inside a
+  prim. It needs the whole call convention (result buffer, adoption, evacuation) inside the prim's code in each
+  emitter. Heavier, and `fast_map` already covers the lane-pure case without a call.
+- A buffer and `to_list` (chosen). A buffer is the language's mutable memory already, with its effect, its bounds
+  check and its failure reason. Vector results are stored into it, and one function makes a list of it. Nothing
+  visible as a list is ever written, and nothing new has to be copied or reclaimed. The cost is one pass of 16-byte
+  moves at the end.
+
+### 12.5 What is emitted
+
+Register discipline is that of §8: operands are evaluated into X9 one at a time and parked; the bounds check is made
+before the allocation; vector registers are loaded only after it.
+
+| Function | NEON | SSE2 | PIE |
+| --- | --- | --- | --- |
+| `load_buffer` | bounds check; 16-byte block; `LDR Q16, [b + i * size]`; `STR Q16` to the block | bounds check; block; `movdqu xmm8, [r10 + r11*size]`; `movdqu` to the block | bounds check; block; the 16 bytes moved to the block in units of the lane width |
+| `store_buffer` | bounds check; `LDR Q16` from the value's block; `STR Q16, [b + i * size]` | bounds check; `movdqu` from the block; `movdqu [r13 + r10*size], xmm8` | bounds check; the 16 bytes moved from the block in units of the lane width |
+| `load_list` | a 48-byte block whose middle 16 bytes are the value: zeros stored; the first chunk's data (`LDR Q`) stored at value minus cursor; the second chunk's data stored 16 bytes after that; zeros stored from the list's last byte when the list is shorter than a vector | the same with `movdqu` and `pxor` | a zeroed 16-byte block; the bytes the first chunk holds from the cursor on, then the bytes still wanted from the second chunk, moved a byte at a time |
+| `drop_list` | no vector instruction: a 32-byte handle (length less lanes, next chunk, cursor) | the same | the same |
+| `to_list` | bounds check; one frame block; per whole chunk `LDR Q16, [b], #16` and `STR Q16` to the chunk; last partial chunk byte by byte into a zeroed chunk; chunks linked as they are filled | the same with `movdqu` | the same block; per whole chunk 16 bytes moved in units of the lane width; last partial chunk byte by byte |
+
+NEON's `LDR Q`/`STR Q` and SSE2's `movdqu` take any address, so no alignment is assumed anywhere on those targets.
+The three stores of `load_list` overlap on purpose: each is a whole 16-byte store, and the 48-byte block gives every
+one of them room whatever the cursor is, so the load has no loop and no byte moves.
+
+PIE alignment. The chip's 128-bit load (`EE.VLD.128.IP`) and store (`EE.VST.128.IP`) force the address down to a
+16-byte boundary, and its unaligned load sequence reads the two aligned blocks around the address, which may lie
+outside the buffer. Neither an element of a buffer nor a position in a list is 16-byte aligned by construction. A
+vector value is 16 bytes of memory in this version, so on the ESP32-S3 a load from a buffer or list and a store to a
+buffer are moves between the two memories, in units of the lane width (`l32i`/`s32i`, `l16ui`/`s16i`, `l8ui`/`s8i`: an
+element is aligned to its own size), or a byte at a time where a list position may be at any byte. No 128-bit load
+or store is emitted on an address that may be unaligned; the only 128-bit store emitted remains the one to a result
+block, which is a frame allocation and 16-byte aligned. The vector instructions then work on the loaded value as
+every other `pie_` function does. Using the aligned instructions where the address is tested and found aligned is
+listed in §10.
+
+### 12.6 Examples
+
+These are written to the surface as this note defines it and have not been through a compiler. `n` is a multiple of
+the lane count in the buffer examples; a remainder is handled by the scalar built-ins.
+
+Summing a buffer with vector adds:
+
+```
+fn sum_from(b: buf(L, normal, int32, N), i: int64, n: int64, acc: neon_int32x4) -> neon_int32x4 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            next: neon_int32x4 <- sequence proc[mem(normal)]
+                v: neon_int32x4 <- neon_load_buffer_int32x4(b, i)
+            produces
+                pure neon_add_int32x4(acc, v)
+            end;
+            sum_from(b, i + 4, n, next)
+        }
+    }
+}
+
+fn sum(b: buf(L, normal, int32, N), n: int64) -> int32 {
+    s: neon_int32x4 <- sum_from(b, 0, n, neon_broadcast_int32x4(0));
+    neon_extract_int32x4(s, 0) + neon_extract_int32x4(s, 1) + neon_extract_int32x4(s, 2) + neon_extract_int32x4(s, 3)
+}
+```
+
+Adding two buffers into a third:
+
+```
+fn add_into(a: buf(L, normal, int32, N), b: buf(L, normal, int32, N), out: buf(L, normal, int32, N), i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> {
+            _: atom <- sequence proc[mem(normal)]
+                va: neon_int32x4 <- neon_load_buffer_int32x4(a, i);
+                vb: neon_int32x4 <- neon_load_buffer_int32x4(b, i);
+                done: atom <- neon_store_buffer_int32x4(out, i, neon_add_int32x4(va, vb))
+            produces
+                pure done
+            end;
+            add_into(a, b, out, i + 4, n)
+        }
+    }
+}
+```
+
+Mapping a list to a new list (every element doubled). `out` has room for the list's length rounded up to a whole
+vector; the lanes past the end of the list are zeros from `load_list` and are not taken by `to_list`:
+
+```
+fn double_into(xs: List[int32, mem(normal)], out: buf(L, normal, int32, N), i: int64) -> int64 {
+    case xs.is_nil of {
+        true -> i;
+        false -> {
+            rest: List[int32, mem(normal)] <- sequence proc[mem(normal)]
+                v: neon_int32x4 <- neon_load_list_int32x4(xs);
+                _: atom <- neon_store_buffer_int32x4(out, i, neon_add_int32x4(v, v));
+                r: List[int32, mem(normal)] <- neon_drop_list_int32x4(xs)
+            produces
+                pure r
+            end;
+            double_into(rest, out, i + 4)
+        }
+    }
+}
+
+fn doubled(xs: List[int32, mem(normal)], out: buf(L, normal, int32, N)) -> List[int32, mem(normal)] {
+    sequence proc[mem(normal)]
+        n: int64 <- length[int32, mem(normal)](xs);
+        _: int64 <- double_into(xs, out, 0);
+        ys: List[int32, mem(normal)] <- neon_to_list_int32x4(out, n)
+    produces
+        pure ys
+    end
+}
+```
+
+## 13. A vector inside another type
+
+| Where | State | Why |
+| --- | --- | --- |
+| The element type of a list (`List[neon_int32x4, mem(S)]`) | Refused on purpose, E2228 | A list holds a tuple or record element as one pointer per element, so it would be a list of pointers to 16-byte blocks and not packed lanes. The packed form is a list of the lane type, loaded and stored a vector at a time (§12). The message says so and names the `load_list` function to use. |
+| A tuple element, a record field (nested too), and so actor state and a message | Not yet implemented, E2228 | See below. |
+| A variant of a sum type | Not offered in this version, E2228 | It does not fall out of the tuple and record work: a sum's layout is decided by its variants' shapes. |
+| A function type (a function value that takes or returns a vector) | Not offered in this version, E2228 | The call through a function value takes its convention from the type text. |
+
+What a vector in a tuple or record needs, as far as it was established by reading (2026-12-26). It was not implemented
+in this pass, because the remaining unknowns produce wrong memory layouts rather than compile errors and could not be
+closed without building.
+
+- In the emitters a tuple element and a record field are one word each, and a nested tuple is held as a pointer to
+  it. After the lowering a vector element is exactly a nested pair, and the lowering pass already rewrites a vector
+  name wherever it stands inside a type text (it works by whole names), so the emitters would see a consistent type.
+- The open part is the SIR generator, which decides shapes from type text while the type is still the vector's name:
+  tuple decomposition (`tuple_decompose` writes the type of a nested tuple element with an extra pair of
+  parentheses, which a vector name would not get), tuple-pattern bindings, the `(`-prefixed tests in
+  `terms_sequence_lowering`, `terms_tuple_lowering`, `terms_case_lowering` and `terms_helpers`. Each must treat a
+  vector name as it treats a nested pair, or the lowering must run before SIR generation, in which case the type
+  texts SIR generation takes from other units' declarations and from its own inference must be lowered at the same
+  point, and E2228 must move in front of it.
+- Messages and actor state copy a value by its type text, so a nested pair is copied by value; that part follows
+  once the type text is right. It was not verified in the runtimes' copiers.
+- Transports: a vector type belongs to one chip family, so a message type that contains one must be refused where
+  a message can cross to another machine (carrier links and wire formats). Not written.
+- Equality: `==` on a tuple or record that contains a vector should be refused with a clear message, as `==` on a
+  vector has no instruction; `equal` and `extract` compare lanes. Not written.

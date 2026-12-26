@@ -44,6 +44,8 @@ use transport_calls;
 use transport_types;
 use overflow_arith_builtins;
 use direct_vector_builtins;
+use type_checker_memory_regions;
+use type_checker_lists;
 
 export is_transport_builtin_name/1;
 export check_transport_builtin/6;
@@ -101,7 +103,11 @@ fn check_transport_builtin(expr: { nodes: List[{ kind: int64, value: string, nam
             // integer type and the argument were untyped: byte_at is int64, bytes_of takes List[int64].
             is_byte_builtin: boolean <- name == "byte_at" or name == "bytes_of";
             typed_ok: boolean <- is_byte_builtin and typed_bytes_allowed(type_checker_expressions_helpers@expr_loc(expr), context);
-            inferred_first: string <- case is_ct or is_byte_builtin of {
+            // A direct vector memory function (load_buffer, store_buffer, load_list, drop_list, to_list)
+            // is typed by its memory operand, the first argument: a buffer, a view or a list whose
+            // element type is the lane type of the name.
+            is_vm: boolean <- length_bytes(direct_vector_builtins@direct_vector_memory_operand(name)) > 0;
+            inferred_first: string <- case is_ct or is_byte_builtin or is_vm of {
                 true -> type_checker_tuple_decompose_helpers@infer_expr_type(type_checker_expressions_helpers@expr_child_inner(expr), context);
                 false -> ""
             };
@@ -109,8 +115,15 @@ fn check_transport_builtin(expr: { nodes: List[{ kind: int64, value: string, nam
                 true -> transport_calls@con_time_operand_type(name, type_checker_expressions_helpers@expect_surf(context, expected_type), inferred_first);
                 false -> case is_byte_builtin of {
                     true -> transport_calls@con_time_operand_type(name, "", "");
-                    false -> ""
+                    false -> case is_vm of {
+                        true -> inferred_first;
+                        false -> ""
+                    }
                 }
+            };
+            vm_problem: string <- case is_vm of {
+                true -> vector_memory_problem(name, operand_type);
+                false -> ""
             };
             // bytes_of over a list of a narrow or unsigned integer type outside a wire module.
             untyped_list: string <- transport_calls@con_time_operand_type("bytes_of", "", "");
@@ -123,12 +136,18 @@ fn check_transport_builtin(expr: { nodes: List[{ kind: int64, value: string, nam
                 false -> case is_ct and transport_calls@is_con_time_operand_type(operand_type) == false of {
                 true -> type_checker_core@type_check_err("E2003", type_checker_expressions_helpers@expr_loc(expr), concat(concat(name, " works on uint8, uint16, uint32 or uint64 values, every operand and the result of one type; got "), case length_bytes(operand_type) == 0 of { true -> "an expression whose type is not inferred (bind the result to a typed name)"; false -> operand_type }), "sect7.3.2");
                 false -> {
-                    args_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- check_args_from(expr, 1, n, operand_type, context, world, check_surface);
+                    args_r: { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } <- case length_bytes(vm_problem) > 0 of {
+                        true -> type_checker_core@type_check_err("E2003", type_checker_expressions_helpers@expr_loc(expr), vm_problem, arity_sect);
+                        false -> check_args_from(expr, 1, n, operand_type, context, world, check_surface)
+                    };
                     case args_r.is_ok of {
                         false -> args_r;
                         true -> {
-                            rt: string <- transport_calls@transport_result_type(name, operand_type);
                             surf: string <- type_checker_expressions_helpers@expect_surf(context, expected_type);
+                            rt: string <- case is_vm of {
+                                true -> vector_memory_result(name, operand_type, surf);
+                                false -> transport_calls@transport_result_type(name, operand_type)
+                            };
                             case surf == rt or surf == "discard" of {
                                 true -> type_checker_core@type_check_ok();
                                 false -> type_checker_core@type_check_err("E2003", type_checker_expressions_helpers@expr_loc(expr), concat(concat(concat(name, " returns "), rt), concat(", got expected type ", surf)), arity_sect)
@@ -140,6 +159,51 @@ fn check_transport_builtin(expr: { nodes: List[{ kind: int64, value: string, nam
             }
         }
     }
+    }
+}
+
+// The memory operand of a direct vector memory function (direct_vector_builtins): "" when its type is
+// one the function takes, else the E2003 message. The element type must be the lane type of the
+// name, exactly: nothing is converted. A buffer of the atomic or device space is refused: those
+// spaces have access rules of their own (barriers, register access) that a 16-byte access does not keep.
+fn vector_memory_problem(name: string, operand_type: string) -> string {
+    lane: string <- direct_vector_builtins@direct_vector_lane_type(name);
+    shown: string <- case length_bytes(operand_type) == 0 of {
+        true -> "an expression whose type is not inferred (bind it to a typed name)";
+        false -> operand_type
+    };
+    case direct_vector_builtins@direct_vector_memory_operand(name) == "list" of {
+        true -> case type_checker_lists@types_equal_strip(type_checker_lists@list_element_type_from_list_type(operand_type), lane) of {
+            true -> "";
+            false -> concat(concat(concat(concat(name, " takes a List["), lane), ", mem(S)]: the element type is the lane type, exactly; got "), shown)
+        };
+        false -> {
+            from_buf: string <- type_checker_memory_regions@extract_element_type_from_buf(operand_type);
+            elem: string <- case length_bytes(from_buf) == 0 of {
+                true -> type_checker_memory_regions@extract_element_type_from_view(operand_type);
+                false -> from_buf
+            };
+            case type_checker_lists@types_equal_strip(elem, lane) of {
+                false -> concat(concat(concat(concat(name, " takes a buf or a buf_view of "), lane), " elements: the element type is the lane type, exactly; got "), shown);
+                true -> {
+                    space: string <- direct_vector_builtins@direct_vector_memory_space(operand_type);
+                    case space == "atomic" or space == "device" of {
+                        true -> concat(concat(concat(name, " is not offered on a buffer of the "), space), " space in this version");
+                        false -> ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The result type of a direct vector memory function as the call's context writes it, when that is
+// the type the function makes (compared without regard to spaces in the text), else the type it makes.
+fn vector_memory_result(name: string, operand_type: string, surf: string) -> string {
+    made: string <- direct_vector_builtins@direct_vector_memory_result_type(name, operand_type);
+    case length_bytes(made) > 0 and type_checker_lists@types_equal_strip(surf, made) of {
+        true -> surf;
+        false -> made
     }
 }
 

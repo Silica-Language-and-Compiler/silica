@@ -28,6 +28,7 @@
 //                       Extensions (ESP32-S3_raw)
 //   <operation>  add subtract multiply and or xor not andnot equal greater min max
 //                saturating_add saturating_subtract select broadcast extract insert
+//                load_buffer store_buffer load_list drop_list to_list (the memory functions, below)
 //   <lanes>      <lane type>x<lane count>, 128 bits in all: int8x16 int16x8 int32x4 int64x2
 //                uint8x16 uint16x8 uint32x4 uint64x2 (pie: int8x16 int16x8 int32x4 only)
 //
@@ -77,6 +78,13 @@ export direct_vector_arg_count/1;
 export direct_vector_arg_type/2;
 export direct_vector_result_type/1;
 export direct_vector_takes_lane_index/1;
+export direct_vector_memory_operand/1;
+export direct_vector_lane_shift/1;
+export direct_vector_memory_space/1;
+export direct_vector_memory_element_type/1;
+export direct_vector_memory_operand_text/3;
+export direct_vector_memory_arg_type/1;
+export direct_vector_memory_result_type/2;
 export direct_vector_lane_index_ok/2;
 export direct_vector_lane_index/1;
 export direct_vector_lane_bytes/1;
@@ -88,6 +96,9 @@ export direct_vector_lowered_type/0;
 export is_direct_vector_type/1;
 export type_text_mentions_vector/1;
 export vector_type_in_text/1;
+export vector_is_list_element_in_text/1;
+export vector_type_lane_type/1;
+export vector_type_load_list_function/1;
 export lower_type_text/1;
 
 fn name_has_prefix(name: string, prefix: string) -> boolean {
@@ -138,6 +149,11 @@ fn operation_word_at(i: int64) -> string {
         15 -> "broadcast";
         16 -> "extract";
         17 -> "insert";
+        18 -> "load_buffer";
+        19 -> "store_buffer";
+        20 -> "load_list";
+        21 -> "drop_list";
+        22 -> "to_list";
         _: int64 -> ""
     }
 }
@@ -224,6 +240,11 @@ fn sse2_has(op: string, lanes: string) -> boolean {
         "broadcast" -> true;
         "extract" -> true;
         "insert" -> true;
+        "load_buffer" -> true;
+        "store_buffer" -> true;
+        "load_list" -> true;
+        "drop_list" -> true;
+        "to_list" -> true;
         "multiply" -> lane_bits_of_lanes(lanes) == 16;
         "equal" -> lane_bits_of_lanes(lanes) < 64;
         "greater" -> lanes == "int8x16" or lanes == "int16x8" or lanes == "int32x4";
@@ -380,13 +401,32 @@ fn direct_vector_arg_count(name: string) -> int64 {
         "broadcast" -> 1;
         "select" -> 3;
         "insert" -> 3;
+        "store_buffer" -> 3;
+        "load_list" -> 1;
+        "drop_list" -> 1;
         _: string -> 2
     }
 }
 
-// The surface type of the i-th argument (1-based).
+// The surface type of the i-th argument (1-based). "" for the memory operand of a memory function
+// (its first argument: a buffer, a view or a list), whose type is the argument's own.
 fn direct_vector_arg_type(name: string, i: int64) -> string {
     case direct_vector_operation(name) of {
+        "load_buffer" -> case i == 2 of {
+            true -> "int64";
+            false -> ""
+        };
+        "store_buffer" -> case i of {
+            2 -> "int64";
+            3 -> direct_vector_type(name);
+            _: int64 -> ""
+        };
+        "load_list" -> "";
+        "drop_list" -> "";
+        "to_list" -> case i == 2 of {
+            true -> "int64";
+            false -> ""
+        };
         "broadcast" -> direct_vector_lane_type(name);
         "extract" -> case i == 2 of {
             true -> "int64";
@@ -401,10 +441,213 @@ fn direct_vector_arg_type(name: string, i: int64) -> string {
     }
 }
 
+// "" for drop_list and to_list, whose result is a list type that depends on the memory operand
+// (direct_vector_memory_result_type).
 fn direct_vector_result_type(name: string) -> string {
-    case direct_vector_operation(name) == "extract" of {
-        true -> direct_vector_lane_type(name);
-        false -> direct_vector_type(name)
+    case direct_vector_operation(name) of {
+        "extract" -> direct_vector_lane_type(name);
+        "store_buffer" -> "atom";
+        "drop_list" -> "";
+        "to_list" -> "";
+        _: string -> direct_vector_type(name)
+    }
+}
+
+// ---- the memory functions ---------------------------------------------------------------------------
+//
+//   <set>_load_buffer_<lanes>(b, i)       the vector of elements i .. i + count - 1 of the buffer or view b
+//   <set>_store_buffer_<lanes>(b, i, v)   the lanes of v stored to elements i .. i + count - 1 of b
+//   <set>_load_list_<lanes>(xs)           the vector of the first count elements of the list xs; a lane
+//                                         past the end of the list is 0
+//   <set>_drop_list_<lanes>(xs)           xs without its first count elements (the empty list when it
+//                                         has count elements or fewer)
+//   <set>_to_list_<lanes>(b, n)           a new list of the first n elements of the buffer or view b
+// The element type of the buffer, view or list is exactly the lane type of the name.
+
+// "buffer" (the first argument is a buf or a buf_view), "list" (it is a List), "" for every other name.
+fn direct_vector_memory_operand(name: string) -> string {
+    case direct_vector_operation(name) of {
+        "load_buffer" -> "buffer";
+        "store_buffer" -> "buffer";
+        "to_list" -> "buffer";
+        "load_list" -> "list";
+        "drop_list" -> "list";
+        _: string -> ""
+    }
+}
+
+// The shift that turns an element index into a byte offset: 0, 1, 2 or 3.
+fn direct_vector_lane_shift(name: string) -> int64 {
+    case direct_vector_lane_bits(name) of {
+        8 -> 0;
+        16 -> 1;
+        32 -> 2;
+        _: int64 -> 3
+    }
+}
+
+fn trim_leading(s: string) -> string {
+    case length_bytes(s) > 0 and substring(s, 0, 1) == " " of {
+        true -> trim_leading(substring(s, 1, length_bytes(s)));
+        false -> s
+    }
+}
+
+fn trim_trailing(s: string) -> string {
+    case length_bytes(s) > 0 and substring(s, length_bytes(s) - 1, length_bytes(s)) == " " of {
+        true -> trim_trailing(substring(s, 0, length_bytes(s) - 1));
+        false -> s
+    }
+}
+
+fn trim_text(s: string) -> string {
+    trim_trailing(trim_leading(s))
+}
+
+// The index of the first "(" or "[" of a type text, its length when it has none.
+fn type_open_index(t: string, i: int64) -> int64 {
+    case i >= length_bytes(t) of {
+        true -> i;
+        false -> case substring(t, i, i + 1) == "(" or substring(t, i, i + 1) == "[" of {
+            true -> i;
+            false -> type_open_index(t, i + 1)
+        }
+    }
+}
+
+// The word in front of a type's parameters: "buf", "buf_view", "List", "region", "mem".
+fn type_head(t: string) -> string {
+    trim_text(substring(t, 0, type_open_index(t, 0)))
+}
+
+// The text between a type's first bracket and its last character, "" when it has no parameters.
+fn type_inner(t0: string) -> string {
+    t: string <- trim_text(t0);
+    open: int64 <- type_open_index(t, 0);
+    case open + 1 >= length_bytes(t) of {
+        true -> "";
+        false -> substring(t, open + 1, length_bytes(t) - 1)
+    }
+}
+
+fn is_open_bracket(c: string) -> boolean {
+    c == "(" or c == "[" or c == "{"
+}
+
+fn is_close_bracket(c: string) -> boolean {
+    c == ")" or c == "]" or c == "}"
+}
+
+// Parameter k (from 0) of a parameter text, split at its commas outside brackets; "" when there is none.
+fn param_from(inner: string, i: int64, depth: int64, start: int64, k: int64) -> string {
+    case i >= length_bytes(inner) of {
+        true -> case k == 0 of {
+            true -> trim_text(substring(inner, start, length_bytes(inner)));
+            false -> ""
+        };
+        false -> case is_open_bracket(substring(inner, i, i + 1)) of {
+            true -> param_from(inner, i + 1, depth + 1, start, k);
+            false -> case is_close_bracket(substring(inner, i, i + 1)) of {
+                true -> param_from(inner, i + 1, depth - 1, start, k);
+                false -> case substring(inner, i, i + 1) == "," and depth == 0 of {
+                    false -> param_from(inner, i + 1, depth, start, k);
+                    true -> case k == 0 of {
+                        true -> trim_text(substring(inner, start, i));
+                        false -> param_from(inner, i + 1, depth, i + 1, k - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn type_param(t: string, k: int64) -> string {
+    param_from(type_inner(t), 0, 0, 0, k)
+}
+
+// A space written mem(S) is S; a bare space stays as it is.
+fn unwrap_mem(space: string) -> string {
+    case type_head(space) == "mem" and length_bytes(type_inner(space)) > 0 of {
+        true -> trim_text(type_inner(space));
+        false -> space
+    }
+}
+
+// The memory space named by a buffer, view, list or region type text: S of buf(L, S, T, N),
+// buf_view(L, S, T, N), List[T, mem(S)] and region(L, S); "" for any other text.
+fn direct_vector_memory_space(t: string) -> string {
+    case type_head(t) of {
+        "buf" -> type_param(t, 1);
+        "buf_view" -> type_param(t, 1);
+        "region" -> type_param(t, 1);
+        "List" -> unwrap_mem(type_param(t, 1));
+        _: string -> ""
+    }
+}
+
+// The element type named by a buffer, view or list type text, "" for any other text.
+fn direct_vector_memory_element_type(t: string) -> string {
+    case type_head(t) of {
+        "buf" -> type_param(t, 2);
+        "buf_view" -> type_param(t, 2);
+        "List" -> type_param(t, 0);
+        _: string -> ""
+    }
+}
+
+// The list type to_list makes from a buffer or view type: List[<lane type>, mem(<the buffer's space>)].
+fn list_type_of_buffer(name: string, buffer_type: string) -> string {
+    space: string <- direct_vector_memory_space(buffer_type);
+    case length_bytes(space) == 0 of {
+        true -> "";
+        false -> concat(concat(concat(concat("List[", direct_vector_lane_type(name)), ", mem("), space), ")]")
+    }
+}
+
+// What the SIR lowering carries as the "operand type" of a memory function (transport_calls
+// con_time_operand_type): the type of the memory operand. For to_list the result type the context
+// expects goes in front of it, a line break between the two, when the context names a list type.
+fn direct_vector_memory_operand_text(name: string, expected_type: string, operand_type: string) -> string {
+    case direct_vector_operation(name) == "to_list" and type_head(expected_type) == "List" of {
+        true -> concat(concat(expected_type, "\n"), operand_type);
+        false -> operand_type
+    }
+}
+
+fn line_break_index(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0 - 1;
+        false -> case substring(s, i, i + 1) == "\n" of {
+            true -> i;
+            false -> line_break_index(s, i + 1)
+        }
+    }
+}
+
+// The type of the memory operand itself, from the text above.
+fn direct_vector_memory_arg_type(operand_text: string) -> string {
+    b: int64 <- line_break_index(operand_text, 0);
+    case b < 0 of {
+        true -> operand_text;
+        false -> substring(operand_text, b + 1, length_bytes(operand_text))
+    }
+}
+
+// The result type of a memory function, from the text above: the vector type for the loads, atom
+// for store_buffer, the operand's own list type for drop_list, and for to_list the list type the
+// context expects, else the list type of the buffer's element type and space. "" when the operand's
+// type is not known.
+fn direct_vector_memory_result_type(name: string, operand_text: string) -> string {
+    case direct_vector_operation(name) of {
+        "drop_list" -> direct_vector_memory_arg_type(operand_text);
+        "to_list" -> {
+            b: int64 <- line_break_index(operand_text, 0);
+            case b < 0 of {
+                true -> list_type_of_buffer(name, operand_text);
+                false -> substring(operand_text, 0, b)
+            }
+        };
+        _: string -> direct_vector_result_type(name)
     }
 }
 
@@ -566,6 +809,51 @@ fn vector_type_from(text: string, i: int64, n: int64) -> string {
             }
         }
     }
+}
+
+fn vector_index_from(text: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> 0 - 1;
+        false -> case is_identifier_char(substring(text, i, i + 1)) of {
+            false -> vector_index_from(text, i + 1, n);
+            true -> {
+                e: int64 <- identifier_end(text, i, n);
+                case is_direct_vector_type(substring(text, i, e)) and follows_colon(text, i) == false of {
+                    true -> i;
+                    false -> vector_index_from(text, e, n)
+                }
+            }
+        }
+    }
+}
+
+// The index of the last character before i that is not a blank, -1 when there is none.
+fn last_non_blank_before(text: string, i: int64) -> int64 {
+    case i <= 0 of {
+        true -> 0 - 1;
+        false -> case substring(text, i - 1, i) == " " of {
+            true -> last_non_blank_before(text, i - 1);
+            false -> i - 1
+        }
+    }
+}
+
+// True when the first vector type named in a type text is the element type of a list there:
+// "List[" stands right in front of it.
+fn vector_is_list_element_in_text(text: string) -> boolean {
+    i: int64 <- vector_index_from(text, 0, length_bytes(text));
+    j: int64 <- last_non_blank_before(text, i);
+    i >= 0 and j >= 4 and substring(text, j - 4, j + 1) == "List["
+}
+
+// The lane type of a vector type name: "int32" for neon_int32x4.
+fn vector_type_lane_type(type_name: string) -> string {
+    lane_type_of_lanes(name_rest(type_name))
+}
+
+// The function that loads a vector of this type from a list of its lane type: <set>_load_list_<lanes>.
+fn vector_type_load_list_function(type_name: string) -> string {
+    concat(concat(name_set(type_name), "_load_list_"), name_rest(type_name))
 }
 
 // The first vector type named in a type text (as a whole name), "" when it names none.
