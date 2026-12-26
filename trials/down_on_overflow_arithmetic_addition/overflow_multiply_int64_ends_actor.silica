@@ -1,0 +1,119 @@
+// overflow_multiply_int64_ends_actor: 4294967296 * 4294967296 does not fit int64.
+// The worker is a supervised child (restart :permanent). Message 0 takes the no-overflow path and replies 1 + state; message 1 reaches the
+// overflow, so the worker ends with (:explicit, :arithmetic_overflow) (failure report reason_tag 4) and its supervisor restarts it. The
+// crasher's call to the dead worker raises actor_not_found, which ends the crasher. After the restart the worker answers message 0 again
+// with the initial state (reply 101). The pattern is list_index_ends_actor of region_hazards_open_addition with the new reason.
+// Expected output (compared as a multiset: reports are asynchronous):
+//   101
+//   failure report: worker overflow       the worker ended with (:explicit, :arithmetic_overflow)
+//   failure report: crasher other reason  the crasher's call raises actor_not_found
+//   after restart
+//   101
+//   done
+//   0
+
+use Supervisor;
+
+impl OverflowMultiplyInt64EndsActorSup for Supervisor;
+
+fn good(a: int64, b: int64) -> boolean {
+    down_on_overflow_multiply_int64(a, b) == (9000000000)
+}
+
+fn bad(a: int64, b: int64) -> boolean {
+    down_on_overflow_multiply_int64(a, b) == 7
+}
+
+fn pick(i: int64) -> int64 {
+    case i == 0 of {
+        true -> case good(3000000000, 3) of { true -> 1; false -> 2 };
+        false -> case bad(4294967296, 4294967296) of { true -> 3; false -> 4 }
+    }
+}
+
+fn worker(msg: int64, state: int64) -> (:reply, int64, int64) {
+    (:reply, pick(msg) + state, state + 1)
+}
+
+fn init(initial_state: int64) -> (
+    { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 },
+    List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)]
+) {
+    sequence proc[mem(normal)]
+        flags: { strategy: :one_for_one | :one_for_all | :rest_for_one, allowed_restart_count: int64, restarts_time_frame: int64 } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 3600 };
+        children: List[{ id: atom, agent_type: :worker | :supervisor, initial_state: int64, behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64), restart: :permanent | :temporary | :transient, shutdown: int64, flavor: :plain | :dangerous, state_policy: state_policy }, mem(normal)] <- [
+            { id: :om64_worker, agent_type: :worker, initial_state: initial_state, behavior: worker, restart: :permanent, shutdown: 0, flavor: :plain, state_policy: state_policy(:keep_state_area) }
+        ]
+    produces pure (flags, children) end
+}
+
+// Calls the worker with its message; when the worker ends before replying, the call raises actor_not_found and the crasher fails.
+fn crasher(msg: int64, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency]
+        _: int64 <- call_registered(:om64_worker, msg impl ActorMessage {})
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: actor_ref <- start_reporter(2);
+        _: supervisor_ref <- spawn_registered_supervisor(OverflowMultiplyInt64EndsActorSup, 100, :om64_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        r1: int64 <- call_registered(:om64_worker, 0 impl ActorMessage {});
+        print_int64(r1);
+        println("");
+        k: actor_ref <- spawn(0, crasher, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(k, 1 impl ActorMessage {});
+        _: int64 <- wait_for_exit();
+        println("after restart");
+        r2: int64 <- call_registered(:om64_worker, 0 impl ActorMessage {});
+        print_int64(r2);
+        println("");
+        println("done")
+    produces
+        pure 0
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// One line per report, naming the failed behaviour and whether its reason is (:explicit, :arithmetic_overflow); the state counts down from
+// the number of reports main waits for, and the last ends main's wait_for_exit() with cast_exit(0).
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        print(report_kind(report));
+        left: int64 <- state - 1;
+        _: boolean <- case left == 0 of {
+            true -> cast_exit(0);
+            false -> true
+        }
+    produces
+        pure (:no_reply, left)
+    end
+}
+
+fn report_who(report: string) -> string {
+    case contains(report, "_worker\n") of {
+        true -> "worker";
+        false -> case contains(report, "_crasher\n") of { true -> "crasher"; false -> "other" }
+    }
+}
+
+fn report_kind(report: string) -> string {
+    case contains(report, "(:explicit, :arithmetic_overflow)") of {
+        true -> concat(concat("failure report: ", report_who(report)), " overflow\n");
+        false -> concat(concat("failure report: ", report_who(report)), " other reason\n")
+    }
+}
+
+fn start_reporter(expected: int64) -> actor_ref {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(expected, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure reporter_ref
+    end
+}

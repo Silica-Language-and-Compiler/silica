@@ -214,6 +214,9 @@ silica_rt_registry_name_taken:
 // random_bytes found the RNG peripheral failing (rt_support.S silica_rt_random_bytes): (:explicit,
 // :entropy_unavailable) in an actor, the runtime abort of the call site in main.
     FAILURE_ENTRY silica_rt_entropy_failed, silica_registry_atom_entropy_unavailable, silica_rt_reason_entropy
+// down_on_overflow_<operation>_<type> (specification §7.3.3): the exact result does not fit the type.
+// (:explicit, :arithmetic_overflow) in an actor, the runtime abort of the call site in main.
+    FAILURE_ENTRY silica_rt_arithmetic_overflow, silica_registry_atom_arithmetic_overflow, silica_rt_reason_arithmetic_overflow
 
 // silica_rt_actor_unknown: the emitter's fallback name for a runtime prim it does not know
 // (prims_actors.silica); no emitted code reaches it. A runtime abort if anything ever does.
@@ -1697,6 +1700,9 @@ silica_registry_atom_buf_invalid:
     .word   -1
     .weak   silica_registry_atom_list_index
 silica_registry_atom_list_index:
+    .word   -1
+    .weak   silica_registry_atom_arithmetic_overflow
+silica_registry_atom_arithmetic_overflow:
     .word   -1
     .weak   silica_rt_atom_name_count
 silica_rt_atom_name_count:

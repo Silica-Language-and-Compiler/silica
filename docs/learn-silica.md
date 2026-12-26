@@ -117,6 +117,40 @@ Atoms are interned at compile time. Equality is identity. Use them as tags (`:ok
 
 Widths and literals: `[int64_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/int64_addition)`, `[boolean_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/boolean_addition)`, `[atoms_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/atoms_addition)`, `[string_addition](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/string_addition)`. Records: `[records_addition/01_basic_struct_creation.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/records_addition/01_basic_struct_creation.silica)`.
 
+### Arithmetic that must not wrap
+
+In Python an `int` never overflows. In Silica `+`, `-` and `*` **wrap**: a result that does not fit the type is cut to the width of the type, with no error and no warning.
+
+```silica
+a: int8 <- 127;
+b: int8 <- a + 1;       // -128: the sum wrapped
+```
+
+For a loop counter, a hash or a checksum that is what you want, and it is the fastest arithmetic there is. For a sensor reading, a total or a size it is a silent wrong answer, so Silica has two families of built-in functions that say what happens when the result does not fit. Both exist for each of the eight integer types, with the type as a suffix (`saturating_add_int16`, `down_on_overflow_multiply_uint64`), for add, subtract and multiply, and for negate on the signed types. Neither needs an effect, so both work in an ordinary function. They are implemented on this branch and not yet verified by trials.
+
+**`saturating_` gives the nearest value that fits.** A result that is too large becomes the type's largest value, one that is too small becomes its smallest (0 for an unsigned type). A sensor level that tops out is the usual use:
+
+```silica
+fn raise_level(level: int16, step: int16) -> int16 {
+    saturating_add_int16(level, step)
+}
+```
+
+`raise_level(32000, 1000)` is 32767, not -32536, and `raise_level(100, 200)` is 300.
+
+**`down_on_overflow_` ends the actor.** When the result fits it returns it. When it does not, the running actor ends with the reason `(:explicit, :arithmetic_overflow)`, which its supervisor, the FailureReporter and the report sink see. The supervisor decides: restart the actor, report it, or give up. A running total in an actor is the usual use:
+
+```silica
+fn tally(msg: int64, total: int64) -> (:reply, int64, int64) {
+    new_total: int64 <- down_on_overflow_add_int64(total, msg);
+    (:reply, new_total, new_total)
+}
+```
+
+If a message pushes `total` past the largest `int64`, no wrong total is ever stored or sent: the actor ends and its supervisor restarts it from its initial state (or does whatever its policy says). In `main`, which has no supervisor, the same overflow aborts the program with the message `arithmetic overflow` and exit status 71.
+
+How to choose is in the suggestions after `fast_map` below ("Choose what overflow does when you choose the type"). Two rules to remember here: neither family may be used inside a function passed to `fast_map`, `fast_filter` or `fast_reduce` (E4059) or in a `con_time_fn` (E4058), and both may be used in functions passed to `map`, `filter` and `reduce`, and in an `inline_fn`. If you would rather handle the overflow yourself, in place, `checked_int64_add(a, b)` returns `(boolean, int64)`: whether the sum fits and the sum. Specification section 7.3.3; trials `saturating_arithmetic_addition`, `down_on_overflow_arithmetic_addition` and `error_enforcement_addition/overflow_arithmetic_errors_trial`.
+
 ## 4. Functions, bindings, case
 
 A function is the unit of reuse. A binding gives a value a name for the rest of the scope. `case` is how you choose.
@@ -338,9 +372,19 @@ Like `fast_map`, `map` allocates its result, so the call sits in a `sequence pro
 
 The limits:
 
-- The type has to hold every intermediate result, not only the inputs and the outputs. `x * 3 + 7` on an `int8` list needs room for `x * 3` as well as the sum. Choose the type from the largest value any step produces; a value that does not fit the type is a wrong program, not a faster one. On the ESP32-S3 a signed result that does not fit is clamped to the type's largest or smallest value (the `int8` element from `100 + 100` is 127 there and -56 elsewhere), one more reason to choose a type that holds every value. Elsewhere, and in `map`, an element is stored at its type's width, so a result past the range of an 8- or 16-bit type is cut to that width when stored (a `uint8` `200 + 100` is stored as 44). Unsigned types give the same stored elements on every target. Specification section 5.6.4.
+- The type has to hold every intermediate result, not only the inputs and the outputs. `x * 3 + 7` on an `int8` list needs room for `x * 3` as well as the sum. Choose the type from the largest value any step produces; a value that does not fit the type is a wrong program, not a faster one. On the ESP32-S3 a signed result that does not fit is clamped to the type's largest or smallest value (the `int8` element from `100 + 100` is 127 there and -56 elsewhere), one more reason to choose a type that holds every value (or to pick `saturating_` or `down_on_overflow_` arithmetic on purpose, in `map`; see the suggestions below). Elsewhere, and in `map`, an element is stored at its type's width, so a result past the range of an 8- or 16-bit type is cut to that width when stored (a `uint8` `200 + 100` is stored as 44). Unsigned types give the same stored elements on every target. Specification section 5.6.4.
 - `fast_map` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for 64-bit or float lists and not for a 32-bit multiply; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit) and `x86_64-pc_uefi` (no lowering yet). Use `map` wherever it is rejected.
 - `fast_map` maps a list to a list of the same element type with a straight-line function: arithmetic (negation is `negate_<type>(x)`, for signed and float types only), comparisons, `case` on a boolean and calls to other such functions. The function must be visible at the call (a function literal, a function of the same module or an `inline_fn`). Anything else (another result type, a call to a builtin, integer `/` or `%`, recursion) needs `map`. An element type that is not an integer or a float is E2022 and a function that does not qualify is E4059.
+
+**Choose what overflow does when you choose the type.** A narrower type overflows sooner, so when you pick a narrow type for speed or memory, decide at the same time what an overflow should do. There are three choices (section 3, "Arithmetic that must not wrap"):
+
+- **Plain `+`, `-`, `*`** when the range is known to be safe: a loop counter bounded by a list length, bit manipulation, hashes and checksums where wrapping is the point. It is the fastest, and it is the only choice inside a function passed to `fast_map`, `fast_filter` or `fast_reduce`.
+- **`saturating_`** when "as large as it can be" is an acceptable answer: sensor readings, audio samples, brightness and volume levels, rate limits, progress counters shown to people. Be careful: a clamped total looks like a real number. Do not use it for values that are later compared for equality or summed as money or counts.
+- **`down_on_overflow_`** when a wrong number must never be stored or acted on: counts, totals, money, and sizes and offsets computed from outside input, and sequence numbers. The actor ends with `(:explicit, :arithmetic_overflow)` and its supervisor decides (restart, report). Put the arithmetic in an actor whose restart is meaningful, and keep state that must survive outside it (in another actor, or re-sent by the caller).
+
+If the program wants to handle the overflow itself, in place, use `checked_int64_add` or `checked_int64_mul`, which return a flag and the result.
+
+The guarantee has a cost: `saturating_` and `down_on_overflow_` take a few extra instructions per operation, and on the ESP32-S3 and the Nucleo the 64-bit multiplies are much slower because they use a division. Use them where the guarantee matters, not on every operation. Both families are implemented on this branch and not yet verified by trials.
 
 Working programs: `[list_fast_map_int32_mul_add.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_int32_mul_add.silica)`, `[list_fast_map_select.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_select.silica)`, `[list_map_int64_to_boolean.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_addition/list_map_int64_to_boolean.silica)`, `[list_map_chained_with_fast_map.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_map_chained_with_fast_map.silica)`. Rules: specification sections 5.6.4 and 5.6.5.
 

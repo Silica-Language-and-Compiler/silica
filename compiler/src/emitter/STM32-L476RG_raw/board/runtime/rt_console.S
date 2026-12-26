@@ -644,6 +644,9 @@ silica_rt_reason_entropy:
     .global silica_rt_reason_list_index
 silica_rt_reason_list_index:
     .asciz  "list index out of range"
+    .global silica_rt_reason_arithmetic_overflow
+silica_rt_reason_arithmetic_overflow:
+    .asciz  "arithmetic overflow"
     .global silica_rt_reason_out_of_memory
 silica_rt_reason_out_of_memory:
     .asciz  "out of memory"
