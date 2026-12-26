@@ -554,3 +554,140 @@ closed without building.
   a message can cross to another machine (carrier links and wire formats). Not written.
 - Equality: `==` on a tuple or record that contains a vector should be refused with a clear message, as `==` on a
   vector has no instruction; `equal` and `extract` compare lanes. Not written.
+
+## 14. Register forms: fused functions and whole-loop functions (designed 2026-12-26; not implemented)
+
+The value-producing functions of §5 and §12 hold every vector as 16 bytes of memory, so each one costs a load and a
+store beside its instruction. Two further kinds keep the lanes in vector registers. They are named differently, so the
+programmer picks. Nothing in this section is written in the compiler yet; §14.5 says what the implementation needs.
+
+| Kind | Use it when | Shape |
+| --- | --- | --- |
+| Value-producing (§5, §12) | a vector is needed as data: bound, passed, returned, inspected a lane at a time | `neon_add_int32x4(a, b)` |
+| Fused | one operation over memory, at chosen positions | `neon_add_buffers_int32x4(out, oi, a, ai, b, bi)` |
+| Whole-loop | speed over a block: a chain of operations on every vector of a buffer | `neon_map_buffer_int8x16(out, src, n, f)` |
+
+### 14.1 Fused functions
+
+`<set>_<operation>_buffers_<lanes>(out, oi, a, ai, b, bi)` for the two-operand operations the set has for that lane type
+(add, subtract, multiply, and, or, xor, andnot on SSE2, equal, greater, min, max, saturating_add, saturating_subtract),
+and `<set>_not_buffers_<lanes>(out, oi, a, ai)`. The inventory is exactly that of §5: a function exists where its
+value-producing twin exists. `out`, `a` and `b` are buffers or views whose element type is the lane type; the indexes
+are `int64`. The result is `atom`, as `write_buf`. Effect: `mem(S)` of each buffer's space. Atomic and device buffers
+are refused as in §12.
+
+Semantics: lanes of `a` from element `ai`, lanes of `b` from element `bi`, the one instruction, the result to `out` from
+element `oi`. All three ranges are checked (the rule of §12.1) before anything is written; a failure is the
+out-of-range path of `read_buf`. `out` may be `a` or `b`: both operands are loaded before the store, so any overlap,
+whole or partial, gives the result of the operands as they were.
+
+Emitted: the bounds checks; two loads into scratch vector registers (V16, V17; xmm8, xmm9; q1, q2); the instruction; one
+store. No frame allocation and no call, so nothing is live in a vector register across anything. On PIE the loads and
+the store are the lane-width moves of §12.5 between the buffers and a 16-byte aligned frame slot pair, unless all three
+addresses are tested and found 16-byte aligned, in which case `EE.VLD.128.IP` and `EE.VST.128.IP` are used.
+
+### 14.2 Whole-loop functions
+
+```
+<set>_map_buffer_<lanes>(out, src, n, f)        f: fn(v) -> vector          returns int64
+<set>_map2_buffer_<lanes>(out, a, b, n, f)      f: fn(x, y) -> vector       returns int64
+<set>_reduce_buffer_<lanes>(src, n, init, f)    f: fn(acc, v) -> vector     returns the vector
+```
+
+The loop is generated code: for each whole vector of the first `n` elements, the lanes are loaded into a register, the
+kernel `f` runs with every value in a vector register, and the result is stored (map, map2) or kept as the next `acc`
+(reduce). No Silica recursion, no frame block, no call inside the loop.
+
+- **Tail.** The loop processes `n / lanes` whole vectors and the function returns the number of elements processed,
+  `n - n % lanes`. The elements after that are neither read nor written. The caller finishes them with the scalar
+  built-ins, or with one more step at `n - lanes` when `n >= lanes`. This is exact, touches nothing outside the first
+  `n` elements, and never applies the kernel twice to an element. `reduce_buffer` returns the accumulator vector; the
+  processed count is `n - n % lanes` by the same rule.
+- **Bounds.** `0 <= n <= count` of every buffer, checked once before the loop, else the out-of-range path.
+- **Overlap.** `out` may be the same buffer or view as a source: each vector is loaded before it is stored at the same
+  index. Two different views of one buffer that overlap partly are refused at run time by the distance test `copy_buf`
+  already makes (the out-of-range path), because a later vector would read what an earlier one stored.
+- **Element types.** `out` and the sources have the lane type of the name. No function changes a lane type (a
+  comparison returns its operands' type), so the kernel's parameter and result types are the vector type of the name.
+- **Effects.** `mem(S)` of each buffer. Atomic and device buffers are refused.
+
+The kernel `f` must be visible where the function is called: a function literal, a function of the same module, or an
+`inline_fn` of another module, as `fast_map` requires. It may contain only:
+
+- its parameters;
+- direct vector functions of the same set and lane type that have two vector operands or one (`not`), applied to
+  parameters, constants and each other;
+- `select` on NEON;
+- constants: `<set>_broadcast_<lanes>(c)` where `c` is a literal, or a scalar parameter or binding of the enclosing
+  function (a captured scalar). Every constant is loaded into a register once, before the loop;
+- bindings of the above.
+
+Anything else is a compile error that names the operation and says what is allowed: a call that cannot be seen
+through, a scalar operation, a function of another set or lane type, a memory function, `extract`, `insert`, a
+captured vector (bind it outside and pass its lanes as a scalar constant, or use `reduce_buffer`'s `init`). The code is
+E4059, the code of `fast_map`'s kernel errors, with the wording
+`<function>: the kernel uses '<operation>', which is not allowed in a whole-loop kernel: a kernel is built from <set> vector functions of <lanes> on its parameters and on <set>_broadcast_<lanes> constants`.
+Each kernel step is the instruction the programmer named: `neon_add` is `ADD`, `neon_saturating_add` is `SQADD`,
+`sse2_min_uint8x16` is `PMINUB`, `pie_add` is `EE.VADDS`. Nothing is chosen by the compiler and nothing is synthesised.
+
+### 14.3 What the loop is
+
+Registers: the kernel is a postfix program over a register stack, as `fast_map`'s is (`sir_inline` `kern_*`), on V16 up
+(NEON), xmm8 up (SSE2: xmm8 to xmm15 are saved in a frame block before the loop and restored after it, as the
+`fast_map` lowering does), q1 up (PIE: q0 is the runtime's, and the depth limit is that of the `fast_map` lowering,
+with E2220 for a kernel too deep for the chip's registers). Constants take the registers above the stack limit.
+
+```
+    bounds checks, overlap test
+    constants into their registers
+    count = n / lanes;  if count = 0 goto done
+loop:
+    load 16 bytes of src (and of b) at the cursor
+    the kernel's instructions, in order
+    store 16 bytes to out at the cursor
+    advance the cursors; count - 1; if count != 0 goto loop
+done:
+    result = n - n % lanes
+```
+
+NEON uses `LDR Q` with post-index and `STR Q` with post-index; SSE2 `movdqu`. On PIE alignment is tested once before
+the loop: when every buffer address is 16-byte aligned (the element addresses then stay aligned, a vector being 16
+bytes), the loop uses `EE.VLD.128.IP` and `EE.VST.128.IP` with post-increment; otherwise it uses the lane-width moves
+of §12.5 through a 16-byte aligned frame slot. No aligned access is emitted on an address that was not tested.
+
+Projection for `x * 3 + 1` on `int8x16`, per 16 elements, NEON: `LDR Q` + `MUL` + `ADD` + `STR Q` + count and branch =
+6 instructions. `fast_map`'s loop for the same kernel does one load, the same two operations and one store per chunk,
+plus the chunk link, claim and cursor bookkeeping of a list (about 10 more instructions per chunk and a 32-byte chunk
+per 16 elements). The buffer loop should therefore run at roughly the memory-bandwidth limit for large buffers, with
+half the memory traffic of the list form. This is a projection from the designed loop, not a measurement.
+
+### 14.4 Example, in the buffer syntax the trials use
+
+```
+fn times3_plus1(n: int64, src_pair: (region(LM, normal), buf(LM, normal, int8, n)), out_pair: (region(LM, normal), buf(LM, normal, int8, n))) -> int64 {
+    (_: region(LM, normal), src: buf(LM, normal, int8, n)) <- src_pair;
+    (_: region(LM, normal), out: buf(LM, normal, int8, n)) <- out_pair;
+    sequence proc[mem(normal)]
+        done: int64 <- neon_map_buffer_int8x16(out, src, n, fn(v: neon_int8x16) -> neon_int8x16 {
+            neon_add_int8x16(neon_multiply_int8x16(v, neon_broadcast_int8x16(3)), neon_broadcast_int8x16(1))
+        })
+    produces
+        pure done
+    end
+}
+```
+
+The caller finishes elements `done` to `n - 1` with `read_buf` and `write_buf`.
+
+### 14.5 What the implementation needs
+
+- The builtin machinery these functions share with the saturating builtins takes at most three arguments. The fused
+  functions take four or six and the whole-loop functions four or five, one of them a function. They need their own
+  call checking and lowering (as `fast_map` has in the list primitives), not the three-argument path.
+- The kernel pass: a sibling of `sir_inline`'s map-kernel pass that sees through the visible function and writes a
+  postfix kernel whose tokens are the vector functions' own names, constants as `c<lexeme>` or as captured-scalar
+  slots, and rejects everything else with E4059.
+- Each lowering emitter: the loop of §14.3 with a token-to-instruction step that reuses the first slice's
+  `binary_instruction` tables, and the fused sequences of §14.1.
+- The effect rule: `mem(S)` of every buffer argument, not only the first (`copy_buf` has the two-buffer form).
+- E2220 for a target without the set is unchanged: the prim carries the function's name.
