@@ -63,7 +63,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | --- | --- | --- | --- |
 | [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
 | [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | 5 of 8 done |
-| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 11 of 12 done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | Done |
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
@@ -92,11 +92,10 @@ Chunks are not ranked; any can be taken up. The open work the roadmap records, m
 2. Close the ESP32-S3 board gap from chunk 2: decide on acquire mode 2 and add the missing board trial.
 3. Finish chunk 10: `panic`, `register` / `whereis` / `unregister`, the `shutdown` time limit, and the exit-report
    ordering race.
-4. Chunk 3: the closing audit against the specification (`map`, `fast_map`, `filter`, `fast_filter`, `reduce` and `fast_reduce` are delivered).
-5. Chunk 12: re-creation of composite foreign values.
-6. Chunk 9: many-connection and malformed-packet trials.
-7. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
-8. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64, and the chip-group
+4. Chunk 12: re-creation of composite foreign values.
+5. Chunk 9: many-connection and malformed-packet trials.
+6. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
+7. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64, and the chip-group
    compilers (see [Chip groups](#chip-groups)).
 
 ## Part 2: Detail for contributors
@@ -272,7 +271,7 @@ and `reduce`, with `fast_reduce`. `fast_map`, `fast_filter` and `fast_reduce` ch
 is the same on every target. Calling the vector instructions directly, by functions named for their instruction set, is
 [chunk 13](#chunk-13); `fast_map`, `fast_filter` and `fast_reduce` sit on the same instructions.
 
-**Status (2026-12-27).** Partly done. `map`, `fast_map`, `filter`, `fast_filter`, `reduce` and `fast_reduce` are delivered and available to programs; only the closing audit against the specification is open.
+**Status (2026-12-27).** Done. `map`, `fast_map`, `filter`, `fast_filter`, `reduce` and `fast_reduce` are delivered and available to programs, and the chunk is closed (2026-12-27).
 An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong when it was made: the builtins are called `map`,
 `filter` and `reduce`, not `list_map`, `list_filter` and `list_reduce`; `map` was delivered 2026-12-25, `filter` and `reduce` since.
 
@@ -303,7 +302,7 @@ An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong 
   targets as `fast_map` (NEON, SSE2, the ESP32-S3's vector instructions); the STM32 Nucleo rejects it with E2220 (no vector unit; not counted against closing the chunk). The trials are `list_reduce_*` in `trials/list_addition`, `trials/list_fast_reduce_addition`
   and `trials/list_fast_reduce_narrow_addition`; the compile-failure trials are `list_reduce_errors_trial`, `list_fast_reduce_errors_trial` and
   `fast_reduce_unsupported_target_trial` in `trials/error_enforcement_addition`. A function passed to `fast_map`, `fast_filter` or
-  `fast_reduce` may not call a `saturating_` or `down_on_overflow_` arithmetic function or a direct vector function (E4059); `map`, `filter` and `reduce` take them.
+  `fast_reduce` may not call a `saturating_` or `down_on_overflow_` arithmetic function (see [Overflow arithmetic](#overflow-arithmetic)) or a direct vector function (E4059); `map`, `filter` and `reduce` take them.
 - The UEFI target (`x86_64-pc_uefi`) lowers `fast_map`, `fast_filter` and `fast_reduce` with SSE2; they were rejected with E2220 there before. Proven in QEMU
   (2026-12-27): all the `fast_` list suites, the scalar `map`, `filter` and `reduce` suites and the overflow arithmetic suites pass on the UEFI target.
 - Trials: the `map` trials are `list_map_*` in `trials/list_addition`; the `fast_map` trials are in
@@ -330,15 +329,14 @@ An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong 
   element shapes: `list_of_function_values`, `list_map_function_value_elements`, `list_of_actor_refs`, `list_of_float16`,
   `list_of_char` and `list_of_unit`. A sum written tuple first, `(int64, int64) | :none`, is not a type (E2003).
 
-**Open work.**
-- The closing audit against the specification.
+**Open work.** None. The closing audit against the specification is done and the chunk is closed (2026-12-27).
 
 **Decided against (2026-12-26).** `fast_map` to a different element type. `fast_map[T, S]` returns the element type it
 is given: with no type conversions in the language, a function that runs on the vector unit could only pick between
 constants of the other type, and a list is to be given the right element type to begin with. `map[T, U, S]`, which
 applies any function, is the one to use for a result of another type.
 
-**Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3, and the closing audit against the specification is done.
+**Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3, and the closing audit against the specification is done. All of this is met (2026-12-27).
 
 **Documents.** [list_implementation_design.md](compiler/design_documents/list_implementation_design.md);
 [TODO M1–M3](compiler/design_documents/Phase1_TODOs/list_map_filter_reduce_and_hardening_todo.md);
@@ -963,6 +961,31 @@ Done on every path (2026-11-18).
 Details: [silica_device_actor_specification.md §4.7–§4.9, §10](compiler/design_documents/silica_device_actor_specification.md)
 and [porting_for_os_free_targets.md §5](compiler/design_documents/porting_for_os_free_targets.md);
 [history](compiler/design_documents/roadmap_history.md#peek-and-poke).
+
+<a id="overflow-arithmetic"></a>
+
+### Overflow arithmetic
+
+Done on every target (2026-12-27). Not a chunk: it is delivered work, recorded here like peek and poke.
+
+`+`, `-` and `*` wrap at the width of the type. Two families of built-in functions give a program the other two answers
+when a result does not fit, for overflow and for underflow alike (`subtract_uint8(0, 1)` is underflow):
+
+- `saturating_<op>_<T>`: the result stops at the type's lowest or highest value instead of wrapping.
+- `down_on_overflow_<op>_<T>`: the running actor is taken down with `(:explicit, :arithmetic_overflow)`, so its
+  supervisor can restart it. In `main` the process aborts with exit status 71.
+
+Both exist for each of the eight integer types, `int8` to `int64` and `uint8` to `uint64`. `<op>` is `add`, `subtract`
+or `multiply`, and `negate` for the signed types only (56 built-ins in each family, as the specification counts them). Neither needs an
+effect. Neither may be called in a function passed to `fast_map`, `fast_filter` or `fast_reduce` (E4059) or in a
+`con_time_fn` (E4058); `map`, `filter` and `reduce` take them.
+
+- Trials: `trials/saturating_arithmetic_addition`, `trials/down_on_overflow_arithmetic_addition`, and the rejections in
+  `overflow_arithmetic_errors_trial` in `trials/error_enforcement_addition`. The specification records them as passing on
+  Apple Silicon, Linux AArch64, Linux x86-64, the UEFI target (in QEMU), the ESP32-S3 and the Nucleo.
+
+Details: [specification §7.3.3](compiler/design_documents/silica-specification.md);
+[Learn Silica](docs/learn-silica.md) and [design principles](docs/design-principles.md).
 
 ### Releases and CI
 
