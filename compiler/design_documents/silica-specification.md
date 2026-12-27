@@ -3774,8 +3774,6 @@ Silica provides a comprehensive set of built-in functions and language primitive
 
 All print functions require the `device_io` effect. The `device_io` effect is limited to: print (stdout), read from file, write to file, and read from console.
 
-**Deprecated (decided 2026-12-26; design only, not implemented).** The `device_io` builtins are deprecated in favour of carriers (§16.4.8): all the print functions of this section, `read_line`, and the file builtins of §5.2. They stay available and nothing replaces them yet. The console is to become a carrier too: it keeps the plain carrier contract (`(:tx, segment, from)`) and adds a text wire protocol `(:text)` (§16.4.5), so typed values are written as `encode((:text), v)`, framed and sent to the console carrier, with no conversion to strings. No build provides the console carrier or `(:text)` yet.
-
 #### 5.1.1 String Printing
 ```
 print(value: string) -> atom proc[device_io]
@@ -3828,8 +3826,6 @@ Print boolean, character and atom values to stdout. Returns `:ok` on success.
 ### 5.2 File I/O Functions
 
 All file I/O functions (read, write, directory operations) require the `device_io` effect.
-
-**Deprecated (decided 2026-12-26; design only, not implemented).** The file builtins of this section are deprecated in favour of carriers (§16.4.8, storage carriers §16.4.11); they stay available and nothing replaces them yet. **Conflict found in this specification:** this section lists file builtins, but §16.4.11 says the language has no files, directories, names or paths. The deprecation resolves it in favour of §16.4.11: the file builtins are a legacy of the hosted targets and are to be replaced by storage carriers (`(:store)` with a `(:backing, path, ...)` link on hosted targets), and a new program does not use them.
 
 A target that has no file system rejects a file I/O built-in with **E2220** at compile time. A bare-metal board has none, so `read_lines`, `file_exists`, `delete_file` and `append_file` are rejected there: `the prim 'main.read_lines' cannot be compiled for STM32-L476RG_raw: ... file io is not supported on this target (no filesystem on bare metal)`. The message names the module, the function and the prim.
 
@@ -11306,7 +11302,7 @@ bytes become values; the compiler reports each derived decoder as the advisory w
 A wire protocol is a numbered subsection of this section and one built-in module `wire_<tag>` shipped with
 the compiler, keyed by its tag. The set is closed: `WireFormat` and `Carrier` are traits a program cannot
 implement (E2409). The language names these tags: `(:etf)` (§16.4.6, the BEAM external term format) and
-`(:cbor)` (reserved; no build provides it yet). A third tag, `(:text)`, is decided (2026-12-26) and not yet provided by any build, like `(:cbor)`: a readable text format for the console carrier (§16.4.8) and for any carrier that carries text. Its module `wire_text` is designed like `wire_etf`: one encoder and one decoder per scalar kind, each working in its own type (`enc_int64` writes decimal digits, `enc_atom` writes `:name`, and so on), with no conversion between types; `decode((:text), line)` reads one typed value from an input line. Design only; nothing of it exists. The rendering is exactly what the corresponding `print_*` builtin prints for the same type (§5.1), so existing console output is unchanged; a record, tuple or list has no `(:text)` rendering until one is specified, and a program cannot write one. Newlines are explicit (`write("\n")`) or come from a `write_line(v)` form. A build provides the protocols and carriers its target's
+`(:cbor)` (reserved; no build provides it yet). A build provides the protocols and carriers its target's
 transport pack lists; a tag the language names but the pack does not list is E2410 at the call, wherever
 the tag appears. A `wire_<tag>` module holds one encoder and one decoder per scalar kind (`enc_int8`, `enc_int16`,
 `enc_int32`, `enc_int64`, `enc_uint8`, `enc_uint16`, `enc_uint32`, `enc_uint64`, `enc_float64` and `dec_` of each, with the
@@ -11377,8 +11373,6 @@ Carrier@delivery(c: atom) -> atom        // :reliable_ordered | :ordered_lossy |
 Carrier@addressing(c: atom) -> atom      // :none | :endpoint | :characteristic | :block
 Carrier@provides(c: atom) -> boolean     // whether the language provides the carrier tag (`provided` is a keyword); the ESP32-S3 rows `:uart1` and `:usb_serial_jtag` answer true with addressing `:none`
 ```
-
-**Console carrier (decided 2026-12-26; design only, not built).** The console is to be a carrier: it has the full base carrier contract below, like every other carrier: `:open`, `(:tx, segment, from)`, `(:credit, n)` and `:close` to the carrier, and `(:link_up, info)`, `(:rx, segment)`, `(:tx_credit, n)`, `(:tx_failed, reason)` and `(:link_down, reason)` back to the owner. `:tx` carries output; `:rx` carries input lines, which the owner decodes with `decode((:text), line)`. Values are written through the `(:text)` wire protocol (§16.4.5) and the framing of §16.4.7. This replaces the `device_io` print builtins and `read_line` (§5.1), which are deprecated. The console carrier is a single actor with the ordinary carrier contract: it takes the `:tx` messages and writes each segment whole, so output from different senders never overlaps. Per sender the order is the mailbox order; across senders it is the order of arrival, which a program may rely on only where the sends are causally ordered. Orderly close (`:close`, then `(:link_down, :closed)`) is how a program makes sure its output is written before it exits; there is no separate drain on exit. Still design, not implemented. No build provides it yet.
 
 **The carrier contract.** Every message is cast-only.
 
@@ -13450,8 +13444,6 @@ fn print(s: string) -> atom proc[device_io]
 fn println(s: string) -> atom proc[device_io]
 fn read_line() -> string proc[device_io]
 ```
-
-**Deprecated (decided 2026-12-26; design only, not implemented).** These three are deprecated in favour of the console carrier (§16.4.8, §5.1). They stay available.
 
 #### 20.2.5 Debug and Assertion Functions
 ```
@@ -16049,8 +16041,6 @@ Every spawn form takes a `stack_policy(reserve, release)` value (§15.1.2.2) as 
 
 All print functions require the `device_io` effect.
 
-**Deprecated (decided 2026-12-26; design only, not implemented):** deprecated in favour of the console carrier (§5.1, §16.4.8). Still available.
-
 #### 22.5.1 String Printing
 ```
 print(value: string) -> atom proc[device_io]
@@ -16081,8 +16071,6 @@ print_char(value: char) -> atom proc[device_io]
 ### 22.6 File I/O Functions
 
 All file I/O functions require the `device_io` effect.
-
-**Deprecated (decided 2026-12-26; design only, not implemented):** deprecated in favour of storage carriers (§5.2, §16.4.11). Still available.
 
 #### 22.6.1 File Reading
 ```

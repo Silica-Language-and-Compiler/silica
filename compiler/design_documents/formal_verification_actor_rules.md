@@ -1,0 +1,242 @@
+# Rules for actors: role rules, typed references, site rules and spawn rules
+
+Status: design, set by Lee on 2026-12-26. Not built. This document extends [formal_verification_propositions_design.md](formal_verification_propositions_design.md), which describes the rules for functions. The plan is in [formal_verification_plan.md](formal_verification_plan.md). The typed references are specified in [silica_actor_capabilities_specification.md](silica_actor_capabilities_specification.md).
+
+The `accepts` spelling and the rule shapes below are illustrative. The exact syntax is open (section 11). The examples show the intended content, not final syntax.
+
+## 1. Principle
+
+Rules are logic. They state facts about the code. The compiler proves that the code meets them. A rule is not a program, and nothing is generated from it.
+
+There are no protocols, no runs, no handlings, no write traces, no `ends`, no `emits`, and no send forms. Every fact about actors is stated by a rule on one of these things:
+
+- a function (the design document, sections 2 to 5),
+- an actor behaviour (a role rule, section 2),
+- a site that delivers a message (a site rule, section 4),
+- a spawn (a spawn rule, section 5).
+
+The rest of this document describes the last three, and the integer rules and the other rules that still hold.
+
+## 2. Role rules
+
+A role rule is the rule of an actor behaviour. It has:
+
+- a **state invariant**: a premise about the actor's own state,
+- an **`accepts` clause**: the set of messages the behaviour accepts,
+- for each accepted message, a **premise on the message** and a **conclusion on the new state and the reply**.
+
+**The accepted set is a set.** It has no order. The behaviour must **cover** it: it has an arm for every message in the set. A catch-all arm is allowed. Cover, not equal: the behaviour may accept more than the set.
+
+If an actor has several declarations, its accepted set is the union over its declarations.
+
+**A premise mentions one thing only.** A message premise may mention only the message. The invariant may mention only the role's own state. A premise never mentions both.
+
+**Total domains.** The conclusions must cover the accepted set. The arms are exhaustive over the set, or one arm is `otherwise`. A missing case is an error. A case that cannot happen under the message premise need not be covered.
+
+**Guards.** Guards join with `∧`. There is no chained `⇒`.
+
+**The frame rule.** For every field of the state that a conclusion does not mention as the new value, the new value equals the old value on that arm. This is stated once, here. The prover checks that the behaviour leaves such a field unchanged.
+
+**`fails` arms.** A deliberately partial behaviour says so with an arm `fails(reason)`. The actor ends with that reason. The arm is checked against the code like any other arm.
+
+**Division.** `div(a, b)` in a rule is an uninterpreted function, with the usual rule that equal arguments give equal results. A function that divides has the arm `b = 0 ⇒ fails(…)`. Totality and the fault are proved. The quotient value is not.
+
+**Message shapes are abstract by default.** `(:withdraw, int64)` means a tagged tuple with those element types. A record whose fields have the same types in the same order matches too. One Silica type is used by every sender and receiver.
+
+**The floor rule.** Every rule needs at least one real provable claim, one that is not provable from the types alone. This holds for role rules, site rules and spawn rules.
+
+## 3. Supervision
+
+Supervision stays in the per-function rules on `init` (the design document, section 5.3). There is no supervision protocol. A child spec in `init` gets the same rule as a spawn (section 5). A restart starts the child from its `initial_state`, so every restart starts valid.
+
+## 4. Typed references and site rules
+
+### 4.1 Typed references
+
+A reference is typed: `actor_ref accepts M end` carries the accepted set `M`. The mode, `call` or `cast`, stays part of the type. The set is fixed at spawn.
+
+The compiler follows the reference, with its mode and set, through bindings, parameters, results, tuple and record fields, list elements, actor state and message fields. This is the same tracking that E2237 and E2238 already do for the mode.
+
+A reference passed in a message, for a reply or for a sink, has a typed field. A send through it is checked in the same way.
+
+This is inspired by Colin Gordon's work on actor capabilities. Only the idea of a typed reference is taken: a reference says which messages may be sent through it. There is no message order. The reference type is in [silica_actor_capabilities_specification.md](silica_actor_capabilities_specification.md).
+
+### 4.2 Sites
+
+Every operation that delivers a message is a **site**, and each site has its own rule:
+
+- `call`
+- `cast`
+- `send_after`
+- `call_supervisor`
+- casts to carriers
+- casts to registered names
+
+The language declares the accepted sets of carriers and supervisors once, in the standard library. A registered name carries its accepted set where it is registered.
+
+### 4.3 What a site rule says
+
+A site rule has these premises:
+
+1. `a accepts m`. This is a type fact, taken from the type of the reference `a`.
+2. The receiver's message premise for `m`, **discharged at the site**. The sender must establish it.
+
+A call's site rule also gets the receiver's **reply conclusion**. After the call, the sender may rely on it.
+
+### 4.4 Keys
+
+A site rule is keyed by the function, the operation, the target and the message label:
+
+```
+rule pay.cast(a, :deposit)
+rule pay.call(a, :balance)
+```
+
+One rule may cover several sites that have the same key. It must hold at each of them. If two such sites need different premises, the author splits them with a label.
+
+## 5. Spawn rules
+
+Every spawn site has a rule:
+
+1. The **initial state meets the behaviour's invariant.**
+2. The **accepted set of the resulting reference is covered** by the behaviour's `accepts`.
+
+Child specs in `init` get the same rule. This folds in the old decision (c): the invariant holds at spawn, between dispatches and after a restart through the child spec. Nothing is claimed within one dispatch.
+
+State release, evacuation and compaction move or copy state without changing any value, so invariants over values are not affected by them.
+
+## 6. Integers
+
+Decision N4 (the earlier decision (m) of the design document, restated):
+
+- `+`, `−` and `·` in a rule are **exact integer maths**.
+- The wrapping `+`, `-` and `*` in code must be **proved not to wrap**. The proof may use the message premise, the role invariant, or an earlier guard arm. Otherwise the compile fails with an error that names the line.
+- `saturating_*_T` appear in rules by name, as clamped maths. They carry no obligation.
+- `down_on_overflow_*_T` need an explicit `fails(:arithmetic_overflow)` arm.
+- A domain bound tighter than the type is an explicit arm: a refusal reply, or `fails`.
+
+These builtins are in `silica-specification.md` §7.3.3, on the saturating-arithmetic branch that is about to merge.
+
+## 7. Example: a bank account
+
+An account accepts `:deposit`, `:withdraw` and `:balance`. The balance is never negative. A deposit or a withdrawal is a positive amount.
+
+**The role rule** (illustrative form):
+
+```
+rule
+  Γ ⊢ account accepts { :deposit, :withdraw, :balance }
+  Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
+  Γ ⊢ msg = (:deposit, amount) ⇒ amount > 0
+  Γ ⊢ msg = (:withdraw, amount) ⇒ amount > 0
+───────────────────────────────────────────────────── account
+  Γ ⊢ account(msg, s) = (:reply, r, t)    Γ ⊢ t.balance ≥ 0
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ≤ 9223372036854775807 ⇒ r = :ok ∧ t.balance = s.balance + amount
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount > 9223372036854775807 ⇒ r = :refused ∧ t.balance = s.balance
+  Γ ⊢ msg = (:withdraw, amount) ∧ amount ≤ s.balance ⇒ r = :ok ∧ t.balance = s.balance − amount
+  Γ ⊢ msg = (:withdraw, amount) ∧ amount > s.balance ⇒ r = :refused ∧ t.balance = s.balance
+  Γ ⊢ msg = :balance ⇒ r = s.balance ∧ t.balance = s.balance
+end
+```
+
+- The invariant `s.balance ≥ 0` mentions only the state.
+- The message premises `amount > 0` mention only the message.
+- The arms cover the accepted set. The deposit arm for a sum above the maximum is the explicit refusal arm that keeps `+` from wrapping: the code's `+` is proved not to wrap from the guard.
+- By the frame rule, no field other than `balance` can change.
+
+**A cast site rule:**
+
+```
+rule pay.cast(a, :deposit)
+  Γ ⊢ a accepts :deposit
+  Γ ⊢ amount > 0
+──────────────────────────
+  Γ ⊢ delivered(a, (:deposit, amount))
+end
+```
+
+The first premise is the type fact from the reference `a`. The second is the receiver's message premise, now owed by the sender. A `cast(a, (:deposit, n))` with `n > 0` unproved fails to compile. So does a `cast(a, (:close))`, because `a accepts :close` is false.
+
+**A call site rule:**
+
+```
+rule pay.call(a, :balance)
+  Γ ⊢ a accepts :balance
+──────────────────────────
+  Γ ⊢ delivered(a, :balance)    Γ ⊢ r ≥ 0
+end
+```
+
+The conclusion `r ≥ 0` is the receiver's reply conclusion, taken from the role rule. A sender may use it, for example to skip a check for a negative balance.
+
+**A spawn rule:**
+
+```
+rule pay.spawn(account)
+  Γ ⊢ { balance: 0 } : { balance: int64 }    Γ ⊢ 0 ≥ 0
+  Γ ⊢ { :deposit, :balance } ⊆ { :deposit, :withdraw, :balance }
+──────────────────────────
+  Γ ⊢ spawned(account)
+end
+```
+
+The first line is the initial state meeting the invariant. The second is the accepted set of the new reference being covered by the behaviour's `accepts`. A spawn with `{ balance: -5 }` fails to compile. So does a reference whose set contains `:close`.
+
+## 8. What still holds from the earlier work
+
+These parts of the earlier design stand, and are stated here only once:
+
+- **One rule per function.** Every function has a rule, lambdas included, with a termination measure for recursion, and no `assume` or trust escape (decision (f) of the design document).
+- **Two tiers are oversight wording only.** The engineer oversees the rules and may write any of them. The LLM drafts the rest. The compiler treats all rules alike.
+- **The floor rule** applies to every rule (decision (n)).
+- **Rules do not come from code and code does not come from rules.** A rule and its code are checked against each other. Which one is written first is the author's choice.
+- **Adoption comes after Stage 5b.** The order is 5a (table-driven syntax), 5b (the core prover), 5c (the state invariant and spawn, typed references and site rules), then 5d and the rest as planned.
+
+## 9. Decisions of the design document that this design changes
+
+- **Decision (e)** (a message rule bound to the message type and checked at every `cast`, `call` and `send_after`) is replaced by site rules (section 4). The premise is the receiver's message premise, discharged at each site.
+- **Decision (p), B4** (effectful builtins get no rules) is **reversed** for `call`, `cast`, `send_after`, `call_supervisor`, casts to carriers and to registered names, and for `spawn`. These now have site rules and spawn rules. Other effectful builtins, such as `wait_for_exit`, still have none.
+- **Decision (c)** (the invariant at dispatch boundaries) is kept and folded into the spawn rule (section 5).
+- **Decision (m)** (integers) is kept and restated as N4 (section 6).
+
+## 10. Limits
+
+- Only what the rules say is proved. A message that no rule accepts is rejected, but nothing here says in what order messages arrive, what is printed, or when a program ends.
+- An accepted set says which messages may be sent. It does not say that a message is sent.
+- A behaviour that covers more than its set (a catch-all arm) is not checked on the extra messages. The protection is that no reference can send them.
+- The prover has not been built, so no rule here has been proved by a tool. The examples were checked by hand.
+- A role rule on actors that pass references freely depends on the typed references following the references everywhere. Where the compiler cannot follow one, the existing run-time check is the only protection.
+
+## 11. Open details
+
+These are listed, not decided:
+
+- The exact `accepts` syntax and where it sits (in the role rule, on the behaviour, or on the reference type).
+- How a legacy untyped `actor_ref` is treated during conversion.
+- Whether a `send_after` to `self` needs the full site rule or a shorter form.
+- The standard-library accepted sets for carriers and supervisors.
+- How a message type is named for a rule, and the rule for a message that is a bare atom.
+- The remaining open details of the design document, section 8 (a function type carrying a rule, pure builtin and FFI rules, the lemma syntax, mutually recursive measures, the mechanical test for the floor rule, the per-layer compile-time and memory targets).
+
+## 12. Open findings
+
+Compiler and documentation defects found while the earlier notation was tested by hand. None is a specification problem. Each needs a trial where none exists.
+
+**Compiler:**
+
+1. **E9003 and E9002 crash on union or sum types.** `fn account(msg: (:withdraw, int64) | :audit, …)` with a `case msg of { (:withdraw, amount: int64) -> …; :audit -> … }` in a function body crashes. A call result bound to a union of atom literals (`r: :ok | :refused <- call(…)`) crashed during emitting in one program and compiled in others, so it depends on the surrounding code. An earlier trial exists for a list operation in a tuple case arm (`trials/compile_defects_list_op_in_tuple_case_arm_addition`). New trials are needed for the sum-type case and the union-of-atoms call result.
+2. **`cancel_timer` type.** The specification (§22.14) types it `-> :cancelled | :not_found`. The compiler gives E2003 (`cancel_timer returns atom, expected :cancelled | :not_found`) when the result is bound to that union. One of the two is wrong.
+3. **Trait-call comparison.** A comparison of the results of two trait calls gives `unsupported prim type` (the how-to guide's Example 5). Trial: `trials/compile_defects_trait_call_comparison_addition`.
+4. **E2005 on a tuple arm over a sum.** A function-body `case` with the arm `(:withdraw, amount: int64) -> …` over `(:withdraw, int64) | :audit` gives "case pattern does not match scrutinee type" when the arm body is a block. The same case compiles inside a `sequence`. It may be intended. The docs do not say.
+5. **E1000, E2023 and E1069 on tuples with a literal tag.** A bind pattern with an atom literal, `(:withdraw, amount: int64) <- msg`, does not parse (E1000). `(_: atom, …)` against a literal-tagged tuple type is E2023. `(:start, actor_ref)` as a parameter type is E1069. Check whether these are intended.
+6. **E1057.** A `sequence … end` cannot be the right-hand side of a case arm. Check whether this is intended and, if so, say so where case arms are described. A binding named with a keyword (`rec`) is E2024. The keyword list in the docs should say so.
+
+**Documentation gaps:**
+
+7. **E3010 (effects are local)** was tripped by 14 generated programs. The rule needs a place in the effects section and a message that names the helper.
+8. A child supervisor's **trait name must equal its module name**, or the link fails with an undefined `_silica_supervisor_start_…` symbol. Not documented.
+9. A child supervisor module **needs `init/1`**, or E2092. Not documented where a new program would look.
+10. **`Supervisor.silica` must be copied into the program directory**, or E1009 or E2092. The guide does not say so.
+11. **`print_atom` and `print` are not listed** in the print builtin list of the language guide.
+12. The **unused-binding rules** (E1055 for unused tuple bindings, and `_`) should be stated with the effects rules.
+13. **W2300** (state release not proved) is a warning on behaviours that update a list or record with a function that is not a logging updater. Noted because a clean path should not warn.

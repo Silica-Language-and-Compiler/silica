@@ -1,17 +1,17 @@
 # How to write Silica code with proofs (draft)
 
-This guide shows how to write Silica with proof metadata: the inference rules that say what a function or an actor must do. In Silica you write the rules first and the code second. The compiler then proves that the code meets the rules, on every compile.
+This guide shows how to write Silica with proof metadata: the inference rules that say what a function or an actor must do. Rules are logic: they state facts about the code, and nothing is generated from them. The compiler proves that the code meets the rules, on every compile.
 
 Every Silica compiler does this: the Mac (Apple Silicon), Linux x86-64 and Linux AArch64 compilers, and the ESP32-S3 and NUCLEO-L476RG board compilers. A rule proved for one target is proved for all of them, because the proof is made before any code is generated.
 
 The notation is a draft, but its main points are decided: a rule is written between `rule` and `end`, directly before the function, behaviour or message it describes; every function has a rule, including every function literal (lambda); a recursive function states a termination measure; and there is no way to assume a rule without proving it. Details that are still open are marked as such. The examples show the intended shape.
 
-Protocols and role rules, a more abstract way to state who sends what to whom and in what order, are planned as a layer after Stage 5b of the plan. They are described in [formal_verification_propositions_design.md](formal_verification_propositions_design.md) section 9; this guide shows function, behaviour, message, supervisor and trait rules only, and has no protocol examples yet.
+Rules for actors are planned after Stage 5b of the plan: role rules with an accepted set of messages, typed references, a rule for every site that delivers a message, and a rule for every spawn. They are described in [formal_verification_actor_rules.md](formal_verification_actor_rules.md). Their syntax is not final, so Examples 2 and 3 below show the behaviour and message rules as designed so far, and the guide has no site-rule or spawn-rule examples yet.
 
 ## Who writes what
 
 1. **The engineer oversees the rules; the LLM drafts them.** The engineer says what the code must guarantee and may write any rule. The LLM drafts the rest, typically the rules for helper functions, and the engineer reviews them. The engineer usually writes the rules for computation that matters. The rules are the contract. This is oversight, not a strict separation: the compiler treats every rule alike, and there is still one rule per function.
-2. **The LLM writes the code from the rules.** The premises tell it what it may assume about the inputs. The conclusion tells it what the result must satisfy.
+2. **The LLM writes the code.** The premises tell it what it may assume about the inputs. The conclusion tells it what the result must satisfy.
 3. **The compiler proves the code meets the rules.** If a premise is not met at a call, or the code does not establish the conclusion, the compile fails. The error names the rule and the premise or conclusion that failed, so the LLM can fix the code, or the engineer can review and fix the rule.
 
 Nobody types the Unicode symbols by hand. The LLM writes them, so the rules use the same notation as the formal-verification specification.
@@ -149,7 +149,7 @@ end
 
 The type judgments for the parameters are optional; the compiler checks them against the signature.
 
-**Step 2. Generate the code from the rule (LLM).** The rule sits directly before the function:
+**Step 2. Write the code (LLM).** The rule sits directly before the function:
 
 ```
 fn clamp(x: int64, lo: int64, hi: int64) -> int64 {
@@ -223,7 +223,7 @@ An `:increment` arm that adds 1 without the `s.count < s.limit` test fails to co
 
 The engineer's request is: "a bank-balance actor. A withdrawal is answered `:ok` or `:refused`, and the balance never goes negative. A client may only withdraw a positive amount."
 
-Messages are tuples whose first element is an atom, marked as messages with `impl ActorMessage`. A call-only behaviour returns `(:reply, Reply, State)`. Two rules cover the exchange. The **message rule** is bound to the message type: it says what any sender must establish, and it is checked at every `cast`, `call` and `send_after` of that message, whichever actor receives it. The **behaviour rule** covers the state and the reply. The behaviour may assume the message rule of the message it accepts. (How a message type is named for its rule is an open detail; the tag atom is used here.)
+Messages are tuples whose first element is an atom, marked as messages with `impl ActorMessage`. A call-only behaviour returns `(:reply, Reply, State)`. Two rules cover the exchange. The **message rule** is the receiver's premise on the message: it says what any sender must establish. In the design for actors, it is discharged at each site that delivers the message (every `cast`, `call` and `send_after`), by that site's own rule. The **behaviour rule** covers the state and the reply. The behaviour may assume the message rule of the message it accepts. (How a message type is named for its rule is an open detail; the tag atom is used here.)
 
 **The rules:**
 
@@ -465,5 +465,5 @@ A rule that needs more than the layers decide is rejected as not provable, rathe
 - **Make the rule a real specification.** For new code, write at least one claim that is not true of the types alone, such as a range of the result or how the new state relates to the old. A rule that only says `⊤` is rejected, whoever drafted it: this holds for helper functions too. As the prover gains layers, say more: the result against the inputs, the new state against the old.
 - **Make premises the caller's job.** Anything that must be true of the inputs goes above the line, not into a run-time check. Premises that keep `+`, `−` and `·` inside their width go there too.
 - **Keep one rule per function, behaviour, message or function literal.** The rule name links them, and the rule goes directly before the declaration.
-- **When a compile fails, read which premise, conclusion or measure is named.** Then decide whether the code is wrong (regenerate it) or the rule is wrong (the engineer reviews and fixes it).
+- **When a compile fails, read which premise, conclusion or measure is named.** Then decide whether the code is wrong (rewrite it) or the rule is wrong (the engineer reviews and fixes it).
 - **Review the rules the LLM drafts.** The compiler proves whatever rules are there, so a weak drafted rule is proved just as readily as a strong one. The engineer checks that each drafted rule says something worth proving.
