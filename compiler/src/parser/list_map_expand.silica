@@ -15,7 +15,7 @@
    limitations under the License.
 -}
 
-// map[T, U, S](xs, f) and map[T, S](xs, f): the list map that applies f to one element at a time,
+// map[T, U, S](xs, f) and map[T, S](xs, f), and filter[T, S](xs, f) (further down): the list map that applies f to one element at a time,
 // first element first, and builds a new List[U, S] (U = T in the two-type form). f is any function
 // value of type fn(T) -> U. (fast_map is the other one: it runs a lane-pure function on the
 // processor's vector unit, sir_inline map kernels.)
@@ -41,6 +41,32 @@
 // The loop is a tail call, so the stack does not grow with the list. A unit that does not call
 // map gets its tokens back untouched. `map` after `@` or `.` (another module's function, a field)
 // and `map` that is not followed by `[ ... ] (` are left alone.
+//
+// filter[T, S](xs, f) is expanded here in the same way, from the same pieces: f is any function value
+// of type fn(T) -> boolean, called once for each element, first element first, and the result is a
+// new List[T, S] of the elements f is true for, in their order.
+//
+//     __silica_filter_K(xs, f)                    the call
+//     __silica_filter_K_run(st, f, out, started)  the loop
+//
+// The result list is made with room for every element of xs, since how many f keeps is not known
+// until the end, and only the kept ones are stored (map%put), so the block is as large as a map's
+// result and the list is as long as the number kept. `started` says the first turn is over: the
+// result list holds no element until f keeps one, so "no result yet" cannot be read from the list as
+// map reads it. A result with no element is returned as the empty list. An instance of filter is one
+// whose `u` is "" (filter has no second element type).
+//
+// reduce[T, A, S](xs, init, f) and reduce[T, S](xs, init, f) (A = T) are expanded here too: f is any
+// function value of type fn(A, T) -> A, called once for each element, first element first, with the
+// value so far and the element, and the result is the value after the last element (init for an empty
+// list).
+//
+//     __silica_reduce_K(xs, init, f)              the call
+//     __silica_reduce_K_run(st, f, acc, started)  the loop
+//
+// It builds no list: the loop only walks a private copy of the source list's handle (map%begin,
+// map%next), so it allocates nothing for each element. `started` says the copy has been made. An
+// instance of reduce is one whose `u` starts with '%', which no type starts with: the rest of `u` is A.
 
 use lexer_token_kind;
 use lexer_core;
@@ -160,20 +186,29 @@ fn find_inst(scan: List[{ key: string, number: int64, t: string, u: string, s: s
 fn walk(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], prev: string, out: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], insts: List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], n: int64) -> (List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], List[{ key: string, number: int64, t: string, u: string, s: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], int64) {
     case ts.is_nil of {
         true -> (out, insts, n);
-        false -> case ts.head.kind == lexer_token_kind@token_kind_identifier() and ts.head.lexeme == "map" and prev != "@" and prev != "." and starts_with_lexeme(ts.tail, "[") of {
+        false -> case ts.head.kind == lexer_token_kind@token_kind_identifier() and (ts.head.lexeme == "map" or ts.head.lexeme == "filter" or ts.head.lexeme == "reduce") and prev != "@" and prev != "." and starts_with_lexeme(ts.tail, "[") of {
             false -> walk(ts.tail, ts.head.lexeme, lexer_runner@cons_token(ts.head, out), insts, n);
             true -> {
                 (ok: boolean, parts: List[string, mem(normal)], after: List[{ kind: int64, lexeme: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) <- read_type_args(ts.tail.tail, 0, "", nil_strings());
                 nparts: int64 <- count_strings(parts, 0);
-                case ok and starts_with_lexeme(after, "(") and (nparts == 2 or nparts == 3) of {
+                is_filter: boolean <- ts.head.lexeme == "filter";
+                case ok and starts_with_lexeme(after, "(") and (nparts == 2 or (nparts == 3 and is_filter == false)) of {
                     false -> walk(ts.tail, ts.head.lexeme, lexer_runner@cons_token(ts.head, out), insts, n);
                     true -> {
-                        // parts is last first: [S, U, T] or [S, T].
+                        // parts is last first: [S, U, T] or [S, T]. filter: [S, T], and u is "".
+                        // reduce: [S, A, T] or [S, T], and u is '%' then A.
+                        is_reduce: boolean <- ts.head.lexeme == "reduce";
                         s: string <- parts.head;
-                        u: string <- parts.tail.head;
                         t: string <- case nparts == 3 of {
                             true -> parts.tail.tail.head;
-                            false -> u
+                            false -> parts.tail.head
+                        };
+                        u: string <- case is_filter of {
+                            true -> "";
+                            false -> case is_reduce of {
+                                true -> concat("%", parts.tail.head);
+                                false -> parts.tail.head
+                            }
                         };
                         key: string <- concat(concat(concat(concat(t, " | "), u), " | "), s);
                         found: int64 <- find_inst(insts, key);
@@ -189,7 +224,7 @@ fn walk(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: 
                             true -> n + 1;
                             false -> n
                         };
-                        name: string <- concat("__silica_map_", int_text(number));
+                        name: string <- helper_name(number, u);
                         walk(after, name, lexer_runner@cons_token(lexer_core@make_token(lexer_token_kind@token_kind_identifier(), name, ts.head.location), out), insts2, n2)
                     }
                 }
@@ -201,7 +236,63 @@ fn walk(ts: List[{ kind: int64, lexeme: string, location: { file: string, line: 
 // The two functions for one (t, u, s), as source text. The names map_nil, map_count, map_begin, map_next,
 // map_new and map_put stand for the pieces: push_helper turns each into the builtin's real name, which
 // has a '%' where the '_' is (same length, so the offsets of the tokens after it still hold).
+fn helper_name(number: int64, u: string) -> string {
+    case length_bytes(u) == 0 of {
+        true -> concat("__silica_filter_", int_text(number));
+        false -> case is_reduce_u(u) of {
+            true -> concat("__silica_reduce_", int_text(number));
+            false -> concat("__silica_map_", int_text(number))
+        }
+    }
+}
+
+// An instance of reduce: its `u` is '%' then the type of the value it builds.
+fn is_reduce_u(u: string) -> boolean {
+    case length_bytes(u) == 0 of {
+        true -> false;
+        false -> substring(u, 0, 1) == "%"
+    }
+}
+
+// The two functions of reduce for one (t, a, s). f's result is bound to a name before the copy of
+// the list is stepped (map_next steps it in place), so f always sees the element it was given.
+fn reduce_text(number: int64, t: string, u: string, s: string) -> string {
+    name: string <- helper_name(number, u);
+    a: string <- substring(u, 1, length_bytes(u));
+    list_t: string <- concat(concat(concat(concat("List[", t), ", "), s), "]");
+    targs: string <- concat(concat(concat(concat("[", t), ", "), s), "]");
+    fn_t: string <- concat(concat(concat(concat(concat("fn(", a), ", "), t), ") -> "), a);
+    sig: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_run(st: "), list_t), ", f: "), fn_t), ", acc: "), a), ", started: boolean) -> "), a);
+    first: string <- concat(concat(concat(concat(" {\n    case st.is_nil of {\n        true -> acc;\n        false -> {\n            s: ", list_t), " <- case started of {\n                true -> st;\n                false -> map_begin"), targs), "(st)\n            };\n");
+    turn: string <- concat(concat(concat(concat(concat(concat(concat(concat("            x: ", t), " <- s.head;\n            next_acc: "), a), " <- f(acc, x);\n            "), name), "_run(map_next"), targs), "(s), f, next_acc, true)\n        }\n    }\n}\n");
+    top_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "(xs: "), list_t), ", init: "), a), ", f: "), fn_t), ") -> "), a), " {\n    "), name), "_run(xs, f, init, false)\n}\n");
+    concat(concat(concat(sig, first), turn), top_fn)
+}
+
+// The two functions of filter for one (t, s).
+fn filter_text(number: int64, t: string, s: string) -> string {
+    name: string <- helper_name(number, "");
+    list_t: string <- concat(concat(concat(concat("List[", t), ", "), s), "]");
+    targs: string <- concat(concat(concat(concat("[", t), ", "), s), "]");
+    sig: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "_run(st: "), list_t), ", f: fn("), t), ") -> boolean, out: "), list_t), ", started: boolean) -> "), list_t);
+    done: string <- concat(concat(" {\n    case st.is_nil of {\n        true -> case out.is_nil of {\n            true -> map_nil", targs), "();\n            false -> out\n        };\n        false -> {\n");
+    first: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("            o: ", list_t), " <- case started of {\n                true -> out;\n                false -> map_new"), targs), "(map_count"), targs), "(st))\n            };\n            s: "), list_t), " <- case started of {\n                true -> st;\n                false -> map_begin"), targs), "(st)\n            };\n");
+    turn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("            x: ", t), " <- s.head;\n            kept: "), list_t), " <- case f(x) of {\n                true -> map_put"), targs), "(x, o);\n                false -> o\n            };\n            "), name), "_run(map_next"), targs), "(s), f, kept, true)\n        }\n    }\n}\n");
+    top_fn: string <- concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat("fn ", name), "(xs: "), list_t), ", f: fn("), t), ") -> boolean) -> "), list_t), " {\n    "), name), "_run(xs, f, map_nil"), targs), "(), false)\n}\n");
+    concat(concat(concat(concat(sig, done), first), turn), top_fn)
+}
+
 fn helper_text(number: int64, t: string, u: string, s: string) -> string {
+    case length_bytes(u) == 0 of {
+        true -> filter_text(number, t, s);
+        false -> case is_reduce_u(u) of {
+            true -> reduce_text(number, t, u, s);
+            false -> map_text(number, t, u, s)
+        }
+    }
+}
+
+fn map_text(number: int64, t: string, u: string, s: string) -> string {
     name: string <- concat("__silica_map_", int_text(number));
     list_t: string <- concat(concat(concat(concat("List[", t), ", "), s), "]");
     list_u: string <- concat(concat(concat(concat("List[", u), ", "), s), "]");

@@ -1,0 +1,212 @@
+// A 37-element int32 list 1..37 walked a vector at a time by tail-recursive loops of sse2_load_list_int32x4 and sse2_drop_list_int32x4, built three ways
+// (by prepend, by filter, and by sse2_to_list_int32x4 from a buffer). The sum of all lanes of the added vectors is 703; the last vector loaded is
+// (37, 0, 0, 0): its lanes past the end of the list are zero; the lengths of the dropped lists are 33, 29, ..., 5, 1, 0 (the drop of the last single element gives the empty list, whose length 0 is printed too).
+// Expected exit status 0; the expected output lines are in the .scout file.
+use trial_support_int64;
+
+fn show_int32x4(v: sse2_int32x4) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int32(sse2_ram_extract_int32x4(v, 0));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(sse2_ram_extract_int32x4(v, 1));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(sse2_ram_extract_int32x4(v, 2));
+        _: atom <- print_string(" ");
+        _: atom <- print_int32(sse2_ram_extract_int32x4(v, 3));
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn show_elem(x: int32) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int32(x);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn show_count(x: int64) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int64(x);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn show_word(w: string) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_string(w);
+        r: atom <- println("")
+    produces
+        pure r
+    end
+}
+
+fn fill_seq(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64, v: int32) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> fill_step(rm, n, b_pair, i, v)
+    }
+}
+
+fn fill_step(rm: region(LM, normal), n: int64, b_pair: (region(LM, normal), buf(LM, normal, int32, n)), i: int64, v: int32) -> int64 {
+    (_: region(LM, normal), b: buf(LM, normal, int32, n)) <- b_pair;
+    sequence proc[mem(normal)]
+        _: atom <- write_buf(b, i, v);
+        out: int64 <- fill_seq(rm, n, (rm, b), i + 1, v + 1)
+    produces
+        pure out
+    end
+}
+
+fn build_list(n: int32, acc: List[int32, mem(normal)]) -> List[int32, mem(normal)] {
+    case n == 0 of {
+        true -> acc;
+        false -> build_step(n, acc)
+    }
+}
+
+fn build_step(n: int32, acc: List[int32, mem(normal)]) -> List[int32, mem(normal)] {
+    sequence proc[mem(normal)]
+        next: List[int32, mem(normal)] <- prepend[int32, mem(normal)](n, acc);
+        out: List[int32, mem(normal)] <- build_list(n - 1, next)
+    produces
+        pure out
+    end
+}
+
+fn lane_sum(v: sse2_int32x4) -> int32 {
+    sse2_ram_extract_int32x4(v, 0) + sse2_ram_extract_int32x4(v, 1) + sse2_ram_extract_int32x4(v, 2) + sse2_ram_extract_int32x4(v, 3)
+}
+
+fn vsum(xs: List[int32, mem(normal)], acc: sse2_int32x4) -> sse2_int32x4 {
+    case xs.is_nil of {
+        true -> acc;
+        false -> vsum_step(xs, acc)
+    }
+}
+
+fn vsum_step(xs: List[int32, mem(normal)], acc: sse2_int32x4) -> sse2_int32x4 {
+    sequence proc[mem(normal)]
+        v: sse2_int32x4 <- sse2_load_list_int32x4(xs);
+        rest: List[int32, mem(normal)] <- sse2_drop_list_int32x4(xs);
+        out: sse2_int32x4 <- vsum(rest, sse2_ram_add_int32x4(acc, v))
+    produces
+        pure out
+    end
+}
+
+fn load_last(xs: List[int32, mem(normal)]) -> sse2_int32x4 {
+    sequence proc[mem(normal)]
+        v: sse2_int32x4 <- sse2_load_list_int32x4(xs)
+    produces
+        pure v
+    end
+}
+
+fn vlast(xs: List[int32, mem(normal)]) -> sse2_int32x4 {
+    sequence proc[mem(normal)]
+        rest: List[int32, mem(normal)] <- sse2_drop_list_int32x4(xs);
+        out: sse2_int32x4 <- vlast_pick(xs, rest)
+    produces
+        pure out
+    end
+}
+
+fn vlast_pick(xs: List[int32, mem(normal)], rest: List[int32, mem(normal)]) -> sse2_int32x4 {
+    case rest.is_nil of {
+        true -> load_last(xs);
+        false -> vlast(rest)
+    }
+}
+
+fn walk_lengths(xs: List[int32, mem(normal)]) -> int64 {
+    case xs.is_nil of {
+        true -> 0;
+        false -> walk_lengths_step(xs)
+    }
+}
+
+fn walk_lengths_step(xs: List[int32, mem(normal)]) -> int64 {
+    sequence proc[mem(normal)]
+        rest: List[int32, mem(normal)] <- sse2_drop_list_int32x4(xs);
+        n: int64 <- length[int32, mem(normal)](rest);
+        _: atom <- show_count(n);
+        out: int64 <- walk_lengths(rest)
+    produces
+        pure out
+    end
+}
+
+fn from_prepend() -> int64 {
+    sequence proc[mem(normal)]
+        e: List[int32, mem(normal)] <- empty[int32, mem(normal)]();
+        xs: List[int32, mem(normal)] <- build_list(37, e);
+        _: atom <- show_word("prepend");
+        sums: sse2_int32x4 <- vsum(xs, sse2_ram_broadcast_int32x4(0));
+        _: atom <- show_elem(lane_sum(sums));
+        last_vector: sse2_int32x4 <- vlast(xs);
+        _: atom <- show_int32x4(last_vector);
+        out: int64 <- walk_lengths(xs)
+    produces
+        pure out
+    end
+}
+
+fn from_filter() -> int64 {
+    sequence proc[mem(normal)]
+        e: List[int32, mem(normal)] <- empty[int32, mem(normal)]();
+        whole: List[int32, mem(normal)] <- build_list(37, e);
+        xs: List[int32, mem(normal)] <- filter[int32, mem(normal)](whole, fn(x: int32) -> boolean { x > 0 });
+        _: atom <- show_word("filter");
+        sums: sse2_int32x4 <- vsum(xs, sse2_ram_broadcast_int32x4(0));
+        _: atom <- show_elem(lane_sum(sums));
+        last_vector: sse2_int32x4 <- vlast(xs);
+        _: atom <- show_int32x4(last_vector);
+        out: int64 <- walk_lengths(xs)
+    produces
+        pure out
+    end
+}
+
+fn from_to_list() -> int64 {
+    sequence proc[mem(normal)]
+        L1: lifetime <- fresh_lifetime();
+        r: region(L1, normal) <- alloc_region(normal);
+        b: buf(L1, normal, int32, 37) <- alloc_buf(r, 37);
+        _: int64 <- fill_seq(r, 37, (r, b), 0, 1);
+        xs: List[int32, mem(normal)] <- sse2_to_list_int32x4(b, 37);
+        _: atom <- show_word("to_list");
+        sums: sse2_int32x4 <- vsum(xs, sse2_ram_broadcast_int32x4(0));
+        _: atom <- show_elem(lane_sum(sums));
+        last_vector: sse2_int32x4 <- vlast(xs);
+        _: atom <- show_int32x4(last_vector);
+        out: int64 <- walk_lengths(xs)
+    produces
+        pure out
+    end
+}
+
+fn trial() -> int64 {
+    sequence
+        _: int64 <- from_prepend();
+        _: int64 <- from_filter();
+        _: int64 <- from_to_list()
+    produces
+        pure 0
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: supervisor_ref <- trial_support_int64@start();
+        _: boolean <- trial_support_int64@run(fn() -> int64 { trial() });
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

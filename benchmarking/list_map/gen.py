@@ -49,7 +49,7 @@ def program(t, k, n, count, mode):
         seq = 'sequence proc[mem(normal)]'
     elif mode in ('map', 'maplong'):
         mapcall = f'map[{t}, {t}, mem(normal)](xs, {fn_lit})'
-        seq = 'sequence'
+        seq = 'sequence proc[mem(normal)]'
     s = f'''use trial_support_int64;
 
 fn build(n: int64, v: {t}, acc: {lst}) -> {lst} {{

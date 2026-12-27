@@ -1,0 +1,456 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The register forms of the PIE direct vector functions (sir_generator/terms/direct_vector_builtins,
+// "the register forms"; design_documents/direct_vector_functions_design.md §14): the fused functions
+// pie_register_<word>_buffers_<lanes> and the whole-loop functions pie_register_map_buffer_<lanes> and
+// pie_register_map2_buffer_<lanes>, on the ESP32-S3's vector instructions. The lanes stay in vector
+// registers from the load to the store: nothing here is a 16-byte block of memory, no frame memory
+// is allocated, and the only call is the one that never returns (a failed bounds check).
+//
+// Operands. Every operand is evaluated into X9 by the term emitter and pushed on the auxiliary
+// stack, so X0-X8 are never written. After the last push no term is emitted; the operands are then
+// popped, last one first, into X9 (a4 = the low word, a5 = the high word), and each is used or put
+// away before the next pop. A pop uses a2, a3, a8 and a9; a6 and a7 (the words of X10, which this
+// code owns), the frame homes of X16 and X17 and the vector registers keep their values across it.
+// Nothing is parked when a bounds failure is reported.
+//
+// Bounds. a6 collects what is wrong: the high word of every index and of the count (a negative or
+// huge value has one), and a 1 for each window check that fails. A failed check also skips the
+// access it guards, so nothing outside a buffer is read. After the last operand a6 must be 0, else
+// silica_rt_buf_bounds_failed (the path of an out-of-range read_buf). Nothing is stored before that.
+//
+// Alignment. The chip's 128-bit load and store (ee.vld.128.ip, ee.vst.128.ip) force the address
+// down to a 16-byte boundary, and neither a buffer nor an element of one is on such a boundary by
+// construction. So an address is tested before it is used: a fused function tests each of its three
+// addresses and uses the 128-bit instruction on the ones found aligned; a whole-loop function tests
+// its buffer addresses together, once, before the loop (a vector is 16 bytes, so aligned addresses
+// stay aligned) and runs its aligned loop only when all are. Everywhere else the 16 bytes are moved
+// between the buffer and the vector register in units of the lane width (l8ui / l16ui / l32i and
+// ee.movi.32.q in; ee.movi.32.a and s8i / s16i / s32i out: an element is aligned to its own size).
+// No 128-bit access is made on an address that was not tested.
+//
+// A whole-loop function (a4 = out, a3 = src or a, a5 = b, a7 = n, a6 = vectors left; a2, a8, a9
+// scratch):
+//                         every further value into its constant's register as it is popped
+//                         n <= the element count of every buffer; out is a source itself, or at
+//                         least n elements away from it; the literal constants
+//                         a6 = n / lanes; none: done
+//                     71: ee.vld.128.ip q<p0>, a3, 16      (map2: ee.vld.128.ip q<p1>, a5, 16)
+//                         the kernel's instructions (direct_vector_kernel@kernel_steps: each line
+//                         is the instruction of the kernel operation the program named)
+//                         ee.vst.128.ip q<result>, a4, 16
+//                         addi a6, a6, -1; bnez a6, 71b
+//                     73: the same loop with the lane-width moves and the pointers moved on by 16
+//                         the value: n - n % lanes
+// The kernel's registers are q1 on (q0 is the runtime's): the loaded vectors, then the constants,
+// then the intermediate values (direct_vector_kernel@kernel_register_index); sir_target_verify
+// refuses a kernel that needs more than the seven there are (E2220). ee.vmul shifts its product
+// right by SAR, which is set to 0 once before the loop: nothing in the loop changes SAR (its shifts
+// are immediate ones). Local labels 60-66 and 71-78 are this code's own.
+
+use xt_vr;
+use xt_isa;
+use xt_mem;
+use prims_tuple;
+use term_sir_helpers;
+use direct_vector_builtins;
+use direct_vector_kernel;
+use prims_direct_vector;
+
+export is_register_vector_prim/1;
+export emit_register_vector_prim/5;
+
+fn itos(n: int64) -> string {
+    xt_vr@xt_itos(n)
+}
+
+fn is_register_vector_prim(name: string) -> boolean {
+    direct_vector_builtins@is_direct_vector_register_function(name)
+}
+
+// ---- the operands -------------------------------------------------------------------------------------
+//
+// Every argument but the kernel function is an operand term: the first is the prim's inner, the rest
+// hang off its right in direct_vector_pair nodes, the last one bare (terms lower_register_vector_call).
+
+fn is_pair(n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }) -> boolean {
+    n.kind == 6 and n.name == direct_vector_builtins@direct_vector_pair_prim()
+}
+
+// Operand k (from 0) of the chain t.
+fn rest_operand(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, k: int64) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case is_pair(n) of {
+        false -> t;
+        true -> case k <= 0 of {
+            true -> term_sir_helpers@sir_term_at(t, n.inner);
+            false -> rest_operand(term_sir_helpers@sir_term_at(t, n.right_expr), k - 1)
+        }
+    }
+}
+
+// Operand i (from 1) of the prim.
+fn operand_at(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, i: int64) -> { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } {
+    root: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term);
+    case i <= 1 of {
+        true -> term_sir_helpers@sir_term_at(term, root.inner);
+        false -> rest_operand(term_sir_helpers@sir_term_at(term, root.right_expr), i - 2)
+    }
+}
+
+fn rest_count(t: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    n: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(t);
+    case is_pair(n) of {
+        false -> 1;
+        true -> 1 + rest_count(term_sir_helpers@sir_term_at(t, n.right_expr))
+    }
+}
+
+fn operand_count(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }) -> int64 {
+    root: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term);
+    1 + rest_count(term_sir_helpers@sir_term_at(term, root.right_expr))
+}
+
+// The type of operand i: a buffer operand's says whether it is a view, and of what length.
+fn operand_type(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, i: int64) -> string {
+    term_sir_helpers@sir_term_root_node(operand_at(term, i)).type_name
+}
+
+// Operands i to count, each evaluated into X9 by the term emitter and pushed: operand 1 is pushed
+// first and ends deepest. An argument register is never written, so a later operand still reads its
+// parameter (the staging rule of prims_direct_vector).
+fn stage_from(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, i: int64, count: int64, bound: { bound_name: string, bound_reg: string, outer_reg: string, debug: boolean }, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, emit_child: fn({ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, string, { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, { bound_name: string, bound_reg: string, outer_reg: string, debug: boolean }) -> string) -> string {
+    case i > count of {
+        true -> "";
+        false -> concat(concat(concat(emit_child(operand_at(term, i), "X9", pools, bound), "\n"), xt_mem@xt_str("X9", "[SP, #-16]!")), stage_from(term, i + 1, count, bound, pools, emit_child))
+    }
+}
+
+// The kernel's steps (direct_vector_kernel), one line after another through `line_code`.
+fn ret_register(steps: string) -> string {
+    direct_vector_kernel@step_field(direct_vector_kernel@step_at(steps, direct_vector_kernel@step_count(steps) - 1), 1)
+}
+
+// The number (from 0) of the constant token `tok` among the kernel's constants, -1 when the kernel
+// does not use it.
+fn const_slot(k: string, tok: string, j: int64, n: int64) -> int64 {
+    case j >= n of {
+        true -> 0 - 1;
+        false -> case direct_vector_kernel@kernel_const_at(k, j) == tok of {
+            true -> j;
+            false -> const_slot(k, tok, j + 1, n)
+        }
+    }
+}
+
+// The next operand off the auxiliary stack into X9: a4 = its low word, a5 = its high word.
+fn pop_operand() -> string {
+    xt_mem@xt_ldr("X9", "[SP], #16")
+}
+
+// The out-of-range path of read_buf and write_buf (it does not return).
+fn bounds_failed() -> string {
+    xt_isa@xt_call("silica_rt_buf_bounds_failed")
+}
+
+// a8 = the element count of the buffer or view whose address is in a4.
+fn window_count(operand_type: string) -> string {
+    n: string <- prims_tuple@view_length_text(operand_type);
+    case length_bytes(n) > 0 of {
+        true -> concat(concat("    movi a8, ", n), "\n");
+        false -> "    addi a8, a4, -8\n    l32i a8, a8, 0\n"
+    }
+}
+
+fn offsets(prefix: string, base: string, off: int64) -> string {
+    concat(concat(concat(concat(prefix, base), ", "), itos(off)), "\n")
+}
+
+// One 32-bit word of the vector at `base` + off into a8, from lane-width loads (a2 is the scratch).
+fn word_in(bits: int64, base: string, off: int64) -> string {
+    case bits of {
+        8 -> concat(concat(concat(offsets("    l8ui a8, ", base, off), offsets("    l8ui a2, ", base, off + 1)), concat("    slli a2, a2, 8\n    or a8, a8, a2\n", offsets("    l8ui a2, ", base, off + 2))), concat("    slli a2, a2, 16\n    or a8, a8, a2\n", concat(offsets("    l8ui a2, ", base, off + 3), "    slli a2, a2, 24\n    or a8, a8, a2\n")));
+        16 -> concat(concat(offsets("    l16ui a8, ", base, off), offsets("    l16ui a2, ", base, off + 2)), "    slli a2, a2, 16\n    or a8, a8, a2\n");
+        _: int64 -> offsets("    l32i a8, ", base, off)
+    }
+}
+
+// The 16 bytes at `base` into the vector register q, a word at a time.
+fn moves_in(bits: int64, q: string, base: string, w: int64) -> string {
+    case w >= 4 of {
+        true -> "";
+        false -> concat(concat(word_in(bits, base, w * 4), concat(concat(concat(concat("    ee.movi.32.q ", q), ", a8, "), itos(w)), "\n")), moves_in(bits, q, base, w + 1))
+    }
+}
+
+// The 32-bit word in a8 to `base` + off, in lane-width stores.
+fn word_out(bits: int64, base: string, off: int64) -> string {
+    case bits of {
+        8 -> concat(concat(concat(offsets("    s8i a8, ", base, off), "    srli a8, a8, 8\n"), concat(offsets("    s8i a8, ", base, off + 1), "    srli a8, a8, 8\n")), concat(concat(offsets("    s8i a8, ", base, off + 2), "    srli a8, a8, 8\n"), offsets("    s8i a8, ", base, off + 3)));
+        16 -> concat(concat(offsets("    s16i a8, ", base, off), "    extui a8, a8, 16, 16\n"), offsets("    s16i a8, ", base, off + 2));
+        _: int64 -> offsets("    s32i a8, ", base, off)
+    }
+}
+
+// The vector register q to the 16 bytes at `base`, a word at a time.
+fn moves_out(bits: int64, q: string, base: string, w: int64) -> string {
+    case w >= 4 of {
+        true -> "";
+        false -> concat(concat(concat(concat(concat(concat("    ee.movi.32.a ", q), ", a8, "), itos(w)), "\n"), word_out(bits, base, w * 4)), moves_out(bits, q, base, w + 1))
+    }
+}
+
+// ---- fused functions ----------------------------------------------------------------------------------
+
+// a4 = a buffer or view, a7 = an index: the 16 bytes from that element on must lie inside the
+// window. In range: a9 = the element's address, then `access`. Out of range: a6 = 1 and `access`
+// is skipped.
+fn fused_window(name: string, operand_type: string, access: string) -> string {
+    shift: int64 <- direct_vector_builtins@direct_vector_lane_shift(name);
+    address: string <- case shift == 0 of {
+        true -> "    add a9, a4, a7\n";
+        false -> concat(concat("    slli a9, a7, ", itos(shift)), "\n    add a9, a4, a9\n")
+    };
+    check: string <- concat(concat(concat(window_count(operand_type), "    movi a9, "), itos(direct_vector_builtins@direct_vector_lane_count(name))), "\n    bltu a8, a9, 60f\n    sub a8, a8, a9\n    bltu a8, a7, 60f\n");
+    concat(concat(concat(check, address), "    j 61f\n60:\n    movi a6, 1\n    j 62f\n61:\n"), concat(access, "62:\n"))
+}
+
+// q = the 16 bytes at a9: the 128-bit load when a9 is on a 16-byte boundary, else the moves.
+fn load_at_a9(name: string, q: string) -> string {
+    concat(concat(concat(concat("    extui a8, a9, 0, 4\n    bnez a8, 63f\n    ee.vld.128.ip ", q), ", a9, 0\n    j 64f\n63:\n"), moves_in(direct_vector_builtins@direct_vector_lane_bits(name), q, "a9", 0)), "64:\n")
+}
+
+// The 16 bytes at a9 = q: the 128-bit store when a9 is on a 16-byte boundary, else the moves.
+fn store_at_a9(name: string, q: string) -> string {
+    concat(concat(concat(concat("    extui a8, a9, 0, 4\n    bnez a8, 65f\n    ee.vst.128.ip ", q), ", a9, 0\n    j 66f\n65:\n"), moves_out(direct_vector_builtins@direct_vector_lane_bits(name), q, "a9", 0)), "66:\n")
+}
+
+fn emit_fused(name: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, staged: string) -> string {
+    twin: string <- direct_vector_builtins@direct_vector_kernel_twin(name);
+    word: string <- direct_vector_builtins@direct_vector_operation(twin);
+    is_not: boolean <- word == "not";
+    mnemonic: string <- prims_direct_vector@binary_mnemonic(twin);
+    op: string <- case is_not of {
+        true -> "    ee.notq q1, q1\n";
+        false -> concat(case word == "multiply" of {
+            true -> "    ssai 0\n";
+            false -> ""
+        }, concat(concat("    ", mnemonic), " q1, q1, q2\n"))
+    };
+    // b and its index (binary functions): popped first. a7 = the index, a6 = what is wrong so far.
+    second: string <- case is_not of {
+        true -> "";
+        false -> concat(concat(concat(pop_operand(), "    mov a7, a4\n    mov a6, a5\n"), pop_operand()), fused_window(name, operand_type(term, 5), load_at_a9(name, "q2")))
+    };
+    first_index: string <- case is_not of {
+        true -> "    mov a7, a4\n    mov a6, a5\n";
+        false -> "    mov a7, a4\n    or a6, a6, a5\n"
+    };
+    first: string <- concat(concat(concat(pop_operand(), first_index), pop_operand()), fused_window(name, operand_type(term, 3), load_at_a9(name, "q1")));
+    out: string <- concat(concat(concat(pop_operand(), "    mov a7, a4\n    or a6, a6, a5\n"), pop_operand()), fused_window(name, operand_type(term, 1), ""));
+    case is_not == false and length_bytes(mnemonic) == 0 of {
+        true -> concat(concat(".error \"fused vector function without a PIE lowering: ", name), "\"\n");
+        false -> concat(concat(concat(staged, second), concat(first, out)), concat(concat(concat("    beqz a6, 78f\n", bounds_failed()), "78:\n"), concat(op, store_at_a9(name, "q1"))))
+    }
+}
+
+// ---- whole-loop functions -----------------------------------------------------------------------------
+
+fn q_reg(r: string, params: int64, consts: int64) -> string {
+    concat("q", itos(1 + direct_vector_kernel@kernel_register_index(r, params, consts)))
+}
+
+// a8 = the lane value in a8 repeated over a 32-bit word (a9 is the scratch).
+fn repeat_a8(bits: int64) -> string {
+    case bits of {
+        8 -> "    slli a9, a8, 8\n    or a8, a8, a9\n    slli a9, a8, 16\n    or a8, a8, a9\n";
+        16 -> "    slli a9, a8, 16\n    or a8, a8, a9\n";
+        _: int64 -> ""
+    }
+}
+
+// q = the word in a8 in each of its four words.
+fn spread_a8(q: string) -> string {
+    concat(concat(concat(concat(concat(concat(concat(concat("    ee.movi.32.q ", q), ", a8, 0\n    ee.movi.32.q "), q), ", a8, 1\n    ee.movi.32.q "), q), ", a8, 2\n    ee.movi.32.q "), q), ", a8, 3\n")
+}
+
+// The lane value in a4 cut to the lane width, into a8.
+fn lane_of_a4(bits: int64) -> string {
+    case bits of {
+        8 -> "    extui a8, a4, 0, 8\n";
+        16 -> "    extui a8, a4, 0, 16\n";
+        _: int64 -> "    mov a8, a4\n"
+    }
+}
+
+// The further values e down to 0, popped one after another (the last was pushed last): each into
+// the register of the constant s<e>, or dropped when the kernel does not use it.
+fn extras_code(name: string, kernel: string, e: int64, params: int64, consts: int64) -> string {
+    bits: int64 <- direct_vector_builtins@direct_vector_lane_bits(name);
+    case e < 0 of {
+        true -> "";
+        false -> {
+            slot: int64 <- const_slot(kernel, concat("s", itos(e)), 0, consts);
+            use_it: string <- case slot < 0 of {
+                true -> "";
+                false -> concat(concat(lane_of_a4(bits), repeat_a8(bits)), spread_a8(q_reg(concat("k", itos(slot)), params, consts)))
+            };
+            concat(concat(pop_operand(), use_it), extras_code(name, kernel, e - 1, params, consts))
+        }
+    }
+}
+
+// The literal constants j to `consts` - 1 into their registers.
+fn literal_loads(name: string, kernel: string, j: int64, consts: int64, params: int64) -> string {
+    bits: int64 <- direct_vector_builtins@direct_vector_lane_bits(name);
+    case j >= consts of {
+        true -> "";
+        false -> {
+            tok: string <- direct_vector_kernel@kernel_const_at(kernel, j);
+            lex: string <- substring(tok, 1, length_bytes(tok));
+            value: string <- case bits of {
+                8 -> concat(concat("    movi a8, (", lex), ") & 0xff\n");
+                16 -> concat(concat("    movi a8, (", lex), ") & 0xffff\n");
+                _: int64 -> concat(concat("    movi a8, ", lex), "\n")
+            };
+            this_one: string <- case substring(tok, 0, 1) == "c" of {
+                true -> concat(concat(value, repeat_a8(bits)), spread_a8(q_reg(concat("k", itos(j)), params, consts)));
+                false -> ""
+            };
+            concat(this_one, literal_loads(name, kernel, j + 1, consts, params))
+        }
+    }
+}
+
+// a4 = a buffer or view, a7 = n: n must not exceed its element count, else a6 = 1.
+fn count_check(operand_type: string) -> string {
+    concat(window_count(operand_type), "    bgeu a8, a7, 60f\n    movi a6, 1\n60:\n")
+}
+
+// out (a4) against the source in `src`: the same address, or n (a7) elements apart.
+fn overlap_check(name: string, src: string) -> string {
+    shift: int64 <- direct_vector_builtins@direct_vector_lane_shift(name);
+    span: string <- case shift == 0 of {
+        true -> "    mov a9, a7\n";
+        false -> concat(concat("    slli a9, a7, ", itos(shift)), "\n")
+    };
+    concat(concat(concat(concat(concat("    sub a8, a4, ", src), "\n    beqz a8, 61f\n    bgez a8, 60f\n    neg a8, a8\n60:\n"), span), "    bgeu a8, a9, 61f\n"), concat(bounds_failed(), "61:\n"))
+}
+
+// One line of the kernel's steps as its instruction.
+fn line_code(line: string, params: int64, consts: int64) -> string {
+    op: string <- direct_vector_kernel@step_field(line, 0);
+    d: string <- q_reg(direct_vector_kernel@step_field(line, 1), params, consts);
+    case op of {
+        "ret" -> "";
+        _: string -> {
+            a: string <- q_reg(direct_vector_kernel@step_field(line, 2), params, consts);
+            case op == "mov" of {
+                // a register move: the chip's or of a register with itself
+                true -> concat(concat(concat(concat(concat(concat("    ee.orq ", d), ", "), a), ", "), a), "\n");
+                false -> case direct_vector_builtins@direct_vector_operation(op) == "not" of {
+                    true -> concat(concat(concat(concat("    ee.notq ", d), ", "), a), "\n");
+                    false -> {
+                        mnemonic: string <- prims_direct_vector@binary_mnemonic(op);
+                        case length_bytes(mnemonic) == 0 of {
+                            true -> concat(concat(".error \"kernel operation without a PIE instruction: ", op), "\"\n");
+                            false -> concat(concat(concat(concat(concat(concat(concat(concat("    ", mnemonic), " "), d), ", "), a), ", "), q_reg(direct_vector_kernel@step_field(line, 3), params, consts)), "\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn steps_code(steps: string, n: int64, total: int64, params: int64, consts: int64) -> string {
+    case n >= total of {
+        true -> "";
+        false -> concat(line_code(direct_vector_kernel@step_at(steps, n), params, consts), steps_code(steps, n + 1, total, params, consts))
+    }
+}
+
+fn emit_loop(name: string, kernel: string, term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, staged: string, k: int64, dest: string) -> string {
+    params: int64 <- direct_vector_builtins@direct_vector_register_kernel_params(name);
+    buffers: int64 <- params + 1;
+    bits: int64 <- direct_vector_builtins@direct_vector_lane_bits(name);
+    consts: int64 <- direct_vector_kernel@kernel_const_count(kernel);
+    steps: string <- direct_vector_kernel@kernel_steps(kernel, false);
+    body: string <- steps_code(steps, 0, direct_vector_kernel@step_count(steps), params, consts);
+    p0: string <- q_reg("p0", params, consts);
+    p1: string <- q_reg("p1", params, consts);
+    result: string <- q_reg(ret_register(steps), params, consts);
+    // the vectors in n elements: n >> (4 - the lane shift)
+    per: string <- itos(4 - direct_vector_builtins@direct_vector_lane_shift(name));
+    // The further values, then n (a7; a6 = its high word), then the buffers, the last one first:
+    // b to X17, src to X16, out stays in a4.
+    count: string <- concat(pop_operand(), "    mov a7, a4\n    mov a6, a5\n");
+    second: string <- case params == 2 of {
+        true -> concat(concat(pop_operand(), count_check(operand_type(term, 3))), xt_isa@xt_mov("X17", "X9"));
+        false -> ""
+    };
+    first: string <- concat(concat(pop_operand(), count_check(operand_type(term, 2))), xt_isa@xt_mov("X16", "X9"));
+    out: string <- concat(concat(pop_operand(), count_check(operand_type(term, 1))), concat(concat("    beqz a6, 78f\n", bounds_failed()), "78:\n"));
+    pointers: string <- concat(xt_vr@vr_lo_load("X16", "a3"), case params == 2 of {
+        true -> xt_vr@vr_lo_load("X17", "a5");
+        false -> ""
+    });
+    overlaps: string <- concat(overlap_check(name, "a3"), case params == 2 of {
+        true -> overlap_check(name, "a5");
+        false -> ""
+    });
+    shift_zero: string <- case direct_vector_kernel@kernel_uses_operation(kernel, "multiply") of {
+        true -> "    ssai 0\n";
+        false -> ""
+    };
+    aligned_test: string <- concat(concat("    or a8, a4, a3\n", case params == 2 of {
+        true -> "    or a8, a8, a5\n";
+        false -> ""
+    }), "    extui a8, a8, 0, 4\n    bnez a8, 73f\n");
+    head: string <- concat(concat(concat("    srli a6, a7, ", per), "\n    beqz a6, 72f\n"), aligned_test);
+    aligned: string <- concat(concat(concat(concat("71:\n    ee.vld.128.ip ", p0), ", a3, 16\n"), case params == 2 of {
+        true -> concat(concat("    ee.vld.128.ip ", p1), ", a5, 16\n");
+        false -> ""
+    }), concat(body, concat(concat("    ee.vst.128.ip ", result), ", a4, 16\n    addi a6, a6, -1\n    bnez a6, 71b\n    j 72f\n")));
+    moved: string <- concat(concat(concat("73:\n", moves_in(bits, p0, "a3", 0)), case params == 2 of {
+        true -> moves_in(bits, p1, "a5", 0);
+        false -> ""
+    }), concat(body, concat(concat(moves_out(bits, result, "a4", 0), "    addi a3, a3, 16\n"), concat(case params == 2 of {
+        true -> "    addi a5, a5, 16\n";
+        false -> ""
+    }, "    addi a4, a4, 16\n    addi a6, a6, -1\n    bnez a6, 73b\n"))));
+    value: string <- concat(concat(concat(concat(concat("72:\n    srli a8, a7, ", per), "\n    slli a8, a8, "), per), "\n    movi a9, 0\n"), xt_vr@vr_put(dest, "a8", "a9"));
+    case length_bytes(kernel) == 0 or substring(kernel, 0, 1) == "@" of {
+        true -> concat(concat(".error \"whole-loop vector function without a kernel (sir_inline vector kernels did not run): ", name), "\"\n");
+        false -> concat(concat(concat(concat(staged, extras_code(name, kernel, k - buffers - 2, params, consts)), concat(count, second)), concat(concat(first, out), concat(pointers, overlaps))), concat(concat(concat(literal_loads(name, kernel, 0, consts, params), shift_zero), concat(head, aligned)), concat(moved, value)))
+    }
+}
+
+// A register-form prim evaluates its own operands, as the direct vector prims do.
+fn emit_register_vector_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, bound: { bound_name: string, bound_reg: string, outer_reg: string, debug: boolean }, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, emit_child: fn({ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, string, { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, { bound_name: string, bound_reg: string, outer_reg: string, debug: boolean }) -> string) -> string {
+    root: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term);
+    k: int64 <- operand_count(term);
+    staged: string <- stage_from(term, 1, k, bound, pools, emit_child);
+    case direct_vector_builtins@direct_vector_set(root.name) == "pie" of {
+        false -> concat(concat(".error \"vector function of another instruction set reached the PIE emitter: ", root.name), "\"\n");
+        true -> case direct_vector_builtins@direct_vector_form(root.name) of {
+            "fused" -> emit_fused(root.name, term, staged);
+            _: string -> emit_loop(root.name, root.value, term, staged, k, dest)
+        }
+    }
+}

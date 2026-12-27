@@ -1,0 +1,235 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The integer arithmetic that never wraps (specification §7.3.3): the prims saturating_add,
+// saturating_subtract, saturating_multiply and down_on_overflow_add, down_on_overflow_subtract,
+// down_on_overflow_multiply, for the eight integer types. (A negate builtin is the subtract prim with
+// the constant 0 as its left operand: sir_generator/terms/overflow_arith_builtins.)
+//
+// Register discipline, as every binary integer prim (arithmetic.silica): term_emitter has put the left
+// operand in X9 / W9 and the right in X10 / W10; the result goes to dest (an X register for a 64-bit
+// type, a W register for the others; it may be X9 or X10). X16 and X17 (IP0 / IP1, never a home) are
+// the only other registers written, and dest is written by the last instruction, after both operands
+// were read. The condition flags are changed.
+//
+// 8-, 16- and 32-bit types. A narrow value is held in a 32-bit register and cut to its width only
+// when it is stored, so an operand may carry bits above its type's width: each operand is first cut
+// to the value a store would keep (sign- or zero-extended from the type's width). The exact result
+// of two such values then fits the register it is computed in (W16 for 8 and 16 bits, X16 for 32
+// bits: the product of two uint16 fits 32 unsigned bits, of two uint32 64 unsigned bits), and
+//   saturating:       the result is clamped to the type's range with compare and select (no branch);
+//   down_on_overflow: the result is extended from the type's width again and compared with itself;
+//                     a difference is the overflow.
+//
+// 64-bit types: the flags of ADDS / SUBS (V for int64, C for uint64) and the high half of the
+// product (SMULH / UMULH). saturating selects with CSEL / CSINV (no branch). The value an int64
+// operation saturates to is the type's largest value when the exact result is positive and the
+// smallest when it is negative: for add and subtract that is the sign of the left operand, for
+// multiply the signs of the two operands compared.
+//
+// down_on_overflow: the test is one conditional branch over the call, as an integer division's zero
+// test is. _silica_rt_arithmetic_overflow (prims_actors_stack_asm) ends the actor with
+// (:explicit, :arithmetic_overflow), or aborts in main; it does not return.
+
+export is_overflow_arith_prim/1;
+export emit_overflow_arith_op/3;
+
+fn is_overflow_arith_prim(name: string) -> boolean {
+    case name of {
+        "saturating_add" -> true;
+        "saturating_subtract" -> true;
+        "saturating_multiply" -> true;
+        "down_on_overflow_add" -> true;
+        "down_on_overflow_subtract" -> true;
+        "down_on_overflow_multiply" -> true;
+        _: string -> false
+    }
+}
+
+fn is_saturating(prim: string) -> boolean {
+    prim == "saturating_add" or prim == "saturating_subtract" or prim == "saturating_multiply"
+}
+
+// "add", "sub" or "mul".
+fn prim_operation(prim: string) -> string {
+    case prim of {
+        "saturating_add" -> "add";
+        "down_on_overflow_add" -> "add";
+        "saturating_subtract" -> "sub";
+        "down_on_overflow_subtract" -> "sub";
+        _: string -> "mul"
+    }
+}
+
+fn is_signed(type_name: string) -> boolean {
+    type_name == "int8" or type_name == "int16" or type_name == "int32" or type_name == "int64"
+}
+
+fn is_64_bit(type_name: string) -> boolean {
+    type_name == "int64" or type_name == "uint64"
+}
+
+// The register class the exact result of a narrow type is computed in.
+fn narrow_class(type_name: string) -> string {
+    case type_name == "int32" or type_name == "uint32" of {
+        true -> "X";
+        false -> "W"
+    }
+}
+
+fn type_max_text(type_name: string) -> string {
+    case type_name of {
+        "int8" -> "127";
+        "int16" -> "32767";
+        "int32" -> "2147483647";
+        "uint8" -> "255";
+        "uint16" -> "65535";
+        _: string -> "4294967295"
+    }
+}
+
+fn type_min_text(type_name: string) -> string {
+    case type_name of {
+        "int8" -> "-128";
+        "int16" -> "-32768";
+        "int32" -> "-2147483648";
+        _: string -> "0"
+    }
+}
+
+fn line2(op: string, a: string, b: string) -> string {
+    concat(concat(concat(concat("    ", op), concat(" ", a)), concat(", ", b)), "\n")
+}
+
+fn line3(op: string, a: string, b: string, c: string) -> string {
+    concat(concat(concat(concat("    ", op), concat(" ", a)), concat(", ", b)), concat(concat(", ", c), "\n"))
+}
+
+fn line4(op: string, a: string, b: string, c: string, d: string) -> string {
+    concat(concat(concat(concat("    ", op), concat(" ", a)), concat(", ", b)), concat(concat(", ", c), concat(concat(", ", d), "\n")))
+}
+
+// The call that ends the actor, skipped when `cond` holds (no overflow).
+fn down_unless(cond: string) -> string {
+    concat(concat(concat("    B.", cond), " 87f\n"), "    BL _silica_rt_arithmetic_overflow\n87:\n")
+}
+
+// dst (number `n` of class `cls`, or its W view) = the low bits of W<src> extended from the type's
+// width: the value a store of that type keeps.
+fn narrow_extend(type_name: string, n: string, src: string) -> string {
+    case type_name of {
+        "int8" -> line2("SXTB", concat("W", n), concat("W", src));
+        "int16" -> line2("SXTH", concat("W", n), concat("W", src));
+        "int32" -> line2("SXTW", concat("X", n), concat("W", src));
+        "uint8" -> line2("UXTB", concat("W", n), concat("W", src));
+        "uint16" -> line2("UXTH", concat("W", n), concat("W", src));
+        _: string -> line2("MOV", concat("W", n), concat("W", src))
+    }
+}
+
+fn narrow_mnemonic(operation: string) -> string {
+    case operation of {
+        "add" -> "ADD";
+        "sub" -> "SUB";
+        _: string -> "MUL"
+    }
+}
+
+// The exact result in <cls>16, clamped to the type's range.
+fn narrow_clamp(type_name: string, operation: string, cls: string) -> string {
+    r: string <- concat(cls, "16");
+    t: string <- concat(cls, "17");
+    high: string <- concat(line2("MOV", t, concat("#", type_max_text(type_name))), line2("CMP", r, t));
+    case is_signed(type_name) of {
+        true -> {
+            low: string <- concat(line2("MOV", t, concat("#", type_min_text(type_name))), line2("CMP", r, t));
+            concat(concat(high, line4("CSEL", r, t, r, "GT")), concat(low, line4("CSEL", r, t, r, "LT")))
+        };
+        false -> case operation == "sub" of {
+            // an unsigned difference is too small when it is negative, never too large
+            true -> concat(line2("CMP", r, "#0"), line4("CSEL", r, concat(cls, "ZR"), r, "LT"));
+            // an unsigned sum or product is never negative: one unsigned compare
+            false -> concat(high, line4("CSEL", r, t, r, "HI"))
+        }
+    }
+}
+
+fn emit_narrow(prim: string, type_name: string, dest: string) -> string {
+    cls: string <- narrow_class(type_name);
+    operation: string <- prim_operation(prim);
+    r: string <- concat(cls, "16");
+    t: string <- concat(cls, "17");
+    exact: string <- concat(concat(narrow_extend(type_name, "16", "9"), narrow_extend(type_name, "17", "10")), line3(narrow_mnemonic(operation), r, r, t));
+    check: string <- case is_saturating(prim) of {
+        true -> narrow_clamp(type_name, operation, cls);
+        false -> concat(concat(narrow_extend(type_name, "17", "16"), line2("CMP", r, t)), down_unless("EQ"))
+    };
+    concat(concat(exact, check), concat(concat("    MOV ", dest), ", W16"))
+}
+
+// X17 = the value an int64 result saturates to, from the sign in X17's top bit: the largest value
+// when it is clear, the smallest when it is set. Changes no flag.
+fn int64_limit_from_sign() -> string {
+    concat(line3("ASR", "X17", "X17", "#63"), line3("EOR", "X17", "X17", "#0x7FFFFFFFFFFFFFFF"))
+}
+
+fn emit_int64(prim: string, dest: string) -> string {
+    operation: string <- prim_operation(prim);
+    case operation == "mul" of {
+        true -> {
+            // the product fits when its high half is the sign extension of its low half
+            product: string <- concat(concat(line3("MUL", "X16", "X9", "X10"), line3("SMULH", "X17", "X9", "X10")), line3("CMP", "X17", "X16", "ASR #63"));
+            case is_saturating(prim) of {
+                true -> concat(concat(product, concat(line3("EOR", "X17", "X9", "X10"), int64_limit_from_sign())), concat(concat("    CSEL ", dest), ", X17, X16, NE"));
+                false -> concat(concat(product, down_unless("EQ")), concat(concat("    MOV ", dest), ", X16"))
+            }
+        };
+        false -> {
+            flags_op: string <- case operation == "add" of { true -> "ADDS"; false -> "SUBS" };
+            case is_saturating(prim) of {
+                true -> concat(concat(concat(line2("MOV", "X17", "X9"), int64_limit_from_sign()), line3(flags_op, "X16", "X9", "X10")), concat(concat("    CSEL ", dest), ", X17, X16, VS"));
+                false -> concat(concat(line3(flags_op, "X16", "X9", "X10"), down_unless("VC")), concat(concat("    MOV ", dest), ", X16"))
+            }
+        }
+    }
+}
+
+fn emit_uint64(prim: string, dest: string) -> string {
+    case prim of {
+        // a carry out of the sum: all ones
+        "saturating_add" -> concat(line3("ADDS", "X16", "X9", "X10"), concat(concat("    CSINV ", dest), ", X16, XZR, LO"));
+        // a borrow (the carry flag clear): 0
+        "saturating_subtract" -> concat(line3("SUBS", "X16", "X9", "X10"), concat(concat("    CSEL ", dest), ", X16, XZR, HS"));
+        // a high half that is not 0: all ones
+        "saturating_multiply" -> concat(concat(concat(line3("UMULH", "X17", "X9", "X10"), line3("MUL", "X16", "X9", "X10")), line2("CMP", "X17", "#0")), concat(concat("    CSINV ", dest), ", X16, XZR, EQ"));
+        "down_on_overflow_add" -> concat(concat(line3("ADDS", "X16", "X9", "X10"), down_unless("LO")), concat(concat("    MOV ", dest), ", X16"));
+        "down_on_overflow_subtract" -> concat(concat(line3("SUBS", "X16", "X9", "X10"), down_unless("HS")), concat(concat("    MOV ", dest), ", X16"));
+        _: string -> concat(concat(concat(concat(line3("UMULH", "X17", "X9", "X10"), line3("MUL", "X16", "X9", "X10")), line2("CMP", "X17", "#0")), down_unless("EQ")), concat(concat("    MOV ", dest), ", X16"))
+    }
+}
+
+// prim: one of is_overflow_arith_prim. type_name: the prim's type (its operands' type). dest: the
+// result register in the type's own class (X for int64 / uint64, W for the narrow types).
+fn emit_overflow_arith_op(prim: string, type_name: string, dest: string) -> string {
+    case is_64_bit(type_name) of {
+        false -> emit_narrow(prim, type_name, dest);
+        true -> case is_signed(type_name) of {
+            true -> emit_int64(prim, dest);
+            false -> emit_uint64(prim, dest)
+        }
+    }
+}

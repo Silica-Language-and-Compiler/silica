@@ -63,7 +63,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | --- | --- | --- | --- |
 | [1](#chunk-1) | Actor stacks and data structures | Actor stacks that grow and shrink as needed, and the remaining standard data structures. | Done |
 | [2](#chunk-2) | Actor placement | Running actors on chosen cores, moving them, and scheduling many actors per core. | 5 of 8 done |
-| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 5 of 13 done |
+| [3](#chunk-3) | List map, filter, reduce | Map, filter and reduce over immutable lists. | 11 of 12 done |
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
@@ -73,7 +73,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
 | [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
-| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 6 of 12 done |
+| [13](#chunk-13) | Chip features | Real memory attributes on boards, and chip-specific instructions: on boards, and vector functions on hosted paths too. | 8 of 33 done |
 | [14](#chunk-14) | Stack memory model | Standard data structures and all escaping values kept on actor stacks, released deterministically. | Done |
 
 A chunk marked Done may still list follow-up items in Part 2; they do not hold the chunk open.
@@ -92,7 +92,7 @@ Chunks are not ranked; any can be taken up. The open work the roadmap records, m
 2. Close the ESP32-S3 board gap from chunk 2: decide on acquire mode 2 and add the missing board trial.
 3. Finish chunk 10: `panic`, `register` / `whereis` / `unregister`, the `shutdown` time limit, and the exit-report
    ordering race.
-4. Chunk 3: build list `filter` and `reduce` (`map` and `fast_map` are delivered), and finish the chunk's other open items.
+4. Chunk 3: the closing audit against the specification (`map`, `fast_map`, `filter`, `fast_filter`, `reduce` and `fast_reduce` are delivered).
 5. Chunk 12: re-creation of composite foreign values.
 6. Chunk 9: many-connection and malformed-packet trials.
 7. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
@@ -266,21 +266,21 @@ path. The ESP32-S3 and the hosted paths meet this; the board gap items remain.
 
 ### Chunk 3: Immutable lists: map, filter, reduce
 
-**Goal.** `map`, `list_filter` and `list_reduce` over immutable lists, with region-backed chunked storage and
-Collectable elements. `map` is delivered, together with `fast_map`, its vector-unit form; `list_filter` and
-`list_reduce` are open. `fast_map` chooses the vector instructions itself, from one function that is the same on every
-target. Calling the vector instructions directly, by functions named for their instruction set, is
-[chunk 13](#chunk-13); `fast_map`, and any vector form of `filter` and `reduce`, sit on the same instructions.
+**Goal.** `map`, `filter` and `reduce` over immutable lists, with region-backed chunked storage and
+Collectable elements. `map` is delivered, together with `fast_map`, its vector-unit form, and so are `filter`, with `fast_filter`,
+and `reduce`, with `fast_reduce`. `fast_map`, `fast_filter` and `fast_reduce` choose the vector instructions themselves, from one function that
+is the same on every target. Calling the vector instructions directly, by functions named for their instruction set, is
+[chunk 13](#chunk-13); `fast_map`, `fast_filter` and `fast_reduce` sit on the same instructions.
 
-**Status (2026-12-25).** Partly done. `map` and `fast_map` are delivered and available to programs; `filter` and `reduce`
-are not. An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong: there is no `list_map`
-builtin, the builtin is called `map`, and there is no `list_filter` or `list_reduce` builtin in the type checker and no
-such trial under `trials/list_addition`.
+**Status (2026-12-27).** Partly done. `map`, `fast_map`, `filter`, `fast_filter`, `reduce` and `fast_reduce` are delivered and available to programs; only the closing audit against the specification is open.
+An earlier claim (2026-09-12) that milestones M1 to M3 were delivered was wrong when it was made: the builtins are called `map`,
+`filter` and `reduce`, not `list_map`, `list_filter` and `list_reduce`; `map` was delivered 2026-12-25, `filter` and `reduce` since.
 
 **Delivered.**
 - `map[T, U, S](xs, f)`, and `map[T, S](xs, f)` when the result element type is T. It applies any function to one
-  element at a time, first element first, on every target. It builds its result in one block, filled first element to
-  last.
+  element at a time, first element first, on every target. It builds its result filled first element to last: in one block on the hosts, and on the raw board targets (ESP32-S3_raw,
+  STM32-L476RG_raw) from several frame blocks, so a `map` or `filter` result no longer has to fit in one contiguous block of the
+  actor's memory.
 - `fast_map[T, S](xs, f)`, which runs a visible, straight-line arithmetic, compare and select function on the
   processor's vector unit, on four targets: NEON on Apple Silicon and Linux AArch64, SSE2 on Linux x86-64, and the
   ESP32-S3's vector instructions for 8-, 16- and 32-bit integer elements. It handles a 16-byte chunk of elements per
@@ -290,28 +290,55 @@ such trial under `trials/list_addition`.
   that does not fit instead of wrapping as on every other target and in `map` (int8 `100 + 100` is 127 there, -56
   elsewhere); the specification states it in §5.6.4, "Overflow on the ESP32-S3". The ESP32-S3 `fast_map` passes its trials on the physical ESP32-S3 boards (2026-12-25). The STM32 Nucleo is **not
   applicable**: its processor has no vector unit, so its rejecting `fast_map` is correct and does not count against
-  closing this chunk. The UEFI PC target still rejects `fast_map` (open item below).
+  closing this chunk. The UEFI PC target lowers `fast_map` too (below).
+- `filter[T, S](xs, f)`, which keeps, in order, the elements for which `f` returns true, for any element type and any
+  function value, on every target (an in-place scalar loop, like `map`); and `fast_filter[T, S](xs, f)`, its
+  vector-unit form: the test runs for a whole 16-byte chunk at a time and the kept lanes are copied to the result.
+  `fast_filter` is delivered on the same four targets as `fast_map` (NEON, SSE2, and the ESP32-S3 for 8-, 16- and 32-bit
+  integer elements) with the same limits, and the STM32 Nucleo is **not applicable** (no vector unit), as for `fast_map`.
+  The UEFI PC target lowers it as well (below). Measurements are not yet recorded.
+- `reduce`, which folds a list to one value, first element first, with a function of the accumulator and the element; the
+  element and accumulator shapes its trials cover (integers, floats, strings, records, tuples, lists, function values) work on every target. `fast_reduce`,
+  its vector-unit form, is for integer elements only: it recognises a combining operation and runs it on the processor's vector unit, on the same
+  targets as `fast_map` (NEON, SSE2, the ESP32-S3's vector instructions); the STM32 Nucleo rejects it with E2220 (no vector unit; not counted against closing the chunk). The trials are `list_reduce_*` in `trials/list_addition`, `trials/list_fast_reduce_addition`
+  and `trials/list_fast_reduce_narrow_addition`; the compile-failure trials are `list_reduce_errors_trial`, `list_fast_reduce_errors_trial` and
+  `fast_reduce_unsupported_target_trial` in `trials/error_enforcement_addition`. A function passed to `fast_map`, `fast_filter` or
+  `fast_reduce` may not call a `saturating_` or `down_on_overflow_` arithmetic function or a direct vector function (E4059); `map`, `filter` and `reduce` take them.
+- The UEFI target (`x86_64-pc_uefi`) lowers `fast_map`, `fast_filter` and `fast_reduce` with SSE2; they were rejected with E2220 there before. Proven in QEMU
+  (2026-12-27): all the `fast_` list suites, the scalar `map`, `filter` and `reduce` suites and the overflow arithmetic suites pass on the UEFI target.
 - Trials: the `map` trials are `list_map_*` in `trials/list_addition`; the `fast_map` trials are in
   `trials/list_fast_map_addition` (the hosts), `trials/list_fast_map_narrow_addition` (the hosts and the ESP32-S3) and
   `trials/list_fast_map_esp32s3_saturation_addition` (the ESP32-S3 only); the compile-failure trials are
   `list_map_errors_trial`, `list_fast_map_errors_trial` and `fast_map_unsupported_target_trial` in
-  `trials/error_enforcement_addition`. They pass on the Mac, Linux AArch64 and Linux x86-64. The `map` trials also pass
+  `trials/error_enforcement_addition`. The `filter` trials are `list_filter_*` in `trials/list_addition`; the `fast_filter`
+  trials are `trials/list_fast_filter_addition` and `trials/list_fast_filter_narrow_addition`, and the compile-failure
+  trials are `list_fast_filter_errors_trial` and `fast_filter_unsupported_target_trial` in `trials/error_enforcement_addition`. They pass on the Mac, Linux AArch64 and Linux x86-64. The `map` trials also pass
   on the ESP32-S3 and Nucleo boards (apart from a few too large for the boards' memory, which are skipped there) and on the UEFI target in QEMU.
+- `map` and `filter` follow the rule of `prepend` and `fast_map`: a call needs `mem(S)` of the enclosing
+  `sequence proc[...]` block. A call in a sequence without it is E3002, a call outside any sequence is E3001, a call
+  whose space differs from the sequence's first declared `mem` space is E3011, and a sequence that declares `mem(S)` only
+  for a `map` or `filter` call is accepted. A type error in a `map` call names `map`, not a generated helper function.
 - A benchmark of `map` and `fast_map`, with its method and results, in `benchmarking/list_map/`.
 - Element trials for records, sums and tuples: `list_of_record_sum_elements`, `list_of_tuple_literals`,
   `list_at_record_elem`. E3011 is registered.
+- Boards: the result of a scalar `map` or `filter` on ESP32-S3_raw and STM32-L476RG_raw is built from several frame blocks
+  and no longer has to fit in one block of the actor's memory (STM32: pieces of 896 bytes; ESP32-S3: 1920 bytes). `fast_map` and
+  `fast_filter` on the ESP32-S3 still need one block. Trials: `list_map_multi_block_int64`, `list_map_multi_block_int8`,
+  `list_map_block_boundary_sizes`, `list_map_multi_block_record_result` and `list_filter_multi_block` in `trials/list_addition`.
+- Element-type rejection: a `List` whose element type is not the type of a value (`discard`, an effect) is E2023 at the
+  declaration or the builtin call. Negative trials: `list_element_errors_trial` in `trials/error_enforcement_addition`; accepted
+  element shapes: `list_of_function_values`, `list_map_function_value_elements`, `list_of_actor_refs`, `list_of_float16`,
+  `list_of_char` and `list_of_unit`. A sum written tuple first, `(int64, int64) | :none`, is not a type (E2003).
 
 **Open work.**
-- `filter` and `reduce`: no builtin and no trial (TODO M1 to M3).
-- `fast_map` to a different element type.
-- A `fast_map` lowering for the UEFI target.
-- Negative trials for unsupported element shapes.
 - The closing audit against the specification.
-- Known limit: a type error in a `map` call names the generated helper function, not `map`.
-- Known limit: `map` does not require `mem(S)` of the sequence that calls it.
-- Known limit: on a board, a `map` result must fit in one block of the actor's memory.
 
-**Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3.
+**Decided against (2026-12-26).** `fast_map` to a different element type. `fast_map[T, S]` returns the element type it
+is given: with no type conversions in the language, a function that runs on the vector unit could only pick between
+constants of the other type, and a list is to be given the right element type to begin with. `map[T, U, S]`, which
+applies any function, is the one to use for a result of another type.
+
+**Done when.** Map, filter and reduce work with trials, as set out in the TODO's M1 to M3, and the closing audit against the specification is done.
 
 **Documents.** [list_implementation_design.md](compiler/design_documents/list_implementation_design.md);
 [TODO M1–M3](compiler/design_documents/Phase1_TODOs/list_map_filter_reduce_and_hardening_todo.md);
@@ -673,13 +700,16 @@ paths only: on hosted paths the memory spaces are a discipline without guarantee
 chip lacks is recorded in the port notes as not applicable rather than left open. Prerequisite: peek and poke, which
 define the `device` space.
 
-Direct vector functions (decided 2026-12-26; design only, nothing is built). A program may call a chip's vector
+Direct vector functions (decided 2026-12-26; the first slice is delivered, as the status below says). A program may call a chip's vector
 instructions directly, through vector value types and functions that each stand for one instruction. The functions
 differ from chip to chip, and that is expected: each function's name carries the indicator of its instruction set
 (NEON, SSE2, AVX2, AVX-512, SVE, and the ESP32-S3's set). No function is lowered to scalar code. Using a function whose
 instruction set the compiler's chip group does not have is a compile error raised by the emitter (E2220, through the
 same pre-emit pass that rejects `peek` and `poke` on hosted paths). Which compiler accepts which instruction set is
-set by its chip group (see [Chip groups](#chip-groups)). The spelling of the names is not decided.
+set by its chip group (see [Chip groups](#chip-groups)). The names are `<set>_ram_<operation>_<lane type>x<lane count>` (`ram_`: the vector value lives in memory; `register_`: the work stays in the vector registers, in kernels, fused functions and whole-loop functions) with
+the indicators `neon_`, `sse2_` and `pie_` (the ESP32-S3's Processor Instruction Extensions) for the first slice, for example
+`neon_ram_add_int32x4` and `pie_ram_add_int16x8`; the vector types are `<set>_<lane type>x<lane count>`. Design:
+[direct_vector_functions_design.md](compiler/design_documents/direct_vector_functions_design.md).
 
 | Feature | Spec | What the path delivers |
 | --- | --- | --- |
@@ -688,9 +718,9 @@ set by its chip group (see [Chip groups](#chip-groups)). The spelling of the nam
 
 **Status (2026-12-25).** Partly done (numbered 14 until 2026-12-25). Memory spaces are delivered on both boards. Of the
 §21 behaviours, feature detection exists and vector instructions are used by `fast_map` on the ESP32-S3 (see [chunk 3](#chunk-3)); the rest is
-not started (checked in the code on 2026-12-25). The vector item is still open on the raw x86-64 UEFI path, and the
-Nucleo has no vector unit. Direct vector functions named by instruction set are designed and not started; they
-apply to hosted paths too.
+not started (checked in the code on 2026-12-25). `fast_map`, `fast_filter` and `fast_reduce` are lowered on the raw x86-64 UEFI path (proven in QEMU, 2026-12-27); its direct vector functions are still open, and the
+Nucleo has no vector unit. Direct vector functions named by instruction set: the first slice (NEON, SSE2 and the ESP32-S3's
+PIE), with the memory functions and the `register_` forms (kernel operations, fused functions, whole-loop functions), is delivered on Apple silicon and Linux ARM64 (NEON), Linux x86-64 (SSE2) and the ESP32-S3 (PIE); the other targets, UEFI and the Nucleo included, reject every one with E2220. They apply to hosted paths too.
 
 **Delivered.**
 - ESP32-S3: `normal`, `normal_writeback`, `normal_noncacheable` and `atomic`.
@@ -698,18 +728,80 @@ apply to hosted paths too.
 - Another space is an assembler error naming the board. Atomic reads and writes get a barrier (`memw` on the ESP32-S3,
   `dmb sy` on the Nucleo).
 - Trials: `memory_space_esp32s3_addition`, `memory_space_nucleo_addition`.
-- Vector instructions: on the ESP32-S3 they are used by `fast_map` for 8-, 16- and 32-bit integer elements
+- Vector instructions: on the ESP32-S3 they are used by `fast_map` and `fast_filter` for 8-, 16- and 32-bit integer elements
   ([chunk 3](#chunk-3)), which passes its trials on the physical ESP32-S3 boards (2026-12-25); the Nucleo's Cortex-M4 has no vector unit, so the item is not applicable there.
+- Vector instructions on the raw x86-64 UEFI path: `fast_map`, `fast_filter` and `fast_reduce` are lowered with SSE2 ([chunk 3](#chunk-3)); the trials pass in QEMU (2026-12-27). Its direct vector functions are open (below).
 - §21 feature detection through `get_core_capabilities`: real capability flags on the Mac and Linux, an empty list on the
   ESP32-S3.
+- Direct vector functions, first slice (delivered 2026-12-27): vector types and functions named
+  `<set>_ram_<operation>_<lane type>x<lane count>` (marker `ram_`: the vector is a value in memory), one function for one instruction, for NEON (`apple_silicon_mac`,
+  `linux_aarch64`), SSE2 (`linux_x86_64`) and the ESP32-S3's PIE (`ESP32-S3_raw`): add, subtract, multiply, the bitwise
+  operations, equal, greater, min, max, saturating add and subtract (NEON and SSE2), select (NEON), broadcast, insert and
+  extract on integer lanes; `pie_ram_add` and `pie_ram_subtract` saturate. A function of an instruction set the compiler lacks is
+  E2220 through the emitter (`STM32-L476RG_raw` and `x86_64-pc_uefi` reject all of them), and E2228, E2229 and E2234 cover
+  vectors where they may not be, bad lane indexes and names the set has no instruction for. A vector may be bound,
+  passed, returned and be a `case` result, and may be an element of a tuple or a field of a record, nested to any depth
+  and so may be kept in actor state and sent in a message to another
+  actor on the same machine; a vector in a message that can reach another machine is E2401 at the `encode` or `decode`
+  call (a vector belongs to one instruction set), and `==` on a vector, or on a tuple or record holding one, is E2003;
+  a vector as a list element, in a sum variant, in a function type or behind `ref` or `buf` stays E2228. Memory functions, for every lane type of each set: `<set>_load_buffer_<lanes>` and
+  `<set>_store_buffer_<lanes>` on a buffer or a buffer view (bounds-checked: an out-of-range access ends the actor with
+  `:buf_bounds`, and aborts in `main`), `<set>_load_list_<lanes>` and `<set>_drop_list_<lanes>` to walk a list a vector at
+  a time (the lanes past the list's end are 0), and `<set>_to_list_<lanes>` to make a list from a buffer of results. A
+  vector as a list element is refused by design: a list stores a tuple or record element as one pointer per element, so
+  it would not be packed lanes (the packed form is a list of the lane type). Every vector function name carries one
+  marker: `ram_` (the vector value is in memory) or `register_` (the work stays in the vector registers); a bare unmarked
+  name is E2234. The `register_` forms: a whole-loop function over
+  buffers, `<set>_register_map_buffer_<lanes>(out, src, n, f)` and `<set>_register_map2_buffer_<lanes>(out, a, b, n, f)`,
+  which runs a kernel `f` (built only from `<set>_register_<operation>_<lanes>` kernel operations, constants and
+  bindings, with values of the enclosing function given after the function) on every whole vector in the vector
+  registers, with no call and no allocation in the loop, and returns the number of elements processed (the tail is
+  left to the caller); in-place use, bounds and overlap rules; a kernel that does not follow the rules is E4059, and one
+  that needs more registers than the set has (NEON 16, SSE2 8, PIE 7) is E2220; and the fused functions
+  `<set>_register_<operation>_buffers_<lanes>(out, oi, a, ai, b, bi)` for one operation between buffers at chosen
+  positions (all three ranges checked before anything is written). Trials written:
+  `neon_vector_addition`, `sse2_vector_addition`, `pie_vector_addition`, `neon_vector_memory_addition`,
+  `sse2_vector_memory_addition`, `pie_vector_memory_addition`, `neon_vector_register_addition`,
+  `sse2_vector_register_addition`, `pie_vector_register_addition`, `neon_vector_aggregate_addition`, `sse2_vector_aggregate_addition`, `pie_vector_aggregate_addition` (with the pair twins in `vector_aggregate_pair_twin_addition`) and the vector rejection trials of
+  `error_enforcement_addition` (including `<set>_vector_register_errors_trial`). Design: `compiler/design_documents/direct_vector_functions_design.md`; guide:
+  `docs/direct-vector-functions.md`.
 
 **Open work.**
-- Direct vector functions named by instruction set, on every path with a vector unit, hosted paths included: the
-  vector types of specification §4.7 and the functions of §21.1 and §21.2 renamed to carry their instruction set, the
-  x86-64 sets, and a trial suite for each instruction set with a compile-failure trial on each compiler that must
-  reject it. Not started; the AVX2, AVX-512 and SVE functions also wait on their [chip-group](#chip-groups) compilers.
-- Vector instructions on the raw x86-64 UEFI path: it has SSE2 but no `fast_map` lowering yet, and rejects it with E2220
-  ([chunk 3](#chunk-3)). Not started.
+- Direct vector functions, not yet implemented: AVX2 functions and 256-bit types (waits on the Linux x86-64 AVX2
+  [chip-group](#chip-groups) compiler).
+- Direct vector functions, not yet implemented: AVX-512 functions, 512-bit types and mask registers (waits on the AVX-512
+  chip-group compiler).
+- Direct vector functions, not yet implemented: SVE (waits on the Apple Silicon M4-and-later chip-group compiler).
+- Direct vector functions, not yet implemented: the SSE2 functions on `x86_64-pc_uefi` (rejected with E2220 today).
+- Direct vector functions, not yet implemented: floating-point lanes (`float32x4`, `float64x2`) on NEON and SSE2.
+- Direct vector functions, not yet implemented: PIE unsigned lanes.
+- Direct vector functions, not yet implemented: vector literals, a constructor from all lanes.
+- Direct vector functions, not yet implemented: a tuple or record that holds a vector as the element type of a list or of
+  another collection (E2228; the lanes stay in a `List[<lane>, mem(S)]`, loaded a vector at a time).
+- Direct vector functions, not yet implemented: a vector behind `ref`, `ref?` or `buf` (E2228).
+- Direct vector functions, not yet implemented: vectors in trait method signatures, in FFI signatures and in a
+  Supervisor's state.
+- Direct vector functions, not yet implemented: on the ESP32-S3, the aligned 128-bit load and store forms in the memory
+  functions for a buffer or list position found to be 16-byte aligned (the memory functions move the data in units of
+  the lane width today; the `register_` forms use the aligned access when their addresses are aligned).
+- Direct vector functions, not yet implemented: the result of `to_list` in several memory blocks on the boards (one block
+  today).
+- Direct vector functions, not yet implemented: a list builder filled a vector at a time, and a function that maps a list
+  through a function from vector to vector.
+- Direct vector functions, not yet implemented: the memory functions on a buffer of the `atomic` or `device` space (E2003
+  today).
+- Direct vector functions, not yet implemented: a memory operand that is not a name with a declared type (bind it to a
+  name first).
+- Direct vector functions, not yet implemented: vector values held in vector registers outside kernels (a vector register
+  class, vector arguments in registers; today each `ram_` value is a 16-byte block in the frame).
+- Direct vector functions, not yet implemented: a reducing whole-loop function, `<set>_register_reduce_buffer_<lanes>`
+  (designed; not a name today).
+- Direct vector functions, not yet implemented: whole-loop functions over lists (the `register_` forms take buffers).
+- Direct vector functions, not yet implemented: kernel operations that change the lane type (widening, narrowing).
+- Direct vector functions, not yet implemented: further instructions (shifts, widening and narrowing, pairwise and
+  across-lane adds, shuffles, table lookups, absolute value and negate, and others).
+- Direct vector functions, not yet implemented: the startup check that stops a program on a chip lacking an instruction
+  set its image uses (not needed for the three baseline sets; needed with the first chip-group compiler).
 - MTE: not started. There is no tag instruction anywhere; the string helpers use software bounds checking in its place
   (§21.3).
 - PAC: not started. There is no PAC instruction anywhere.

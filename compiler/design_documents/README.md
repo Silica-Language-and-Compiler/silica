@@ -173,13 +173,13 @@ High-level introduction to **language-level cryptographic guardrails**: secret v
 
 ## [list_implementation_design.md](./list_implementation_design.md)
 
-How **immutable, Erlang-style lists** are represented and lowered in the compiler: chunks, handles, early desugaring, and integration with memory spaces—implementation detail that refines the language spec where noted. Its implementation status records the shipped layout (24-byte handles, copy-on-write prepend, boxed elements) and that `map` / `filter` / `reduce` are not implemented.
+How **immutable, Erlang-style lists** are represented and lowered in the compiler: chunks, handles, early desugaring, and integration with memory spaces—implementation detail that refines the language spec where noted. Its implementation status records the shipped layout (24-byte handles, copy-on-write prepend, boxed elements) and that `map` / `filter` / `reduce` are implemented on every target, with `fast_map` / `fast_filter` / `fast_reduce` on the vector unit where a target has a lowering.
 
 ---
 
 ## [Phase1_TODOs/list_map_filter_reduce_and_hardening_todo.md](./Phase1_TODOs/list_map_filter_reduce_and_hardening_todo.md)
 
-**Remaining TODOs** for the list pipeline after core representation, literals, and list patterns: `map` / `filter` / `reduce` (not started), explicit non-primitive element coverage (partly covered), Collectable/region-authority checks, and final spec-alignment cleanup.
+**Remaining TODOs** for the list pipeline after core representation, literals, and list patterns: `map` / `filter` / `reduce` (done), explicit non-primitive element coverage (partly covered), Collectable/region-authority checks, and final spec-alignment cleanup.
 
 ---
 

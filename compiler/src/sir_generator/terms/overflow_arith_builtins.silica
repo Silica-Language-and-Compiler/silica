@@ -1,0 +1,163 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The integer arithmetic builtins that never wrap (specification §7.3.3): one table of names for
+// the type checker, the effect checker and the SIR lowering.
+//
+// Two families, each for the integer types int8, int16, int32, int64, uint8, uint16, uint32, uint64:
+//
+//   saturating_add_<T>(a, b)        saturating_subtract_<T>(a, b)        saturating_multiply_<T>(a, b)
+//   saturating_negate_<T>(a)                                             (signed T only)
+//       the exact result when it fits T, else T's largest value (the exact result is too large) or
+//       T's smallest value (too small; 0 for an unsigned T). Never wraps, never fails.
+//
+//   down_on_overflow_add_<T>(a, b)  down_on_overflow_subtract_<T>(a, b)  down_on_overflow_multiply_<T>(a, b)
+//   down_on_overflow_negate_<T>(a)                                       (signed T only)
+//       the exact result when it fits T; else the running actor ends with (:explicit,
+//       :arithmetic_overflow), which its supervisor sees like any other failure (in main: the runtime
+//       abort of the call site).
+//
+// Every operand and the result have the type T the name ends with (the negate_<T> convention). The
+// names are ordinary identifiers, checked and lowered with the transport builtins' machinery
+// (transport_calls reads this table in its default arms). Each call lowers to one binary prim (kind 6)
+// of type T named by overflow_arith_prim: saturating_add / saturating_subtract / saturating_multiply,
+// down_on_overflow_add / down_on_overflow_subtract / down_on_overflow_multiply. A negate is the
+// subtract prim with the constant 0 of type T as its left operand (0 - a is exact unless a is T's
+// smallest value, where the saturating form gives T's largest value and the down form ends the
+// actor), so there is no unary prim for an emitter to know.
+
+export is_overflow_arith_builtin/1;
+export overflow_arith_type/1;
+export overflow_arith_arg_count/1;
+export overflow_arith_prim/1;
+export is_overflow_arith_prim/1;
+
+fn name_has_prefix(name: string, prefix: string) -> boolean {
+    length_bytes(name) > length_bytes(prefix) and substring(name, 0, length_bytes(prefix)) == prefix
+}
+
+fn name_after_prefix(name: string, prefix: string) -> string {
+    substring(name, length_bytes(prefix), length_bytes(name))
+}
+
+// "saturating_" or "down_on_overflow_", or "" when the name is of neither family.
+fn family_prefix(name: string) -> string {
+    case name_has_prefix(name, "saturating_") of {
+        true -> "saturating_";
+        false -> case name_has_prefix(name, "down_on_overflow_") of {
+            true -> "down_on_overflow_";
+            false -> ""
+        }
+    }
+}
+
+// The operation word of the name's remainder after its family prefix ("add_int8" -> "add"), or "".
+fn operation_word(rest: string) -> string {
+    case name_has_prefix(rest, "add_") of {
+        true -> "add";
+        false -> case name_has_prefix(rest, "subtract_") of {
+            true -> "subtract";
+            false -> case name_has_prefix(rest, "multiply_") of {
+                true -> "multiply";
+                false -> case name_has_prefix(rest, "negate_") of {
+                    true -> "negate";
+                    false -> ""
+                }
+            }
+        }
+    }
+}
+
+fn is_signed_integer_type(t: string) -> boolean {
+    t == "int8" or t == "int16" or t == "int32" or t == "int64"
+}
+
+fn is_unsigned_integer_type(t: string) -> boolean {
+    t == "uint8" or t == "uint16" or t == "uint32" or t == "uint64"
+}
+
+// The operation word of a builtin of either family, "" for any other name.
+fn builtin_operation(name: string) -> string {
+    family: string <- family_prefix(name);
+    case length_bytes(family) == 0 of {
+        true -> "";
+        false -> operation_word(name_after_prefix(name, family))
+    }
+}
+
+// The type T of a builtin of either family (its operands' type and its result type), "" for any
+// other name. A negate of an unsigned type is not a builtin (as negate_uint8 is none).
+fn overflow_arith_type(name: string) -> string {
+    family: string <- family_prefix(name);
+    op: string <- builtin_operation(name);
+    case length_bytes(op) == 0 of {
+        true -> "";
+        false -> {
+            t: string <- name_after_prefix(name, concat(family, concat(op, "_")));
+            case is_signed_integer_type(t) of {
+                true -> t;
+                false -> case is_unsigned_integer_type(t) and (op == "negate") == false of {
+                    true -> t;
+                    false -> ""
+                }
+            }
+        }
+    }
+}
+
+fn is_overflow_arith_builtin(name: string) -> boolean {
+    length_bytes(overflow_arith_type(name)) > 0
+}
+
+fn overflow_arith_arg_count(name: string) -> int64 {
+    case builtin_operation(name) == "negate" of {
+        true -> 1;
+        false -> 2
+    }
+}
+
+// The SIR prim a builtin lowers to ("" for any other name). A negate is its family's subtract prim
+// (the lowering supplies the left operand 0).
+fn overflow_arith_prim(name: string) -> string {
+    case is_overflow_arith_builtin(name) of {
+        false -> "";
+        true -> {
+            op: string <- builtin_operation(name);
+            prim_op: string <- case op == "negate" of {
+                true -> "subtract";
+                false -> op
+            };
+            case family_prefix(name) == "saturating_" of {
+                true -> concat("saturating_", prim_op);
+                false -> concat("down_on_overflow_", prim_op)
+            }
+        }
+    }
+}
+
+// The six prims of this table, as the SIR passes and the emitters name them.
+fn is_overflow_arith_prim(prim: string) -> boolean {
+    case prim of {
+        "saturating_add" -> true;
+        "saturating_subtract" -> true;
+        "saturating_multiply" -> true;
+        "down_on_overflow_add" -> true;
+        "down_on_overflow_subtract" -> true;
+        "down_on_overflow_multiply" -> true;
+        _: string -> false
+    }
+}

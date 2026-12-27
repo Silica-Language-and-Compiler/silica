@@ -10,6 +10,7 @@ layout: default
   <a class="card" href="{{ '/learn-silica/' | relative_url }}"><b>Silica for Programmers</b><span>A short introduction to Silica if you already write software.</span></a>
   <a class="card" href="{{ '/design-principles/' | relative_url }}"><b>Design Principles</b><span>The choices the language is built around, stated for readers.</span></a>
   <a class="card" href="https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md"><b>Language Specification</b><span>The normative source: effects, regions, actors, and the FFI contract.</span></a>
+  <a class="card" href="{{ '/direct-vector-functions/' | relative_url }}"><b>Direct Vector Functions</b><span>Call a chip's vector instructions yourself: one function, one instruction, with worked examples for NEON, SSE2 and the ESP32-S3.</span></a>
   <a class="card" href="{{ '/build-and-test/' | relative_url }}"><b>Build and Test</b><span>Build the compiler for every platform, some of them, or just this machine, and run the trials.</span></a>
   <a class="card" href="{{ '/required-software/' | relative_url }}"><b>Required Software</b><span>What to install to build the compiler and run the trials, on a host machine and on an ESP32-S3 board.</span></a>
   <a class="card" href="{{ '/participate/' | relative_url }}"><b>Participate</b><span>In-flight work on parallel language and runtime tracks.</span></a>
@@ -55,6 +56,7 @@ Two books on this site:
 
 - [Learn to Program]({{ '/learn-programming/' | relative_url }}) — an introduction to programming for readers who have never written a program. Uses Silica as the teaching language.
 - [Silica for Programmers]({{ '/learn-silica/' | relative_url }}) — a short introduction to Silica if you already write software.
+- [Direct vector functions]({{ '/direct-vector-functions/' | relative_url }}) — how to call a chip's vector instructions directly (NEON, SSE2, the ESP32-S3), what they are good for, and worked examples.
 
 [Silica's Design Principles]({{ '/design-principles/' | relative_url }}) states the choices the language is built around. The [language specification](https://github.com/Silica-Language-and-Compiler/silica/blob/main/compiler/design_documents/silica-specification.md) and [tutorials](https://github.com/Silica-Language-and-Compiler/silica/tree/main/compiler/tutorials_and_howtos) are the next step after either book.
 

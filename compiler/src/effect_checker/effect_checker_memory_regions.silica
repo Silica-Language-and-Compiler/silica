@@ -26,6 +26,8 @@
 -}
 
 use parser_ast;
+use effect_checker_lists;
+use direct_vector_builtins;
 
 export is_region_builtin_fn/1;
 export get_region_call_effects/5;
@@ -162,6 +164,12 @@ fn list_string_nth(lst: List[string, mem(normal)], n: int64) -> string {
 // mem effect of an allocation.
 fn is_region_builtin_fn(fn_name: string) -> boolean {
     fn_name == "alloc_region" or fn_name == "alloc_region_on_numa_node" or fn_name == "alloc_ref" or fn_name == "alloc_buf" or fn_name == "alloc_buf_checked" or fn_name == "alloc_buf_retained" or fn_name == "read_ref" or fn_name == "write_ref" or fn_name == "read_buf" or fn_name == "write_buf" or fn_name == "buf_load" or fn_name == "buf_store" or fn_name == "alloc_rec" or fn_name == "retire" or fn_name == "ref_eq" or fn_name == "random_bytes" or fn_name == "zeroize" or fn_name == "con_time_buf_eq" or buf_word_call_width(fn_name) > 0 or fn_name == "copy_buf" or fn_name == "xor_buf" or fn_name == "fill_buf" or fn_name == "view_buf" or fn_name == "view_view" or length_bytes(view_call_counterpart(fn_name)) > 0
+        // The direct vector memory functions (direct_vector_builtins): on a buffer or view they follow
+        // read_buf, on a list they need the mem(S) of the list's type (get_region_call_effects).
+        or length_bytes(direct_vector_builtins@direct_vector_memory_operand(fn_name)) > 0
+        // The register forms (fused and whole-loop): mem(S) of their first buffer by the rule of
+        // read_buf, and of every other buffer argument by effect_checker_propagation@second_buffer_call_effects.
+        or direct_vector_builtins@is_direct_vector_register_function(fn_name)
 }
 
 // The built-ins on a view (specification §22.3.8). Each *_view built-in mirrors one *_buf built-in and
@@ -201,7 +209,7 @@ fn region_call_effect_op(fn_name: string) -> string {
     c: string <- view_call_counterpart(fn_name);
     case length_bytes(c) > 0 of {
         true -> c;
-        false -> case fn_name == "view_buf" or fn_name == "view_view" of {
+        false -> case fn_name == "view_buf" or fn_name == "view_view" or direct_vector_builtins@direct_vector_memory_operand(fn_name) == "buffer" or direct_vector_builtins@is_direct_vector_register_function(fn_name) of {
             true -> "read_buf";
             false -> fn_name
         }
@@ -320,7 +328,12 @@ fn space_from_alloc_region_arg(first_arg: { nodes: List[{ kind: int64, value: st
    is given the same rule by effect_checker_propagation@second_buffer_call_effects.
    Returns (true, effects) if handled, (false, empty) if not a region op or Space unknown. -}
 fn get_region_call_effects(fn_name: string, first_arg: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, first_arg_type: string, binding_type: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> (boolean, List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)]) {
-    get_region_op_effects(region_call_effect_op(fn_name), first_arg, first_arg_type, binding_type, location)
+    // A direct vector function on a list (load_list, drop_list): mem(S) of the list's type, as a
+    // list literal of that type has it.
+    case direct_vector_builtins@direct_vector_memory_operand(fn_name) == "list" of {
+        true -> (true, effect_checker_lists@mem_effects_for_list_literal(first_arg_type, location));
+        false -> get_region_op_effects(region_call_effect_op(fn_name), first_arg, first_arg_type, binding_type, location)
+    }
 }
 
 // The rule of one built-in, by the name region_call_effect_op gives.

@@ -26,6 +26,7 @@ use type_checker_record_types;
 export parse_list_empty_case_pattern/1;
 export parse_list_cons_case_pattern/1;
 export is_list_primitive_name/1;
+export is_reduce_element_type/1;
 export is_map_element_type/1;
 export format_list_type_from_parts/2;
 export parse_generic_ts/1;
@@ -38,6 +39,8 @@ export list_empty_effective_arg_count/1;
 export types_equal_strip/2;
 export validate_list_type_declaration/2;
 export is_collectable_element_placeholder/1;
+export list_element_type_is_no_value/1;
+export list_element_no_value_message/2;
 export collectable_types_compatible/3;
 export formal_type_accepts_actual/3;
 export resolve_list_type_from_collectable_generic/3;
@@ -605,7 +608,7 @@ fn is_map_internal_name(name: string) -> boolean {
 }
 
 fn is_list_primitive_name(name: string) -> boolean {
-    name == "empty" or name == "length" or name == "prepend" or name == "remove_head" or name == "head" or name == "list_at" or name == "list_nth" or name == "fast_map"
+    name == "empty" or name == "length" or name == "prepend" or name == "remove_head" or name == "head" or name == "list_at" or name == "list_nth" or name == "fast_map" or name == "fast_filter" or name == "fast_reduce"
         or is_map_internal_name(name)
 }
 
@@ -616,6 +619,17 @@ fn is_map_element_type(elem: string) -> boolean {
         "int8" -> true; "int16" -> true; "int32" -> true; "int64" -> true;
         "uint8" -> true; "uint16" -> true; "uint32" -> true; "uint64" -> true;
         "float32" -> true; "float64" -> true;
+        _: string -> false
+    }
+}
+
+// fast_reduce[T, S](xs, init, f) combines the elements on the vector unit in an order that is not first
+// to last, so only the integer types qualify: integer addition and multiplication wrap and give the same
+// result in any order, float addition and multiplication do not.
+fn is_reduce_element_type(elem: string) -> boolean {
+    case elem of {
+        "int8" -> true; "int16" -> true; "int32" -> true; "int64" -> true;
+        "uint8" -> true; "uint16" -> true; "uint32" -> true; "uint64" -> true;
         _: string -> false
     }
 }
@@ -648,13 +662,16 @@ fn infer_list_primitive_return(expr: { nodes: List[{ kind: int64, value: string,
             list_t: string <- format_list_type_from_parts(elem, space);
             case node.name == "list_at" of {
                     true -> elem;
-                    false -> case node.name == "empty" or node.name == "map%nil" or node.name == "map%new" of {
+                    false -> case node.name == "fast_reduce" of {
+                // fast_reduce answers one value of the element type, not a list.
+                true -> elem;
+                false -> case node.name == "empty" or node.name == "map%nil" or node.name == "map%new" of {
                 true -> list_t;
                 false -> case node.name == "length" or node.name == "map%count" of {
                     true -> "int64";
                     false -> case node.name == "prepend" or node.name == "map%put" of {
                         true -> list_t;
-                        false -> case node.name == "remove_head" or node.name == "fast_map" or node.name == "map%begin" or node.name == "map%next" of {
+                        false -> case node.name == "remove_head" or node.name == "fast_map" or node.name == "fast_filter" or node.name == "map%begin" or node.name == "map%next" of {
                             true -> list_t;
                             false -> case node.name == "head" of {
                                 true -> elem;
@@ -664,6 +681,7 @@ fn infer_list_primitive_return(expr: { nodes: List[{ kind: int64, value: string,
                     }
                 }
             }
+                }
                 }
         }
     }
@@ -846,13 +864,31 @@ fn find_matching_closing_bracket_list(s: string, i: int64, depth: int64) -> int6
     }
 }
 
+// An element type that names no value a list can hold (spec §8.2.4, E2023). `discard` is the checker's
+// own spelling of "any type" (a `_` binding, an argument whose type is not checked): a list of it would
+// take an element of every type and give each back as any type, so a string could be read as a number
+// and a number as a string. `mem(S)` is an effect, not a type. Every other element type is left to its
+// own rules: a buf_view is E2324, an unbound `rec` E2010, a nested List without its space E2015, a
+// reference without its region E2319 / E2100, an unresolved Collectable E2016.
+fn list_element_type_is_no_value(elem: string) -> boolean {
+    e: string <- strip_all_spaces_list(elem);
+    e == "discard" or starts_with_list(e, "mem(")
+}
+
+fn list_element_no_value_message(elem: string, list_type: string) -> string {
+    concat(concat(concat(concat("List element type ", strip_spaces_list(elem)), " is not the type of a value: a list holds values of one Collectable type, such as a number, boolean, atom, string, record, tuple, sum, function or list (got "), strip_spaces_list(list_type)), ")")
+}
+
 fn validate_one_list_type_surface(list_type: string, location: { file: string, line: int64, column: int64, offset: int64 }) -> { is_ok: boolean, error_code: string, error_location: { file: string, line: int64, column: int64, offset: int64 }, error_message: string, spec_section: string } {
     (ok: boolean, elem: string, space: string) <- parse_list_type_params(list_type);
     case ok of {
         false -> type_checker_core@type_check_ok();
         true -> case list_type_space_has_mem_form(space) of {
             false -> type_checker_core@type_check_err("E2015", location, concat(concat("List type requires an explicit memory space: use List[ElementType, mem(Space)] (got ", list_type), ")"), "sect4.2.4");
-            true -> validate_list_type_declaration(elem, location)
+            true -> case list_element_type_is_no_value(elem) of {
+                true -> type_checker_core@type_check_err("E2023", location, list_element_no_value_message(elem, list_type), "sect8.2.4");
+                false -> validate_list_type_declaration(elem, location)
+            }
         }
     }
 }

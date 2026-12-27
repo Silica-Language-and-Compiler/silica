@@ -1,0 +1,407 @@
+{-
+
+   Copyright 2026 Lee Scott Barney
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not USE this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-}
+
+// The NEON direct vector functions (sir_generator/terms/direct_vector_builtins has the table of names;
+// design_documents/direct_vector_functions_design.md): the value functions neon_ram_<operation>_<lanes>
+// and the memory functions. (A kernel operation neon_register_<operation>_<lanes> left in a kernel
+// function's own body is lowered as the value function of its word: that body is never run.)
+//
+// A vector value is a block of 16 bytes in the frame of the function that made it, lane 0 at the
+// lowest address, and a register holds its address, exactly as for a pair (int64, int64)
+// (sir_generator/direct_vector_lower). So each function is: the operand blocks loaded into V16, V17
+// (and V18 for select), the function's ONE instruction, and the result stored to a fresh 16-byte
+// frame allocation whose address is the value. Nothing here computes a lane in a general register.
+//
+// Registers. The operands are evaluated into X9 one at a time and parked on the stack (the staging
+// rule of string_substring in term_emit_kind_compound_part2: an argument staged into X0-X2 would
+// destroy a parameter a later argument reads), so X0-X8 are never written here. X9 and X10 hold the
+// operands (addresses, or the lane value of broadcast and insert), X16 the result block
+// (L_dyn_alloc: X16 = bytes in, the block out; it keeps X0-X15 and moves the parked operands with the
+// transient part). V16-V18 are caller-saved and never the home of a float binding or parameter
+// (those are D8-D15 or a frame slot; D0-D7 may hold float parameters, so V0-V7 are not used), and
+// they are loaded only after the allocation, so no call lies between a load and its use. Nothing
+// preempts an actor between yield points, so no switch lands inside a sequence.
+//
+// The instruction of each function (arr = 16B, 8H, 4S, 2D by the lane width):
+//   add            ADD   Vd.arr        subtract             SUB   Vd.arr      multiply   MUL Vd.arr (no 2D)
+//   and            AND   Vd.16B        or                   ORR   Vd.16B      xor        EOR Vd.16B
+//   not            MVN   Vd.16B        select               BSL   Vd.16B
+//   equal          CMEQ  Vd.arr        greater              CMGT (signed lanes) / CMHI (unsigned lanes)
+//   min            SMIN / UMIN         max                  SMAX / UMAX        (no 2D)
+//   saturating_add SQADD / UQADD       saturating_subtract  SQSUB / UQSUB
+//   broadcast      DUP   Vd.arr, W9 (X9 for 2D)
+//   insert         MOV   Vd.<B|H|S|D>[i], W10 (X10 for D)      the INS instruction
+//   extract        one load of lane i from the operand's block: LDRSB / LDRB / LDRSH / LDRH / LDR
+//                  (the value is in memory in this version, so no vector register is involved)
+
+use atom_table;
+use string_parse;
+use prims_tuple;
+use term_sir_helpers;
+use direct_vector_builtins;
+
+export is_direct_vector_prim/1;
+export emit_direct_vector_prim/5;
+export binary_mnemonic/1;
+export binary_arrangement/1;
+export binary_instruction/1;
+export arrangement/1;
+export window_len/3;
+export element_address/3;
+
+fn is_direct_vector_prim(name: string) -> boolean {
+    direct_vector_builtins@is_direct_vector_function(name)
+}
+
+// How many operand terms the term emitter evaluates (the lane index of extract and insert is in the
+// node's value, and select's second and third operands are the two sides of its pair node).
+fn direct_vector_operand_count(name: string) -> int64 {
+    case direct_vector_builtins@direct_vector_operation(name) of {
+        "not" -> 1;
+        "broadcast" -> 1;
+        "extract" -> 1;
+        "select" -> 3;
+        "store_buffer" -> 3;
+        "load_list" -> 1;
+        "drop_list" -> 1;
+        _: string -> 2
+    }
+}
+
+fn ins(text: string) -> string {
+    concat(concat("    ", text), "\n")
+}
+
+fn itos(n: int64) -> string {
+    atom_table@int64_to_decimal_string(n)
+}
+
+// The arrangement of the function's lanes: 16B, 8H, 4S or 2D.
+fn arrangement(name: string) -> string {
+    case direct_vector_builtins@direct_vector_lane_bits(name) of {
+        8 -> "16B";
+        16 -> "8H";
+        32 -> "4S";
+        _: int64 -> "2D"
+    }
+}
+
+// The element letter of one lane: B, H, S or D.
+fn lane_letter(name: string) -> string {
+    case direct_vector_builtins@direct_vector_lane_bits(name) of {
+        8 -> "B";
+        16 -> "H";
+        32 -> "S";
+        _: int64 -> "D"
+    }
+}
+
+// X9 = the only operand.
+fn stage_one(a1_asm: string) -> string {
+    concat(a1_asm, "\n")
+}
+
+// X9 = the first operand, X10 = the second.
+fn stage_two(a1_asm: string, a2_asm: string) -> string {
+    concat(concat(concat(a1_asm, "\n"), "    STR X9, [SP, #-16]!\n"), concat(concat(a2_asm, "\n"), "    MOV X10, X9\n    LDR X9, [SP], #16\n"))
+}
+
+// X9 = the second operand, X10 = the third, and the first is still parked on the stack.
+fn stage_three(a1_asm: string, a2_asm: string, a3_asm: string) -> string {
+    concat(concat(concat(a1_asm, "\n"), "    STR X9, [SP, #-16]!\n"), concat(concat(concat(a2_asm, "\n"), "    STR X9, [SP, #-16]!\n"), concat(concat(a3_asm, "\n"), "    MOV X10, X9\n    LDR X9, [SP], #16\n")))
+}
+
+// X16 = a fresh 16-byte block of this frame.
+fn alloc_block() -> string {
+    "    MOV X16, #16\n    BL L_dyn_alloc\n"
+}
+
+// The result in V16 goes to the block, and the block's address is the value.
+fn finish_block(dest: string) -> string {
+    concat(concat("    STR Q16, [X16]\n    MOV ", dest), ", X16\n")
+}
+
+// "<mnemonic> V16.<arr>, V16.<arr>, V17.<arr>"
+fn ins_v3(mnemonic: string, arr: string) -> string {
+    ins(concat(concat(concat(concat(concat(concat(mnemonic, " V16."), arr), ", V16."), arr), ", V17."), arr))
+}
+
+fn signed_or_unsigned(name: string, signed_mnemonic: string, unsigned_mnemonic: string) -> string {
+    case direct_vector_builtins@direct_vector_lane_is_unsigned(name) of {
+        true -> unsigned_mnemonic;
+        false -> signed_mnemonic
+    }
+}
+
+// The mnemonic of a two-operand function, "" for any other operation. The one table of the NEON
+// instructions: the value functions, the kernel operations and the fused functions read it
+// (prims_direct_vector_register by the kernel operation's name).
+fn binary_mnemonic(name: string) -> string {
+    case direct_vector_builtins@direct_vector_operation(name) of {
+        "add" -> "ADD";
+        "subtract" -> "SUB";
+        "multiply" -> "MUL";
+        "and" -> "AND";
+        "or" -> "ORR";
+        "xor" -> "EOR";
+        "equal" -> "CMEQ";
+        "greater" -> signed_or_unsigned(name, "CMGT", "CMHI");
+        "min" -> signed_or_unsigned(name, "SMIN", "UMIN");
+        "max" -> signed_or_unsigned(name, "SMAX", "UMAX");
+        "saturating_add" -> signed_or_unsigned(name, "SQADD", "UQADD");
+        "saturating_subtract" -> signed_or_unsigned(name, "SQSUB", "UQSUB");
+        _: string -> ""
+    }
+}
+
+// The arrangement its instruction is written with: 16B for the bitwise ones, else the lanes'.
+fn binary_arrangement(name: string) -> string {
+    case direct_vector_builtins@direct_vector_operation(name) of {
+        "and" -> "16B";
+        "or" -> "16B";
+        "xor" -> "16B";
+        _: string -> arrangement(name)
+    }
+}
+
+// The one instruction of a two-operand function: V16 = V16 <op> V17. "" for any other operation.
+fn binary_instruction(name: string) -> string {
+    mnemonic: string <- binary_mnemonic(name);
+    case length_bytes(mnemonic) == 0 of {
+        true -> "";
+        false -> ins_v3(mnemonic, binary_arrangement(name))
+    }
+}
+
+fn emit_binary(name: string, dest: string, a1_asm: string, a2_asm: string) -> string {
+    op: string <- binary_instruction(name);
+    case length_bytes(op) == 0 of {
+        true -> concat(concat(".error \"direct vector function without a NEON lowering: ", name), "\"\n");
+        false -> concat(concat(concat(stage_two(a1_asm, a2_asm), alloc_block()), "    LDR Q16, [X9]\n    LDR Q17, [X10]\n"), concat(op, finish_block(dest)))
+    }
+}
+
+fn emit_not(dest: string, a1_asm: string) -> string {
+    concat(concat(concat(stage_one(a1_asm), alloc_block()), "    LDR Q16, [X9]\n    MVN V16.16B, V16.16B\n"), finish_block(dest))
+}
+
+// BSL: each bit of V16 (the mask) picks the bit of V17 (1) or of V18 (0).
+fn emit_select(dest: string, a1_asm: string, a2_asm: string, a3_asm: string) -> string {
+    concat(concat(concat(stage_three(a1_asm, a2_asm, a3_asm), alloc_block()), "    LDR Q17, [X9]\n    LDR Q18, [X10]\n    LDR X9, [SP], #16\n    LDR Q16, [X9]\n    BSL V16.16B, V17.16B, V18.16B\n"), finish_block(dest))
+}
+
+// The general register that holds a lane value: W<n> for 8-, 16- and 32-bit lanes, X<n> for 64-bit ones.
+fn lane_register(name: string, n: string) -> string {
+    case direct_vector_builtins@direct_vector_lane_bits(name) == 64 of {
+        true -> concat("X", n);
+        false -> concat("W", n)
+    }
+}
+
+fn emit_broadcast(name: string, dest: string, a1_asm: string) -> string {
+    dup: string <- ins(concat(concat(concat("DUP V16.", arrangement(name)), ", "), lane_register(name, "9")));
+    concat(concat(concat(stage_one(a1_asm), alloc_block()), dup), finish_block(dest))
+}
+
+fn emit_insert(name: string, lane_text: string, dest: string, a1_asm: string, a2_asm: string) -> string {
+    mov: string <- ins(concat(concat(concat(concat(concat("MOV V16.", lane_letter(name)), "["), lane_text), "], "), lane_register(name, "10")));
+    concat(concat(concat(stage_two(a1_asm, a2_asm), alloc_block()), concat("    LDR Q16, [X9]\n", mov)), finish_block(dest))
+}
+
+// The register number of a destination named X<n> or W<n>.
+fn dest_number(dest: string) -> string {
+    substring(dest, 1, length_bytes(dest))
+}
+
+// Lane i of the block at X9 into the destination: sign-extended for a signed lane narrower than
+// 32 bits, zero-extended for an unsigned one, as a W-register result of that type is everywhere else.
+fn emit_extract(name: string, lane_text: string, dest: string, a1_asm: string) -> string {
+    off: string <- itos(direct_vector_builtins@direct_vector_lane_index(lane_text) * direct_vector_builtins@direct_vector_lane_bytes(name));
+    n: string <- dest_number(dest);
+    load: string <- case direct_vector_builtins@direct_vector_lane_type(name) of {
+        "int8" -> concat("LDRSB W", n);
+        "uint8" -> concat("LDRB W", n);
+        "int16" -> concat("LDRSH W", n);
+        "uint16" -> concat("LDRH W", n);
+        "int32" -> concat("LDR W", n);
+        "uint32" -> concat("LDR W", n);
+        _: string -> concat("LDR X", n)
+    };
+    concat(stage_one(a1_asm), ins(concat(concat(concat(load, ", [X9, #"), off), "]")))
+}
+
+// ---- the memory functions: load_buffer, store_buffer, load_list, drop_list, to_list -----------------
+//
+// A buffer or view is the address of element 0; a buffer's element count is the word below it, a
+// view's the literal length of its type (prims_memory, "the operand of a buffer prim"). A list is a
+// handle (length, first chunk, cursor in bytes; 0 for the empty list) over chunks of 16 data bytes,
+// the next chunk's address and a claim word (prims_list). Only a list's first chunk may start late
+// (at the cursor) and only its last may end early (at the length).
+// X11 and X17 are scratch here beside X9, X10 and X16 (as the map pieces and the buffer bounds check
+// use them); L_dyn_alloc keeps X9 to X11.
+
+fn mov_imm(reg: string, n: int64) -> string {
+    c0: string <- concat(concat(concat("    MOVZ ", reg), ", #"), concat(itos(n % 65536), "\n"));
+    c1: string <- case (n / 65536) % 65536 == 0 of {
+        true -> "";
+        false -> concat(concat(concat("    MOVK ", reg), ", #"), concat(itos((n / 65536) % 65536), ", LSL #16\n"))
+    };
+    c2: string <- case (n / 4294967296) % 65536 == 0 of {
+        true -> "";
+        false -> concat(concat(concat("    MOVK ", reg), ", #"), concat(itos((n / 4294967296) % 65536), ", LSL #32\n"))
+    };
+    concat(concat(c0, c1), c2)
+}
+
+// reg = the element count of the buffer or view whose address is in `base`.
+fn window_len(reg: string, base: string, operand_type: string) -> string {
+    n: string <- prims_tuple@view_length_text(operand_type);
+    case length_bytes(n) > 0 of {
+        true -> mov_imm(reg, string_parse@string_to_int64(n));
+        false -> concat(concat(concat(concat("    LDR ", reg), ", ["), base), ", #-8]\n")
+    }
+}
+
+// The 16 bytes from element `index` on must lie inside the window: count >= lanes and
+// index <= count - lanes, both unsigned, so a negative index is refused with the rest. The failure
+// is L_buf_bounds, the path of an out-of-range read_buf or write_buf. X17 = count - lanes afterwards.
+fn vector_bounds_check(name: string, base: string, index: string, operand_type: string) -> string {
+    lanes: string <- itos(direct_vector_builtins@direct_vector_lane_count(name));
+    concat(window_len("X17", base, operand_type), concat(concat(concat(concat("    SUBS X17, X17, #", lanes), "\n    B.LO L_buf_bounds\n    CMP "), index), ", X17\n    B.HI L_buf_bounds\n"))
+}
+
+// base = base + index elements.
+fn element_address(name: string, base: string, index: string) -> string {
+    k: int64 <- direct_vector_builtins@direct_vector_lane_shift(name);
+    case k == 0 of {
+        true -> concat(concat(concat(concat(concat(concat("    ADD ", base), ", "), base), ", "), index), "\n");
+        false -> concat(concat(concat(concat(concat(concat(concat(concat("    ADD ", base), ", "), base), ", "), index), ", LSL #"), itos(k)), "\n")
+    }
+}
+
+// load_buffer(b, i): X9 = b, X10 = i. One LDR Q of the 16 bytes at element i (any alignment).
+fn emit_load_buffer(name: string, operand_type: string, dest: string, a1_asm: string, a2_asm: string) -> string {
+    concat(concat(concat(stage_two(a1_asm, a2_asm), vector_bounds_check(name, "X9", "X10", operand_type)), concat(alloc_block(), element_address(name, "X9", "X10"))), concat("    LDR Q16, [X9]\n", finish_block(dest)))
+}
+
+// store_buffer(b, i, v): X9 = i, X10 = v, b parked. One STR Q of v's 16 bytes at element i. No value.
+fn emit_store_buffer(name: string, operand_type: string, a1_asm: string, a2_asm: string, a3_asm: string) -> string {
+    concat(concat(concat(stage_three(a1_asm, a2_asm, a3_asm), "    LDR X11, [SP], #16\n"), vector_bounds_check(name, "X11", "X9", operand_type)), concat(element_address(name, "X11", "X9"), "    LDR Q16, [X10]\n    STR Q16, [X11]\n"))
+}
+
+// X10 = X10 elements as bytes.
+fn elements_to_bytes(name: string, reg: string) -> string {
+    k: int64 <- direct_vector_builtins@direct_vector_lane_shift(name);
+    case k == 0 of {
+        true -> "";
+        false -> concat(concat(concat(concat(concat(concat("    LSL ", reg), ", "), reg), ", #"), itos(k)), "\n")
+    }
+}
+
+// load_list(xs): X9 = the handle or 0. The first 16 bytes of the list's elements, zero past its end.
+// The value is the middle 16 bytes (R) of a 48-byte frame block, so that three whole 16-byte stores
+// put the bytes in place whatever the cursor: zeros at R; the first chunk's data at R - cursor (its
+// bytes from the cursor on land at R); the second chunk's data, when there is one, right behind
+// them at R + 16 - cursor; and zeros again from the list's last byte when the list is shorter than
+// a vector. Only the 16 data bytes of the first and second chunk are read, never anything else.
+fn emit_load_list(name: string, dest: string, a1_asm: string) -> string {
+    head: string <- "    MOV X16, #48\n    BL L_dyn_alloc\n    ADD X16, X16, #16\n    MOVI V16.16B, #0\n    STR Q16, [X16]\n    CBZ X9, 79f\n";
+    first: string <- "    LDP X10, X11, [X9]\n    LDR X17, [X9, #16]\n    LDR Q17, [X11]\n    SUB X17, X16, X17\n    STR Q17, [X17]\n";
+    second: string <- "    LDR X11, [X11, #16]\n    CBZ X11, 78f\n    LDR Q17, [X11]\n    STR Q17, [X17, #16]\n78:\n";
+    tail: string <- concat(elements_to_bytes(name, "X10"), "    CMP X10, #16\n    B.HS 79f\n    STR Q16, [X16, X10]\n79:\n");
+    concat(concat(concat(stage_one(a1_asm), head), concat(first, second)), concat(tail, concat(concat("    MOV ", dest), ", X16\n")))
+}
+
+// drop_list(xs): X9 = the handle or 0. One vector's worth of elements is 16 bytes, a whole chunk's
+// data, so the rest of the list starts in the next chunk at the same cursor: a new 32-byte handle
+// (length - lanes, the next chunk, the cursor, 0), or the empty list when no element is left. The
+// chunks are shared with xs, as a tail's are, and nothing of xs is written.
+fn emit_drop_list(name: string, dest: string, a1_asm: string) -> string {
+    lanes: string <- itos(direct_vector_builtins@direct_vector_lane_count(name));
+    body: string <- concat(concat("    CBZ X9, 79f\n    LDP X10, X11, [X9]\n    SUBS X10, X10, #", lanes), "\n    B.LS 78f\n    MOV X16, #32\n    BL L_dyn_alloc\n    LDR X11, [X11, #16]\n    LDR X17, [X9, #16]\n    STP X10, X11, [X16]\n    STP X17, XZR, [X16, #16]\n    MOV X9, X16\n    B 79f\n78:\n    MOV X9, #0\n79:\n");
+    concat(concat(stage_one(a1_asm), body), concat(concat("    MOV ", dest), ", X9\n"))
+}
+
+// to_list(b, n): X9 = b, X10 = n. A new list of the first n elements of b: n must not exceed b's
+// element count (L_buf_bounds; the unsigned compare refuses a negative n too), and n = 0 is the
+// empty list. The handle (32 bytes) and the chunks (32 bytes each) are one frame block, as fast_map
+// makes its result; the list is filled from byte 0 of its first chunk (cursor 0), so only its last
+// chunk may be partly filled, as in a list filter makes. Each whole chunk is one LDR Q from the
+// buffer and one STR Q; the bytes left for a last partial chunk (fewer than 16) are moved one at a
+// time into a zeroed chunk, so nothing past element n - 1 of the buffer is read.
+// X9 = the source, X11 = bytes left, X17 = the chunk, X10 and X16 scratch; the handle is parked.
+fn emit_to_list(name: string, operand_type: string, dest: string, a1_asm: string, a2_asm: string) -> string {
+    k: int64 <- direct_vector_builtins@direct_vector_lane_shift(name);
+    byte_count: string <- case k == 0 of {
+        true -> "    MOV X11, X10\n";
+        false -> concat(concat("    LSL X11, X10, #", itos(k)), "\n")
+    };
+    check: string <- concat(window_len("X17", "X9", operand_type), "    CMP X10, X17\n    B.HI L_buf_bounds\n    CBZ X10, 77f\n");
+    alloc: string <- concat(byte_count, "    ADD X17, X11, #15\n    LSR X17, X17, #4\n    LSL X16, X17, #5\n    ADD X16, X16, #32\n    BL L_dyn_alloc\n");
+    handle: string <- "    ADD X17, X16, #32\n    STR X10, [X16]\n    STP X17, XZR, [X16, #8]\n    STR XZR, [X16, #24]\n    STR X16, [SP, #-16]!\n";
+    whole: string <- "75:\n    CMP X11, #16\n    B.LO 76f\n    LDR Q16, [X9], #16\n    STR Q16, [X17]\n    SUBS X11, X11, #16\n    B.EQ 74f\n    ADD X10, X17, #32\n    STP X10, XZR, [X17, #16]\n    MOV X17, X10\n    B 75b\n";
+    part: string <- "76:\n    STP XZR, XZR, [X17]\n    MOV X10, #0\n73:\n    LDRB W16, [X9, X10]\n    STRB W16, [X17, X10]\n    ADD X10, X10, #1\n    CMP X10, X11\n    B.LO 73b\n";
+    done: string <- "74:\n    STP XZR, XZR, [X17, #16]\n    LDR X9, [SP], #16\n    B 78f\n77:\n    MOV X9, #0\n78:\n";
+    concat(concat(concat(stage_two(a1_asm, a2_asm), check), concat(alloc, handle)), concat(concat(whole, part), concat(done, concat(concat("    MOV ", dest), ", X9\n"))))
+}
+
+// The whole of one function: `a1_asm`, `a2_asm`, `a3_asm` are its operand terms, each emitted into
+// X9 by the term emitter ("" for an operand the function does not have); `lane_text` is the node's
+// value (the lane index of extract and insert).
+fn emit_direct_vector(name: string, lane_text: string, dest: string, a1_asm: string, a2_asm: string, a3_asm: string, operand_type: string) -> string {
+    case direct_vector_builtins@direct_vector_set(name) == "neon" of {
+        false -> concat(concat(".error \"direct vector function of another instruction set reached the NEON emitter: ", name), "\"\n");
+        true -> case direct_vector_builtins@direct_vector_operation(name) of {
+            "not" -> emit_not(dest, a1_asm);
+            "select" -> emit_select(dest, a1_asm, a2_asm, a3_asm);
+            "broadcast" -> emit_broadcast(name, dest, a1_asm);
+            "extract" -> emit_extract(name, lane_text, dest, a1_asm);
+            "insert" -> emit_insert(name, lane_text, dest, a1_asm, a2_asm);
+            "load_buffer" -> emit_load_buffer(name, operand_type, dest, a1_asm, a2_asm);
+            "store_buffer" -> emit_store_buffer(name, operand_type, a1_asm, a2_asm, a3_asm);
+            "load_list" -> emit_load_list(name, dest, a1_asm);
+            "drop_list" -> emit_drop_list(name, dest, a1_asm);
+            "to_list" -> emit_to_list(name, operand_type, dest, a1_asm, a2_asm);
+            _: string -> emit_binary(name, dest, a1_asm, a2_asm)
+        }
+    }
+}
+
+// A direct vector prim evaluates its own operands (as the transport prims do, prims_transport): each
+// operand term is emitted into X9, and emit_direct_vector parks and loads them. select's second and
+// third operands are the two sides of its direct_vector_pair node.
+fn emit_direct_vector_prim(term: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, dest: string, bound: { bound_name: string, bound_reg: string, outer_reg: string, debug: boolean }, pools: { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, emit_child: fn({ nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 }, string, { table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, lexemes: List[string, mem(normal)] }, int64_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int32_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int16_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, int8_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float64_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, float32_literal_table: { is_empty: boolean, index_map: { root: ref?(L, normal, (string, int64, int64, ref?(L, normal, rec), ref?(L, normal, rec))), compare_key: fn(string, string) -> :less | :equal | :greater, compare_value: fn(int64, int64) -> :less | :equal | :greater, specialization_key: int64, compare_key_ordering_bundle: int64, compare_value_ordering_bundle: int64, region: region(L, normal) }, values: List[string, mem(normal)] }, string_literal_table: { is_empty: boolean, values: List[string, mem(normal)] } }, { bound_name: string, bound_reg: string, outer_reg: string, debug: boolean }) -> string) -> string {
+    root: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(term);
+    arg1: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(term, root.inner);
+    a1: string <- emit_child(arg1, "X9", pools, bound);
+    // The type of the first operand: a memory function reads its buffer, view or list type from it.
+    operand_type: string <- term_sir_helpers@sir_term_root_node(arg1).type_name;
+    case direct_vector_operand_count(root.name) of {
+        1 -> emit_direct_vector(root.name, root.value, dest, a1, "", "", operand_type);
+        2 -> {
+            arg2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(term, root.right_expr);
+            emit_direct_vector(root.name, root.value, dest, a1, emit_child(arg2, "X9", pools, bound), "", operand_type)
+        };
+        _: int64 -> {
+            rest: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(term, root.right_expr);
+            rest_root: { kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 } <- term_sir_helpers@sir_term_root_node(rest);
+            arg2: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(rest, rest_root.inner);
+            arg3: { nodes: List[{ kind: int64, type_name: string, value: string, name: string, inner: int64, right_expr: int64 }, mem(normal)], root: int64 } <- term_sir_helpers@sir_term_at(rest, rest_root.right_expr);
+            emit_direct_vector(root.name, root.value, dest, a1, emit_child(arg2, "X9", pools, bound), emit_child(arg3, "X9", pools, bound), operand_type)
+        }
+    }
+}

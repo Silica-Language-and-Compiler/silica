@@ -596,6 +596,9 @@ silica_rt_abort_with:
     FAILURE_ENTRY silica_rt_buf_invalid_failed, silica_registry_atom_buf_invalid, silica_rt_reason_buf_invalid
     FAILURE_ENTRY silica_rt_region_alloc_failed, silica_registry_atom_out_of_memory, silica_rt_reason_out_of_memory
     FAILURE_ENTRY silica_rt_list_index_failed, silica_registry_atom_list_index, silica_rt_reason_list_index
+// down_on_overflow_<operation>_<type> (specification §7.3.3): the exact result does not fit the type.
+// (:explicit, :arithmetic_overflow) in an actor, the runtime abort of the call site in main.
+    FAILURE_ENTRY silica_rt_arithmetic_overflow, silica_registry_atom_arithmetic_overflow, silica_rt_reason_arithmetic_overflow
 
 // a2 = reason, a0 = return address of the CALL8 into the entry. Never returns. Global for the entries
 // in other files that compose their reason first (rt_board.S silica_rt_pin_bad).
@@ -871,6 +874,8 @@ silica_rt_reason_buf_bounds:
     .asciz  "buffer index out of bounds"
 silica_rt_reason_list_index:
     .asciz  "list index out of range"
+silica_rt_reason_arithmetic_overflow:
+    .asciz  "arithmetic overflow"
 silica_rt_reason_out_of_memory:
     .asciz "out of memory"
 silica_rt_reason_arena_key:

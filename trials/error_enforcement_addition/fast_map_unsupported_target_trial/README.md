@@ -1,6 +1,6 @@
 # fast_map_unsupported_target_trial
 
-Compile-failure trials for `fast_map` on the raw targets `ESP32-S3_raw`, `STM32-L476RG_raw` and `x86_64-pc_uefi`, whose compilers reject these four programs with E2220 ("the prim 'fast_map' cannot be compiled for <target>: ... use map") before emitting anything, each for its own reason. The STM32 Nucleo has no vector unit. UEFI has no `fast_map` lowering yet. The ESP32-S3 lowers `fast_map` for 8-, 16- and 32-bit integer element types but rejects these four programs: 64-bit elements, float elements, and a multiplication over 32-bit elements. The three hosted targets compile these programs, so the directory's `TRIAL_TARGETS` names only the raw targets and the parent `error_enforcement_addition` run skips it elsewhere.
+Compile-failure trials for `fast_map` on the raw targets `ESP32-S3_raw` and `STM32-L476RG_raw`, whose compilers reject these programs with E2220 ("the prim 'fast_map' cannot be compiled for <target>: ... use map") before emitting anything, each for its own reason. The STM32 Nucleo has no vector unit. (`x86_64-pc_uefi` lowers `fast_map` like `linux_x86_64`, so it has no rejection trial here.) The ESP32-S3 lowers `fast_map` for 8-, 16- and 32-bit integer element types but rejects the first four programs (64-bit elements, float elements, a multiplication over 32-bit elements) and, for the typed form `fast_map[T, U, S]`, every pair that is not a same-width integer pair (the last four programs). The three hosted targets compile these programs, so the directory's `TRIAL_TARGETS` names only the raw targets and the parent `error_enforcement_addition` run skips it elsewhere.
 
 | Trial | Program |
 | --- | --- |
@@ -14,3 +14,4 @@ Each golden is `<stem>.<target>.golden_fail` (the harness takes `$(GOLDEN_FAIL_E
 The board driver skips `*_trial` directories, so the compile check is run on any host with the cross compiler:
 
     make -C trials/error_enforcement_addition/fast_map_unsupported_target_trial integrate SILICA_COMPILER=<path>/silica-compiler-<target> SILICA_NORMAL_COMPILER=<path>/silica-compiler-<target>
+

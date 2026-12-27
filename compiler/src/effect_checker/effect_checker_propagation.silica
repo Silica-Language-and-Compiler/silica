@@ -43,6 +43,7 @@
    effects are the union of subexpressions (field initializers; base expr for .field).
 -}
 
+use direct_vector_builtins;
 use parser_ast;
 use lexer_core;
 use effect_checker_core;
@@ -429,6 +430,30 @@ fn guarded_local_call_effects(fn_name: string, guarded_env: List[{ name: string,
     }
 }
 
+{- The register forms of the direct vector functions (direct_vector_builtins: <set>_register_<word>_buffers_,
+   <set>_register_map_buffer_, <set>_register_map2_buffer_) read and write several buffers, which may lie
+   in different spaces. The call's own entry gives the mem(Space) of the first; this gives, by the rule of
+   read_buf, the mem(Space) of every later argument that is a buffer. rest is the call's argument chain
+   from argument i on: nameless kind-4 pairs, each holding one argument. -}
+fn register_vector_buffer_effects(fn_name: string, ctx: { fn_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], foreign_c_wrapper_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], alias_env: List[{ name: string, effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], type_env: List[{ name: string, type_name: string }, mem(normal)], world: List[{ module_name: string, program: { declarations: List[{ tag: int64, name: string, parameters: List[{ name: string, type_name: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)], return_type_name: string, return_type_location: { file: string, line: int64, column: int64, offset: int64 }, location: { file: string, line: int64, column: int64, offset: int64 }, body: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, declared_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], location: { file: string, line: int64, column: int64, offset: int64 } } }, mem(normal)] }, rest: { nodes: List[{ kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] }, mem(normal)], root: int64 }, i: int64, location: { file: string, line: int64, column: int64, offset: int64 }, include_foreign: boolean) -> List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] {
+    sequence
+        rest_node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(rest);
+        result: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <-
+            case rest_node.kind == 4 and rest_node.name == "" of {
+                false -> parser_ast@empty_effect_name_list();
+                true -> {
+                    later: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <- register_vector_buffer_effects(fn_name, ctx, parser_ast@expr_at(rest, rest_node.right_expr), i + 1, location, include_foreign);
+                    case direct_vector_builtins@direct_vector_register_arg_kind(fn_name, i) == "buffer" of {
+                        true -> union_effect_lists(resolve_call_effects_with_binding("read_buf", ctx, parser_ast@expr_at(rest, rest_node.inner), "", location, "", include_foreign), later);
+                        false -> later
+                    }
+                }
+            }
+    produces
+        pure result
+    end
+}
+
 {- copy_buf(dst, src) and xor_buf(dst, src) use two buffers, which may lie in different spaces. The
    call's own entry (effect_checker_memory_regions@get_region_call_effects) gives the mem(Space) of the
    first; this gives the mem(Space) of the second by the very rule of read_buf, so a sequence that names
@@ -440,7 +465,11 @@ fn second_buffer_call_effects(fn_name: string, ctx: { fn_env: List[{ name: strin
         rest_node: { kind: int64, value: string, name: string, location: { file: string, line: int64, column: int64, offset: int64 }, inner: int64, right_expr: int64, pattern_bindings: List[{ name: string, path: string, type_str: string }, mem(normal)], sequence_effects: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] } <- parser_ast@expr_root_node(rest);
         result: List[{ name: string, parameter: string, location: { file: string, line: int64, column: int64, offset: int64 } }, mem(normal)] <-
             case fn_name == "copy_buf" or fn_name == "xor_buf" or fn_name == "copy_view" or fn_name == "xor_view" of {
-                false -> parser_ast@empty_effect_name_list();
+                // The register forms of the direct vector functions: every buffer argument after the first.
+                false -> case direct_vector_builtins@is_direct_vector_register_function(fn_name) of {
+                    true -> register_vector_buffer_effects(fn_name, ctx, rest, 2, location, include_foreign);
+                    false -> parser_ast@empty_effect_name_list()
+                };
                 true -> case rest_node.kind == 4 and rest_node.name == "" of {
                     true -> resolve_call_effects_with_binding("read_buf", ctx, parser_ast@expr_at(rest, rest_node.inner), "", location, "", include_foreign);
                     false -> resolve_call_effects_with_binding("read_buf", ctx, rest, "", location, "", include_foreign)

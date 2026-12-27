@@ -22,6 +22,7 @@
 // Xtensa, and emit_sir_function lays each frame out after its body is known (xt_frame_header).
 
 use sir_ast;
+use direct_vector_builtins;
 use sir_return_position;
 use sir_state_release;
 use term_emitter;
@@ -247,7 +248,10 @@ fn xt_runtime_registry_words(table: { is_empty: boolean, index_map: { root: ref?
     buf_bounds: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_bounds"));
     buf_invalid: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":buf_invalid"));
     list_index: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":list_index"));
-    bounds_words: string <- concat(concat(concat(concat(concat(concat("\n    .global silica_registry_atom_buf_bounds\nsilica_registry_atom_buf_bounds:\n    .word ", buf_bounds), "\n    .global silica_registry_atom_buf_invalid\nsilica_registry_atom_buf_invalid:\n    .word "), buf_invalid), "\n    .global silica_registry_atom_list_index\nsilica_registry_atom_list_index:\n    .word "), list_index), "\n");
+    // (:explicit, :arithmetic_overflow): rt_console.S silica_rt_arithmetic_overflow ends the actor with it
+    // when a down_on_overflow_<operation>_<type> result does not fit the type. A fixed atom of every build.
+    arithmetic_overflow: string <- atom_table@int64_to_decimal_string(atom_table@lexeme_to_index_first_added_order(table, ":arithmetic_overflow"));
+    bounds_words: string <- concat(concat(concat(concat(concat(concat("\n    .global silica_registry_atom_buf_bounds\nsilica_registry_atom_buf_bounds:\n    .word ", buf_bounds), "\n    .global silica_registry_atom_buf_invalid\nsilica_registry_atom_buf_invalid:\n    .word "), buf_invalid), "\n    .global silica_registry_atom_list_index\nsilica_registry_atom_list_index:\n    .word "), list_index), concat(concat("\n    .global silica_registry_atom_arithmetic_overflow\nsilica_registry_atom_arithmetic_overflow:\n    .word ", arithmetic_overflow), "\n"));
     sup_words: string <- concat(concat(concat(concat(concat(concat("\n    .global silica_rt_sup_error_tag\nsilica_rt_sup_error_tag:\n    .word ", sup_error_tag), "\n    .global silica_rt_sup_self_error_atom\nsilica_rt_sup_self_error_atom:\n    .word "), sup_self_error_atom), "\n    .global silica_rt_sup_not_found_atom\nsilica_rt_sup_not_found_atom:\n    .word "), sup_not_found_atom), concat(concat(concat(concat(concat(concat("\n    .global silica_rt_monitor_down_atom\nsilica_rt_monitor_down_atom:\n    .word ", monitor_down_atom), "\n    .global silica_rt_monitor_limit_reached_atom\nsilica_rt_monitor_limit_reached_atom:\n    .word "), monitor_limit_reached_atom), "\n    .global silica_rt_link_refused_atom\nsilica_rt_link_refused_atom:\n    .word "), link_refused_atom), "\n"));
     // The exit report of §15.4.10.5 (rt_supervisors.S silica_rt_sup_exit_report): the shape number of
     // { child, child_id, failure_reason, restarted, new_child } as this build numbers it (atoms/record_shape.silica;
@@ -994,7 +998,7 @@ fn body_has_bl_producing_prim(term: { nodes: List[{ kind: int64, type_name: stri
         true -> false;
         false -> case sir_term_root_node(term).kind of {
             4 -> true;
-            6 -> case prims_actors@is_actor_prim(sir_term_root_node(term).name) or prims_memory@is_memory_prim(sir_term_root_node(term).name) or sir_term_root_node(term).name == "list_length" or sir_term_root_node(term).name == "list_cons" or sir_term_root_node(term).name == "list_map" or record_make_link_promotes_field(term) of {
+            6 -> case prims_actors@is_actor_prim(sir_term_root_node(term).name) or prims_memory@is_memory_prim(sir_term_root_node(term).name) or sir_term_root_node(term).name == "list_length" or sir_term_root_node(term).name == "list_cons" or sir_term_root_node(term).name == "list_map" or sir_term_root_node(term).name == "list_reduce" or record_make_link_promotes_field(term) of {
                 true -> true;
                 false -> case body_has_bl_producing_prim(sir_term_at(term, sir_term_root_node(term).inner)) of {
                     true -> true;
@@ -1490,7 +1494,7 @@ fn fs_subtree_has_user_call(t: { nodes: List[{ kind: int64, type_name: string, v
             2 -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) };
             3 -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) };
             5 -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) };
-            6 -> case sir_term_root_node(t).name == "list_cons" or sir_term_root_node(t).name == "list_map" or sir_term_root_node(t).name == "string_concat" of {
+            6 -> case sir_term_root_node(t).name == "list_cons" or sir_term_root_node(t).name == "list_map" or sir_term_root_node(t).name == "list_reduce" or sir_term_root_node(t).name == "string_concat" of {
                 true -> true;
                 false -> case fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).inner)) of { true -> true; false -> fs_subtree_has_user_call(sir_term_at(t, sir_term_root_node(t).right_expr)) }
             };
@@ -2338,10 +2342,13 @@ fn frame_clear_on_return_asm(fn_val: { name: string, return_type: string, effect
 
 fn frame_allocating_prim(name: string) -> boolean {
     name == "alloc_ref" or name == "alloc_rec" or name == "alloc_buf" or name == "string_concat" or name == "string_substring" or name == "string_substring_until_char"
-        or name == "list_cons" or name == "list_remove_head" or name == "list_map"
+        or name == "list_cons" or name == "list_remove_head" or name == "list_map" or name == "list_reduce"
         // The transport prims whose runtime routine builds a string in the frame's dynamic part
         // (board/runtime/rt_transport.S through silica_rt_frame_alloc; terms/prims/prims_transport).
         or name == "tr_byte_slice" or name == "tr_bytes_of" or name == "tr_join_bytes" or name == "tr_atom_name"
+        // A direct vector function that makes a vector (prims_direct_vector): its result block is a frame
+        // allocation. extract makes none, and its type is a frame-free scalar.
+        or direct_vector_builtins@is_direct_vector_function(name)
 }
 
 // Whether this function returns with SP at its floor (its dynamic part handed to the caller, which
@@ -3132,7 +3139,7 @@ fn function_needs_callee_saved_x19_x20_frame(fn_val: { name: string, return_type
 // are deliberately absent: they hand back existing memory rather than making any.
 fn prim_allocates(name: string) -> boolean {
     name == "string_concat" or name == "string_substring" or name == "string_substring_until_char"
-        or name == "list_cons" or name == "list_map" or name == "tuple_make" or name == "record_make"
+        or name == "list_cons" or name == "list_map" or name == "list_reduce" or name == "tuple_make" or name == "record_make"
         or name == "alloc_region" or name == "alloc_ref" or name == "alloc_rec" or name == "alloc_buf" or name == "build"
         or prims_actors@is_actor_prim(name)
 }
@@ -3733,7 +3740,12 @@ fn unsupported_prim_reason(prim_name: string) -> string {
     // chip's vector instructions decide (prims_list list_map_pie_reason).
     case starts_with(prim_name, "list_map:") of {
         true -> prims_list@list_map_pie_reason(substring(prim_name, 9, length_bytes(prim_name)));
-        false -> unsupported_prim_reason_by_name(prim_name)
+        // fast_reduce: asked a second time with "list_reduce:<element type>;<op>;<kernel>" (prims_list
+        // list_reduce_pie_reason).
+        false -> case starts_with(prim_name, "list_reduce:") of {
+            true -> prims_list@list_reduce_pie_reason(substring(prim_name, 12, length_bytes(prim_name)));
+            false -> unsupported_prim_reason_by_name(prim_name)
+        }
     }
 }
 
@@ -3743,7 +3755,9 @@ fn unsupported_prim_reason_by_name(prim_name: string) -> string {
         "main.file_exists" -> "ESP32-S3: file io is not supported on this target (no filesystem on bare metal)";
         "main.delete_file" -> "ESP32-S3: file io is not supported on this target (no filesystem on bare metal)";
         "main.append_file" -> "ESP32-S3: file io is not supported on this target (no filesystem on bare metal)";
-        _: string -> ""
+        // A direct vector function (direct_vector_builtins) of an instruction set this compiler does not
+        // lower: "" for the set it lowers and for every name that is no vector function.
+        _: string -> direct_vector_builtins@direct_vector_target_reason(prim_name, "pie", "this compiler's instruction set is PIE (the ESP32-S3's vector instructions)")
     }
 }
 
