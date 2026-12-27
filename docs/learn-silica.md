@@ -126,7 +126,7 @@ a: int8 <- 127;
 b: int8 <- a + 1;       // -128: the sum wrapped
 ```
 
-For a loop counter, a hash or a checksum that is what you want, and it is the fastest arithmetic there is. For a sensor reading, a total or a size it is a silent wrong answer, so Silica has two families of built-in functions that say what happens when the result does not fit. Both exist for each of the eight integer types, with the type as a suffix (`saturating_add_int16`, `down_on_overflow_multiply_uint64`), for add, subtract and multiply, and for negate on the signed types. Neither needs an effect, so both work in an ordinary function. They are implemented on this branch and not yet verified by trials.
+For a loop counter, a hash or a checksum that is what you want, and it is the fastest arithmetic there is. For a sensor reading, a total or a size it is a silent wrong answer, so Silica has two families of built-in functions that say what happens when the result does not fit. Both exist for each of the eight integer types, with the type as a suffix (`saturating_add_int16`, `down_on_overflow_multiply_uint64`), for add, subtract and multiply, and for negate on the signed types. Neither needs an effect, so both work in an ordinary function. They are verified by trials on every target.
 
 **`saturating_` gives the nearest value that fits.** A result that is too large becomes the type's largest value, one that is too small becomes its smallest (0 for an unsigned type). A sensor level that tops out is the usual use:
 
@@ -373,7 +373,7 @@ Like `fast_map`, `map` allocates its result, so the call sits in a `sequence pro
 The limits:
 
 - The type has to hold every intermediate result, not only the inputs and the outputs. `x * 3 + 7` on an `int8` list needs room for `x * 3` as well as the sum. Choose the type from the largest value any step produces; a value that does not fit the type is a wrong program, not a faster one. On the ESP32-S3 a signed result that does not fit is clamped to the type's largest or smallest value (the `int8` element from `100 + 100` is 127 there and -56 elsewhere), one more reason to choose a type that holds every value (or to pick `saturating_` or `down_on_overflow_` arithmetic on purpose, in `map`; see the suggestions below). Elsewhere, and in `map`, an element is stored at its type's width, so a result past the range of an 8- or 16-bit type is cut to that width when stored (a `uint8` `200 + 100` is stored as 44). Unsigned types give the same stored elements on every target. Specification section 5.6.4.
-- `fast_map` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for 64-bit or float lists and not for a 32-bit multiply; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit) and `x86_64-pc_uefi` (no lowering yet). Use `map` wherever it is rejected.
+- `fast_map` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for 64-bit or float lists and not for a 32-bit multiply; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit); `x86_64-pc_uefi` compiles it with SSE2. Use `map` wherever it is rejected.
 - If you need one exact instruction instead (a saturating add, an unsigned minimum, a blend by a mask), the chip's own vector functions are called directly, `neon_`, `sse2_` or `pie_` by chip family, and the program is then tied to that family. See [Direct vector functions]({{ '/direct-vector-functions/' | relative_url }}).
 - `fast_map` maps a list to a list of the same element type with a straight-line function: arithmetic (negation is `negate_<type>(x)`, for signed and float types only), comparisons, `case` on a boolean and calls to other such functions. The function must be visible at the call (a function literal, a function of the same module or an `inline_fn`). Anything else (another result type, a call to a builtin, integer `/` or `%`, recursion) needs `map`. An element type that is not an integer or a float is E2022 and a function that does not qualify is E4059.
 
@@ -385,7 +385,7 @@ The limits:
 
 If the program wants to handle the overflow itself, in place, use `checked_int64_add` or `checked_int64_mul`, which return a flag and the result.
 
-The guarantee has a cost: `saturating_` and `down_on_overflow_` take a few extra instructions per operation, and on the ESP32-S3 and the Nucleo the 64-bit multiplies are much slower because they use a division. Use them where the guarantee matters, not on every operation. Both families are implemented on this branch and not yet verified by trials.
+The guarantee has a cost: `saturating_` and `down_on_overflow_` take a few extra instructions per operation, and on the ESP32-S3 and the Nucleo the 64-bit multiplies are much slower because they use a division. Use them where the guarantee matters, not on every operation. Both families are verified by trials on every target.
 
 Working programs: `[list_fast_map_int32_mul_add.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_int32_mul_add.silica)`, `[list_fast_map_select.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_fast_map_select.silica)`, `[list_map_int64_to_boolean.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_addition/list_map_int64_to_boolean.silica)`, `[list_map_chained_with_fast_map.silica](https://github.com/Silica-Language-and-Compiler/silica/blob/main/trials/list_fast_map_addition/list_map_chained_with_fast_map.silica)`. Rules: specification sections 5.6.4 and 5.6.5.
 
@@ -403,10 +403,41 @@ b: List[int32, mem(normal)] <- fast_filter[int32, mem(normal)](xs, fn(x: int32) 
 
 The limits:
 
-- `fast_filter` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for 64-bit or float lists and not for a 32-bit multiply; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit) and `x86_64-pc_uefi` (no lowering yet). There is no scalar fallback: use `filter` wherever it is rejected. The ESP32-S3 saturation note for signed arithmetic in `fast_map` applies to arithmetic inside the function of a `fast_filter` too (specification section 5.6.4).
+- `fast_filter` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for 64-bit or float lists and not for a 32-bit multiply; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit); `x86_64-pc_uefi` compiles it with SSE2. There is no scalar fallback: use `filter` wherever it is rejected. The ESP32-S3 saturation note for signed arithmetic in `fast_map` applies to arithmetic inside the function of a `fast_filter` too (specification section 5.6.4).
 - A function that is not visible or not lane-pure is E4059 (the message names `fast_filter` and suggests `filter`); an element type that is not an integer or a float is E2022.
 
 Working programs are in [`trials/list_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_addition) (`list_filter_*`), [`trials/list_fast_filter_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_fast_filter_addition) and [`trials/list_fast_filter_narrow_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_fast_filter_narrow_addition). Rules: specification section 5.6.6.
+
+### Folding a list: `fast_reduce` and `reduce`
+
+Two builtins fold a list into one value: they call a function with the value so far and the next element, and the result is the value after the last element (the initial value for an empty list). The source list is unchanged. `reduce` calls the function once per element, first element to last, so the function can be anything (a function literal, a named function, or a function held in a binding or parameter), the elements can be of any type, and the accumulator can be a different type from the elements: a number, a string, a list, a tuple or a record. `fast_reduce` combines the elements of each 16-byte chunk on the processor's vector unit and the lanes at the end. Both allocate, so they are used inside `sequence proc[mem(Space)]` (the rule is the same as for `map`: E3002 without the `mem`, E3001 outside any sequence):
+
+```silica
+xs: List[int64, mem(normal)] <- [1, 2, 3, 4, 5];
+total: int64 <- reduce[int64, mem(normal)](xs, 0, fn(acc: int64, x: int64) -> int64 { acc + x })   // 15
+r: { sum: int64, count: int64 } <- reduce[int64, { sum: int64, count: int64 }, mem(normal)](xs, { sum: 0, count: 0 }, step)   // sum 15, count 5
+```
+
+The first form is `reduce[T, S](xs, init, f)`, where the accumulator has the element type `T`; the second is `reduce[T, A, S](xs, init, f)`, where the accumulator `A` is its own type, and `step` is a function of type `fn({ sum: int64, count: int64 }, int64) -> { sum: int64, count: int64 }` that adds the element to `sum` and 1 to `count`. The vector form is `fast_reduce[T, S](xs, init, f)`. `reduce` builds no list and allocates nothing per element, and its loop does not grow the stack, so a 100,000-element list is summed without trouble.
+
+**Use `fast_reduce` when the fold qualifies.** It needs an integer element type (`int8` to `uint64`; float lists are rejected on purpose, because float addition cannot be reordered without changing the result, so a float fold uses `reduce`), a function that is visible at the call (a function literal or a named function of the same module), and a target with a vector lowering. Because the lanes are combined in a different order from first to last, the function must apply **one operation that gives the same result in any order**: a sum, a product, `band`, `bor` or `bxor` of the value so far and something made from the element alone; the minimum or the maximum; or a conditional contribution on the element. It is faster than `reduce` for the same reason `fast_map` is faster than `map`: a whole chunk is combined per step, with no call per element.
+
+```silica
+xs: List[int32, mem(normal)] <- [1, 2, 3, 4, 5, 6];
+a: int32 <- fast_reduce[int32, mem(normal)](xs, 0, fn(acc: int32, x: int32) -> int32 { acc + x * x })                        // sum of squares: 91
+b: int32 <- fast_reduce[int32, mem(normal)](xs, negate_int32(2000000000), fn(acc: int32, x: int32) -> int32 { case acc > x of { true -> acc; false -> x } })   // maximum: 6
+```
+
+A function that counts the elements above 3, `fn k0(acc: int64, x: int64) -> int64 { case x > 3 of { true -> acc + 1; false -> acc } }`, is also accepted, as `fast_reduce[int64, mem(normal)](xs, 0, k0)`.
+
+The limits:
+
+- `fast_reduce` has no scalar fallback: a function outside the accepted forms is E4059 (the message names `fast_reduce` and suggests `reduce`). That includes `acc + acc`, `acc` inside a condition, two arms that apply different operations, and `acc` on the right of a subtraction. A function that is not an accepted shape is where you use `reduce`.
+- The sum or product wraps at the element type's width and gives the same result on every target that compiles it. For 8- and 16-bit element types `fast_reduce` cuts the sum to the type's width; `reduce` does not, so a program that compares the two keeps its sums within the type's range. Choose the type as for `fast_map`.
+- `fast_reduce` works on the ESP32-S3 for 8-, 16- and 32-bit integer lists, not for `int64` or `uint64` lists and not for a multiplication over 32-bit elements; those are E2220 there. It is rejected with E2220 on `STM32-L476RG_raw` (no vector unit); `x86_64-pc_uefi` compiles it with SSE2. Use `reduce` wherever it is rejected.
+- A wrong element type is E2022; `init` or the function of the wrong type is E2001 or E2003; a wrong argument count is E2005.
+
+Working programs are in [`trials/list_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_addition) (`list_reduce_*`), [`trials/list_fast_reduce_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_fast_reduce_addition) and [`trials/list_fast_reduce_narrow_addition`](https://github.com/Silica-Language-and-Compiler/silica/tree/main/trials/list_fast_reduce_narrow_addition). Rules: specification section 5.6.7.
 
 ## 7. Recursion only
 

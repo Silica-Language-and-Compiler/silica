@@ -1,8 +1,6 @@
 # Direct vector functions
 
-Status: the first slice (§1 to §11) was built under its first names; the memory functions (§12) are written. The
-`ram_` / `register_` markers (§2) and the register forms (§14: the kernel operations, the fused functions,
-`map_buffer` and `map2_buffer`) are written and not yet built or run. Decided 2026-12-26 (ROADMAP chunk 13; target_platform_packs_design.md §4.3). This note records the surface, the names, the inventory of the first slice, how a vector value is represented,
+Status: implemented and verified by trials on Apple silicon (NEON), Linux ARM64 (NEON), Linux x86-64 (SSE2) and the ESP32-S3 boards (PIE): the first slice (§1 to §11), the memory functions (§12), the `ram_` / `register_` markers (§2) and the register forms (§14: the kernel operations, the fused functions, `map_buffer` and `map2_buffer`). Other targets, `x86_64-pc_uefi` included, reject them with E2220, verified by trials. `reduce_buffer` is not implemented. Decided 2026-12-26 (ROADMAP chunk 13; target_platform_packs_design.md §4.3). This note records the surface, the names, the inventory of the first slice, how a vector value is represented,
 and what is not yet implemented.
 
 ## 1. The rule
@@ -372,7 +370,7 @@ specification's builtin list.
 
 ## 12. Memory functions: buffers, views and lists
 
-Written 2026-12-26, not yet built or run. Five operation words join the table, for every lane type of each set
+Five operation words join the table, for every lane type of each set
 (95 more names: 40 for NEON, 40 for SSE2, 15 for PIE).
 
 | Function | Operands | Result | Effect |
@@ -682,7 +680,7 @@ programs on each target, and the three rejection texts as the compiler prints th
 
 ## 14. Register forms: kernel operations, fused functions and whole-loop functions
 
-Status (2026-12-26): implemented in the compiler source for all four lowering targets and not yet built or run:
+Status: implemented for all four lowering targets and verified by trials:
 the kernel operations, the fused functions, `map_buffer` and `map2_buffer`. `reduce_buffer` is designed (§14.6) and
 not implemented: it is not a name, so a call to it is an ordinary unknown function.
 
