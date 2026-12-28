@@ -84,6 +84,8 @@ An application defines its registered actor names once, as a set, and each name'
 
 Both are application-wide and may be written in any module, exactly once. They are pure logic like the named definitions above. A name defined twice, a member of `ℛ` with no `⟦:n⟧`, a `⟦:n⟧` for a name not in `ℛ`, and a spawn or send by a name not in `ℛ` are compile errors. A behaviour whose actor sends itself internal messages defines a private set on the second line of its rule: `⟦store⟧ₛ ≜ ⟦store⟧ ∪ {:drain} ∪ {:step}`. References from `spawn` carry only `⟦store⟧`, so no client can send `:drain`. A send through `self()` owes `m ∈ ⟦store⟧ₛ`, and the cover check runs over `⟦store⟧ₛ`. A `self()` passed to another actor as a reply address has the public type. With no `ₛ` line, `⟦b⟧ₛ = ⟦b⟧`.
 
+A supervisor never sends data to its children, and `:get_child` gives a reference that accepts nothing (`actor_ref cast accepts ∅ end`): it names the child but cannot send to it. To send to a child, register it by name (`ℛ`, `⟦:n⟧`) or use the reference from a spawn rule.
+
 The one registered spawn has a nested rule, matched by its conclusion `ν a . a : actor_ref … accepts ⟦:account⟧ end`, with the premise `⟦:account⟧ ⊆ ⟦account⟧`. A send by name has the premise `m ∈ ⟦:account⟧`, for example `(:deposit, n) ∈ ⟦:account⟧`. The accepted set holds the messages themselves: a message with a payload is a tuple, so its set is a product (`{:deposit} × int64`), and a bare atom is a one-element set (`{:balance}`). See [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 4.6.
 
 ### Comparison

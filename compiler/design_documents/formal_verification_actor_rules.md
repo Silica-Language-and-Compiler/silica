@@ -66,7 +66,11 @@ If an actor has several declarations, its accepted set is the union over its dec
 
 ## 3. Supervision
 
-Supervision stays in the per-function rules on `init` (the design document, section 5.3). There is no supervision protocol. A child spec in `init` gets the same rule as a spawn (section 5). A restart starts the child from its `initial_state`, so every restart starts valid.
+Supervision stays in the per-function rules on `init` (the design document, section 5.3). There is no supervision protocol. A child spec in `init` gets an ordinary spawn rule, nested in `init`'s rule (section 5). A restart starts the child from its `initial_state`, so every restart starts valid.
+
+A supervisor only manages its children: it starts, stops and restarts them through the runtime. It never sends data to them. `call_supervisor(sup, m)` is an ordinary call (section 4.4): its site rule has the premise `m ∈ ⟦supervisor⟧` (section 4.5) and concludes `ν ρ . sup⟨m, ρ⟩ ∧ ρ(r)`.
+
+`:get_child` returns a reference that accepts nothing. The `child` field of its reply (and `child_info.child`) has type `actor_ref cast accepts ∅ end`. The mode is written as for any reference; it grants nothing, because `∅` holds no message. The reference names the child: it can be compared, monitored, or passed to `:terminate_actor`. But `m ∈ ∅` is false for every `m`, so every send site through it fails to compile. A sender reaches a child only by a registered name (`ℛ`, `⟦:n⟧`, section 4.6) or by a reference handed out from a spawn rule (section 5).
 
 ## 4. Typed references and site rules
 
@@ -139,7 +143,8 @@ A nested rule has no key. It is written `rule` … `end` with nothing after `rul
 | spawn | `ν a . a : actor_ref … accepts ⟦beh⟧ end` |
 | send by registered name | `:n⟨m⟩`, or the call form with `ν ρ` |
 | registered spawn | `ν a . a : actor_ref … accepts ⟦:n⟧ end` |
-| `call_supervisor` and casts to carriers | their delivery term, in the same way |
+| `call_supervisor` | `ν ρ . sup⟨m, ρ⟩ ∧ ρ(r)`, the same as any call |
+| cast to a carrier | `a⟨m⟩`, the same as any cast |
 
 Matching does not depend on order. Two sites in one function with the same target and message share one nested rule, and its premises must hold at each of them. If two such sites need different premises, they need different terms (a different message or a different target).
 
@@ -168,7 +173,7 @@ The language provides the carriers and the supervisor. Their accepted sets are w
 - `⟦store⟧` adds the storage messages of §16.4.11: `:sync` and `:read_stop` are bare atoms, and `(:read, from)` and `(:trim, upto)` carry a sequence number, which is an `int64`. `∪` is union (Lee, 2026-12-27).
 - `⟦store⟧ₛ` is the private set of the memory store carrier (`store_memory_carrier`). The carrier sends itself `:drain` (a `send_after` timer that flushes pending output) and `:step` (the next step of a replay or read). Neither is in §16.4.11, and no client sends them, so they are not in `⟦store⟧`. The message type of the behaviour lists exactly these two beyond `⟦store⟧`.
 - `⟦store_backing⟧ₛ` is the private set of the file-backed store carrier (`dangerous_store_backing_carrier`). Both kinds share the public `⟦store⟧`. The backing carrier adds `:recover`, which it sends itself to read the block headers when it opens. Its message type lists `:drain`, `:step` and `:recover` beyond `⟦store⟧`.
-- `⟦supervisor⟧` is the set of `call_supervisor` messages, §15.4.8.3. A message is a record `{ op: :add_child, child: child_spec }`; its fields have the types of the product `{:add_child} × child_spec`, so it is a member of that set. `:which_children` and `:count_children` have no payload. `child_spec`, `actor_ref` and `atom` are the specification's type names, each read as the set of its values.
+- `⟦supervisor⟧` is the set of `call_supervisor` messages, §15.4.8.3. A message is a record `{ op: :add_child, child: child_spec }`; its fields have the types of the product `{:add_child} × child_spec`, so it is a member of that set. `:which_children` and `:count_children` have no payload. `child_spec`, `actor_ref` and `atom` are the specification's type names, each read as the set of its values. The `actor_ref` of `({:terminate_actor} × actor_ref)` is a reference with any accepted set, including `∅`, so the `child` of a `:get_child` reply can be passed to `:terminate_actor`.
 
 The message premises are written once, next to the set, and every site that sends to a carrier or supervisor must discharge them. The specification states no constraint on any of these messages, so no premise is written today. A constraint on a credit count would be written as:
 
@@ -180,7 +185,7 @@ This line is a form, not a rule of the specification. Credit counts, read positi
 
 A send by a store carrier to itself uses premise 1 with the private set: `m ∈ ⟦store⟧ₛ` (memory store) or `m ∈ ⟦store_backing⟧ₛ` (backing store). The carrier and supervisor rules for the carriers' own code are matched by `self⟨m⟩` and `□<d ¬ self⟨m⟩`.
 
-A cast to a carrier and a `call_supervisor` site use these sets for premise 1 of section 4.3: `m ∈ ⟦carrier⟧`, `m ∈ ⟦store⟧` or `m ∈ ⟦supervisor⟧`.
+A cast to a carrier and a `call_supervisor` site use these sets for premise 1 of section 4.3: `m ∈ ⟦carrier⟧`, `m ∈ ⟦store⟧` or `m ∈ ⟦supervisor⟧`. A `call_supervisor` site is an ordinary call site: its conclusion is `ν ρ . sup⟨m, ρ⟩ ∧ ρ(r)` and it is matched by that term (section 4.4).
 
 ### 4.6 Registered names
 
@@ -256,7 +261,26 @@ Rule syntax uses these more symbols, all added to decision (a)'s set by Lee on 2
 
 Creation is written with `ν` (Greek nu, the π-calculus "new"). It is a binder in the same `symbol variable . body` form as `∀` and `∃`. The conclusion `ν a . P` says: a new reference `a` is created, and `P` holds for it. The meaning includes freshness. The new reference is distinct from every reference already in scope, so it cannot be an alias of an existing one. The prover may use that fact. The symbol was added to decision (a)'s set by Lee on 2026-12-27.
 
-Child specs in `init` get the same rule, nested in `init`'s rule. This folds in the old decision (c): the invariant holds at spawn, between dispatches and after a restart through the child spec. Nothing is claimed within one dispatch.
+A child spec in `init` gets an ordinary spawn rule, nested in `init`'s rule and matched by its conclusion `ν a . a : actor_ref call accepts ⟦worker⟧ end`, where `worker` is the child's behaviour and the mode is the worker's. Its premises are that the child's `initial_state` meets the worker's invariant, and that the child's behaviour covers its set. Every restart starts from that same `initial_state`, so this one proof covers every restart. This folds in the old decision (c): the invariant holds at spawn, between dispatches and after a restart through the child spec. Nothing is claimed within one dispatch.
+
+**A child spec.** A supervisor's `init` returns the flags and one child spec for a `worker` behaviour. The worker keeps `{ total: int64 }` with the invariant `total ≥ 0`, and `⟦worker⟧ ≜ ({:add} × int64) ∪ {:total}`. The child spec is the record of the specification, §15.4.8.3 (`id`, `agent_type`, `initial_state`, `behavior`, `restart`, `shutdown`, `flavor`, `state_policy`). Its `initial_state` is `{ total: st.opening_total }`.
+
+```
+rule
+  Γ ⊢ st : { opening_total: int64 }
+  Γ ⊢ st.opening_total ≥ 0
+──────────────────────────
+  Γ ⊢ init(st) = (flags, children)
+
+  rule
+    Γ ⊢ { total: st.opening_total }.total ≥ 0
+  ──────────────────────────
+    Γ ⊢ ν a . a : actor_ref call accepts ⟦worker⟧ end
+  end
+end
+```
+
+The premise is the worker's invariant `total ≥ 0` applied to the child's `initial_state`. The reference accepts exactly `⟦worker⟧`, so the cover check is the worker's own role-rule check and needs no premise here. The conclusion is matched to the child spec whose `behavior` is `worker`. The runtime creates the reference `a` when it starts the child. The supervisor sends nothing through it. A supervisor with `opening_total: -5` fails to compile: `init`'s premise `st.opening_total ≥ 0` is false.
 
 State release, evacuation and compaction move or copy state without changing any value, so invariants over values are not affected by them.
 
