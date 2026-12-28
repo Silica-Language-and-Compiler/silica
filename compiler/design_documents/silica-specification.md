@@ -11731,10 +11731,10 @@ once, so the built-in module `wireframe` sits between `encode` and a carrier. It
 framing, chosen by the carrier's properties, and protocols never see it.
 
 ```
-wireframe@fresh(boundaries: atom) -> { mode: atom, expected: int64, pending: string }
+wireframe@fresh(boundaries: atom, delivery: atom) -> { mode: atom, expected: int64, pending: string }
 wireframe@frame(frame: string, mtu: int64, boundaries: atom) -> List[string, normal]
 wireframe@unframe(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64)
-    -> (:more, state) | (:frame, string, state) | (:rejected, atom)
+    -> (:more, state) | (:frame, string, state) | (:rejected, atom, state)
 ```
 
 - On a carrier whose `boundaries` are `:stream` every frame travels as a 4-byte big-endian length followed
@@ -11742,9 +11742,17 @@ wireframe@unframe(state: { mode: atom, expected: int64, pending: string }, segme
 - On a `:datagram` carrier whose `mtu` holds the frame, the frame travels bare, one per segment. When the
   `mtu` is smaller, the frame is cut into segments of at most `mtu` bytes, each behind a 4-byte header
   `{ frame_seq: uint16, index: uint16 }` with bit 15 of `index` marking the last, and reassembled in order.
+- A `:datagram` carrier whose `delivery` is `:unreliable` cannot carry a segmented frame. `fresh` gives its
+  state the mode `:datagram_bare`, in which every datagram is one bare frame, with no segment header looked for
+  and no reassembly. Every other carrier's mode is its `boundaries`.
 - `unframe` answers one frame per call and keeps what follows it; a caller drains a second frame that
   arrived in the same segment by calling again with an empty segment. A frame longer than `max_frame` is
   `:rejected` with `:too_large`; a segment out of order is `:bad_tag`.
+- A rejection carries the state to go on with, which holds nothing of the rejected input. In the `:datagram`,
+  `:datagram_bare` and `:storage` modes it is the empty state of the same mode, so a reassembly in progress is
+  dropped; in `:lines` it is the state after the rejected line (`wireframe@skip_line` of the old state and the
+  segment); in `:stream` it is the empty state, but the stream is not back in step with its frames, so the owner
+  closes the link.
 
 #### 16.4.8 Carriers
 
@@ -11785,7 +11793,8 @@ in the handler that receives them, where §16.4.4 permits it.
 A carrier opened to listen (`"listen:<port>"` on `:tcp`, or `"listen:any:<port>"` to bind every interface) carries no bytes itself: it answers `:link_up` once
 bound and `(:accepted, fd, info)` for every peer; the owner starts a connection carrier of its own for each descriptor (2026-11-20; before then the listener started it), so a program that
 serves many peers gives each connection an owner of its own. `:close` to a listener closes the listening
-socket only; the connections it accepted live on.
+socket only; the connections it accepted live on. A `:tcp` listener's queue of connections not yet accepted is as long as the operating system's maximum
+(`SOMAXCONN`). Dials beyond what the system queues are not accepted, and the dialling side sees the link as unavailable.
 
 **The hosted carriers** (Apple Silicon macOS in this phase; Linux follows):
 

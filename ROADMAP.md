@@ -69,7 +69,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
 | [7](#chunk-7) | Extended numerics | Big integers, big floats, rationals and sized integers. | Not started |
 | [8](#chunk-8) | Tooling and proof | Formal verification tooling, the Silica CLI, editor support, tighter code. | 4 of 7 done |
-| [9](#chunk-9) | Networking through Fifi | Sockets, TCP and UDP through a foreign-function wrapper library. | 4 of 6 done |
+| [9](#chunk-9) | Networking through Fifi | Sockets, TCP and UDP through a foreign-function wrapper library. | Done |
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
 | [11](#chunk-11) | Time and scheduling | Clocks, timers, calls with timeouts, and scheduling priorities. | Done |
 | [12](#chunk-12) | Foreign data | Byte buffers across the foreign boundary, and safe re-creation of foreign values. | 5 of 6 done |
@@ -93,9 +93,8 @@ Chunks are not ranked; any can be taken up. The open work the roadmap records, m
 3. Finish chunk 10: `panic`, `register` / `whereis` / `unregister`, the `shutdown` time limit, and the exit-report
    ordering race.
 4. Chunk 12: re-creation of composite foreign values.
-5. Chunk 9: many-connection and malformed-packet trials.
-6. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
-7. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64, and the chip-group
+5. Chunks 5, 6, 8 and 13 remainders, then chunk 7.
+6. New paths: the native STM32 emitter, a published raw x86-64 compiler, RP2350, bare-metal AArch64, and the chip-group
    compilers (see [Chip groups](#chip-groups)).
 
 ## Part 2: Detail for contributors
@@ -572,7 +571,8 @@ wrapper library for the host socket interface and its trials on the hosted paths
 Prerequisites: chunk 1 (one actor per connection needs growable stacks) and chunk 4's buffer bounds checks (every
 received byte is untrusted).
 
-**Status (2026-12-20).** Partly delivered. Many-connection trials do not exist yet.
+**Status (2026-12-28).** Done. The wrapper library and its trials, including many connections and malformed input, are
+delivered on the three hosted paths, and the chunk is closed (2026-12-28).
 
 **Delivered.**
 - The Fifi socket wrapper library: `compiler/stdlib/net/silica_sockets.c`, `dangerous_sockets.silica`,
@@ -583,13 +583,22 @@ received byte is untrusted).
   `app_transport_tcp_large_frame`, `app_transport_tcp_max_frame` (an oversized frame is rejected with `(:rejected,
   :too_large)`), `app_transport_tcp_both_sides`. `transport_etf_rejections` covers rejected encodings.
 - Carriers and links: see [Transport and storage carriers](#transport-and-storage-carriers).
+- Many-connection trials, for many sequential, concurrent and burst TCP connections:
+  `transport_addition/app_transport_tcp_many_connections` and `app_transport_tcp_many_burst`.
+- Malformed-input trials over TCP and UDP: `transport_addition/app_transport_tcp_malformed` and
+  `app_transport_udp_malformed`.
+- Datagram and recovery trials: `transport_datagram_modes`, `transport_datagram_recovery` and
+  `transport_storage_recovery` in `trials/transport_addition`.
+- The TCP listener's queue of unaccepted connections is the operating system's maximum.
+- `wireframe@fresh` takes the carrier's boundaries and delivery. Unreliable datagram carriers have a non-segmenting
+  mode (`:datagram_bare`).
+- A rejection from `wireframe@unframe` returns a cleared state, and the receiver continues with the next frame.
+- The `transport_addition`, `ffi_addition` and `stdin_addition` suites pass on the Mac, Linux AArch64 and Linux x86-64.
 
-**Open work.**
-- Many-connection trials.
-- Malformed-packet trials beyond the two rejection cases above.
+**Open work.** None.
 
 **Done when.** Loopback echo-server, client and many-connection trials pass through the wrappers on the hosted paths,
-and malformed-packet trials fail safely.
+and malformed-packet trials fail safely. All of this is met (2026-12-28).
 
 **Documents.** Spec §20.4, §26.3, §15.4.13; [history](compiler/design_documents/roadmap_history.md#chunk-9).
 
@@ -1119,7 +1128,6 @@ Transport is not a chunk of its own. Its design and status live in
 Open work:
 - Phase S3, a board storage medium, is not built.
 - The boards have no `(:stdin)`; this is an open decision.
-- Many-connection trials (also chunk 9).
 - `transport_addition/dangerous_tcp_carrier_end_memory` passed in the 2026-12-24 Mac full run, so the 2026-11-18 Mac
   failure no longer stands. The board runs of 2026-12-25 had no transport failures (see
   [Board compilers](#board-compilers)).

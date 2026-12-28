@@ -1,0 +1,283 @@
+// 48 (:tcp) connections to one listener, all open at the same time, each with its own client actor and its own
+// server session. The next connection is dialled when the previous one has echoed, and none is closed before all are up. Every client sends a distinct frame and its session echoes it. Only when all 48 echoes are in (so all
+// 48 connections are up together) does the hub tell the clients to go on: those with an even id close, those with an
+// odd id send a second frame over the same connection while the others are closing. When the 24 second echoes are in,
+// the odd ones close too, then the listener. Totals do not depend on the order in which connections were served.
+module dangerous_tcp_many_concurrent;
+
+use wireframe;
+use Carrier;
+use dangerous_sockets;
+use dangerous_tcp_carrier;
+
+carried_on test_net: (:tcp) (:loopback);
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Decimal text of a non-negative int64.
+fn num_text_from(n: int64, acc: string) -> string {
+    case n < 10 of {
+        true -> concat(substring("0123456789", n, n + 1), acc);
+        false -> num_text_from(n / 10, concat(substring("0123456789", n % 10, n % 10 + 1), acc))
+    }
+}
+
+fn num_text(n: int64) -> string {
+    num_text_from(n, "")
+}
+
+// s repeated n times.
+fn rep(s: string, n: int64) -> string {
+    case n == 0 of {
+        true -> "";
+        false -> {
+            half: string <- rep(s, n / 2);
+            case n % 2 == 0 of {
+                true -> concat(half, half);
+                false -> concat(concat(half, half), s)
+            }
+        }
+    }
+}
+
+fn first_segment(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+// The content of one message: distinct per connection and round, in text and in length (200 bytes per id).
+fn content(id: int64, round: int64) -> string {
+    concat(concat(concat(concat("c", num_text(id)), "r"), num_text(round)), concat(":", rep("abcdefghij", id * 20)))
+}
+
+fn send_frame(car: dangerous_actor_ref, payload: string) -> boolean {
+    sequence proc[concurrency]
+        segs: List[string, mem(normal)] <- wireframe@frame(payload, Carrier@mtu((:tcp)), Carrier@boundaries((:tcp)));
+        seg: string <- first_segment(segs);
+        sent: boolean <- cast(car, (:tx, seg, self()) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// The echo server's side of one connection: every frame received is framed again and sent back.
+fn session(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom),
+           state: { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string } })
+    -> (:no_reply, { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string } }) {
+    case msg of {
+        (:link_up, _info: string) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.car, (:credit, 64) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:rx, segment: string) -> {
+            sequence proc[concurrency]
+                un: (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) <- wireframe@unframe(state.rx, segment, 65536);
+                rx2: { mode: atom, expected: int64, pending: string } <- case un of {
+                    (:more, r1: { mode: atom, expected: int64, pending: string }) -> r1;
+                    (:frame, frame: string, r2: { mode: atom, expected: int64, pending: string }) -> {
+                        sequence
+                            _: boolean <- send_frame(state.car, frame)
+                        produces pure r2 end
+                    };
+                    (:rejected, _why: atom, rs1: { mode: atom, expected: int64, pending: string }) -> rs1
+                };
+                _: boolean <- cast(state.car, (:credit, 1) impl ActorMessage {})
+            produces
+                pure (:no_reply, { car: state.car, rx: rx2 })
+            end
+        };
+        (:tx_credit, _n: int64) -> (:no_reply, state);
+        (:tx_failed, _why2: atom) -> (:no_reply, state);
+        (:link_down, _why3: atom) -> (:no_reply, state)
+    }
+}
+
+fn start_session(fd: int64) -> boolean {
+    sequence proc[concurrency]
+        conn: dangerous_actor_ref <- spawn_dangerous({ owner: actor_ref_of_word(0), fd: fd, rx_credit: 0, up: false, listening: false, link_spec: "" }, dangerous_tcp_carrier@carrier, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        ses: actor_ref <- spawn({ car: conn, rx: wireframe@fresh(Carrier@boundaries((:tcp)), Carrier@delivery((:tcp))) }, session, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        sent: boolean <- cast(conn, (:open, ses, "") impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+// The only writer of standard output. "T:<text>" is the hub's totals; every other message is the runtime's report of
+// a carrier that ended. Each of the 97 carriers (the listener, and the client's and the server's of every connection)
+// must end: only then, and with the totals in hand, are the totals and "done" printed. A carrier that never ends
+// leaves the trial hanging.
+fn reporter(msg: string, state: { ended: int64, out: string }) -> (:no_reply, { ended: int64, out: string }) {
+    sequence proc[concurrency, device_io]
+        is_text: boolean <- starts_with(msg, "T:");
+        ended: int64 <- case is_text of { true -> state.ended; false -> state.ended + 1 };
+        out: string <- case is_text of {
+            true -> concat(state.out, substring(msg, 2, length_bytes(msg)));
+            false -> state.out
+        };
+        _: boolean <- case ended == 97 and length_bytes(out) > 0 of {
+            true -> {
+                _: atom <- print(out);
+                _: atom <- println("done");
+                cast_exit(0)
+            };
+            false -> true
+        }
+    produces
+        pure (:no_reply, { ended: ended, out: out })
+    end
+}
+
+// One connection's client. (:next_round, r): in round 2 an odd client sends again and an even one closes; in round 3
+// every client still open closes (a cast to one that has closed reaches an ended carrier and is dropped).
+fn client(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom) | (:next_round, int64),
+          state: { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, id: int64, round: int64, boss: actor_ref })
+    -> (:no_reply, { car: dangerous_actor_ref, rx: { mode: atom, expected: int64, pending: string }, id: int64, round: int64, boss: actor_ref }) {
+    case msg of {
+        (:link_up, _info: string) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.car, (:credit, 64) impl ActorMessage {});
+                _: boolean <- send_frame(state.car, content(state.id, 1))
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:rx, segment: string) -> {
+            sequence proc[concurrency]
+                un: (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) <- wireframe@unframe(state.rx, segment, 65536);
+                rx2: { mode: atom, expected: int64, pending: string } <- case un of {
+                    (:more, r1: { mode: atom, expected: int64, pending: string }) -> r1;
+                    (:frame, frame: string, r2: { mode: atom, expected: int64, pending: string }) -> {
+                        sequence proc[concurrency]
+                            _: boolean <- cast(state.boss, (:echoed, self(), frame == content(state.id, state.round), length_bytes(frame)) impl ActorMessage {})
+                        produces pure r2 end
+                    };
+                    (:rejected, _why: atom, rs2: { mode: atom, expected: int64, pending: string }) -> rs2
+                };
+                _: boolean <- cast(state.car, (:credit, 1) impl ActorMessage {})
+            produces
+                pure (:no_reply, { car: state.car, rx: rx2, id: state.id, round: state.round, boss: state.boss })
+            end
+        };
+        (:next_round, r: int64) -> {
+            sequence proc[concurrency]
+                _: boolean <- case r == 2 and state.id % 2 == 1 of {
+                    true -> send_frame(state.car, content(state.id, 2));
+                    false -> cast(state.car, :close impl ActorMessage {})
+                }
+            produces
+                pure (:no_reply, { car: state.car, rx: state.rx, id: state.id, round: r, boss: state.boss })
+            end
+        };
+        (:tx_credit, _n: int64) -> (:no_reply, state);
+        (:tx_failed, _why2: atom) -> (:no_reply, state);
+        (:link_down, _why3: atom) -> (:no_reply, state)
+    }
+}
+
+fn start_client(id: int64, port: string) -> boolean {
+    sequence proc[concurrency]
+        link1: dangerous_actor_ref <- spawn_dangerous_carrier(test_net, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        cli: actor_ref <- spawn({ car: link1, rx: wireframe@fresh(Carrier@boundaries((:tcp)), Carrier@delivery((:tcp))), id: id, round: 1, boss: self() }, client, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        sent: boolean <- cast(link1, (:open, cli, concat(concat("127.0.0.1:", port), ":10000")) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn tell_all(clients: List[actor_ref, mem(normal)], round: int64) -> boolean {
+    case clients of {
+        []: List[actor_ref, mem(normal)] -> true;
+        [h: actor_ref, t: List[actor_ref, mem(normal)]] -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(h, (:next_round, round) impl ActorMessage {});
+                rest: boolean <- tell_all(t, round)
+            produces
+                pure rest
+            end
+        }
+    }
+}
+
+fn totals(ok: int64, bad: int64, total: int64) -> string {
+    concat(concat(concat("T:echoes verified ", num_text(ok)), concat("\nmismatches ", num_text(bad))), concat(concat("\nbytes echoed ", num_text(total)), "\n"))
+}
+
+// The listener's owner: a session per accepted connection, all the clients at once, and the rounds.
+fn hub(msg: (:link_up, string) | (:accepted, int64, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom) | (:echoed, actor_ref, boolean, int64),
+       state: { lst: dangerous_actor_ref, port: string, clients: List[actor_ref, mem(normal)], ok: int64, bad: int64, total: int64, rep: actor_ref })
+    -> (:no_reply, { lst: dangerous_actor_ref, port: string, clients: List[actor_ref, mem(normal)], ok: int64, bad: int64, total: int64, rep: actor_ref }) {
+    case msg of {
+        (:link_up, info: string) -> {
+            sequence
+                port: string <- substring(info, 5, length_bytes(info));
+                _: boolean <- start_client(0, port)
+            produces
+                pure (:no_reply, { lst: state.lst, port: port, clients: state.clients, ok: state.ok, bad: state.bad, total: state.total, rep: state.rep })
+            end
+        };
+        (:accepted, fd: int64, _info: string) -> {
+            sequence
+                _: boolean <- start_session(fd)
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:echoed, who: actor_ref, good: boolean, got: int64) -> {
+            sequence proc[mem(normal)]
+                ok: int64 <- case good of { true -> state.ok + 1; false -> state.ok };
+                bad: int64 <- case good of { true -> state.bad; false -> state.bad + 1 };
+                total: int64 <- state.total + got;
+                echoes: int64 <- ok + bad;
+                clients: List[actor_ref, mem(normal)] <- case echoes <= 48 of {
+                    true -> prepend[actor_ref, mem(normal)](who, state.clients);
+                    false -> state.clients
+                };
+                _: boolean <- case echoes < 48 of {
+                    true -> start_client(echoes, state.port);
+                    false -> true
+                };
+                _: boolean <- case echoes == 48 of {
+                    true -> tell_all(clients, 2);
+                    false -> true
+                };
+                _: boolean <- case echoes == 72 of {
+                    true -> {
+                        sequence proc[concurrency]
+                            _: boolean <- tell_all(clients, 3);
+                            _: boolean <- cast(state.rep, totals(ok, bad, total) impl ActorMessage {});
+                            _: boolean <- cast(state.lst, :close impl ActorMessage {})
+                        produces pure true end
+                    };
+                    false -> true
+                }
+            produces
+                pure (:no_reply, { lst: state.lst, port: state.port, clients: clients, ok: ok, bad: bad, total: total, rep: state.rep })
+            end
+        };
+        (:rx, _segment: string) -> (:no_reply, state);
+        (:tx_credit, _n2: int64) -> (:no_reply, state);
+        (:tx_failed, _why: atom) -> (:no_reply, state);
+        (:link_down, _why2: atom) -> (:no_reply, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[mem(normal), concurrency, device_io]
+        none: List[actor_ref, mem(normal)] <- empty[actor_ref, mem(normal)]();
+        rep_ref: actor_ref <- spawn({ ended: 0, out: "" }, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep_ref);
+        lst: dangerous_actor_ref <- spawn_dangerous_carrier(test_net, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        boss: actor_ref <- spawn({ lst: lst, port: "", clients: none, ok: 0, bad: 0, total: 0, rep: rep_ref }, hub, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(lst, (:open, boss, "listen:0") impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
