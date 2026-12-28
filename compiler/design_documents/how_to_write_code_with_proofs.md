@@ -6,7 +6,7 @@ Every Silica compiler does this: the Mac (Apple Silicon), Linux x86-64 and Linux
 
 The notation is a draft, but its main points are decided: a rule is written between `rule` and `end`, directly before the function, behaviour or message it describes; every function has a rule, including every function literal (lambda); a recursive function states a termination measure; and there is no way to assume a rule without proving it. Details that are still open are marked as such. The examples show the intended shape.
 
-Rules for actors are planned after Stage 5b of the plan: role rules with an accepted set of messages, typed references, a rule for every site that delivers a message, and a rule for every spawn. They are described in [formal_verification_actor_rules.md](formal_verification_actor_rules.md). Their syntax is not final, so Examples 2 and 3 below show the behaviour and message rules as designed so far, and the guide has no site-rule or spawn-rule examples yet.
+Rules for actors are planned after Stage 5b of the plan: role rules with an accepted set of messages, typed references, a rule for every site that delivers a message, and a rule for every spawn. They are described in [formal_verification_actor_rules.md](formal_verification_actor_rules.md). Their syntax is not final, so Examples 2 and 3 below show the behaviour and message rules as designed so far, and the guide has no site-rule or spawn-rule examples yet. A site rule or spawn rule sits inside the rule of the function that contains the site, after its conclusions, written as a bare `rule` … `end` with no key. The checker matches it to its site by the term its conclusion states.
 
 ## Who writes what
 
@@ -60,6 +60,29 @@ Silica is functional: there are no objects, methods or mutable fields. A rule ta
 | `,` (in Γ) | Extends the context with one more binding or fact | `Γ, x : int64 ⊢ x + 1 : int64` | ASCII | ASCII |
 | `₁ ₂ … ₙ` | Subscripts number similar items | `Γ ⊢ e₁ : T₁    Γ ⊢ e₂ : T₂` | `\_1` `\_2` `\_n` | AltGr/Option+1, 2, 3 |
 
+### Named definitions
+
+A name for a predicate or a constant is a module-level `≜` definition written outside any rule:
+
+```
+positive(n) ≜ n > 0
+max_balance ≜ 1000000
+sorted(xs) ≜ ∀ i ∈ [0, length(xs) − 1) . list_at(xs, i) ≤ list_at(xs, i + 1)
+```
+
+It is pure logic with no code and no run-time cost. Every rule of the module may use it, and importing modules see it through the `.iface`. It is not a rule. A definition may not be recursive: recursion needs a function with a termination measure, or a lemma. It uses the same `≜` as the accepted set of a role rule.
+
+### Registered names
+
+An application defines its registered actor names once, as a set, and each name's accepted set once:
+
+```
+ℛ ≜ { :account, :ledger }
+⟦:account⟧ ≜ ({:deposit} × int64) ∪ ({:withdraw} × int64) ∪ {:balance}
+```
+
+Both are application-wide and may be written in any module, exactly once. They are pure logic like the named definitions above. A name defined twice, a member of `ℛ` with no `⟦:n⟧`, a `⟦:n⟧` for a name not in `ℛ`, and a spawn or send by a name not in `ℛ` are compile errors. The one registered spawn has a nested rule, matched by its conclusion `ν a . a : actor_ref … accepts ⟦:account⟧ end`, with the premise `⟦:account⟧ ⊆ ⟦account⟧`. A send by name has the premise `m ∈ ⟦:account⟧`, for example `(:deposit, n) ∈ ⟦:account⟧`. The accepted set holds the messages themselves: a message with a payload is a tuple, so its set is a product (`{:deposit} × int64`), and a bare atom is a one-element set (`{:balance}`). See [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 4.6.
+
 ### Comparison
 
 | Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
@@ -81,7 +104,7 @@ Silica is functional: there are no objects, methods or mutable fields. A rule ta
 
 ### Integers and failure
 
-A type name denotes its range as a set of integers: `int64 = [−2⁶³, 2⁶³)`, `uint8 = [0, 256)`. So "does not overflow" is `a + b ∈ int64` and "overflows" is `a + b ∉ int64`. A rule never writes a literal such as 9223372036854775807.
+A type name denotes its range as a set of integers: `int64 = [−2⁶³, 2⁶³)`, `uint8 = [0, 256)`. So "does not overflow" is `a + b ∈ int64` and "overflows" is `a + b ∉ int64`. A rule never writes a literal such as 9223372036854775807. For every integer type `T`, `x : T` implies `x ∈ T`: this is a built-in fact the prover always has, so a rule never states it. `e ∈ T` on an exact expression, such as `a + b ∈ int64`, is only a range claim and has no typing meaning. The converse does not hold as typing.
 
 | Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
 |---|---|---|---|---|
@@ -89,9 +112,9 @@ A type name denotes its range as a set of integers: `int64 = [−2⁶³, 2⁶³)
 | `↓` | Defined (Kleene): the term has a value | `Γ ⊢ account(msg, s)↓` | `\downarrow` | AltGr/Option+J |
 | `≡` and `(mod m)` | Congruence: the two sides differ by a multiple of `m`. Used to state a wrapping result | `Γ ⊢ t.n ∈ int64 ∧ t.n ≡ s.n + k (mod 2⁶⁴)` | `\equiv` | AltGr/Option+C |
 | `min`, `max` | Smaller or larger of two integers; `min T` and `max T` are the ends of a type's range | `Γ ⊢ t.n = min(s.n + k, max int64)` | words | ASCII |
-| `≜` | Is defined as. Introduces a name; the first line inside a role rule, with no `Γ ⊢` | `⟦account⟧ ≜ { :deposit, :balance }` | `\triangleq` | AltGr/Option+D |
+| `≜` | Is defined as. Introduces a name; the first line inside a role rule, with no `Γ ⊢` | `⟦account⟧ ≜ ({:deposit} × int64) ∪ {:balance}` | `\triangleq` | AltGr/Option+D |
 
-`↑` and `↓` are not `⊥` ("false"). A rule gives no reason for `↑`: the arm's guard says why. The Silica builtins `saturating_*_T` and `down_on_overflow_*_T` appear in code, not in rules.
+`↑` and `↓` are not `⊥` ("false"). A rule gives no reason for `↑`: the arm's guard says why. Every arm of a role rule states `↑` or `↓` for the behaviour term. There is no strictness convention: a reply or a state does not imply `↓`, and an arm with neither is a compile error. The Silica builtins `saturating_*_T` and `down_on_overflow_*_T` appear in code, not in rules.
 
 ### Logic
 
@@ -115,10 +138,10 @@ Only bounded forms are allowed, over an integer range or the elements of a list,
 |---|---|---|---|---|
 | `∀` | For every | `Γ ⊢ ∀ i ∈ [0, length(xs)) . list_at(xs, i) ≥ 0` | `\forall` | AltGr/Option+Shift+A |
 | `∃` | There is at least one | `Γ ⊢ ∃ i ∈ [0, length(xs)) . list_at(xs, i) = key` | `\exists` | AltGr/Option+X |
-| `ν` | A new, fresh reference: create. Used in spawn rules | `Γ ⊢ ν a . a : actor_ref call accepts { :deposit, :balance } end` | `\nu` | Greek input or `\nu` |
+| `ν` | A new, fresh reference: create. Used in spawn rules | `Γ ⊢ ν a . a : actor_ref call accepts ({:deposit} × int64) ∪ {:balance} end` | `\nu` | Greek input or `\nu` |
 | `⟨ ⟩` | `a⟨m⟩`: message `m` is delivered to `a`. Used in site rules | `Γ ⊢ a⟨(:deposit, 50)⟩` | `\langle \rangle` | Unicode input or the editor name |
 | `x(y)` | Input: receive `y` on channel `x`; it binds `y`. Used for the reply of a call, with a fresh reply channel `ρ` from `ν ρ .` | `Γ ⊢ ν ρ . a⟨:balance, ρ⟩ ∧ ρ(r) ∧ r ≥ 0` | ASCII | ASCII |
-| `□` | Always, with a time-window subscript: `□<d φ` means `φ` holds at every time before `d`. Used in `send_after` site rules | `Γ ⊢ □<500 ¬ self⟨:tick⟩` | `\Box` | AltGr/Option+B |
+| `□` | Always, with a time-window subscript: `□<d φ` means `φ` holds at every time before `d`, where `d` is a duration with its SI unit (`500ms`, `s`, `µs`). Used in `send_after` site rules | `Γ ⊢ □<500ms ¬ self⟨:tick⟩` | `\Box` | AltGr/Option+B |
 | `.` (after a quantifier) | Separates the quantifier's variable from its body. A `.` followed by a field name is Silica field access | `∀ y ∈ ys . y > 0` | ASCII | ASCII |
 
 Over a list, `list_at` and `∀ y ∈ xs` are accepted today only for a list whose length is known (a list literal); over any list they come with the sequence layer of the prover.
@@ -129,9 +152,11 @@ Over a list, `list_at` and `∀ y ∈ xs` are accepted today only for a list who
 |---|---|---|---|---|
 | `∈` | Is an element of a list, range or atom set | `Γ ⊢ key ∈ xs` | `\in` | AltGr/Option+9 |
 | `∅` | The empty set. Non-empty is written `S ≠ ∅`, so there is no separate symbol. Lists are not sets: use `length(xs) = 0` or `xs = []` | `Γ ⊢ ⟦a⟧ ≠ ∅`, `Γ ⊢ [a, b) = ∅` when `a ≥ b` | `\emptyset` | Unicode input or the editor name |
-| `⊆` | Is a subset of | `Γ ⊢ { :deposit, :balance } ⊆ ⟦account⟧` | `\subseteq` | Unicode input or the editor name |
-| `∪` | Union of two sets | `⟦store⟧ ≜ ⟦carrier⟧ ∪ { :sync }` | `\cup` | AltGr/Option+Shift+S |
-| `⟦ ⟧` | `⟦a⟧`: the accepted set of the reference or behaviour `a`. Used in actor rules | `Γ ⊢ :deposit ∈ ⟦a⟧` | `\llbracket \rrbracket` | Unicode input or the editor name |
+| `⊆` | Is a subset of | `Γ ⊢ (({:deposit} × int64) ∪ {:balance}) ⊆ ⟦account⟧` | `\subseteq` | Unicode input or the editor name |
+| `∪` | Union of two sets | `⟦store⟧ ≜ ⟦carrier⟧ ∪ {:sync}` | `\cup` | AltGr/Option+Shift+S |
+| `×` | Cartesian product of two sets. `{:deposit} × int64` is the set of the tuples `(:deposit, n)`; a bare atom is a one-element set | `⟦account⟧ ≜ ({:deposit} × int64) ∪ {:balance}` | `\times` | AltGr/Option+M |
+| `ℛ` | The set of registered names (application-wide) | `ℛ ≜ { :account, :ledger }` | `\scrR` | AltGr/Option+R |
+| `⟦ ⟧` | `⟦a⟧`: the accepted set of the reference or behaviour `a`: the messages themselves. Used in actor rules | `Γ ⊢ (:deposit, n) ∈ ⟦a⟧` | `\llbracket \rrbracket` | Unicode input or the editor name |
 | `∉` | Is not an element of | `Γ ⊢ key ∉ xs.tail` | `\notin` | AltGr/Option+Shift+9 |
 | `[a, b]` | Integer range including both ends | `Γ ⊢ n ∈ [1, 10]` | ASCII | ASCII |
 | `[a, b)` | Integer range including a, excluding b | `Γ ⊢ i ∈ [0, length(xs))` | ASCII | ASCII |
@@ -151,7 +176,7 @@ These are not new symbols. They are Silica expressions, and a rule may use them 
 - **Records:** field access, as in Silica: `s.count`.
 - **Tuples and sums:** named through a pattern with `=`, never by position: `Γ ⊢ r = (:some, v)`, `Γ ⊢ r = :none`.
 - **Lists:** `length(xs)`, `list_at(xs, i)`, `xs.head`, `xs.tail`. A Silica list is never nil: it is empty when `length(xs) = 0` (the `[]` pattern in code) and not empty when `length(xs) > 0`. When `length(xs) > 0`, `length(xs.tail) = length(xs) − 1`.
-- **Function calls:** any function, because functions in Silica have no effects (effects belong to `sequence proc[...]` blocks). A call gives its rule's conclusion; every function has a rule. A rule may not call a builtin that needs an effect, such as `monotonic_time` or `cast`. A pure function with a rule can also be used as a named predicate inside other rules.
+- **Function calls:** any function, because functions in Silica have no effects (effects belong to `sequence proc[...]` blocks). A call gives its rule's conclusion; every function has a rule. A rule may not call a builtin that needs an effect, such as `monotonic_time` or `cast`. A pure function with a rule can also be used inside other rules as a call. Named predicates and constants are `≜` definitions instead (see "Named definitions").
 - **Regions and references:** types are written as in Silica, `region(L, normal)`, `ref(L, normal, T)`, `ref?(L, normal, T)`, `buf(L, normal, T, n)`. A rule reads through a reference with `read_ref(c)` and a buffer's size with `buffer_length(b)`. Lifetimes stay the compiler's job: a rule does not restate them.
 - **Actors:** `actor_ref` is a type like any other. A message that is an atom is accepted as an atom set: `Γ ⊢ msg ∈ { :increment, :reset }`. A message tuple has its own rule, bound to the message type (Example 3).
 
@@ -262,8 +287,8 @@ rule
   Γ ⊢ msg = (:withdraw, amount)    Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
 ─────────────────────────────────────────────────────────────────────────────────── account
   Γ ⊢ t.balance ≥ 0
-  Γ ⊢ amount ≤ s.balance ⇒ ρ⟨:ok⟩ ∧ t.balance = s.balance − amount
-  Γ ⊢ amount > s.balance ⇒ ρ⟨:refused⟩ ∧ t.balance = s.balance
+  Γ ⊢ amount ≤ s.balance ⇒ account(msg, s)↓ ∧ ρ⟨:ok⟩ ∧ t.balance = s.balance − amount
+  Γ ⊢ amount > s.balance ⇒ account(msg, s)↓ ∧ ρ⟨:refused⟩ ∧ t.balance = s.balance
 end
 ```
 
@@ -480,7 +505,7 @@ The prover is part of the compiler, so it has no external solver. It is built in
 - booleans;
 - calls: the callee's conclusion, and equal arguments giving equal results.
 
-Later layers add records, tuples and sums, then lists and strings as sequences (length, index, concatenation, slice, `∀` over the elements), then facts about regions and references. Named predicates (pure functions with rules) and lemmas (functions that return proofs, which give induction) are added with them. There is no `assume`: a lemma that is not proved is a compile error.
+Later layers add records, tuples and sums, then lists and strings as sequences (length, index, concatenation, slice, `∀` over the elements), then facts about regions and references. Lemmas (functions that return proofs, which give induction) are added with them. There is no `assume`: a lemma that is not proved is a compile error.
 
 A rule that needs more than the layers decide is rejected as not provable, rather than accepted unchecked. When that happens, restate the rule within these limits, or split the code so that each part's rule can be proved. If a proof is too big, the compiler says so and does not guess: split the rule or the function.
 

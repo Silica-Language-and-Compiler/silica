@@ -44,6 +44,8 @@
 :COT:\rangle::⟩
 :COT:\subseteq::⊆
 :COT:\cup::∪
+:COT:\times::×
+:COT:\scrR::ℛ
 :COT:\emptyset::∅
 :COT:\uparrow::↑
 :COT:\downarrow::↓

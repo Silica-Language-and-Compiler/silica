@@ -49,6 +49,8 @@ let s:table = [
       \ ['rangle', '⟩'],
       \ ['subseteq', '⊆'],
       \ ['cup', '∪'],
+      \ ['times', '×'],
+      \ ['scrR', 'ℛ'],
       \ ['emptyset', '∅'],
       \ ['uparrow', '↑'],
       \ ['downarrow', '↓'],
@@ -94,6 +96,8 @@ digraph .. 8230
 digraph n* 957
 digraph (_ 8838
 digraph )U 8746
+digraph *X 215
+digraph RR 8475
 digraph /0 8709
 digraph -! 8593
 digraph -v 8595

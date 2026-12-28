@@ -67,13 +67,13 @@ actor_ref cast accepts M end
 dangerous_actor_ref cast accepts M end
 ```
 
-`M` is a set of message labels (§3). Examples:
+`M` is the set of messages the actor accepts, built with Cartesian products and unions (§3). A message with a payload is a tuple, so its set is a product; a bare atom is a one-element set. Examples:
 
 ```silica
-actor_ref call accepts { :deposit, :withdraw, :balance } end
-actor_ref cast accepts { :heartbeat } end
-actor_ref cast accepts { :request, :reply_port_handoff } end
-dangerous_actor_ref cast accepts { :ffi_request } end
+actor_ref call accepts ({:deposit} × int64) ∪ ({:withdraw} × int64) ∪ {:balance} end
+actor_ref cast accepts {:heartbeat} end
+actor_ref cast accepts {:request} ∪ {:reply_port_handoff} end
+dangerous_actor_ref cast accepts {:ffi_request} end
 ```
 
 ### 2.2 Key Semantic Idea
@@ -90,7 +90,7 @@ The compiler follows a reference, with its mode and accepted set, through the sa
 The accepted set is a type fact. The rules in [formal_verification_actor_rules.md](formal_verification_actor_rules.md) use it:
 
 - A **site rule** (for each `call`, `cast`, `send_after` and so on) has the premise `m ∈ ⟦a⟧`, taken from the type of the reference `a`. An old untyped reference has an unknown `⟦a⟧`, so its site rules fail.
-- A **spawn rule** requires that the accepted set of the new reference is covered by the behaviour's accepted set, written `{ … } ⊆ ⟦b⟧`, and its conclusion creates the reference with `ν`.
+- A **spawn rule** requires that the accepted set of the new reference is covered by the behaviour's accepted set, written `S ⊆ ⟦b⟧`, and its conclusion creates the reference with `ν`.
 
 This document defines the type. That document defines what is proved with it.
 
@@ -101,7 +101,7 @@ This document defines the type. That document defines what is proved with it.
 ### 3.1 Labels
 An accepted set contains **labels**. A label names a message class. The compiler maps each sent message to a label by its tag atom: the first element of a tuple message such as `(:withdraw, 50)`, or the `command` atom of a record message such as `{ command: :open, path: p }`.
 
-An element of a set may also state the message type. Message shapes stay abstract by default: a tagged tuple, or a record with the same field types in the same order, matches. (How a type is written in the set is an open detail, §8.)
+The messages themselves are the elements of the set, so the payload types are part of it: `{:deposit} × int64` is the set of the tuples `(:deposit, n)` with `n ∈ int64`, and a bare atom is a one-element set. Message shapes stay abstract by default: a record whose fields have the same types in the same order is in the same product set. (The surface spelling of the set is an open detail, §8.)
 
 ### 3.2 Sets
 A set has no order. `{ :open, :write, :close }` and `{ :close, :open, :write }` are the same set. A set may be empty. A reference with an empty set cannot be used to send.
@@ -130,7 +130,7 @@ The mode is part of the type:
 There is intentionally no `dangerous_actor_ref call accepts M end`. FFI worker actors remain cast-only under the FFI wrapper security model.
 
 ### 4.2 A Reference Narrows
-A reference may be given a smaller set than the actor accepts. A holder that should only send `:balance` gets `actor_ref call accepts { :balance } end`. The set of a reference is always covered by the actor's behaviour (§5.2). (Whether a reference with a larger set may be passed where one with a smaller set is expected is an open detail, §8.)
+A reference may be given a smaller set than the actor accepts. A holder that should only send `:balance` gets `actor_ref call accepts {:balance} end`. The set of a reference is always covered by the actor's behaviour (§5.2). (Whether a reference with a larger set may be passed where one with a smaller set is expected is an open detail, §8.)
 
 ### 4.3 Legacy References
 Today's `actor_ref` has no set. How it is treated while existing code is converted is an open detail (§8).
@@ -184,7 +184,7 @@ Example:
 
 ```silica
 sequence proc[concurrency]
-    bank: actor_ref call accepts { :deposit, :balance } end <- open_account(100)
+    bank: actor_ref call accepts ({:deposit} × int64) ∪ {:balance} end <- open_account(100)
     r: atom <- call(bank, (:deposit, 50) impl ActorMessage {})   // accepted: :deposit is in the set
     s: atom <- call(bank, (:withdraw, 20) impl ActorMessage {})  // compile error: :withdraw is not in the set
 produces
@@ -229,7 +229,7 @@ There is no `dangerous_actor_ref call`. Request and reply FFI work is modelled b
     command: :add,
     lhs: int64,
     rhs: int64,
-    reply_to: actor_ref cast accepts { :ffi_result } end
+    reply_to: actor_ref cast accepts {:ffi_result} end
 }
 ```
 
@@ -247,7 +247,7 @@ These are not decided:
 - Whether a reference with a larger set may be passed where one with a smaller set is expected (subset rule).
 - Whether the set is written at the spawn or inferred from the behaviour.
 - ~~The accepted sets of the standard-library carriers and supervisors, which the language declares once.~~ Decided by Lee on 2026-12-27: one `≜` definition per kind, with `∪` for additions; see [formal_verification_actor_rules.md](formal_verification_actor_rules.md) section 4.5.
-- Where a registered name records its accepted set.
+- ~~Where a registered name records its accepted set.~~ Decided by Lee on 2026-12-27: registered names are one application-wide set `ℛ`, and each member has one application-wide definition `⟦:n⟧ ≜ …`; see [formal_verification_actor_rules.md](formal_verification_actor_rules.md) section 4.6.
 
 ---
 

@@ -55,6 +55,8 @@ Type a backslash abbreviation, for example \\vdash gives ⊢."
  ("\\rangle" ?⟩)
  ("\\subseteq" ?⊆)
  ("\\cup" ?∪)
+ ("\\times" ?×)
+ ("\\scrR" ?ℛ)
  ("\\emptyset" ?∅)
  ("\\uparrow" ?↑)
  ("\\downarrow" ?↓)

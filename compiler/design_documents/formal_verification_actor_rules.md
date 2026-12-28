@@ -22,10 +22,16 @@ The rest of this document describes the last three, and the integer rules and th
 A role rule is the rule of an actor behaviour. It has:
 
 - a **state invariant**: a premise about the actor's own state,
-- an **accepted set**, defined on the first line inside the rule, above the premises, with no `Γ ⊢`: `⟦account⟧ ≜ { … }`. It is the set of messages the behaviour accepts,
+- an **accepted set**, defined on the first line inside the rule, above the premises, with no `Γ ⊢`: `⟦account⟧ ≜ …`. It is the set of messages the behaviour accepts: the messages themselves, built with Cartesian products and unions,
 - for each accepted message, a **premise on the message** and a **conclusion on the new state and the reply**.
 
-**The accepted set is a definition.** `≜` ("is defined as") introduces the name `⟦account⟧`. A premise is assumed; a definition introduces a name and assumes nothing. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
+**The accepted set is a definition.** `≜` ("is defined as") introduces the name `⟦account⟧`. The set holds the messages themselves. A message with a payload is a tuple, so its set is a Cartesian product: `{:deposit} × int64` is the set of all `(:deposit, n)` with `n ∈ int64`. A bare-atom message is a one-element set, `{:balance}`. A type name denotes its set of values (`int64 = [−2⁶³, 2⁶³)`). Union joins the cases:
+
+```
+⟦account⟧ ≜ ({:deposit} × int64) ∪ ({:withdraw} × int64) ∪ {:balance}
+```
+
+So `(:deposit, 50) ∈ ⟦account⟧` is literally true. Membership `m ∈ ⟦a⟧`, `⊆` and the cover check are plain set facts, and the payload types are part of the set. It is the same `≜` as the module-level definitions of named predicates and constants (`positive(n) ≜ n > 0`, written outside any rule; the design document, section 3.3). A premise is assumed; a definition introduces a name and assumes nothing. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
 
 **In a role rule, `ρ` names the reply channel and `t` names the new state.** A call carries a private reply channel with the request. In the rule of a call behaviour, `ρ` is that channel: the one that arrived with `msg`. `t` is the new state. Each arm states the reply as the output `ρ⟨r⟩` on that channel, for example `msg = :balance ⇒ ρ⟨s.balance⟩`. This matches the call site rule `ν ρ . a⟨m, ρ⟩ ∧ ρ(r)`: what the behaviour outputs on `ρ` is what the caller receives as `r`. A cast behaviour has no `ρ` and no reply. Its arms state only `t`.
 
@@ -41,11 +47,11 @@ If an actor has several declarations, its accepted set is the union over its dec
 
 **The frame rule.** For every field of the state that a conclusion does not mention as the new value, the new value equals the old value on that arm. This is stated once, here. The prover checks that the behaviour leaves such a field unchanged.
 
-**Undefined arms.** A deliberately partial behaviour says so with an arm `t↑`, where `t` is the term that has no value. `t↑` is Kleene's "undefined": the actor ends without a new state. There is no reason in the rule. The arm's guard says why, and the compiler knows which reason the construct produces. `t↓` says `t` is defined. A conclusion that the actor survives may say `account(msg, s)↓`. The arm is checked against the code like any other arm. (`⊥` stays "false"; the arrows avoid that clash.)
+**Definedness is explicit.** Every arm of a role rule states `↑` or `↓` for the behaviour term, `account(msg, s)` in the example. An arm in which the actor survives states `↓`: `account(msg, s)↓ ∧ ρ⟨:ok⟩ ∧ t.balance = s.balance + n`. A deliberately partial arm states `↑`: `account(msg, s)↑`. `t↑` is Kleene's "undefined": the actor ends without a new state. There is no reason in the rule. The arm's guard says why, and the compiler knows which reason the construct produces. `t↓` says `t` is defined. There is no strictness convention: stating a reply or a state does not imply `↓`. An arm with neither `↑` nor `↓` is a compile error. The arm is checked against the code like any other arm. (`⊥` stays "false"; the arrows avoid that clash.)
 
 **Division.** `div(a, b)` in a rule is an uninterpreted function, with the usual rule that equal arguments give equal results. A function that divides has the arm `b = 0 ⇒ div(a, b)↑`. Totality and the fault are proved. The quotient value is not.
 
-**Message shapes are abstract by default.** `(:withdraw, int64)` means a tagged tuple with those element types. A record whose fields have the same types in the same order matches too. One Silica type is used by every sender and receiver.
+**Message shapes are abstract by default.** The set `{:withdraw} × int64` holds the tuples `(:withdraw, n)`. A record message whose fields have the same types in the same order is in the same product set, so it is a member of the same accepted set. One Silica type is used by every sender and receiver.
 
 **The floor rule.** Every rule needs at least one real provable claim, one that is not provable from the types alone. This holds for role rules, site rules and spawn rules.
 
@@ -76,7 +82,7 @@ Every operation that delivers a message is a **site**, and each site has its own
 - casts to carriers
 - casts to registered names
 
-The language declares the accepted sets of carriers and supervisors once, in the standard library. A registered name carries its accepted set where it is registered.
+The language declares the accepted sets of carriers and supervisors once, in the standard library. The accepted sets of registered names are application-wide definitions (section 4.6).
 
 ### 4.3 What a site rule says
 
@@ -89,34 +95,48 @@ A call's site rule also gets the receiver's **reply conclusion**. After the call
 
 A call is an output plus an input on a fresh private reply channel (the π-calculus encoding). Its conclusion is `ν ρ . a⟨m, ρ⟩ ∧ ρ(r) ∧ …`. The input `ρ(r)` receives `r` on `ρ` and binds `r`; the reply conclusion then speaks about `r`.
 
-A `send_after` site has a full site rule like any send. Its conclusion states only the lower bound, in metric temporal logic: `□<d ¬ a⟨m⟩`, read "`m` is not delivered to `a` before `d`". It holds even if the timer is cancelled. The premises are the usual `m ∈ ⟦a⟧` and the message premise. `◇≥d` ("eventually") was rejected: it is false when the timer is cancelled.
+A `send_after` site has a full site rule like any send. Its conclusion states only the lower bound, in metric temporal logic: `□<d ¬ a⟨m⟩`, read "`m` is not delivered to `a` before `d`". The duration `d` carries its SI unit with the number: `□<500ms` (also `s`, `µs`). The prover converts to one base unit. The conclusion holds even if the timer is cancelled. The premises are the usual `m ∈ ⟦a⟧` and the message premise. `◇≥d` ("eventually") was rejected: it is false when the timer is cancelled.
 
-### 4.4 Keys
+### 4.4 Matching and placement
 
-A site rule is keyed by the function, the operation, the target and the message label:
+Site rules and spawn rules sit **inside the rule of the function that contains the site**, after that rule's conclusions. They are nested sub-rules: a `rule … end` inside a `rule … end`. Decision (a) holds as written: the function's rule sits directly before its function.
 
-```
-rule pay.cast(a, :deposit)
-rule pay.call(a, :balance)
-```
+A nested rule has no key. It is written `rule` … `end` with nothing after `rule`. The checker matches it to a site in the function's code by the term its conclusion states:
 
-One rule may cover several sites that have the same key. It must hold at each of them. If two such sites need different premises, the author splits them with a label.
+| Site | Term the conclusion states |
+|---|---|
+| cast | `a⟨m⟩` (no reply channel) |
+| call | `ν ρ . a⟨m, ρ⟩ ∧ ρ(r)` |
+| send_after | `□<d ¬ self⟨m⟩` |
+| spawn | `ν a . a : actor_ref … accepts ⟦beh⟧ end` |
+| send by registered name | `:n⟨m⟩`, or the call form with `ν ρ` |
+| registered spawn | `ν a . a : actor_ref … accepts ⟦:n⟧ end` |
+| `call_supervisor` and casts to carriers | their delivery term, in the same way |
+
+Matching does not depend on order. Two sites in one function with the same target and message share one nested rule, and its premises must hold at each of them. If two such sites need different premises, they need different terms (a different message or a different target).
+
+An error names the function and the term, for example `pay: a⟨:deposit⟩ has no rule` and `pay: rule concluding a⟨:withdraw⟩ matches no site`.
+
+A site or spawn that no nested rule's conclusion matches is a compile error. A nested rule that matches no site is an error too (the same as P14).
 
 ### 4.5 Accepted sets of the language's actors
 
 The language provides the carriers and the supervisor. Their accepted sets are written once, in the standard library, as one `≜` definition per kind. They are checked exactly like the sets of user actors. Lee decided this on 2026-12-27.
 
 ```
-⟦carrier⟧    ≜ { :open, :tx, :credit, :close }
-⟦store⟧      ≜ ⟦carrier⟧ ∪ { :sync, :read, :read_stop, :trim }
-⟦supervisor⟧ ≜ { :add_child, :remove_child, :restart_child, :terminate_child,
-                 :terminate_actor, :which_children, :count_children,
-                 :get_child, :set_report_sink }
+⟦carrier⟧    ≜ ({:open} × actor_ref × string) ∪ ({:tx} × string × actor_ref)
+               ∪ ({:credit} × int64) ∪ {:close}
+⟦store⟧      ≜ ⟦carrier⟧ ∪ {:sync} ∪ ({:read} × int64) ∪ {:read_stop} ∪ ({:trim} × int64)
+⟦supervisor⟧ ≜ ({:add_child} × child_spec) ∪ ({:remove_child} × atom)
+               ∪ ({:restart_child} × atom) ∪ ({:terminate_child} × atom)
+               ∪ ({:terminate_actor} × actor_ref) ∪ {:which_children}
+               ∪ {:count_children} ∪ ({:get_child} × atom)
+               ∪ ({:set_report_sink} × actor_ref)
 ```
 
-- `⟦carrier⟧` is the list of program-to-carrier messages of the specification, §16.4.8. The `:tcp`, `:udp`, `:serial` and `:ble_gatt` kinds all use it. A `:tcp` listener gets no extra message from the program. Its `:accepted` goes to the owner, so a listener follows the same set. A kind that later gets extra messages adds one `≜` line in the same way as `⟦store⟧`.
-- `⟦store⟧` adds the storage messages of §16.4.11. `∪` is union (Lee, 2026-12-27).
-- `⟦supervisor⟧` is the `op` field of the `call_supervisor` message, §15.4.8.3. Each `op` atom is the label of its message.
+- `⟦carrier⟧` is the set of program-to-carrier messages of the specification, §16.4.8, with the payload types the specification gives: `(:open, owner, address)`, `(:tx, segment, from)`, `(:credit, n)` and the bare `:close`. The `:tcp`, `:udp`, `:serial` and `:ble_gatt` kinds all use it. A `:tcp` listener gets no extra message from the program. Its `:accepted` goes to the owner, so a listener follows the same set. A kind that later gets extra messages adds one `≜` line in the same way as `⟦store⟧`.
+- `⟦store⟧` adds the storage messages of §16.4.11: `:sync` and `:read_stop` are bare atoms, and `(:read, from)` and `(:trim, upto)` carry a sequence number, which is an `int64`. `∪` is union (Lee, 2026-12-27).
+- `⟦supervisor⟧` is the set of `call_supervisor` messages, §15.4.8.3. A message is a record `{ op: :add_child, child: child_spec }`; its fields have the types of the product `{:add_child} × child_spec`, so it is a member of that set. `:which_children` and `:count_children` have no payload. `child_spec`, `actor_ref` and `atom` are the specification's type names, each read as the set of its values.
 
 The message premises are written once, next to the set, and every site that sends to a carrier or supervisor must discharge them. The specification states no constraint on any of these messages, so no premise is written today. A constraint on a credit count would be written as:
 
@@ -128,9 +148,61 @@ This line is a form, not a rule of the specification. Credit counts, read positi
 
 A cast to a carrier and a `call_supervisor` site use these sets for premise 1 of section 4.3: `m ∈ ⟦carrier⟧`, `m ∈ ⟦store⟧` or `m ∈ ⟦supervisor⟧`.
 
+### 4.6 Registered names
+
+Registered actor names are one application-wide set. An application is one compilation unit, so its names and their accepted sets live in its single namespace and are checked over the whole program. Lee decided this on 2026-12-27.
+
+```
+ℛ ≜ { :account, :ledger }
+⟦:account⟧ ≜ ({:deposit} × int64) ∪ ({:withdraw} × int64) ∪ {:balance}
+⟦:ledger⟧  ≜ ({:record} × int64) ∪ {:total}
+```
+
+- `ℛ` is the set of registered names. Each member `n` has one definition `⟦n⟧ ≜ …`, its accepted set.
+- These are pure logic definitions like the module-level `≜` definitions (propositions design, section 3.3). They are not rules, and they have no code and no run-time cost. They are carried in the `.iface`.
+- They may be written in any module of the application, and a library that registers a name writes its own. Each is written exactly once.
+- Compile errors: a name or an accepted set defined twice anywhere in the application; a member of `ℛ` with no `⟦n⟧` definition; a `⟦n⟧` definition for an `n ∉ ℛ`; a registered spawn or a send by name whose name is not in `ℛ`.
+- The one registration of a name has a spawn rule that proves the behaviour covers the name's set and uses `ν` once (section 5). A send by name has a site rule with the premise `m ∈ ⟦:account⟧` and no `ν`, because nothing is created. A call by name still uses a fresh reply channel `ν ρ`: `ρ` is the reply channel, not the actor.
+
+```
+rule
+  Γ ⊢ ⊤
+──────────────────────────
+  Γ ⊢ open_bank() = :registered
+
+  rule
+    Γ ⊢ { balance: 0 }.balance ≥ 0
+    Γ ⊢ ⟦:account⟧ ⊆ ⟦account⟧
+  ──────────────────────────
+    Γ ⊢ ν a . a : actor_ref call accepts ⟦:account⟧ end
+  end
+end
+
+rule
+  Γ ⊢ n : int64    Γ ⊢ n > 0
+──────────────────────────
+  Γ ⊢ pay_by_name(n) ≥ 0
+
+  rule
+    Γ ⊢ (:deposit, n) ∈ ⟦:account⟧
+    Γ ⊢ n > 0
+  ──────────────────────────
+    Γ ⊢ :account⟨(:deposit, n)⟩
+  end
+
+  rule
+    Γ ⊢ :balance ∈ ⟦:account⟧
+  ──────────────────────────
+    Γ ⊢ ν ρ . :account⟨:balance, ρ⟩ ∧ ρ(r) ∧ r ≥ 0
+  end
+end
+```
+
+A send to `:account` of `(:close)` fails to compile: `:close ∈ ⟦:account⟧` is false. A registered spawn of `account` as `:vault` fails to compile: `:vault ∉ ℛ`.
+
 ## 5. Spawn rules
 
-Every spawn site has a rule:
+Every spawn site has a rule. It sits inside the rule of the function that contains the spawn, matched by its conclusion `ν a . a : actor_ref … accepts ⟦beh⟧ end` (section 4.4). A registered spawn is matched by `ν a . a : actor_ref … accepts ⟦:account⟧ end`, and its covered set is `⟦:account⟧` (section 4.6):
 
 1. The **initial state meets the behaviour's invariant.**
 2. The **accepted set of the resulting reference is covered** by the behaviour's accepted set.
@@ -140,16 +212,17 @@ Rule syntax uses these more symbols, all added to decision (a)'s set by Lee on 2
 - `⟦a⟧` is the accepted set of the reference or behaviour `a`. It is the `M` of the type `actor_ref call accepts M end` or `actor_ref cast accepts M end`. The type spelling is Silica code and does not change. `⟦a⟧` is only rule syntax.
 - `a⟨m⟩` means message `m` is delivered to `a`. It is the π-calculus output with the overline dropped. A `!` was rejected because the spec's effect judgments use `τ ! ε`.
 - `⊆` is the subset sign, used for the coverage line.
-- `□` is "always", with a time-window subscript: `□<d φ` means `φ` holds at every time before `d`. It is the metric temporal logic box. It is used only as `□<d ¬ a⟨m⟩`.
+- `□` is "always", with a time-window subscript: `□<d φ` means `φ` holds at every time before `d`, where `d` is a duration with a unit, such as `500ms`. It is the metric temporal logic box. It is used only as `□<d ¬ a⟨m⟩`.
 - `x(y)` is the π-calculus input prefix: "receive `y` on channel `x`". It binds `y`. Used for call replies, `ρ(r)`. `ν` and `⟨ ⟩` are reused from above.
-- `∪` is union of two sets, used to build one accepted set from another: `⟦store⟧ ≜ ⟦carrier⟧ ∪ { :sync }`. Added by Lee on 2026-12-27.
-- `≜` is "is defined as". It is the first line inside a role rule, with no `Γ ⊢`: `⟦account⟧ ≜ { … }`. A premise is assumed; a definition introduces the name. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
+- `∪` is union of two sets, used to build one accepted set from another: `⟦store⟧ ≜ ⟦carrier⟧ ∪ {:sync}`. Added by Lee on 2026-12-27.
+- `×` is the Cartesian product of two sets, used to build the messages of an accepted set: `{:deposit} × int64` is the set of the tuples `(:deposit, n)` with `n ∈ int64`. A bare-atom message is a one-element set, `{:balance}`. Added by Lee on 2026-12-27.
+- `≜` is "is defined as". It is the first line inside a role rule, with no `Γ ⊢`: `⟦account⟧ ≜ …`. A premise is assumed; a definition introduces the name. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
 - `↑`, `↓`, `≡` with `(mod m)`, and the words `min` and `max` are the integer and failure notation of section 6 (and `t↑`, `t↓` of section 2).
 - `∅` is the empty set; non-empty is written `S ≠ ∅`, for example `Γ ⊢ ⟦a⟧ ≠ ∅`. Lists are not sets and keep `length(xs) = 0`.
 
 Creation is written with `ν` (Greek nu, the π-calculus "new"). It is a binder in the same `symbol variable . body` form as `∀` and `∃`. The conclusion `ν a . P` says: a new reference `a` is created, and `P` holds for it. The meaning includes freshness. The new reference is distinct from every reference already in scope, so it cannot be an alias of an existing one. The prover may use that fact. The symbol was added to decision (a)'s set by Lee on 2026-12-27.
 
-Child specs in `init` get the same rule. This folds in the old decision (c): the invariant holds at spawn, between dispatches and after a restart through the child spec. Nothing is claimed within one dispatch.
+Child specs in `init` get the same rule, nested in `init`'s rule. This folds in the old decision (c): the invariant holds at spawn, between dispatches and after a restart through the child spec. Nothing is claimed within one dispatch.
 
 State release, evacuation and compaction move or copy state without changing any value, so invariants over values are not affected by them.
 
@@ -158,14 +231,15 @@ State release, evacuation and compaction move or copy state without changing any
 Decision N4 (the earlier decision (m) of the design document, restated by Lee on 2026-12-27). Rules state integer behaviour and failure in plain logic, not Silica names.
 
 - **A type name denotes its range as a set of integers.** `int64 = [−2⁶³, 2⁶³)` and `uint8 = [0, 256)`. `min T` and `max T` are the smallest and largest element, for example `max int64`. So no rule writes a literal such as 9223372036854775807.
+- **Typing implies range, one way.** For every integer type `T`, `x : T` implies `x ∈ T` (for example `x : int64` implies `x ∈ [−2⁶³, 2⁶³)`). This is a built-in fact the prover always has, so a rule never states it. `e ∈ T` on an exact expression, such as `s.balance + n ∈ int64`, is only a range claim. It has no typing meaning: `s.balance + n` is not a typed term because of it. The converse does not hold as typing.
 - **Overflow is membership.** "Does not overflow" is `a + b ∈ int64`. "Overflows" is `a + b ∉ int64`.
 - `+`, `−` and `·` in a rule are **exact integer maths**.
 - The wrapping `+`, `-` and `*` in code must be **proved not to wrap**, unless the rule states the wrapped result. The proof may use the message premise, the role invariant, or an earlier guard arm. Otherwise the compile fails with an error that names the line.
 - **Wrapping stated in a rule** uses the standard congruence: `t.balance ∈ int64 ∧ t.balance ≡ s.balance + n (mod 2⁶⁴)`. For a signed type the value is the two's-complement residue in the range.
 - **Saturating** is clamped maths: `t.balance = min(s.balance + n, max int64)`, and `max(…, min T)` for the low side. One arm per case is also allowed.
-- **Down on overflow** is stated with two arms: `… ∧ s.balance + n ∈ int64 ⇒ t.balance = s.balance + n`, and `… ∧ s.balance + n ∉ int64 ⇒ account(msg, s)↑`.
+- **Down on overflow** is stated with two arms: `… ∧ s.balance + n ∈ int64 ⇒ account(msg, s)↓ ∧ t.balance = s.balance + n`, and `… ∧ s.balance + n ∉ int64 ⇒ account(msg, s)↑`.
 - **Failure** uses `t↑` (undefined: the actor ends without a new state) and `t↓` (defined), as in section 2. No reason atom appears in a rule.
-- A domain bound tighter than the type is an explicit arm: a refusal reply, or `↑`.
+- A domain bound tighter than the type is an explicit arm: a refusal reply (with `↓`), or `↑`.
 
 The names `saturating_*_T` and `down_on_overflow_*_T` are Silica builtins (`silica-specification.md` §7.3.3). They appear in code, not in rules.
 
@@ -175,79 +249,119 @@ The notation adds `↑`, `↓`, `≡`, `(mod m)`, and the words `min` and `max`,
 
 An account accepts `:deposit`, `:withdraw` and `:balance`. The balance is never negative. A deposit or a withdrawal is a positive amount.
 
+**The layout.** The site rules and the spawn rules are nested in the rules of the functions that contain them.
+
+```
+rule … account …            role rule of the behaviour account
+fn account …
+
+rule … pay …                rule of the function pay
+  rule                        cast site rule, nested in pay's rule
+  rule                        call site rule, nested in pay's rule
+end
+fn pay …
+
+rule … open_bank …          rule of the function open_bank
+  rule                        spawn rule, nested in open_bank's rule
+end
+fn open_bank …
+
+rule … schedule …           rule of the function schedule
+  rule                        send_after site rule
+end
+fn schedule …
+```
+
 **The role rule** (illustrative form):
 
 ```
 rule
-  ⟦account⟧ ≜ { :deposit, :withdraw, :balance }
+  ⟦account⟧ ≜ ({:deposit} × int64) ∪ ({:withdraw} × int64) ∪ {:balance}
   Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
   Γ ⊢ msg = (:deposit, amount) ⇒ amount > 0
   Γ ⊢ msg = (:withdraw, amount) ⇒ amount > 0
 ───────────────────────────────────────────────────── account
   Γ ⊢ t.balance ≥ 0
-  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∈ int64 ⇒ ρ⟨:ok⟩ ∧ t.balance = s.balance + amount
-  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∉ int64 ⇒ ρ⟨:refused⟩ ∧ t.balance = s.balance
-  Γ ⊢ msg = (:withdraw, amount) ∧ amount ≤ s.balance ⇒ ρ⟨:ok⟩ ∧ t.balance = s.balance − amount
-  Γ ⊢ msg = (:withdraw, amount) ∧ amount > s.balance ⇒ ρ⟨:refused⟩ ∧ t.balance = s.balance
-  Γ ⊢ msg = :balance ⇒ ρ⟨s.balance⟩ ∧ t.balance = s.balance
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∈ int64 ⇒ account(msg, s)↓ ∧ ρ⟨:ok⟩ ∧ t.balance = s.balance + amount
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∉ int64 ⇒ account(msg, s)↓ ∧ ρ⟨:refused⟩ ∧ t.balance = s.balance
+  Γ ⊢ msg = (:withdraw, amount) ∧ amount ≤ s.balance ⇒ account(msg, s)↓ ∧ ρ⟨:ok⟩ ∧ t.balance = s.balance − amount
+  Γ ⊢ msg = (:withdraw, amount) ∧ amount > s.balance ⇒ account(msg, s)↓ ∧ ρ⟨:refused⟩ ∧ t.balance = s.balance
+  Γ ⊢ msg = :balance ⇒ account(msg, s)↓ ∧ ρ⟨s.balance⟩ ∧ t.balance = s.balance
 end
 ```
 
 - The invariant `s.balance ≥ 0` mentions only the state.
 - The message premises `amount > 0` mention only the message.
 - The arms cover the accepted set. The deposit arm for a sum outside `int64` is the explicit refusal arm that keeps `+` from wrapping: the code's `+` is proved not to wrap from the guard.
+- Every arm states `↓`. There is no strictness convention, so a reply and a new state do not imply it.
 - `ρ` is the reply channel that came with `msg`, and `t` is the new state. Each arm states its reply as `ρ⟨…⟩` and its new state as a fact about `t`.
 - By the frame rule, no field other than `balance` can change.
 
-**A cast site rule:**
+**A function with a cast site and a call site.** `pay` deposits `n` into an account and returns the new balance. Its own rule has a real claim: the result is not negative. The two site rules are nested in it, after its conclusions.
 
 ```
-rule pay.cast(a, :deposit)
-  Γ ⊢ :deposit ∈ ⟦a⟧
-  Γ ⊢ amount > 0
-──────────────────────────
-  Γ ⊢ a⟨(:deposit, amount)⟩
+rule
+  Γ ⊢ a : actor_ref call accepts ({:deposit} × int64) ∪ {:balance} end    Γ ⊢ n : int64    Γ ⊢ n > 0
+──────────────────────────────────────────────────────────────── pay
+  Γ ⊢ pay(a, n) ≥ 0
+
+  rule
+    Γ ⊢ (:deposit, n) ∈ ⟦a⟧
+    Γ ⊢ n > 0
+  ──────────────────────────
+    Γ ⊢ a⟨(:deposit, n)⟩
+  end
+
+  rule
+    Γ ⊢ :balance ∈ ⟦a⟧
+  ──────────────────────────
+    Γ ⊢ ν ρ . a⟨:balance, ρ⟩ ∧ ρ(r) ∧ r ≥ 0
+  end
 end
 ```
 
-The first premise is the type fact from the reference `a`. The second is the receiver's message premise, now owed by the sender. A `cast(a, (:deposit, n))` with `n > 0` unproved fails to compile. So does a `cast(a, (:close))`, because `:close ∈ ⟦a⟧` is false.
+The first premise of the cast rule is the type fact from the reference `a`. The second is the receiver's message premise, now owed by the sender, and `n > 0` comes from `pay`'s own premise. A `cast(a, (:deposit, m))` with `m > 0` unproved fails to compile. So does a `cast(a, (:close))`, because `:close ∈ ⟦a⟧` is false.
 
-**A call site rule:**
+The call sends `:balance` with a fresh private reply channel `ρ`, then receives `r` on `ρ`. The part `r ≥ 0` is the receiver's reply conclusion, taken from the role rule. The sender uses it to prove `pay(a, n) ≥ 0`. Rejected spellings, for the record: the code's binding name for the reply, and a `reply(a, m)` term.
+
+An error about these sites names the function and the term: `pay: a⟨:deposit⟩ has no rule`, `pay: ν ρ . a⟨:balance, ρ⟩ has no rule`.
+
+**A send_after site rule.** `schedule` arms a 500 ms timer for the actor itself and returns `:scheduled`. Its own rule's claim is that result; the timer's bound is in the nested site rule.
 
 ```
-rule pay.call(a, :balance)
-  Γ ⊢ :balance ∈ ⟦a⟧
+rule
+  Γ ⊢ self : actor_ref cast accepts {:tick} end
 ──────────────────────────
-  Γ ⊢ ν ρ . a⟨:balance, ρ⟩ ∧ ρ(r) ∧ r ≥ 0
+  Γ ⊢ schedule(self) = :scheduled
+
+  rule
+    Γ ⊢ :tick ∈ ⟦self⟧
+  ──────────────────────────
+    Γ ⊢ □<500ms ¬ self⟨:tick⟩
+  end
 end
 ```
 
-The call sends `:balance` with a fresh private reply channel `ρ`, then receives `r` on `ρ`. The part `r ≥ 0` is the receiver's reply conclusion, taken from the role rule. A sender may use it, for example to skip a check for a negative balance. Rejected spellings, for the record: the code's binding name for the reply, and a `reply(a, m)` term.
+The timer is 500 ms. The conclusion says `:tick` is not delivered to `self` before 500 ms. It says nothing about whether it is delivered. The bound carries its unit with the number.
 
-**A send_after site rule:**
+**A spawn rule.** `open_bank` starts an account and returns the reference. Its own rule has a real claim: the accepted set of the result.
 
 ```
-rule worker.send_after(self, :tick)
-  Γ ⊢ :tick ∈ ⟦self⟧
+rule
+  Γ ⊢ ⊤
 ──────────────────────────
-  Γ ⊢ □<500 ¬ self⟨:tick⟩
+  Γ ⊢ open_bank() : actor_ref call accepts ({:deposit} × int64) ∪ {:balance} end
+
+  rule
+    Γ ⊢ { balance: 0 }.balance ≥ 0
+    Γ ⊢ (({:deposit} × int64) ∪ {:balance}) ⊆ ⟦account⟧
+  ──────────────────────────
+    Γ ⊢ ν a . a : actor_ref call accepts ({:deposit} × int64) ∪ {:balance} end
+  end
 end
 ```
 
-The timer is 500 ms. The conclusion says `:tick` is not delivered to `self` before 500. It says nothing about whether it is delivered.
-
-**A spawn rule:**
-
-```
-rule pay.spawn(account)
-  Γ ⊢ { balance: 0 }.balance ≥ 0
-  Γ ⊢ { :deposit, :balance } ⊆ ⟦account⟧
-──────────────────────────
-  Γ ⊢ ν a . a : actor_ref call accepts { :deposit, :balance } end
-end
-```
-
-The first line is the invariant `balance ≥ 0` applied to the initial state. The second is the accepted set of the new reference being covered by the behaviour's accepted set `⟦account⟧`. The conclusion creates a fresh reference `a` with that accepted set. The type of the initial state is checked against the behaviour's signature, so it is not a premise. A spawn with `{ balance: -5 }` fails to compile. So does a reference whose set contains `:close`.
+The first line of the spawn rule is the invariant `balance ≥ 0` applied to the initial state. The second is the accepted set of the new reference being covered by the behaviour's accepted set `⟦account⟧`. The conclusion creates a fresh reference `a` with that accepted set. The type of the initial state is checked against the behaviour's signature, so it is not a premise. A spawn with `{ balance: -5 }` fails to compile. So does a reference whose set contains `:close`. The error names the function and the term: `open_bank: ν a . a : actor_ref … has no rule`.
 
 ## 8. What still holds from the earlier work
 
@@ -265,6 +379,7 @@ These parts of the earlier design stand, and are stated here only once:
 - **Decision (p), B4** (effectful builtins get no rules) is **reversed** for `call`, `cast`, `send_after`, `call_supervisor`, casts to carriers and to registered names, and for `spawn`. These now have site rules and spawn rules. Other effectful builtins, such as `wait_for_exit`, still have none.
 - **Decision (c)** (the invariant at dispatch boundaries) is kept and folded into the spawn rule (section 5).
 - **Decision (m)** (integers) is kept and restated as N4 (section 6).
+- **Decision S3** (a site rule keyed by function, operation, target and label) is replaced by matching each nested rule to its site by the term its conclusion states (section 4.4). Nested rules have no key (Lee, 2026-12-27).
 
 ## 10. Limits
 
