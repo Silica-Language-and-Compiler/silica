@@ -30,7 +30,7 @@ end
 - **The conclusion** (below the line) is what holds afterwards. The code must establish it, and a caller may rely on it.
 - **`Γ ⊢ e : T`** reads "in the current context Γ, `e` has type `T`". **`Γ ⊢ P`** reads "in Γ, the proposition `P` holds".
 - **The rule name** after the line ties the rule to the function, behaviour or message it describes. The rule sits **directly before** that declaration, never after it.
-- **Every judgment, above and below the line, begins with `Γ ⊢`.** A rule may extend the context, as in `Γ, x < 0 ⊢ ⊥`.
+- **Every judgment, above and below the line, begins with `Γ ⊢`**, except the definition of an accepted set, which is the first line inside the rule and begins with `⟦name⟧ ≜`. A rule may extend the context, as in `Γ, x < 0 ⊢ ⊥`.
 - **Every function has a rule**, including a function literal. A recursive function also states a termination measure (see Example 6), so the proof says the function returns as well as what it returns.
 
 ## Symbols
@@ -78,6 +78,20 @@ Silica is functional: there are no objects, methods or mutable fields. A rule ta
 | `+` | Addition | `Γ ⊢ t.count = s.count + 1` | ASCII | ASCII |
 | `−` | Subtraction | `Γ ⊢ length(xs.tail) = length(xs) − 1` | `\minus` | AltGr/Option+Minus |
 | `·` | Multiplication by a constant (linear arithmetic only) | `Γ ⊢ double(n) = 2 · n` | `\cdot` | AltGr/Option+8 |
+
+### Integers and failure
+
+A type name denotes its range as a set of integers: `int64 = [−2⁶³, 2⁶³)`, `uint8 = [0, 256)`. So "does not overflow" is `a + b ∈ int64` and "overflows" is `a + b ∉ int64`. A rule never writes a literal such as 9223372036854775807.
+
+| Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
+|---|---|---|---|---|
+| `↑` | Undefined (Kleene): the term has no value, and the actor ends without a new state | `Γ ⊢ b = 0 ⇒ div(a, b)↑` | `\uparrow` | AltGr/Option+K |
+| `↓` | Defined (Kleene): the term has a value | `Γ ⊢ account(msg, s)↓` | `\downarrow` | AltGr/Option+J |
+| `≡` and `(mod m)` | Congruence: the two sides differ by a multiple of `m`. Used to state a wrapping result | `Γ ⊢ t.n ∈ int64 ∧ t.n ≡ s.n + k (mod 2⁶⁴)` | `\equiv` | AltGr/Option+C |
+| `min`, `max` | Smaller or larger of two integers; `min T` and `max T` are the ends of a type's range | `Γ ⊢ t.n = min(s.n + k, max int64)` | words | ASCII |
+| `≜` | Is defined as. Introduces a name; the first line inside a role rule, with no `Γ ⊢` | `⟦account⟧ ≜ { :deposit, :balance }` | `\triangleq` | AltGr/Option+D |
+
+`↑` and `↓` are not `⊥` ("false"). A rule gives no reason for `↑`: the arm's guard says why. The Silica builtins `saturating_*_T` and `down_on_overflow_*_T` appear in code, not in rules.
 
 ### Logic
 

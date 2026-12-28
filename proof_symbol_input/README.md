@@ -15,7 +15,7 @@ Files:
 
 ## Symbols
 
-Symbols (31, the set listed in the how-to):
+Symbols (35, the set listed in the how-to):
 
 | Symbol | Code point | Abbreviations | Meaning |
 |---|---|---|---|
@@ -50,6 +50,10 @@ Symbols (31, the set listed in the how-to):
 | ⟩ | U+27E9 | `\rangle` | Closes delivery |
 | ⊆ | U+2286 | `\subseteq` | Is a subset of |
 | ∅ | U+2205 | `\emptyset` | The empty set; non-empty is written S ≠ ∅ |
+| ↑ | U+2191 | `\uparrow` | Undefined: t↑ means the term t has no value and the actor ends without a new state |
+| ↓ | U+2193 | `\downarrow` | Defined: t↓ means the term t has a value (the actor survives) |
+| ≡ | U+2261 | `\equiv` | Congruence: a ≡ b (mod m) means a and b differ by a multiple of m |
+| ≜ | U+225C | `\triangleq` | Is defined as: introduces a name, as in ⟦a⟧ ≜ { … } |
 
 The how-to also lists symbols that are plain ASCII (`:`, `,`, `=`, `<`, `>`, `+`, `.`, `[a, b)`, `{ … }`, `rec`); they need no input method. The first abbreviation in each row is the canonical one. To type the symbols in any application, see [keyboard_remapping.md](keyboard_remapping.md).
 

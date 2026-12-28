@@ -22,8 +22,10 @@ The rest of this document describes the last three, and the integer rules and th
 A role rule is the rule of an actor behaviour. It has:
 
 - a **state invariant**: a premise about the actor's own state,
-- an **accepted set**, written `⟦account⟧ = { … }`: the set of messages the behaviour accepts,
+- an **accepted set**, defined on the first line inside the rule, above the premises, with no `Γ ⊢`: `⟦account⟧ ≜ { … }`. It is the set of messages the behaviour accepts,
 - for each accepted message, a **premise on the message** and a **conclusion on the new state and the reply**.
+
+**The accepted set is a definition.** `≜` ("is defined as") introduces the name `⟦account⟧`. A premise is assumed; a definition introduces a name and assumes nothing. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
 
 **The accepted set is a set.** It has no order. The behaviour must **cover** it: it has an arm for every message in the set. A catch-all arm is allowed. Cover, not equal: the behaviour may accept more than the set.
 
@@ -37,9 +39,9 @@ If an actor has several declarations, its accepted set is the union over its dec
 
 **The frame rule.** For every field of the state that a conclusion does not mention as the new value, the new value equals the old value on that arm. This is stated once, here. The prover checks that the behaviour leaves such a field unchanged.
 
-**`fails` arms.** A deliberately partial behaviour says so with an arm `fails(reason)`. The actor ends with that reason. The arm is checked against the code like any other arm.
+**Undefined arms.** A deliberately partial behaviour says so with an arm `t↑`, where `t` is the term that has no value. `t↑` is Kleene's "undefined": the actor ends without a new state. There is no reason in the rule. The arm's guard says why, and the compiler knows which reason the construct produces. `t↓` says `t` is defined. A conclusion that the actor survives may say `account(msg, s)↓`. The arm is checked against the code like any other arm. (`⊥` stays "false"; the arrows avoid that clash.)
 
-**Division.** `div(a, b)` in a rule is an uninterpreted function, with the usual rule that equal arguments give equal results. A function that divides has the arm `b = 0 ⇒ fails(…)`. Totality and the fault are proved. The quotient value is not.
+**Division.** `div(a, b)` in a rule is an uninterpreted function, with the usual rule that equal arguments give equal results. A function that divides has the arm `b = 0 ⇒ div(a, b)↑`. Totality and the fault are proved. The quotient value is not.
 
 **Message shapes are abstract by default.** `(:withdraw, int64)` means a tagged tuple with those element types. A record whose fields have the same types in the same order matches too. One Silica type is used by every sender and receiver.
 
@@ -101,11 +103,13 @@ Every spawn site has a rule:
 1. The **initial state meets the behaviour's invariant.**
 2. The **accepted set of the resulting reference is covered** by the behaviour's accepted set.
 
-Rule syntax uses four more symbols, all added to decision (a)'s set by Lee on 2026-12-27:
+Rule syntax uses these more symbols, all added to decision (a)'s set by Lee on 2026-12-27:
 
 - `⟦a⟧` is the accepted set of the reference or behaviour `a`. It is the `M` of the type `actor_ref call accepts M end` or `actor_ref cast accepts M end`. The type spelling is Silica code and does not change. `⟦a⟧` is only rule syntax.
 - `a⟨m⟩` means message `m` is delivered to `a`. It is the π-calculus output with the overline dropped. A `!` was rejected because the spec's effect judgments use `τ ! ε`.
 - `⊆` is the subset sign, used for the coverage line.
+- `≜` is "is defined as". It is the first line inside a role rule, with no `Γ ⊢`: `⟦account⟧ ≜ { … }`. A premise is assumed; a definition introduces the name. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
+- `↑`, `↓`, `≡` with `(mod m)`, and the words `min` and `max` are the integer and failure notation of section 6 (and `t↑`, `t↓` of section 2).
 - `∅` is the empty set; non-empty is written `S ≠ ∅`, for example `Γ ⊢ ⟦a⟧ ≠ ∅`. Lists are not sets and keep `length(xs) = 0`.
 
 Creation is written with `ν` (Greek nu, the π-calculus "new"). It is a binder in the same `symbol variable . body` form as `∀` and `∃`. The conclusion `ν a . P` says: a new reference `a` is created, and `P` holds for it. The meaning includes freshness. The new reference is distinct from every reference already in scope, so it cannot be an alias of an existing one. The prover may use that fact. The symbol was added to decision (a)'s set by Lee on 2026-12-27.
@@ -116,15 +120,21 @@ State release, evacuation and compaction move or copy state without changing any
 
 ## 6. Integers
 
-Decision N4 (the earlier decision (m) of the design document, restated):
+Decision N4 (the earlier decision (m) of the design document, restated by Lee on 2026-12-27). Rules state integer behaviour and failure in plain logic, not Silica names.
 
+- **A type name denotes its range as a set of integers.** `int64 = [−2⁶³, 2⁶³)` and `uint8 = [0, 256)`. `min T` and `max T` are the smallest and largest element, for example `max int64`. So no rule writes a literal such as 9223372036854775807.
+- **Overflow is membership.** "Does not overflow" is `a + b ∈ int64`. "Overflows" is `a + b ∉ int64`.
 - `+`, `−` and `·` in a rule are **exact integer maths**.
-- The wrapping `+`, `-` and `*` in code must be **proved not to wrap**. The proof may use the message premise, the role invariant, or an earlier guard arm. Otherwise the compile fails with an error that names the line.
-- `saturating_*_T` appear in rules by name, as clamped maths. They carry no obligation.
-- `down_on_overflow_*_T` need an explicit `fails(:arithmetic_overflow)` arm.
-- A domain bound tighter than the type is an explicit arm: a refusal reply, or `fails`.
+- The wrapping `+`, `-` and `*` in code must be **proved not to wrap**, unless the rule states the wrapped result. The proof may use the message premise, the role invariant, or an earlier guard arm. Otherwise the compile fails with an error that names the line.
+- **Wrapping stated in a rule** uses the standard congruence: `t.balance ∈ int64 ∧ t.balance ≡ s.balance + n (mod 2⁶⁴)`. For a signed type the value is the two's-complement residue in the range.
+- **Saturating** is clamped maths: `t.balance = min(s.balance + n, max int64)`, and `max(…, min T)` for the low side. One arm per case is also allowed.
+- **Down on overflow** is stated with two arms: `… ∧ s.balance + n ∈ int64 ⇒ t.balance = s.balance + n`, and `… ∧ s.balance + n ∉ int64 ⇒ account(msg, s)↑`.
+- **Failure** uses `t↑` (undefined: the actor ends without a new state) and `t↓` (defined), as in section 2. No reason atom appears in a rule.
+- A domain bound tighter than the type is an explicit arm: a refusal reply, or `↑`.
 
-These builtins are in `silica-specification.md` §7.3.3, on the saturating-arithmetic branch that is about to merge.
+The names `saturating_*_T` and `down_on_overflow_*_T` are Silica builtins (`silica-specification.md` §7.3.3). They appear in code, not in rules.
+
+The notation adds `↑`, `↓`, `≡`, `(mod m)`, and the words `min` and `max`, to decision (a)'s symbol set.
 
 ## 7. Example: a bank account
 
@@ -134,14 +144,14 @@ An account accepts `:deposit`, `:withdraw` and `:balance`. The balance is never 
 
 ```
 rule
-  Γ ⊢ ⟦account⟧ = { :deposit, :withdraw, :balance }
+  ⟦account⟧ ≜ { :deposit, :withdraw, :balance }
   Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
   Γ ⊢ msg = (:deposit, amount) ⇒ amount > 0
   Γ ⊢ msg = (:withdraw, amount) ⇒ amount > 0
 ───────────────────────────────────────────────────── account
   Γ ⊢ account(msg, s) = (:reply, r, t)    Γ ⊢ t.balance ≥ 0
-  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ≤ 9223372036854775807 ⇒ r = :ok ∧ t.balance = s.balance + amount
-  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount > 9223372036854775807 ⇒ r = :refused ∧ t.balance = s.balance
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∈ int64 ⇒ r = :ok ∧ t.balance = s.balance + amount
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∉ int64 ⇒ r = :refused ∧ t.balance = s.balance
   Γ ⊢ msg = (:withdraw, amount) ∧ amount ≤ s.balance ⇒ r = :ok ∧ t.balance = s.balance − amount
   Γ ⊢ msg = (:withdraw, amount) ∧ amount > s.balance ⇒ r = :refused ∧ t.balance = s.balance
   Γ ⊢ msg = :balance ⇒ r = s.balance ∧ t.balance = s.balance
@@ -150,7 +160,7 @@ end
 
 - The invariant `s.balance ≥ 0` mentions only the state.
 - The message premises `amount > 0` mention only the message.
-- The arms cover the accepted set. The deposit arm for a sum above the maximum is the explicit refusal arm that keeps `+` from wrapping: the code's `+` is proved not to wrap from the guard.
+- The arms cover the accepted set. The deposit arm for a sum outside `int64` is the explicit refusal arm that keeps `+` from wrapping: the code's `+` is proved not to wrap from the guard.
 - By the frame rule, no field other than `balance` can change.
 
 **A cast site rule:**
@@ -220,7 +230,6 @@ These parts of the earlier design stand, and are stated here only once:
 
 These are listed, not decided:
 
-- The exact syntax of the accepted set and where it sits (in the role rule, on the behaviour, or on the reference type).
 - How a legacy untyped `actor_ref` is treated during conversion.
 - Whether a `send_after` to `self` needs the full site rule or a shorter form.
 - The standard-library accepted sets for carriers and supervisors.

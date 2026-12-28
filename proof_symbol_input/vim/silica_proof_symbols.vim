@@ -48,7 +48,11 @@ let s:table = [
       \ ['langle', '⟨'],
       \ ['rangle', '⟩'],
       \ ['subseteq', '⊆'],
-      \ ['emptyset', '∅']
+      \ ['emptyset', '∅'],
+      \ ['uparrow', '↑'],
+      \ ['downarrow', '↓'],
+      \ ['equiv', '≡'],
+      \ ['triangleq', '≜']
       \ ]
 
 function! s:Map(buf) abort
@@ -59,7 +63,10 @@ function! s:Map(buf) abort
 endfunction
 
 " Digraphs (CTRL-K then the two characters), an alternative to the mappings.
-digraph |- 8866
+" '|' is a command separator after :digraph, so these two use digraph_set().
+if exists('*digraph_set')
+  call digraph_set('|-', nr2char(8866))
+endif
 digraph GG 915
 digraph -: 9472
 digraph != 8800
@@ -78,11 +85,16 @@ digraph FA 8704
 digraph TE 8707
 digraph (- 8712
 digraph !( 8713
-digraph |> 8614
+if exists('*digraph_set')
+  call digraph_set('|>', nr2char(8614))
+endif
 digraph .. 8230
 digraph n* 957
 digraph (_ 8838
 digraph /0 8709
+digraph -! 8593
+digraph -v 8595
+digraph =3 8801
 
 if get(g:, 'silica_proof_symbols_scope', 'global') ==# 'silica'
   augroup silica_proof_symbols

@@ -152,7 +152,7 @@ Silica arithmetic does not trap on overflow (`silica-specification.md` §3.4.1.3
 2. Rules and code both use wrap-around arithmetic modulo 2ⁿ. Every statement is then true of the real machine, but the decision procedure becomes bit-vector reasoning, which is much harder.
 3. Rules use mathematical integers and the compiler does not check overflow. Simple, and unsound at the edges.
 
-Option 1 keeps the procedure on plain integers, and every rule is sound for the machine. It costs the programmer premises such as `s.count < s.limit`, which the guide's examples already contain. Decision N4 (2026-12-26) settles the details: `+ − ·` in a rule are exact integer maths, and the code's wrapping `+ - *` must be proved not to wrap, from the message premise, the role invariant or an earlier guard arm; otherwise the error names the line. `saturating_*_T` (spec §7.3.3) appear in rules by name as clamped maths and carry no obligation. `down_on_overflow_*_T` need an explicit `fails(:arithmetic_overflow)` arm. A domain bound tighter than the type is an explicit arm (a refusal reply, or `fails`). Guards join with `∧`; there is no chained `⇒`. Code that wraps on purpose is therefore written with the builtins, or proved not to wrap.
+Option 1 keeps the procedure on plain integers, and every rule is sound for the machine. It costs the programmer premises such as `s.count < s.limit`, which the guide's examples already contain. Decision N4 (2026-12-26) settles the details: `+ − ·` in a rule are exact integer maths, and the code's wrapping `+ - *` must be proved not to wrap, from the message premise, the role invariant or an earlier guard arm; otherwise the error names the line. As restated by Lee on 2026-12-27, a type name denotes its range as a set of integers, so "does not overflow" is `a + b ∈ int64` and "overflows" is `a + b ∉ int64`; `min T` and `max T` are the ends of the range. Wrapping stated in a rule is `t.x ∈ int64 ∧ t.x ≡ s.x + n (mod 2⁶⁴)`. Saturating is `t.x = min(s.x + n, max int64)`, or one arm per case. Down on overflow is one arm with `∈ int64` and one with `∉ int64 ⇒ f(…)↑`. Failure is `t↑` (undefined) and `t↓` (defined); no reason appears in a rule, because the guard says why. The names `saturating_*_T` and `down_on_overflow_*_T` are Silica builtins and stay in code, not in rules. A domain bound tighter than the type is an explicit arm (a refusal reply, or `↑`). Guards join with `∧`; there is no chained `⇒`. Code that wraps on purpose is therefore written with the builtins, or proved not to wrap.
 
 ## 4. Checking
 
@@ -323,6 +323,8 @@ Entries (a) to (h) were decided by Lee on 2026-12-24 and entries (i) to (p) on 2
 
 **Amendment (Lee, 2026-12-27).** `ν` added for creation in spawn rules; `⟦a⟧` (the accepted set), `a⟨m⟩` (message delivered) and `⊆` (subset) added for the rules for actors. `∅` (the empty set) added the same day; non-empty is written `S ≠ ∅`. Booleans are unchanged: `⊤` and `⊥` are propositions, `true` and `false` are values compared with `= true` or `= false`, and a boolean term does not stand as a proposition by itself. `ν` is a binder in the same form as `∀` and `∃`, and its meaning includes freshness (see [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 5).
 
+**Amendment (Lee, 2026-12-27, integers and failure).** `↑` (undefined), `↓` (defined), `≡` with `(mod m)` (congruence), and the words `min` and `max` added. `≜` ("is defined as") added the same day: the accepted set is a definition, the first line inside a role rule, with no `Γ ⊢`, as `⟦account⟧ ≜ { … }`. A type name denotes its range as a set of integers (`int64 = [−2⁶³, 2⁶³)`). `↑` and `↓` are Kleene's partial-term arrows and replace `fails(reason)` in rules.
+
 **Options for the record.** Symbols: A the guide's set; B the guide's set minus `rec` and `[x ↦ e]` (chosen); C plus symbols such as `≡` or `⊆`. Introducer: A `rule … end` (chosen); B none, the lexer entering at the first rule-line glyph; C `rule name … end`. Placement: A before (chosen, and only before); B after; C either side. The grep for existing identifiers called `rule` stays part of Stage 5a (choose another word if there are many).
 
 ### (b) The boundaries of the decidable fragment, including overflow — decided (Lee, 2026-12-24), reopened in part by the long-term target
@@ -409,7 +411,7 @@ Entries (a) to (h) were decided by Lee on 2026-12-24 and entries (i) to (p) on 2
 
 ### (m) Integers under oversight — decided (Lee, 2026-12-25)
 
-**Decision.** Decision (b) stands: mathematical integers, ranges from the signature, and an overflow obligation on every `+`, `−` and `·`. The rule is the function's rule, so it already has the ranges of the signature in Γ. Restated as N4 on 2026-12-26: see section 3.6.
+**Decision.** Decision (b) stands: mathematical integers, ranges from the signature, and an overflow obligation on every `+`, `−` and `·`. The rule is the function's rule, so it already has the ranges of the signature in Γ. Restated as N4 on 2026-12-26 and again on 2026-12-27 (plain-logic notation): see section 3.6.
 
 **Options for the record.** (1) Keep (b) (chosen); (2) rules over unbounded integers with a separate refinement proof (needs two rules per target, rejected in (i)); (3) the engineer states widths.
 

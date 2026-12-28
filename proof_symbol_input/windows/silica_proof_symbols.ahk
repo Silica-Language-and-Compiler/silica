@@ -44,3 +44,7 @@
 :COT:\rangle::⟩
 :COT:\subseteq::⊆
 :COT:\emptyset::∅
+:COT:\uparrow::↑
+:COT:\downarrow::↓
+:COT:\equiv::≡
+:COT:\triangleq::≜

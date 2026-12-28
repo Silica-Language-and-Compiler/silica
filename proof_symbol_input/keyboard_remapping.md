@@ -1,6 +1,6 @@
 # Remapping the keyboard to type the proof symbols
 
-This lets you type the 31 proof symbols in any application, not only in an editor with an input method. The symbols and their meanings are in [README.md](README.md). Nothing here changes ASCII typing: the symbols sit on extra layers (AltGr on Windows and Linux, Option on macOS), so Silica code is typed as before.
+This lets you type the 35 proof symbols in any application, not only in an editor with an input method. The symbols and their meanings are in [README.md](README.md). Nothing here changes ASCII typing: the symbols sit on extra layers (AltGr on Windows and Linux, Option on macOS), so Silica code is typed as before.
 
 ## Key assignment
 
@@ -39,11 +39,15 @@ One assignment is used on all three systems. "AltGr" is the right Alt key (on Wi
 | ⟩ | `]` | Closing bracket: delivery |
 | ⟦ | `Shift+[` | Doubled bracket: accepted set |
 | ⟧ | `Shift+]` | Doubled bracket: accepted set |
+| ↑ | `k` | Kleene arrow up: undefined (not `u`: Option+U is a dead key on macOS) |
+| ↓ | `j` | Kleene arrow down: defined (Vim's `j` is down, `k` is up) |
+| ≡ | `c` | Congruence: three bars; c for congruent (not `e`: Option+E is a dead key on macOS) |
+| ≜ | `d` | Defined |
 
 Combinations avoided:
 
 - macOS: Option+E, I, N, U and ` are dead keys for accents on the US layout, so no symbol uses them. Nothing uses Cmd or Ctrl.
-- Windows: AltGr is Ctrl+Alt, so Ctrl+Alt+Delete, Ctrl+Alt+Tab and Ctrl+Alt+arrows are not used. The letters used (A, O, X, T, G, H) can clash with application shortcuts that use Ctrl+Alt+letter; if one does, use the hotstring or Compose routes instead.
+- Windows: AltGr is Ctrl+Alt, so Ctrl+Alt+Delete, Ctrl+Alt+Tab and Ctrl+Alt+arrows are not used. The letters used (A, O, X, T, G, H, V, S, K, J, C, D) can clash with application shortcuts that use Ctrl+Alt+letter; if one does, use the hotstring or Compose routes instead.
 - Linux: no Alt-only, Ctrl+Alt+F-key or Super combinations are used, and Alt+Shift (the usual layout switcher) is not touched.
 - macOS already types `≤` on Option+Comma and `≥` on Option+Period, so those two agree with this table.
 
@@ -93,7 +97,7 @@ I did not generate a `.klc` file: it must list every key of the layout and I cou
 2. Copy `linux/XCompose` to `%USERPROFILE%\.XCompose` (the same format as on Linux).
 3. Restart WinCompose. Press the Compose key (right Alt by default; set it in WinCompose settings), then a backslash, then the two letters from the table below. For example Compose, `\`, `v`, `d` gives `⊢`.
 
-The sequences are two letters after the backslash (all 31 are different, and none is the start of another):
+The sequences are two letters after the backslash (all 35 are different, and none is the start of another):
 
 | Symbol | Letters after Compose and backslash |
 |---|---|
@@ -128,6 +132,10 @@ The sequences are two letters after the backslash (all 31 are different, and non
 | ⟩ | `\ra` |
 | ⊆ | `\ss` |
 | ∅ | `\es` |
+| ↑ | `\ua` |
+| ↓ | `\da` |
+| ≡ | `\eq` |
+| ≜ | `\td` |
 
 ### AutoHotkey v2
 
