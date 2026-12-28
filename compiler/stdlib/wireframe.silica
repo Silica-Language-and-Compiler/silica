@@ -23,6 +23,9 @@
 //   made, and answers one frame per call: call it again with an empty segment to drain a second
 //   frame that arrived in the same segment.
 //   :datagram carriers whose mtu holds the frame: the frame travels bare, one per segment.
+//   :datagram carriers whose delivery is :unreliable (UDP) never carry a segmented frame (§5): fresh
+//   gives their state the mode :datagram_bare, in which every datagram is one bare frame, with no
+//   segment header looked for and no reassembly.
 //   :datagram carriers with a smaller mtu (BLE): the frame is cut into segments of mtu bytes, each
 //   with a 4-byte header { frame_seq: uint16, index: uint16 }, bit 15 of index marking the last;
 //   unframe reassembles them in order. frame_seq is 0 in this phase (one frame in flight per link).
@@ -39,22 +42,31 @@
 //   is how many bytes of pending are already known to hold no newline, so a line that arrives in many
 //   segments is scanned once; max_frame bounds a line, an unterminated tail included (:too_large).
 //   finish answers the last line of an input that ended without a newline. After (:rejected,
-//   :too_large) the owner recovers with wireframe@unframe(wireframe@skip_line(old_state, segment), "",
-//   max_line), old_state and segment being what unframe was just given: the rejected line is dropped
-//   through its newline and what follows is kept. skip_line answers the state of mode :lines_skip
-//   when the segment holds no newline; unframe then discards segments up to the next newline
-//   (answering (:more, state)) and resumes as :lines with the bytes after it. finish answers :empty
-//   on such a state (its pending is always "").
+//   :too_large, state) the owner recovers with wireframe@unframe(state, "", max_line): the state a
+//   rejection answers is wireframe@skip_line(old_state, segment), old_state and segment being what
+//   unframe was just given, so the rejected line is dropped through its newline and what follows is
+//   kept. skip_line answers the state of mode :lines_skip when the segment holds no newline; unframe
+//   then discards segments up to the next newline (answering (:more, state)) and resumes as :lines
+//   with the bytes after it. finish answers :empty on such a state (its pending is always "").
 //
 // A stored frame is wrapped by record before it is framed and unwrapped by unrecord after it is
 // reassembled (§6.8.3): one byte of format id (format_id: (:etf) is 1, (:cbor) 2, and 0 is never a
 // format, so a zero-filled medium is rejected) and a two-byte schema version the program chooses.
 //
 // The reassembly state is { mode: atom, expected: int64, pending: string }: mode is the carrier's
-// boundaries, expected the frame length once its prefix is known (0 before), pending the bytes
-// received so far. max_frame bounds what unframe will assemble (:too_large beyond it).
+// boundaries (:datagram_bare when they are :datagram and its delivery is :unreliable), expected the
+// frame length once its prefix is known (0 before), pending the bytes received so far. max_frame
+// bounds what unframe will assemble (:too_large beyond it).
+//
+// A rejection answers (:rejected, reason, state) with a state that holds nothing of the rejected
+// input, so an owner that keeps the state each answer carries goes on to the next frame:
+//   :datagram, :datagram_bare, :storage: the empty state of the same mode; a reassembly in progress
+//   is dropped with the segment that was rejected.
+//   :lines: the state after the rejected line (above).
+//   :stream: the empty state. Nothing marks where the next frame starts in a byte stream, so that
+//   state does not put the stream back in step: the owner closes the link after a rejection.
 
-export fresh/1;
+export fresh/2;
 export frame/3;
 export unframe/3;
 export finish/1;
@@ -64,8 +76,19 @@ export format_of/1;
 export record/3;
 export unrecord/1;
 
-fn fresh(boundaries: atom) -> { mode: atom, expected: int64, pending: string } {
-    { mode: boundaries, expected: 0, pending: "" }
+// The empty state for a carrier, from its boundaries and its delivery (Carrier@boundaries,
+// Carrier@delivery). A :datagram carrier whose delivery is :unreliable cannot carry a segmented frame
+// (§5), so its mode is :datagram_bare; every other carrier's mode is its boundaries.
+fn fresh(boundaries: atom, delivery: atom) -> { mode: atom, expected: int64, pending: string } {
+    case boundaries == :datagram and delivery == :unreliable of {
+        true -> { mode: :datagram_bare, expected: 0, pending: "" };
+        false -> { mode: boundaries, expected: 0, pending: "" }
+    }
+}
+
+// The empty state of a mode: what a rejection answers.
+fn cleared(mode: atom) -> { mode: atom, expected: int64, pending: string } {
+    { mode: mode, expected: 0, pending: "" }
 }
 
 fn u32_prefix(n: int64) -> string {
@@ -183,8 +206,8 @@ fn be32_at(s: string, i: int64) -> int64 {
     ((at(s, i) * 256 + at(s, i + 1)) * 256 + at(s, i + 2)) * 256 + at(s, i + 3)
 }
 
-// One segment in; (:more, state), (:frame, frame, state) or (:rejected, atom) out.
-fn unframe(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom) {
+// One segment in; (:more, state), (:frame, frame, state) or (:rejected, reason, state) out.
+fn unframe(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) {
     case state.mode == :stream of {
         true -> unframe_stream(state.mode, state.expected, join2(state.pending, segment), max_frame);
         false -> case state.mode == :lines of {
@@ -194,8 +217,11 @@ fn unframe(state: { mode: atom, expected: int64, pending: string }, segment: str
                 false -> case state.mode == :storage of {
             true -> unframe_storage(state, segment, max_frame);
             false -> case length_bytes(segment) > max_frame of {
-                true -> (:rejected, :too_large);
-                false -> unframe_datagram(state, segment, max_frame)
+                true -> (:rejected, :too_large, cleared(state.mode));
+                false -> case state.mode == :datagram_bare of {
+                    true -> (:frame, segment, cleared(state.mode));
+                    false -> unframe_datagram(state, segment, max_frame)
+                }
             }
             }
             }
@@ -226,25 +252,26 @@ fn chomp(line: string) -> string {
     }
 }
 
-// One segment in; one line out when pending holds a newline, else (:more, state).
-fn unframe_lines(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom) {
+// One segment in; one line out when pending holds a newline, else (:more, state). A rejected line
+// answers the state after it (skip_line).
+fn unframe_lines(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) {
     joined: string <- join2(state.pending, segment);
     n: int64 <- length_bytes(joined);
     nl: int64 <- newline_from(joined, state.expected, n);
     case nl < 0 of {
         true -> case n > max_frame of {
-            true -> (:rejected, :too_large);
+            true -> (:rejected, :too_large, skip_line(state, segment));
             false -> (:more, { mode: state.mode, expected: n, pending: joined })
         };
         false -> case nl > max_frame of {
-            true -> (:rejected, :too_large);
+            true -> (:rejected, :too_large, skip_line(state, segment));
             false -> (:frame, chomp(slice(joined, 0, nl)), { mode: state.mode, expected: 0, pending: slice(joined, nl + 1, n) })
         }
     }
 }
 
 // Drops the line unframe just rejected: the same state and segment in, the state after the first
-// newline out, or :lines_skip when the segment holds none.
+// newline out, or :lines_skip when the segment holds none. It is the state the rejection carries.
 fn skip_line(state: { mode: atom, expected: int64, pending: string }, segment: string) -> { mode: atom, expected: int64, pending: string } {
     joined: string <- join2(state.pending, segment);
     n: int64 <- length_bytes(joined);
@@ -256,7 +283,7 @@ fn skip_line(state: { mode: atom, expected: int64, pending: string }, segment: s
 }
 
 // A segment while a rejected line is being dropped: nothing is kept until its newline arrives.
-fn unframe_skip(segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom) {
+fn unframe_skip(segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) {
     n: int64 <- length_bytes(segment);
     nl: int64 <- newline_from(segment, 0, n);
     case nl < 0 of {
@@ -276,10 +303,10 @@ fn finish(state: { mode: atom, expected: int64, pending: string }) -> (:frame, s
 // One stored record in. expected is the index the reassembly in progress waits for (0: none in
 // progress). A record of index 0 always starts a frame; a record that does not continue the
 // reassembly in progress is an orphan and is skipped, leaving the state empty.
-fn unframe_storage(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom) {
+fn unframe_storage(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) {
     n: int64 <- length_bytes(segment);
     case n < 4 of {
-        true -> (:rejected, :truncated);
+        true -> (:rejected, :truncated, cleared(state.mode));
         false -> {
             index: int64 <- at(segment, 2) * 256 + at(segment, 3);
             last: boolean <- index >= 32768;
@@ -290,7 +317,7 @@ fn unframe_storage(state: { mode: atom, expected: int64, pending: string }, segm
                 true -> {
                     joined: string <- case idx == 0 of { true -> slice(segment, 4, n); false -> join2(state.pending, slice(segment, 4, n)) };
                     case length_bytes(joined) > max_frame of {
-                        true -> (:rejected, :too_large);
+                        true -> (:rejected, :too_large, cleared(state.mode));
                         false -> case last of {
                             true -> (:frame, joined, { mode: state.mode, expected: 0, pending: "" });
                             false -> (:more, { mode: state.mode, expected: idx + 1, pending: joined })
@@ -349,14 +376,16 @@ fn unrecord(r: string) -> (:ok, atom, int64, string) | (:rejected, atom) {
     }
 }
 
-fn unframe_stream(mode: atom, expected: int64, bytes_in: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom) {
+// A rejection answers the empty state; the stream is not back in step with its frames (see the
+// head of this file), so the owner closes the link.
+fn unframe_stream(mode: atom, expected: int64, bytes_in: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) {
     have: int64 <- length_bytes(bytes_in);
     case expected == 0 and have < 4 of {
         true -> (:more, { mode: mode, expected: 0, pending: bytes_in });
         false -> {
             want: int64 <- case expected == 0 of { true -> be32_at(bytes_in, 0); false -> expected };
             case want > max_frame of {
-                true -> (:rejected, :too_large);
+                true -> (:rejected, :too_large, cleared(mode));
                 false -> case have >= 4 + want of {
                     false -> (:more, { mode: mode, expected: want, pending: bytes_in });
                     true -> (:frame, slice(bytes_in, 4, 4 + want), { mode: mode, expected: 0, pending: slice(bytes_in, 4 + want, have) })
@@ -366,29 +395,32 @@ fn unframe_stream(mode: atom, expected: int64, bytes_in: string, max_frame: int6
     }
 }
 
-// A datagram segment is a whole frame unless it carries a segmentation header: the first segment
+// The :datagram mode, for carriers that can segment (reliable delivery: BLE GATT). A datagram
+// segment is a whole frame unless it carries a segmentation header: the first segment
 // of a frame (index 0 without the last bit, or a lone last segment at index 0) is told from a bare
 // frame only by the carrier's mtu, which the owner knows; this phase treats every datagram as bare
 // when the state holds nothing and as a segment when a reassembly is in progress or the segment
-// starts a multi-segment frame (index 0, last bit clear).
-fn unframe_datagram(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom) {
+// starts a multi-segment frame (index 0, last bit clear). A carrier that never segments does not
+// come here: its mode is :datagram_bare (fresh), handled in unframe. A rejected segment ends the
+// reassembly in progress: the state answered is empty.
+fn unframe_datagram(state: { mode: atom, expected: int64, pending: string }, segment: string, max_frame: int64) -> (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) {
     n: int64 <- length_bytes(segment);
     in_progress: boolean <- length_bytes(state.pending) > 0;
     starts_multi: boolean <- n >= 4 and at(segment, 0) == 0 and at(segment, 1) == 0 and at(segment, 2) == 0 and at(segment, 3) == 0;
     case in_progress or starts_multi of {
         false -> (:frame, segment, { mode: state.mode, expected: 0, pending: "" });
         true -> case n < 4 of {
-            true -> (:rejected, :truncated);
+            true -> (:rejected, :truncated, cleared(state.mode));
             false -> {
                 index: int64 <- at(segment, 2) * 256 + at(segment, 3);
                 last: boolean <- index >= 32768;
                 idx: int64 <- case last of { true -> index - 32768; false -> index };
                 case idx != state.expected of {
-                    true -> (:rejected, :bad_tag);
+                    true -> (:rejected, :bad_tag, cleared(state.mode));
                     false -> {
                         joined: string <- join2(state.pending, slice(segment, 4, n));
                         case length_bytes(joined) > max_frame of {
-                            true -> (:rejected, :too_large);
+                            true -> (:rejected, :too_large, cleared(state.mode));
                             false -> case last of {
                                 true -> (:frame, joined, { mode: state.mode, expected: 0, pending: "" });
                                 false -> (:more, { mode: state.mode, expected: idx + 1, pending: joined })

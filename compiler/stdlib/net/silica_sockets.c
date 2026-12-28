@@ -411,7 +411,7 @@ static silica_sockets_tagged tcp_listen_on(int64_t port, uint32_t host_order_add
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(host_order_addr);
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) { int e = errno; close(fd); errno = e; return err(); }
-    if (listen(fd, 16) < 0) { int e = errno; close(fd); errno = e; return err(); }
+    if (listen(fd, SOMAXCONN) < 0) { int e = errno; close(fd); errno = e; return err(); }
     return ok(fd);
 }
 
@@ -676,7 +676,7 @@ static silica_sockets_tagged tcp_listen_sockaddr(const struct sockaddr *addr, so
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (addr->sa_family == AF_INET6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0) { int e = errno; close(fd); errno = e; return err(); }
     if (bind(fd, addr, addr_len) < 0) { int e = errno; close(fd); errno = e; return err(); }
-    if (listen(fd, 16) < 0) { int e = errno; close(fd); errno = e; return err(); }
+    if (listen(fd, SOMAXCONN) < 0) { int e = errno; close(fd); errno = e; return err(); }
     return ok(fd);
 }
 

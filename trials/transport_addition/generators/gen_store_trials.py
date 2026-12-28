@@ -230,7 +230,7 @@ fn main() -> int64 {
         _: boolean <- trial_wait_int64@run(fn() -> int64 {
             sequence proc[concurrency]
                 car: actor_ref <- SPAWN;
-                own: actor_ref <- spawn({ car: car, step: 0, left: need(0), rx: wireframe@fresh(:storage) }, owner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                own: actor_ref <- spawn({ car: car, step: 0, left: need(0), rx: wireframe@fresh(:storage, :reliable_ordered) }, owner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
                 _: boolean <- cast(car, (:open, own, "") impl ActorMessage {})
             produces
                 pure 0
@@ -260,11 +260,11 @@ fn shown(segment: string, st: ST) -> ST {
     reframed(wireframe@unframe(st.rx, segment, MAXFRAME), st)
 }
 
-fn reframed(r: (:more, FS) | (:frame, string, FS) | (:rejected, atom), st: ST) -> ST {
+fn reframed(r: (:more, FS) | (:frame, string, FS) | (:rejected, atom, FS), st: ST) -> ST {
     case r of {
         (:more, rx1: FS) -> more(rx1, st);
         (:frame, f: string, rx2: FS) -> framed(f, rx2, st);
-        (:rejected, why: atom) -> rejected(why, st)
+        (:rejected, why: atom, _rs1: FS) -> rejected(why, st)
     }
 }
 
@@ -280,7 +280,7 @@ fn framed(f: string, rx2: FS, st: ST) -> ST {
 
 fn rejected(why: atom, st: ST) -> ST {
     _: atom <- say_atom("rx rejected ", why);
-    { car: st.car, step: st.step, left: st.left, rx: wireframe@fresh(:storage) }
+    { car: st.car, step: st.step, left: st.left, rx: wireframe@fresh(:storage, :reliable_ordered) }
 }
 '''
 

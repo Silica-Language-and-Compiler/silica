@@ -435,10 +435,19 @@ once, so a small built-in module, `WireFrame`, sits between `encode` and the car
   whole frame) send the frame bare.
 
 ```
+wireframe@fresh(boundaries: atom, delivery: atom) -> FrameState
 wireframe@frame(frame: string, mtu: uint64, boundaries: atom) -> List[string, normal]
 wireframe@unframe(state: FrameState, segment: string, max_frame: uint64)
-    -> (:more, FrameState) | (:frame, string, FrameState) | (:rejected, atom)
+    -> (:more, FrameState) | (:frame, string, FrameState) | (:rejected, atom, FrameState)
 ```
+
+`fresh` makes the empty state from the carrier's `boundaries` and `delivery`. A `:datagram` carrier whose
+`delivery` is `:unreliable` (UDP) cannot carry a segmented frame, so its state has the mode `:datagram_bare`:
+every datagram is one bare frame, with no segment header looked for and no reassembly. A rejection carries the
+state to go on with, which holds nothing of the rejected input. In the `:datagram`, `:datagram_bare` and
+`:storage` modes it is the empty state of the same mode, so a reassembly in progress is dropped; in `:lines`
+it is the state after the rejected line; in `:stream` it is the empty state, but the stream is not back in step
+with its frames, so the owner closes the link.
 
 `WireFrame` is pure Silica over `byte_at` and `join_bytes` (§9.2). It is not a trait: there is one framing,
 chosen by the carrier's properties, and formats never see it.
@@ -861,8 +870,9 @@ included (index 0 with the last bit set), and index 0 is the frame-start marker 
   `(:more, state)` and the state emptied, and the next index 0 starts a frame.
 
 A replay therefore never fails on an orphaned segment and never joins two frames; the orphan is dropped without a
-report. `frame` and `unframe` take the mode from `Carrier@boundaries`, as they do for `:stream` and `:datagram`, and the
-carrier itself still knows nothing about frames.
+report. `frame` takes the mode from `Carrier@boundaries`, as it does for `:stream` and `:datagram`; `unframe` takes it from the
+state, which `fresh` makes from `Carrier@boundaries` and `Carrier@delivery` (§5). The carrier itself still knows nothing
+about frames.
 
 Everything read from the medium goes through `decode` before use, and `decode` is where the danger is resolved, exactly
 as for every other carrier (§4.5; decided 2026-11-12): the bytes of a record are untrusted whatever the medium and
@@ -1436,7 +1446,7 @@ fn receive_segment(state: { link: dangerous_actor_ref, credits: int64,
     sequence proc[mem(normal), concurrency]
         unframed: (:more, { expected: uint64, parts: List[string, normal] })
                 | (:frame, string, { expected: uint64, parts: List[string, normal] })
-                | (:rejected, atom)
+                | (:rejected, atom, { expected: uint64, parts: List[string, normal] })
             <- wireframe@unframe(state.rx, segment, 4096);
         next: { link: dangerous_actor_ref, credits: int64,
                 rx: { expected: uint64, parts: List[string, normal] } } <- case unframed of {
@@ -1444,7 +1454,7 @@ fn receive_segment(state: { link: dangerous_actor_ref, credits: int64,
                 { link: state.link, credits: state.credits, rx: rx2 };
             (:frame, frame: string, rx2: { expected: uint64, parts: List[string, normal] }) ->
                 apply_command(frame, { link: state.link, credits: state.credits, rx: rx2 });
-            (:rejected, reason: atom) -> fail_self((:explicit, reason))
+            (:rejected, reason: atom, _rx3: { expected: uint64, parts: List[string, normal] }) -> fail_self((:explicit, reason))
         };
         cast_dangerous(state.link, (:credit, 1));     // one segment consumed, one more welcome
     produces
@@ -1478,7 +1488,7 @@ fn apply_command(frame: string,
 fn main() -> int64 {
     sequence proc[mem(normal), concurrency]
         sup: supervisor_ref <- spawn_registered_supervisor(:root, ...);
-        me: actor_ref <- spawn({ link: link, credits: 0, rx: wireframe@fresh() }, owner,
+        me: actor_ref <- spawn({ link: link, credits: 0, rx: wireframe@fresh(Carrier@boundaries((:tcp)), Carrier@delivery((:tcp))) }, owner,
                                stack_policy(0, :keep_last_message), 0);
         link: dangerous_actor_ref <- tcp_carrier@start(me, "127.0.0.1:4040");   // casts (:open, me, address) for us
         cast(me, (:sample, 1, -2, 512, 1000) impl ActorMessage {});
@@ -1626,9 +1636,10 @@ with phase 2.
 
 **Phase 2, complete (2026-11-05), Apple Silicon** (closed by the §10 rule: the TCP and UDP loopback trials pass under `make integrate`, the BEAM demo runs outside it, the full tree is green but for the pre-existing failures noted above, and gen3 is byte-identical to gen2):
 
-- `WireFrame` (§5) is `compiler/stdlib/wireframe.silica`: `fresh(boundaries)`, `frame(frame, mtu, boundaries)`
+- `WireFrame` (§5) is `compiler/stdlib/wireframe.silica`: `fresh(boundaries, delivery)`, `frame(frame, mtu, boundaries)`
   and `unframe(state, segment, max_frame)`. The reassembly state is `{ mode: atom, expected: int64,
-  pending: string }` (the carrier's boundaries, the frame length once its prefix is known, the bytes so far),
+  pending: string }` (the carrier's boundaries, or `:datagram_bare`; the frame length once its prefix is known; the
+  bytes so far),
   not the `parts` list of §5; `unframe` answers one frame per call and is called again with an empty segment
   to drain a second frame that arrived in the same segment. Segmentation uses frame_seq 0 (one frame in
   flight per link in this phase).

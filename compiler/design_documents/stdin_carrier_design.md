@@ -65,7 +65,7 @@ only `cast_exit`.
 | `recreate` for `string` | `recreate(s, { max_bytes: N [, utf8: true] }) -> (:ok, string) \| (:rejected, atom)` | type checker, SIR generator, the hosted emitters |
 | ~~`console_read`~~ | ~~a runtime primitive under `device_io`~~ (removed by the decision above) | |
 | the hand-off | `_silica_rt_stdin_owned`, read by `wait_for_exit` | `emitter/<TARGET>/terms/prims/prims_actors_runtime_asm.silica` |
-| line framing | `wireframe@fresh(:lines)`, `unframe`, `finish` | `compiler/stdlib/wireframe.silica` |
+| line framing | `wireframe@fresh(:lines, :reliable_ordered)`, `unframe`, `finish` | `compiler/stdlib/wireframe.silica` |
 
 ---
 
@@ -118,7 +118,7 @@ fn main() -> int64 {
         rep: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: atom <- register_failure_reporter(rep);
         car: dangerous_actor_ref <- spawn_dangerous_carrier(input, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
-        own: actor_ref <- spawn({ car: car, rx: wireframe@fresh(:lines), lines: 0 }, owner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        own: actor_ref <- spawn({ car: car, rx: wireframe@fresh(:lines, :reliable_ordered), lines: 0 }, owner, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
         _: boolean <- cast(car, (:open, own, "") impl ActorMessage {});
         code: int64 <- wait_for_exit()
     produces
@@ -220,9 +220,9 @@ console_read(max: int64) -> (:data, string) | :none | :end | (:fault, int64)    
 ## 7. Line framing: `wireframe` `:lines` mode
 
 ```
-wireframe@fresh(:lines) -> { mode: atom, expected: int64, pending: string }
+wireframe@fresh(:lines, :reliable_ordered) -> { mode: atom, expected: int64, pending: string }
 wireframe@unframe(state, chunk, max_line)
-    -> (:more, state) | (:frame, line, state) | (:rejected, :too_large)
+    -> (:more, state) | (:frame, line, state) | (:rejected, :too_large, state)
 wireframe@finish(state) -> (:frame, line) | :empty
 ```
 
@@ -230,11 +230,12 @@ wireframe@finish(state) -> (:frame, line) | :empty
   the same chunk.
 - `expected` is the count of pending bytes already known to hold no newline, so a long line arriving over many chunks
   is scanned once.
-- `(:rejected, :too_large)` when a line (or the unterminated tail) exceeds `max_line`. The owner recovers with
-  `wireframe@unframe(wireframe@skip_line(old_state, chunk), "", max_line)`, where `old_state` and `chunk` are what
-  it passed to the rejected call (unframe is pure, so it still holds them): `skip_line` drops the long line through
-  its newline and keeps what follows, or enters a `:lines_skip` state that discards until the next newline.
-  Starting again with `fresh(:lines)` is wrong: it throws away the start of the next line (found 2026-11-18: a
+- `(:rejected, :too_large, state)` when a line (or the unterminated tail) exceeds `max_line`. The owner recovers with
+  `wireframe@unframe(state, "", max_line)`: the state a rejection carries is
+  `wireframe@skip_line(old_state, chunk)`, `old_state` and `chunk` being what was passed to the rejected call.
+  `skip_line` drops the long line through its newline and keeps what follows, or enters a `:lines_skip` state that
+  discards until the next newline.
+  Starting again with `fresh(:lines, :reliable_ordered)` is wrong: it throws away the start of the next line (found 2026-11-18: a
   300 KB line followed by `short` lost `short`).
 - `finish` answers the last line when the input ended without a newline; the owner calls it on `:link_down`.
 - It is content framing, chosen by the program, so it serves line protocols over `(:tcp)` as well. This differs from
@@ -246,16 +247,16 @@ Silicon (2026-11-18). Output: `hello`, `world`, `third line`, `no newline at end
 drain loop:
 
 ```silica
-fn drain(r: (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom), st: { car: actor_ref, rx: { mode: atom, expected: int64, pending: string }, lines: int64 }) -> { car: actor_ref, rx: { mode: atom, expected: int64, pending: string }, lines: int64 } {
+fn drain(r: (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }), st: { car: actor_ref, rx: { mode: atom, expected: int64, pending: string }, lines: int64 }) -> { car: actor_ref, rx: { mode: atom, expected: int64, pending: string }, lines: int64 } {
     case r of {
         (:more, rx1: { mode: atom, expected: int64, pending: string }) -> { car: st.car, rx: rx1, lines: st.lines };
         (:frame, line: string, rx2: { mode: atom, expected: int64, pending: string }) -> {
             st2: { car: actor_ref, rx: { mode: atom, expected: int64, pending: string }, lines: int64 } <- on_line(line, { car: st.car, rx: rx2, lines: st.lines });
             drain(unframe_lines(st2.rx, "", 4096), st2)
         };
-        (:rejected, why: atom) -> {
+        (:rejected, why: atom, rx3: { mode: atom, expected: int64, pending: string }) -> {
             _: atom <- say_atom("line rejected: ", why);
-            { car: st.car, rx: fresh_lines(), lines: st.lines }
+            { car: st.car, rx: rx3, lines: st.lines }
         }
     }
 }

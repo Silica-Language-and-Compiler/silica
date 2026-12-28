@@ -1,0 +1,219 @@
+// Datagrams that begin with four zero bytes, on a (:udp) endpoint (ROADMAP chunk 9). A (:udp) frame travels bare,
+// one per datagram, and an unreliable carrier never segments a frame (transport design 5), so such a datagram is one
+// frame that does not start with ETF's version byte: (:rejected, :bad_version), and the next good datagram is
+// decoded as usual.
+module dangerous_udp_zero_prefix;
+
+use wire_etf;
+use wireframe;
+use Carrier;
+use dangerous_sockets;
+
+carried_on net: (:udp) (:loopback);
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+// Decimal text of a non-negative int64.
+fn num_text_from(n: int64, acc: string) -> string {
+    case n < 10 of {
+        true -> concat(substring("0123456789", n, n + 1), acc);
+        false -> num_text_from(n / 10, concat(substring("0123456789", n % 10, n % 10 + 1), acc))
+    }
+}
+
+fn num_text(n: int64) -> string {
+    num_text_from(n, "")
+}
+
+// s repeated n times.
+fn rep(s: string, n: int64) -> string {
+    case n == 0 of {
+        true -> "";
+        false -> {
+            half: string <- rep(s, n / 2);
+            case n % 2 == 0 of {
+                true -> concat(half, half);
+                false -> concat(concat(half, half), s)
+            }
+        }
+    }
+}
+
+fn first_segment(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+fn why_text(why: atom) -> string {
+    case why of {
+        :truncated -> "truncated";
+        :bad_version -> "bad_version";
+        :bad_tag -> "bad_tag";
+        :trailing_bytes -> "trailing_bytes";
+        :too_large -> "too_large";
+        _: atom -> "other"
+    }
+}
+
+fn bytes_from(xs: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+// What decode((:etf), frame) into an int64 answers, as text.
+fn decoded_text(frame: string) -> string {
+    sequence proc[mem(normal), transport]
+        d: (:ok, int64) | (:rejected, atom) <- decode((:etf), frame);
+        out: string <- case d of {
+            (:ok, v: int64) -> concat("ok ", num_text(v));
+            (:rejected, why: atom) -> concat("rejected ", why_text(why))
+        }
+    produces
+        pure out
+    end
+}
+
+fn case_bytes(n: int64) -> string {
+    case n of {
+        0 -> bytes_from([131, 97, 1]);  // a good datagram
+        1 -> bytes_from([0, 0, 0, 0, 131]);  // four zero bytes and one more
+        2 -> bytes_from([131, 97, 43]);  // a good datagram after it
+        3 -> bytes_from([0, 0, 0, 0]);  // four zero bytes
+        _: int64 -> bytes_from([131, 97, 44])  // a good datagram after it
+    }
+}
+
+// The only writer of standard output. "T:<text>" is a line of the transcript; every other message is the runtime's
+// report of an endpoint that ended. Both endpoints must end before the transcript and "done" are printed.
+fn reporter(msg: string, state: { ended: int64, out: string }) -> (:no_reply, { ended: int64, out: string }) {
+    sequence proc[concurrency, device_io]
+        is_text: boolean <- starts_with(msg, "T:");
+        ended: int64 <- case is_text of { true -> state.ended; false -> state.ended + 1 };
+        out: string <- case is_text of {
+            true -> concat(state.out, substring(msg, 2, length_bytes(msg)));
+            false -> state.out
+        };
+        _: boolean <- case ended == 2 and contains(out, "end of cases") of {
+            true -> {
+                _: atom <- print(out);
+                _: atom <- println("done");
+                cast_exit(0)
+            };
+            false -> true
+        }
+    produces
+        pure (:no_reply, { ended: ended, out: out })
+    end
+}
+
+fn line(n: int64, text: string) -> string {
+    concat(concat(concat("T:case ", num_text(n)), concat(": ", text)), "\n")
+}
+
+// The sending endpoint's owner: (:go, n) sends datagram n.
+fn sender(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom) | (:go, int64),
+          state: { car: dangerous_actor_ref, boss: actor_ref })
+    -> (:no_reply, { car: dangerous_actor_ref, boss: actor_ref }) {
+    case msg of {
+        (:link_up, _info: string) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.boss, (:sender_up, 0) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:go, n: int64) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.car, (:tx, case_bytes(n), self()) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:rx, _segment: string) -> (:no_reply, state);
+        (:tx_credit, _n2: int64) -> (:no_reply, state);
+        (:tx_failed, _why: atom) -> {
+            sequence proc[device_io]
+                _: atom <- println("tx failed")
+            produces pure (:no_reply, state) end
+        };
+        (:link_down, _why2: atom) -> (:no_reply, state)
+    }
+}
+
+// The receiving endpoint's owner. Each datagram is answered by one line; then the next one is asked for, so at most
+// one datagram is in flight. It keeps its reassembly state across a rejection.
+fn receiver(msg: (:link_up, string) | (:rx, string) | (:tx_credit, int64) | (:tx_failed, atom) | (:link_down, atom) | (:sender_up, int64),
+            state: { car: dangerous_actor_ref, peer: dangerous_actor_ref, sender: actor_ref, rx: { mode: atom, expected: int64, pending: string }, at: int64, rep: actor_ref })
+    -> (:no_reply, { car: dangerous_actor_ref, peer: dangerous_actor_ref, sender: actor_ref, rx: { mode: atom, expected: int64, pending: string }, at: int64, rep: actor_ref }) {
+    case msg of {
+        (:link_up, info: string) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.car, (:credit, 64) impl ActorMessage {});
+                peer: dangerous_actor_ref <- spawn_dangerous_carrier(net, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                snd: actor_ref <- spawn({ car: peer, boss: self() }, sender, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(peer, (:open, snd, concat(concat("127.0.0.1:", substring(info, 5, length_bytes(info))), "@0")) impl ActorMessage {})
+            produces
+                pure (:no_reply, { car: state.car, peer: peer, sender: snd, rx: state.rx, at: 0, rep: state.rep })
+            end
+        };
+        (:sender_up, _z: int64) -> {
+            sequence proc[concurrency]
+                _: boolean <- cast(state.sender, (:go, 0) impl ActorMessage {})
+            produces
+                pure (:no_reply, state)
+            end
+        };
+        (:rx, segment: string) -> {
+            sequence proc[concurrency]
+                un: (:more, { mode: atom, expected: int64, pending: string }) | (:frame, string, { mode: atom, expected: int64, pending: string }) | (:rejected, atom, { mode: atom, expected: int64, pending: string }) <- wireframe@unframe(state.rx, segment, 1024);
+                text: string <- case un of {
+                    (:more, _r1: { mode: atom, expected: int64, pending: string }) -> "no frame yet";
+                    (:frame, frame: string, _r2: { mode: atom, expected: int64, pending: string }) -> decoded_text(frame);
+                    (:rejected, why: atom, _r5: { mode: atom, expected: int64, pending: string }) -> concat("frame rejected ", why_text(why))
+                };
+                rx2: { mode: atom, expected: int64, pending: string } <- case un of {
+                    (:more, r3: { mode: atom, expected: int64, pending: string }) -> r3;
+                    (:frame, _f: string, r4: { mode: atom, expected: int64, pending: string }) -> r4;
+                    (:rejected, _w: atom, r6: { mode: atom, expected: int64, pending: string }) -> r6
+                };
+                _: boolean <- cast(state.rep, line(state.at, text) impl ActorMessage {});
+                _: boolean <- cast(state.car, (:credit, 1) impl ActorMessage {});
+                _: boolean <- case state.at == 4 of {
+                    true -> {
+                        sequence proc[concurrency]
+                            _: boolean <- cast(state.rep, "T:end of cases\n" impl ActorMessage {});
+                            _: boolean <- cast(state.peer, :close impl ActorMessage {});
+                            _: boolean <- cast(state.car, :close impl ActorMessage {})
+                        produces pure true end
+                    };
+                    false -> cast(state.sender, (:go, state.at + 1) impl ActorMessage {})
+                }
+            produces
+                pure (:no_reply, { car: state.car, peer: state.peer, sender: state.sender, rx: rx2, at: state.at + 1, rep: state.rep })
+            end
+        };
+        (:tx_credit, _n2: int64) -> (:no_reply, state);
+        (:tx_failed, _why3: atom) -> (:no_reply, state);
+        (:link_down, _why4: atom) -> (:no_reply, state)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep_ref: actor_ref <- spawn({ ended: 0, out: "" }, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep_ref);
+        car: dangerous_actor_ref <- spawn_dangerous_carrier(net, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        own: actor_ref <- spawn({ car: car, peer: car, sender: rep_ref, rx: wireframe@fresh(Carrier@boundaries(net), Carrier@delivery(net)), at: 0, rep: rep_ref }, receiver, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(car, (:open, own, "127.0.0.1:9@0") impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
