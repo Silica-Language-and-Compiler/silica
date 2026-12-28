@@ -3348,12 +3348,14 @@ The operations are:
 
 **Divide and remainder.** Signed division follows the rule of the existing integer types: it truncates toward zero (§7.3). Divide or remainder by zero takes the actor down in every form, including plain and saturating. The signed division of the lowest value by minus one wraps in the plain form, stops at the highest value in the saturating form and takes the actor down in the down-on-overflow form.
 
-**Constant time.** Every sized-integer operation is constant time (its running time does not depend on the values) and is legal in a `con_time_fn` (§3.4.1.3), with exactly two exceptions:
+**Constant time.** A constant-time operation is one whose running time does not depend on the values. Four groups of sized-integer operations are rejected in a `con_time_fn` (§3.4.1.3):
 
 - the `down_on_overflow` forms;
-- divide and remainder, which therefore need not be constant time.
+- divide and remainder, which therefore need not be constant time;
+- reading from and writing to a buffer;
+- printing.
 
-Each exception is rejected in a `con_time_fn`. The saturating forms of sized integers are constant time and legal there. This differs from the `saturating_` built-ins of §7.3.3, which are rejected in a `con_time_fn` (**E4058**). The sized-integer rejections are errors in the manner of E4058; their numbers are not yet assigned. A `con_time_fn` still cannot hold a `sequence proc[...]` block (**E4056**).
+Every other sized-integer operation is constant time and legal there: add, subtract, multiply and negate in the plain and saturating forms, the comparisons, the bitwise operations and the shifts. The saturating forms of sized integers differ in this from the `saturating_` built-ins of §7.3.3, which are rejected in a `con_time_fn` (**E4058**). The sized-integer rejections are errors in the manner of E4058; their numbers are not yet assigned. The caller, outside the `con_time_fn`, reads the values from a buffer, passes them in, and writes or prints the result.
 
 **Where a value may be held.**
 
@@ -3374,6 +3376,8 @@ A value moves between stored state and registers through a buffer. Code that nee
 - The complete list of operation words.
 - The error numbers.
 - The form of literals larger than 64 bits.
+- The reason an actor reports when a sized divide or remainder by zero takes it down. To be decided before implementation. For the existing integer types, §15.4.6.4 shows this case as `:language_error`, "integer division by zero".
+- The sign of the result of remainder for signed sized integers. To be decided before implementation. The specification does not state it for the existing integer types either.
 
 #### 4.1.4 Floating-Point Types
 Silica provides multiple floating-point types with different precisions:

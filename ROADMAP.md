@@ -491,8 +491,8 @@ for sized integers, big integers or rationals exists.
 **Decided (2026-12-28).** Detail is in specification §4.1.3.1.
 - Values: from a literal or a buffer in, to a buffer or printing out. No conversions of any kind, including between
   `register_` and `ram_`.
-- Constant time: every operation is constant time and legal in a `con_time_fn`, including the saturating forms, except
-  the `down_on_overflow` forms and divide and remainder, which are rejected there.
+- Constant time: the `down_on_overflow` forms, divide and remainder, buffer reads and writes, and printing are rejected
+  in a `con_time_fn`. Every other operation, including the saturating forms, is constant time and legal there.
 - Overflow: plain (wraps), saturating and down-on-overflow forms. Divide or remainder by zero takes the actor down in
   every form.
 - Operations: add, subtract, multiply, signed negate, integral divide and remainder, the six comparisons, bitwise
@@ -510,6 +510,9 @@ for sized integers, big integers or rationals exists.
 - The complete list of operation words.
 - The error numbers.
 - The form of literals larger than 64 bits.
+- The reason an actor reports when a sized divide or remainder by zero takes it down. To be decided before
+  implementation.
+- The sign of the result of remainder for signed sized integers. To be decided before implementation.
 
 **Decided against (2026-12-28).** A 128-bit integer type. Sized integers, whose size the program declares, take its
 place.
