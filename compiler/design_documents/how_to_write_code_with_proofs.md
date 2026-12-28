@@ -87,18 +87,22 @@ Silica is functional: there are no objects, methods or mutable fields. A rule ta
 | `∨` | Or | `Γ ⊢ r = :ok ∨ r = :timeout` | `\or` | AltGr/Option+O |
 | `¬` | Not | `Γ ⊢ ¬ (r = :refused)` | `\neg` | AltGr/Option+Shift+1 |
 | `⇒` | Implies | `Γ ⊢ x ≥ 0 ⇒ abs(x) = x` | `\Rightarrow` | AltGr/Option+Equals |
-| `⇔` | If and only if | `Γ ⊢ ok(r) ⇔ r = :ok` | `\Leftrightarrow` | AltGr/Option+Shift+Equals |
+| `⇔` | If and only if | `Γ ⊢ ok(r) = true ⇔ r = :ok` | `\Leftrightarrow` | AltGr/Option+Shift+Equals |
 | `⊤` | True: always holds | `Γ ⊢ ⊤` (a rule with no real premise) | `\top` | AltGr/Option+T |
 | `⊥` | False: never holds | `Γ, x < 0, x ≥ 0 ⊢ ⊥` (the case cannot happen) | `\bot` | AltGr/Option+Shift+T |
 
+`⊤` and `⊥` are propositions. `true` and `false` are values, and a rule compares them with `= true` or `= false`. A boolean term does not stand as a proposition by itself: write `Γ ⊢ ok(r) = true`, not `Γ ⊢ ok(r)`.
+
 ### Quantifiers
 
-Only bounded forms are allowed, over an integer range or the elements of a list, so the compiler can decide them.
+Only bounded forms are allowed, over an integer range or the elements of a list, so the compiler can decide them. `ν` is a creation binder, not a quantifier. It is used in spawn rules and is listed here because it has the same `symbol variable . body` form.
 
 | Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
 |---|---|---|---|---|
 | `∀` | For every | `Γ ⊢ ∀ i ∈ [0, length(xs)) . list_at(xs, i) ≥ 0` | `\forall` | AltGr/Option+Shift+A |
 | `∃` | There is at least one | `Γ ⊢ ∃ i ∈ [0, length(xs)) . list_at(xs, i) = key` | `\exists` | AltGr/Option+X |
+| `ν` | A new, fresh reference: create. Used in spawn rules | `Γ ⊢ ν a . a : actor_ref call accepts { :deposit, :balance } end` | `\nu` | Greek input or `\nu` |
+| `⟨ ⟩` | `a⟨m⟩`: message `m` is delivered to `a`. Used in site rules | `Γ ⊢ a⟨:balance⟩` | `\langle \rangle` | Unicode input or the editor name |
 | `.` (after a quantifier) | Separates the quantifier's variable from its body. A `.` followed by a field name is Silica field access | `∀ y ∈ ys . y > 0` | ASCII | ASCII |
 
 Over a list, `list_at` and `∀ y ∈ xs` are accepted today only for a list whose length is known (a list literal); over any list they come with the sequence layer of the prover.
@@ -108,6 +112,9 @@ Over a list, `list_at` and `∀ y ∈ xs` are accepted today only for a list who
 | Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
 |---|---|---|---|---|
 | `∈` | Is an element of a list, range or atom set | `Γ ⊢ key ∈ xs` | `\in` | AltGr/Option+9 |
+| `∅` | The empty set. Non-empty is written `S ≠ ∅`, so there is no separate symbol. Lists are not sets: use `length(xs) = 0` or `xs = []` | `Γ ⊢ ⟦a⟧ ≠ ∅`, `Γ ⊢ [a, b) = ∅` when `a ≥ b` | `\emptyset` | Unicode input or the editor name |
+| `⊆` | Is a subset of | `Γ ⊢ { :deposit, :balance } ⊆ ⟦account⟧` | `\subseteq` | Unicode input or the editor name |
+| `⟦ ⟧` | `⟦a⟧`: the accepted set of the reference or behaviour `a`. Used in actor rules | `Γ ⊢ :deposit ∈ ⟦a⟧` | `\llbracket \rrbracket` | Unicode input or the editor name |
 | `∉` | Is not an element of | `Γ ⊢ key ∉ xs.tail` | `\notin` | AltGr/Option+Shift+9 |
 | `[a, b]` | Integer range including both ends | `Γ ⊢ n ∈ [1, 10]` | ASCII | ASCII |
 | `[a, b)` | Integer range including a, excluding b | `Γ ⊢ i ∈ [0, length(xs))` | ASCII | ASCII |

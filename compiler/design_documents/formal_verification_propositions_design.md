@@ -119,7 +119,7 @@ Until layer 3 exists, a list in a rule is only `length(xs)` with those facts, an
 
 ### 3.3 Named predicates and lemmas
 
-**Named predicates.** A named predicate is a pure function that has a rule, used inside other rules. A rule can then say `Γ ⊢ sorted(xs)` instead of repeating a quantified formula, and a predicate is written and proved once. The predicate is an uninterpreted function whose rule gives its meaning to the solver, so using one is a call (section 4.2). A predicate that is recursive carries a termination measure like any recursive function.
+**Named predicates.** A named predicate is a pure function that has a rule, used inside other rules. A rule can then say `Γ ⊢ sorted(xs) = true` instead of repeating a quantified formula, and a predicate is written and proved once. The predicate is an uninterpreted function whose rule gives its meaning to the solver, so using one is a call (section 4.2). A predicate that is recursive carries a termination measure like any recursive function.
 
 **Lemmas.** A lemma is a function that returns a proof of a proposition (the Curry–Howard reading): its type is the proposition, its body is the proof, and the compiler checks the body like any other function. A lemma about all lists is proved by a recursive function over the list, which is induction, with the recursive call as the induction hypothesis and the termination measure making it sound. A caller that needs the fact calls the lemma, and the call brings the fact into the context. There is no `assume`: a lemma that is not proved is a compile error. (Open detail: the surface syntax of a lemma and of the proposition-as-type is not yet designed; it is a Stage-level design task before the lemma stage of the plan.)
 
@@ -225,7 +225,7 @@ The invariant holds over the state at every dispatch boundary: at spawn, between
 
 **Plan placement.** Step 5c is "typed actor references, site rules and spawn rules", merged with the state invariant and spawn part of 5c. It comes after 5b.
 
-`actor_ref` is untyped today, and nothing in the compiler ties a `cast` target to the behaviour that runs there. The new design types the reference (`actor_ref accepts M end`), so the accepted set is a type fact at every site.
+`actor_ref` is untyped today, and nothing in the compiler ties a `cast` target to the behaviour that runs there. The new design types the reference (`actor_ref call accepts M end` or `actor_ref cast accepts M end`), so the accepted set is a type fact at every site.
 
 ### 5.3 Supervisors and child specs (step 5d)
 
@@ -320,6 +320,8 @@ Entries (a) to (h) were decided by Lee on 2026-12-24 and entries (i) to (p) on 2
 ### (a) The exact symbol set, the keyword and where the rule sits relative to its function — decided (Lee, 2026-12-24)
 
 **Decision.** The symbols are the guide's set minus `rec` and `[x ↦ e]`. A rule is introduced by `rule` and closed by `end`. A rule sits only directly before the function, behaviour or message it describes: not after it, not on either side. Every judgment begins with `Γ`, so the guide's Example 1 is fixed. The type judgments for parameters are optional and are checked against the signature.
+
+**Amendment (Lee, 2026-12-27).** `ν` added for creation in spawn rules; `⟦a⟧` (the accepted set), `a⟨m⟩` (message delivered) and `⊆` (subset) added for the rules for actors. `∅` (the empty set) added the same day; non-empty is written `S ≠ ∅`. Booleans are unchanged: `⊤` and `⊥` are propositions, `true` and `false` are values compared with `= true` or `= false`, and a boolean term does not stand as a proposition by itself. `ν` is a binder in the same form as `∀` and `∃`, and its meaning includes freshness (see [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 5).
 
 **Options for the record.** Symbols: A the guide's set; B the guide's set minus `rec` and `[x ↦ e]` (chosen); C plus symbols such as `≡` or `⊆`. Introducer: A `rule … end` (chosen); B none, the lexer entering at the first rule-line glyph; C `rule name … end`. Placement: A before (chosen, and only before); B after; C either side. The grep for existing identifiers called `rule` stays part of Stage 5a (choose another word if there are many).
 

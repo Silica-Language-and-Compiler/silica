@@ -37,3 +37,10 @@
 :COT:\mapsto::↦
 :COT:\dots::…
 :COT:\ldots::…
+:COT:\nu::ν
+:COT:\llbracket::⟦
+:COT:\rrbracket::⟧
+:COT:\langle::⟨
+:COT:\rangle::⟩
+:COT:\subseteq::⊆
+:COT:\emptyset::∅

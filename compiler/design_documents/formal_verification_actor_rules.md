@@ -2,7 +2,7 @@
 
 Status: design, set by Lee on 2026-12-26. Not built. This document extends [formal_verification_propositions_design.md](formal_verification_propositions_design.md), which describes the rules for functions. The plan is in [formal_verification_plan.md](formal_verification_plan.md). The typed references are specified in [silica_actor_capabilities_specification.md](silica_actor_capabilities_specification.md).
 
-The `accepts` spelling and the rule shapes below are illustrative. The exact syntax is open (section 11). The examples show the intended content, not final syntax.
+The rule shapes below are illustrative. The exact syntax is open (section 11). The examples show the intended content, not final syntax.
 
 ## 1. Principle
 
@@ -22,7 +22,7 @@ The rest of this document describes the last three, and the integer rules and th
 A role rule is the rule of an actor behaviour. It has:
 
 - a **state invariant**: a premise about the actor's own state,
-- an **`accepts` clause**: the set of messages the behaviour accepts,
+- an **accepted set**, written `⟦account⟧ = { … }`: the set of messages the behaviour accepts,
 - for each accepted message, a **premise on the message** and a **conclusion on the new state and the reply**.
 
 **The accepted set is a set.** It has no order. The behaviour must **cover** it: it has an arm for every message in the set. A catch-all arm is allowed. Cover, not equal: the behaviour may accept more than the set.
@@ -53,7 +53,7 @@ Supervision stays in the per-function rules on `init` (the design document, sect
 
 ### 4.1 Typed references
 
-A reference is typed: `actor_ref accepts M end` carries the accepted set `M`. The mode, `call` or `cast`, stays part of the type. The set is fixed at spawn.
+A reference is typed: `actor_ref call accepts M end` (or `actor_ref cast accepts M end`) carries the mode and the accepted set `M`. The set is fixed at spawn.
 
 The compiler follows the reference, with its mode and set, through bindings, parameters, results, tuple and record fields, list elements, actor state and message fields. This is the same tracking that E2237 and E2238 already do for the mode.
 
@@ -78,7 +78,7 @@ The language declares the accepted sets of carriers and supervisors once, in the
 
 A site rule has these premises:
 
-1. `a accepts m`. This is a type fact, taken from the type of the reference `a`.
+1. `m ∈ ⟦a⟧`. This is a type fact, taken from the type of the reference `a`.
 2. The receiver's message premise for `m`, **discharged at the site**. The sender must establish it.
 
 A call's site rule also gets the receiver's **reply conclusion**. After the call, the sender may rely on it.
@@ -99,7 +99,16 @@ One rule may cover several sites that have the same key. It must hold at each of
 Every spawn site has a rule:
 
 1. The **initial state meets the behaviour's invariant.**
-2. The **accepted set of the resulting reference is covered** by the behaviour's `accepts`.
+2. The **accepted set of the resulting reference is covered** by the behaviour's accepted set.
+
+Rule syntax uses four more symbols, all added to decision (a)'s set by Lee on 2026-12-27:
+
+- `⟦a⟧` is the accepted set of the reference or behaviour `a`. It is the `M` of the type `actor_ref call accepts M end` or `actor_ref cast accepts M end`. The type spelling is Silica code and does not change. `⟦a⟧` is only rule syntax.
+- `a⟨m⟩` means message `m` is delivered to `a`. It is the π-calculus output with the overline dropped. A `!` was rejected because the spec's effect judgments use `τ ! ε`.
+- `⊆` is the subset sign, used for the coverage line.
+- `∅` is the empty set; non-empty is written `S ≠ ∅`, for example `Γ ⊢ ⟦a⟧ ≠ ∅`. Lists are not sets and keep `length(xs) = 0`.
+
+Creation is written with `ν` (Greek nu, the π-calculus "new"). It is a binder in the same `symbol variable . body` form as `∀` and `∃`. The conclusion `ν a . P` says: a new reference `a` is created, and `P` holds for it. The meaning includes freshness. The new reference is distinct from every reference already in scope, so it cannot be an alias of an existing one. The prover may use that fact. The symbol was added to decision (a)'s set by Lee on 2026-12-27.
 
 Child specs in `init` get the same rule. This folds in the old decision (c): the invariant holds at spawn, between dispatches and after a restart through the child spec. Nothing is claimed within one dispatch.
 
@@ -125,7 +134,7 @@ An account accepts `:deposit`, `:withdraw` and `:balance`. The balance is never 
 
 ```
 rule
-  Γ ⊢ account accepts { :deposit, :withdraw, :balance }
+  Γ ⊢ ⟦account⟧ = { :deposit, :withdraw, :balance }
   Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
   Γ ⊢ msg = (:deposit, amount) ⇒ amount > 0
   Γ ⊢ msg = (:withdraw, amount) ⇒ amount > 0
@@ -148,22 +157,22 @@ end
 
 ```
 rule pay.cast(a, :deposit)
-  Γ ⊢ a accepts :deposit
+  Γ ⊢ :deposit ∈ ⟦a⟧
   Γ ⊢ amount > 0
 ──────────────────────────
-  Γ ⊢ delivered(a, (:deposit, amount))
+  Γ ⊢ a⟨(:deposit, amount)⟩
 end
 ```
 
-The first premise is the type fact from the reference `a`. The second is the receiver's message premise, now owed by the sender. A `cast(a, (:deposit, n))` with `n > 0` unproved fails to compile. So does a `cast(a, (:close))`, because `a accepts :close` is false.
+The first premise is the type fact from the reference `a`. The second is the receiver's message premise, now owed by the sender. A `cast(a, (:deposit, n))` with `n > 0` unproved fails to compile. So does a `cast(a, (:close))`, because `:close ∈ ⟦a⟧` is false.
 
 **A call site rule:**
 
 ```
 rule pay.call(a, :balance)
-  Γ ⊢ a accepts :balance
+  Γ ⊢ :balance ∈ ⟦a⟧
 ──────────────────────────
-  Γ ⊢ delivered(a, :balance)    Γ ⊢ r ≥ 0
+  Γ ⊢ a⟨:balance⟩    Γ ⊢ r ≥ 0
 end
 ```
 
@@ -173,14 +182,14 @@ The conclusion `r ≥ 0` is the receiver's reply conclusion, taken from the role
 
 ```
 rule pay.spawn(account)
-  Γ ⊢ { balance: 0 } : { balance: int64 }    Γ ⊢ 0 ≥ 0
-  Γ ⊢ { :deposit, :balance } ⊆ { :deposit, :withdraw, :balance }
+  Γ ⊢ { balance: 0 }.balance ≥ 0
+  Γ ⊢ { :deposit, :balance } ⊆ ⟦account⟧
 ──────────────────────────
-  Γ ⊢ spawned(account)
+  Γ ⊢ ν a . a : actor_ref call accepts { :deposit, :balance } end
 end
 ```
 
-The first line is the initial state meeting the invariant. The second is the accepted set of the new reference being covered by the behaviour's `accepts`. A spawn with `{ balance: -5 }` fails to compile. So does a reference whose set contains `:close`.
+The first line is the invariant `balance ≥ 0` applied to the initial state. The second is the accepted set of the new reference being covered by the behaviour's accepted set `⟦account⟧`. The conclusion creates a fresh reference `a` with that accepted set. The type of the initial state is checked against the behaviour's signature, so it is not a premise. A spawn with `{ balance: -5 }` fails to compile. So does a reference whose set contains `:close`.
 
 ## 8. What still holds from the earlier work
 
@@ -211,7 +220,7 @@ These parts of the earlier design stand, and are stated here only once:
 
 These are listed, not decided:
 
-- The exact `accepts` syntax and where it sits (in the role rule, on the behaviour, or on the reference type).
+- The exact syntax of the accepted set and where it sits (in the role rule, on the behaviour, or on the reference type).
 - How a legacy untyped `actor_ref` is treated during conversion.
 - Whether a `send_after` to `self` needs the full site rule or a shorter form.
 - The standard-library accepted sets for carriers and supervisors.

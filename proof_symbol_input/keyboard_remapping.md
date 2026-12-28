@@ -1,6 +1,6 @@
 # Remapping the keyboard to type the proof symbols
 
-This lets you type the 24 proof symbols in any application, not only in an editor with an input method. The symbols and their meanings are in [README.md](README.md). Nothing here changes ASCII typing: the symbols sit on extra layers (AltGr on Windows and Linux, Option on macOS), so Silica code is typed as before.
+This lets you type the 31 proof symbols in any application, not only in an editor with an input method. The symbols and their meanings are in [README.md](README.md). Nothing here changes ASCII typing: the symbols sit on extra layers (AltGr on Windows and Linux, Option on macOS), so Silica code is typed as before.
 
 ## Key assignment
 
@@ -32,6 +32,13 @@ One assignment is used on all three systems. "AltGr" is the right Alt key (on Wi
 | ⇔ | `Shift+=` | = and + read as => and <=> |
 | ⊢ | `\` | |- is the turnstile; |-> is maps-to |
 | ↦ | `Shift+\` | |- is the turnstile; |-> is maps-to |
+| ν | `v` | v looks like nu (not `n`: Option+N is a dead key on macOS) |
+| ⊆ | `s` | Subset |
+| ∅ | `0` | 0 with a slash is the empty set |
+| ⟨ | `[` | Opening bracket: delivery |
+| ⟩ | `]` | Closing bracket: delivery |
+| ⟦ | `Shift+[` | Doubled bracket: accepted set |
+| ⟧ | `Shift+]` | Doubled bracket: accepted set |
 
 Combinations avoided:
 
@@ -86,7 +93,7 @@ I did not generate a `.klc` file: it must list every key of the layout and I cou
 2. Copy `linux/XCompose` to `%USERPROFILE%\.XCompose` (the same format as on Linux).
 3. Restart WinCompose. Press the Compose key (right Alt by default; set it in WinCompose settings), then a backslash, then the two letters from the table below. For example Compose, `\`, `v`, `d` gives `⊢`.
 
-The sequences are two letters after the backslash (all 24 are different, and none is the start of another):
+The sequences are two letters after the backslash (all 31 are different, and none is the start of another):
 
 | Symbol | Letters after Compose and backslash |
 |---|---|
@@ -114,6 +121,13 @@ The sequences are two letters after the backslash (all 24 are different, and non
 | ∉ | `\ni` |
 | ↦ | `\mt` |
 | … | `\dt` |
+| ν | `\nu` |
+| ⟦ | `\ll` |
+| ⟧ | `\rr` |
+| ⟨ | `\la` |
+| ⟩ | `\ra` |
+| ⊆ | `\ss` |
+| ∅ | `\es` |
 
 ### AutoHotkey v2
 

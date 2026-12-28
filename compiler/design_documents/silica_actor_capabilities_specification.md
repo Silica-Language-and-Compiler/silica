@@ -89,8 +89,8 @@ The compiler follows a reference, with its mode and accepted set, through the sa
 ### 2.4 Relation to the Rules of the Formal-Verification Layer
 The accepted set is a type fact. The rules in [formal_verification_actor_rules.md](formal_verification_actor_rules.md) use it:
 
-- A **site rule** (for each `call`, `cast`, `send_after` and so on) has the premise "`a accepts m`", taken from the type of the reference `a`.
-- A **spawn rule** requires that the accepted set of the new reference is covered by the `accepts` clause of the behaviour's own rule.
+- A **site rule** (for each `call`, `cast`, `send_after` and so on) has the premise `m ∈ ⟦a⟧`, taken from the type of the reference `a`.
+- A **spawn rule** requires that the accepted set of the new reference is covered by the behaviour's accepted set, written `{ … } ⊆ ⟦b⟧`, and its conclusion creates the reference with `ν`.
 
 This document defines the type. That document defines what is proved with it.
 

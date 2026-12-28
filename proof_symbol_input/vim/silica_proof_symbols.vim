@@ -41,7 +41,14 @@ let s:table = [
       \ ['notin', '∉'],
       \ ['mapsto', '↦'],
       \ ['dots', '…'],
-      \ ['ldots', '…']
+      \ ['ldots', '…'],
+      \ ['nu', 'ν'],
+      \ ['llbracket', '⟦'],
+      \ ['rrbracket', '⟧'],
+      \ ['langle', '⟨'],
+      \ ['rangle', '⟩'],
+      \ ['subseteq', '⊆'],
+      \ ['emptyset', '∅']
       \ ]
 
 function! s:Map(buf) abort
@@ -73,6 +80,9 @@ digraph (- 8712
 digraph !( 8713
 digraph |> 8614
 digraph .. 8230
+digraph n* 957
+digraph (_ 8838
+digraph /0 8709
 
 if get(g:, 'silica_proof_symbols_scope', 'global') ==# 'silica'
   augroup silica_proof_symbols

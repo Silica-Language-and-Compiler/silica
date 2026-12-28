@@ -48,6 +48,13 @@ Type a backslash abbreviation, for example \\vdash gives ⊢."
  ("\\mapsto" ?↦)
  ("\\dots" ?…)
  ("\\ldots" ?…)
+ ("\\nu" ?ν)
+ ("\\llbracket" ?⟦)
+ ("\\rrbracket" ?⟧)
+ ("\\langle" ?⟨)
+ ("\\rangle" ?⟩)
+ ("\\subseteq" ?⊆)
+ ("\\emptyset" ?∅)
 )
 
 ;;;###autoload
