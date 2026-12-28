@@ -67,7 +67,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
-| [7](#chunk-7) | Extended numerics | Big integers, big floats, rationals and 128-bit integers. | Not started |
+| [7](#chunk-7) | Extended numerics | Big integers, big floats, rationals and sized integers. | Not started |
 | [8](#chunk-8) | Tooling and proof | Formal verification tooling, the Silica CLI, editor support, tighter code. | 4 of 7 done |
 | [9](#chunk-9) | Networking through Fifi | Sockets, TCP and UDP through a foreign-function wrapper library. | 4 of 6 done |
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
@@ -465,20 +465,59 @@ effects.
 
 ### Chunk 7: Extended numerics
 
-**Goal.** Big integers, big floats, rationals, big rationals and 128-bit integers, all as distinct explicit types with
+**Goal.** Big integers, big floats, rationals, big rationals and sized integers, all as distinct explicit types with
 no implicit widening.
 
-**Status.** Not started (2026-12-25). No trial for 128-bit integers, big integers or rationals exists.
+A sized integer has a size the program declares. The types are `<instruction set>_<placement>_int[n]` and
+`<instruction set>_<placement>_uint[n]`, where `n` is a compile-time constant number of bytes larger than 8, the
+placement is `register_` or `ram_`, and the instruction set is `a64_`, `x64_`, `thumb2_` or `xtensa_` (for example
+`a64_register_uint[32]` or `xtensa_ram_uint[32]`). Each chip's compiler accepts only its own instruction set's types,
+and only the sizes that chip handles in one natural way, so one declaration lowers one way. Sized integers have no
+operators: every operation is a named function. Values come in from literals and buffers, and leave through buffers and
+printing. The full model is in specification §4.1.3.1.
+
+**Status.** Not started (2026-12-28). Sized integers are designed (specification §4.1.3.1) and not implemented. No trial
+for sized integers, big integers or rationals exists.
 
 **Delivered.** Nothing.
 
 **Open work.**
-- All of the goal.
+- Sized integers, as specification §4.1.3.1 describes them.
+- Big integers.
+- Big floats.
+- Rationals.
+- Big rationals.
 
-**Done when.** Each numeric type has literals, arithmetic, comparison, conversion rules and printing, with trials; no
-implicit widening anywhere.
+**Decided (2026-12-28).** Detail is in specification §4.1.3.1.
+- Values: from a literal or a buffer in, to a buffer or printing out. No conversions of any kind, including between
+  `register_` and `ram_`.
+- Constant time: every operation is constant time and legal in a `con_time_fn`, including the saturating forms, except
+  the `down_on_overflow` forms and divide and remainder, which are rejected there.
+- Overflow: plain (wraps), saturating and down-on-overflow forms. Divide or remainder by zero takes the actor down in
+  every form.
+- Operations: add, subtract, multiply, signed negate, integral divide and remainder, the six comparisons, bitwise
+  operations, shifts with a public count, buffer read and write, and hexadecimal and decimal printing.
+- Spelling: no operators; named functions `<instruction set>_<placement>_<operation>_<int or uint>[n]`.
+- Holding: `ram_` values in bindings, parameters, results, tuples, records, actor state and messages within one
+  instruction set; `register_` values in bindings, parameters and results only, with no silent spill to memory. Neither
+  in lists, atomic memory, `ref` or `buf`.
+- Sizes: whole machine words above 8 bytes. `register_`: `a64_` 16, 24, 32; `x64_` 16; `thumb2_` 12; `xtensa_` 12.
+  `ram_`: no upper limit.
+- The x86-64 indicator is `x64_`.
 
-**Documents.** Spec §30; Phase 3 of the previous roadmap; [history](compiler/design_documents/roadmap_history.md#chunk-7).
+**Not yet decided for sized integers.**
+- Confirmation of the `register_` sizes against the emitters.
+- The complete list of operation words.
+- The error numbers.
+- The form of literals larger than 64 bits.
+
+**Decided against (2026-12-28).** A 128-bit integer type. Sized integers, whose size the program declares, take its
+place.
+
+**Done when.** Each numeric type has literals, arithmetic, comparison, reading from and writing to buffers, and
+printing, with trials. There are no conversions between types and no implicit widening anywhere.
+
+**Documents.** Spec §4.1.3.1; Phase 3 of the previous roadmap; [history](compiler/design_documents/roadmap_history.md#chunk-7).
 
 <a id="chunk-8"></a>
 
