@@ -89,7 +89,7 @@ The compiler follows a reference, with its mode and accepted set, through the sa
 ### 2.4 Relation to the Rules of the Formal-Verification Layer
 The accepted set is a type fact. The rules in [formal_verification_actor_rules.md](formal_verification_actor_rules.md) use it:
 
-- A **site rule** (for each `call`, `cast`, `send_after` and so on) has the premise `m ∈ ⟦a⟧`, taken from the type of the reference `a`.
+- A **site rule** (for each `call`, `cast`, `send_after` and so on) has the premise `m ∈ ⟦a⟧`, taken from the type of the reference `a`. An old untyped reference has an unknown `⟦a⟧`, so its site rules fail.
 - A **spawn rule** requires that the accepted set of the new reference is covered by the behaviour's accepted set, written `{ … } ⊆ ⟦b⟧`, and its conclusion creates the reference with `ν`.
 
 This document defines the type. That document defines what is proved with it.
@@ -243,10 +243,10 @@ These are not decided:
 
 - The exact syntax of `accepts`, and where it sits in a type and in a spawn expression. The spelling in this document is illustrative.
 - How a message type is written in an accepted set (a label only, or a label with a type), and how a bare-atom message is named.
-- How a legacy untyped `actor_ref` is treated while existing code is converted. (The earlier draft treated it as an unrestricted reference, `:dynamic`. That literal is not part of this form until this is decided.)
+- ~~How a legacy untyped `actor_ref` is treated while existing code is converted.~~ Decided by Lee on 2026-12-27: for an old untyped reference `a`, `⟦a⟧` is unknown. No rule can prove `m ∈ ⟦a⟧`, so every site rule through it fails. Such sites are allowed only behind the conversion switch. There is no universe set and no `:dynamic` escape.
 - Whether a reference with a larger set may be passed where one with a smaller set is expected (subset rule).
 - Whether the set is written at the spawn or inferred from the behaviour.
-- The accepted sets of the standard-library carriers and supervisors, which the language declares once.
+- ~~The accepted sets of the standard-library carriers and supervisors, which the language declares once.~~ Decided by Lee on 2026-12-27: one `≜` definition per kind, with `∪` for additions; see [formal_verification_actor_rules.md](formal_verification_actor_rules.md) section 4.5.
 - Where a registered name records its accepted set.
 
 ---

@@ -43,8 +43,10 @@
 :COT:\langle::⟨
 :COT:\rangle::⟩
 :COT:\subseteq::⊆
+:COT:\cup::∪
 :COT:\emptyset::∅
 :COT:\uparrow::↑
 :COT:\downarrow::↓
 :COT:\equiv::≡
 :COT:\triangleq::≜
+:COT:\Box::□

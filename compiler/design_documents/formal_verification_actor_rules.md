@@ -27,6 +27,8 @@ A role rule is the rule of an actor behaviour. It has:
 
 **The accepted set is a definition.** `≜` ("is defined as") introduces the name `⟦account⟧`. A premise is assumed; a definition introduces a name and assumes nothing. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
 
+**The reply is an output on the reply channel.** A call carries a private reply channel `ρ` with the request. The behaviour's reply `r` is the output `ρ⟨r⟩` on the channel that came with the request. The role rule's `(:reply, r, t)` conclusion states the value `r` and is unchanged.
+
 **The accepted set is a set.** It has no order. The behaviour must **cover** it: it has an arm for every message in the set. A catch-all arm is allowed. Cover, not equal: the behaviour may accept more than the set.
 
 If an actor has several declarations, its accepted set is the union over its declarations.
@@ -85,6 +87,10 @@ A site rule has these premises:
 
 A call's site rule also gets the receiver's **reply conclusion**. After the call, the sender may rely on it.
 
+A call is an output plus an input on a fresh private reply channel (the π-calculus encoding). Its conclusion is `ν ρ . a⟨m, ρ⟩ ∧ ρ(r) ∧ …`. The input `ρ(r)` receives `r` on `ρ` and binds `r`; the reply conclusion then speaks about `r`.
+
+A `send_after` site has a full site rule like any send. Its conclusion states only the lower bound, in metric temporal logic: `□<d ¬ a⟨m⟩`, read "`m` is not delivered to `a` before `d`". It holds even if the timer is cancelled. The premises are the usual `m ∈ ⟦a⟧` and the message premise. `◇≥d` ("eventually") was rejected: it is false when the timer is cancelled.
+
 ### 4.4 Keys
 
 A site rule is keyed by the function, the operation, the target and the message label:
@@ -95,6 +101,32 @@ rule pay.call(a, :balance)
 ```
 
 One rule may cover several sites that have the same key. It must hold at each of them. If two such sites need different premises, the author splits them with a label.
+
+### 4.5 Accepted sets of the language's actors
+
+The language provides the carriers and the supervisor. Their accepted sets are written once, in the standard library, as one `≜` definition per kind. They are checked exactly like the sets of user actors. Lee decided this on 2026-12-27.
+
+```
+⟦carrier⟧    ≜ { :open, :tx, :credit, :close }
+⟦store⟧      ≜ ⟦carrier⟧ ∪ { :sync, :read, :read_stop, :trim }
+⟦supervisor⟧ ≜ { :add_child, :remove_child, :restart_child, :terminate_child,
+                 :terminate_actor, :which_children, :count_children,
+                 :get_child, :set_report_sink }
+```
+
+- `⟦carrier⟧` is the list of program-to-carrier messages of the specification, §16.4.8. The `:tcp`, `:udp`, `:serial` and `:ble_gatt` kinds all use it. A `:tcp` listener gets no extra message from the program. Its `:accepted` goes to the owner, so a listener follows the same set. A kind that later gets extra messages adds one `≜` line in the same way as `⟦store⟧`.
+- `⟦store⟧` adds the storage messages of §16.4.11. `∪` is union (Lee, 2026-12-27).
+- `⟦supervisor⟧` is the `op` field of the `call_supervisor` message, §15.4.8.3. Each `op` atom is the label of its message.
+
+The message premises are written once, next to the set, and every site that sends to a carrier or supervisor must discharge them. The specification states no constraint on any of these messages, so no premise is written today. A constraint on a credit count would be written as:
+
+```
+msg = (:credit, n) ⇒ n > 0
+```
+
+This line is a form, not a rule of the specification. Credit counts, read positions and trim positions have no stated constraint. The carrier answers a bad request with a message (`:tx_failed`, `:read_failed`), so these are not premises. No constraint is invented here.
+
+A cast to a carrier and a `call_supervisor` site use these sets for premise 1 of section 4.3: `m ∈ ⟦carrier⟧`, `m ∈ ⟦store⟧` or `m ∈ ⟦supervisor⟧`.
 
 ## 5. Spawn rules
 
@@ -108,6 +140,9 @@ Rule syntax uses these more symbols, all added to decision (a)'s set by Lee on 2
 - `⟦a⟧` is the accepted set of the reference or behaviour `a`. It is the `M` of the type `actor_ref call accepts M end` or `actor_ref cast accepts M end`. The type spelling is Silica code and does not change. `⟦a⟧` is only rule syntax.
 - `a⟨m⟩` means message `m` is delivered to `a`. It is the π-calculus output with the overline dropped. A `!` was rejected because the spec's effect judgments use `τ ! ε`.
 - `⊆` is the subset sign, used for the coverage line.
+- `□` is "always", with a time-window subscript: `□<d φ` means `φ` holds at every time before `d`. It is the metric temporal logic box. It is used only as `□<d ¬ a⟨m⟩`.
+- `x(y)` is the π-calculus input prefix: "receive `y` on channel `x`". It binds `y`. Used for call replies, `ρ(r)`. `ν` and `⟨ ⟩` are reused from above.
+- `∪` is union of two sets, used to build one accepted set from another: `⟦store⟧ ≜ ⟦carrier⟧ ∪ { :sync }`. Added by Lee on 2026-12-27.
 - `≜` is "is defined as". It is the first line inside a role rule, with no `Γ ⊢`: `⟦account⟧ ≜ { … }`. A premise is assumed; a definition introduces the name. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
 - `↑`, `↓`, `≡` with `(mod m)`, and the words `min` and `max` are the integer and failure notation of section 6 (and `t↑`, `t↓` of section 2).
 - `∅` is the empty set; non-empty is written `S ≠ ∅`, for example `Γ ⊢ ⟦a⟧ ≠ ∅`. Lists are not sets and keep `length(xs) = 0`.
@@ -182,11 +217,23 @@ The first premise is the type fact from the reference `a`. The second is the rec
 rule pay.call(a, :balance)
   Γ ⊢ :balance ∈ ⟦a⟧
 ──────────────────────────
-  Γ ⊢ a⟨:balance⟩    Γ ⊢ r ≥ 0
+  Γ ⊢ ν ρ . a⟨:balance, ρ⟩ ∧ ρ(r) ∧ r ≥ 0
 end
 ```
 
-The conclusion `r ≥ 0` is the receiver's reply conclusion, taken from the role rule. A sender may use it, for example to skip a check for a negative balance.
+The call sends `:balance` with a fresh private reply channel `ρ`, then receives `r` on `ρ`. The part `r ≥ 0` is the receiver's reply conclusion, taken from the role rule. A sender may use it, for example to skip a check for a negative balance. Rejected spellings, for the record: the code's binding name for the reply, and a `reply(a, m)` term.
+
+**A send_after site rule:**
+
+```
+rule worker.send_after(self, :tick)
+  Γ ⊢ :tick ∈ ⟦self⟧
+──────────────────────────
+  Γ ⊢ □<500 ¬ self⟨:tick⟩
+end
+```
+
+The timer is 500 ms. The conclusion says `:tick` is not delivered to `self` before 500. It says nothing about whether it is delivered.
 
 **A spawn rule:**
 
@@ -228,11 +275,16 @@ These parts of the earlier design stand, and are stated here only once:
 
 ## 11. Open details
 
+Closed by Lee on 2026-12-27:
+
+- **Untyped `actor_ref` during conversion.** For an old untyped reference `a`, `⟦a⟧` is unknown. No rule can prove `m ∈ ⟦a⟧`, so every site rule through it fails. Such sites are allowed only behind the conversion switch, the same "everywhere only after conversion" pattern as decision (f) and answer 10. There is no universe set and no `:dynamic` escape.
+- **`send_after` sites.** They have a full site rule (section 4.3).
+- **Standard-library accepted sets for carriers and supervisors.** One `≜` definition per kind, with `∪` for the storage additions, message premises written once, checked like user actors (section 4.5).
+
+Still open:
+
 These are listed, not decided:
 
-- How a legacy untyped `actor_ref` is treated during conversion.
-- Whether a `send_after` to `self` needs the full site rule or a shorter form.
-- The standard-library accepted sets for carriers and supervisors.
 - How a message type is named for a rule, and the rule for a message that is a bare atom.
 - The remaining open details of the design document, section 8 (a function type carrying a rule, pure builtin and FFI rules, the lemma syntax, mutually recursive measures, the mechanical test for the floor rule, the per-layer compile-time and memory targets).
 

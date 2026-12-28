@@ -109,14 +109,16 @@ A type name denotes its range as a set of integers: `int64 = [−2⁶³, 2⁶³)
 
 ### Quantifiers
 
-Only bounded forms are allowed, over an integer range or the elements of a list, so the compiler can decide them. `ν` is a creation binder, not a quantifier. It is used in spawn rules and is listed here because it has the same `symbol variable . body` form.
+Only bounded forms are allowed, over an integer range or the elements of a list, so the compiler can decide them. `ν` is a creation binder, not a quantifier. It is used in spawn rules and in call site rules (for the private reply channel), and is listed here because it has the same `symbol variable . body` form.
 
 | Symbol | Meaning | Example | Editor | Keys (Windows/Linux AltGr, macOS Option) |
 |---|---|---|---|---|
 | `∀` | For every | `Γ ⊢ ∀ i ∈ [0, length(xs)) . list_at(xs, i) ≥ 0` | `\forall` | AltGr/Option+Shift+A |
 | `∃` | There is at least one | `Γ ⊢ ∃ i ∈ [0, length(xs)) . list_at(xs, i) = key` | `\exists` | AltGr/Option+X |
 | `ν` | A new, fresh reference: create. Used in spawn rules | `Γ ⊢ ν a . a : actor_ref call accepts { :deposit, :balance } end` | `\nu` | Greek input or `\nu` |
-| `⟨ ⟩` | `a⟨m⟩`: message `m` is delivered to `a`. Used in site rules | `Γ ⊢ a⟨:balance⟩` | `\langle \rangle` | Unicode input or the editor name |
+| `⟨ ⟩` | `a⟨m⟩`: message `m` is delivered to `a`. Used in site rules | `Γ ⊢ a⟨(:deposit, 50)⟩` | `\langle \rangle` | Unicode input or the editor name |
+| `x(y)` | Input: receive `y` on channel `x`; it binds `y`. Used for the reply of a call, with a fresh reply channel `ρ` from `ν ρ .` | `Γ ⊢ ν ρ . a⟨:balance, ρ⟩ ∧ ρ(r) ∧ r ≥ 0` | ASCII | ASCII |
+| `□` | Always, with a time-window subscript: `□<d φ` means `φ` holds at every time before `d`. Used in `send_after` site rules | `Γ ⊢ □<500 ¬ self⟨:tick⟩` | `\Box` | AltGr/Option+B |
 | `.` (after a quantifier) | Separates the quantifier's variable from its body. A `.` followed by a field name is Silica field access | `∀ y ∈ ys . y > 0` | ASCII | ASCII |
 
 Over a list, `list_at` and `∀ y ∈ xs` are accepted today only for a list whose length is known (a list literal); over any list they come with the sequence layer of the prover.
@@ -128,6 +130,7 @@ Over a list, `list_at` and `∀ y ∈ xs` are accepted today only for a list who
 | `∈` | Is an element of a list, range or atom set | `Γ ⊢ key ∈ xs` | `\in` | AltGr/Option+9 |
 | `∅` | The empty set. Non-empty is written `S ≠ ∅`, so there is no separate symbol. Lists are not sets: use `length(xs) = 0` or `xs = []` | `Γ ⊢ ⟦a⟧ ≠ ∅`, `Γ ⊢ [a, b) = ∅` when `a ≥ b` | `\emptyset` | Unicode input or the editor name |
 | `⊆` | Is a subset of | `Γ ⊢ { :deposit, :balance } ⊆ ⟦account⟧` | `\subseteq` | Unicode input or the editor name |
+| `∪` | Union of two sets | `⟦store⟧ ≜ ⟦carrier⟧ ∪ { :sync }` | `\cup` | AltGr/Option+Shift+S |
 | `⟦ ⟧` | `⟦a⟧`: the accepted set of the reference or behaviour `a`. Used in actor rules | `Γ ⊢ :deposit ∈ ⟦a⟧` | `\llbracket \rrbracket` | Unicode input or the editor name |
 | `∉` | Is not an element of | `Γ ⊢ key ∉ xs.tail` | `\notin` | AltGr/Option+Shift+9 |
 | `[a, b]` | Integer range including both ends | `Γ ⊢ n ∈ [1, 10]` | ASCII | ASCII |
