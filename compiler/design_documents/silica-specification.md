@@ -3289,38 +3289,91 @@ Integers larger than 8 bytes are the sized integers of §4.1.3.1 (designed, not 
 | Indicator | Instruction set | Targets |
 | --- | --- | --- |
 | `a64_` | A64, the 64-bit ARM instruction set | `apple_silicon_mac`, `linux_aarch64` |
-| `x86_64_` | x86-64 | `linux_x86_64`, `x86_64-pc_uefi` |
+| `x64_` | x86-64 | `linux_x86_64`, `x86_64-pc_uefi` |
 | `thumb2_` | Thumb-2 (Cortex-M4) | `STM32-L476RG_raw` (the STM32 Nucleo) |
 | `xtensa_` | Xtensa | `ESP32-S3_raw` |
 
 A later chip group gets its own indicator, named for its instruction-set extension, as AVX2 will for vectors. An example is `adx_`, for x86-64 with the two-carry-chain multiply instructions.
 
-Examples: `a64_register_uint[32]`, `a64_ram_int[48]`, `x86_64_register_uint[16]`, `x86_64_ram_uint[64]`, `thumb2_register_uint[12]`, `thumb2_ram_int[20]`, `xtensa_register_uint[12]`, `xtensa_ram_uint[32]`.
+Examples: `a64_register_uint[32]`, `a64_ram_int[48]`, `x64_register_uint[16]`, `x64_ram_uint[64]`, `thumb2_register_uint[12]`, `thumb2_ram_int[20]`, `xtensa_register_uint[12]`, `xtensa_ram_uint[32]`.
 
-**Accepted sizes.** Each chip's compiler accepts only the types of its own instruction set, and for each placement only the sizes that chip handles in one natural way: whole numbers of the chip's machine words (64-bit words on `a64_` and `x86_64_`, 32-bit words on `thumb2_` and `xtensa_`), with the `register_` form limited to the sizes that fit the chip's registers. A type of another instruction set, or a size outside the accepted set, is a compile error, in the manner of **E2220** for the direct vector functions (§21.2.6). Its error number is not yet assigned.
+**Accepted sizes.** Each chip's compiler accepts only the types of its own instruction set, and for each placement only the sizes that chip handles in one natural way. Every accepted size is larger than 8 bytes and a whole number of the chip's machine words (8-byte words for `a64_` and `x64_`, 4-byte words for `thumb2_` and `xtensa_`). A type of another instruction set, or a size outside the accepted set, is a compile error, in the manner of **E2220** for the direct vector functions (§21.2.6). Its error number is not yet assigned.
 
-The following sizes are **illustrative only and are not settled**:
-
-| Indicator | `register_` sizes in bytes (illustrative) | `ram_` sizes (illustrative) |
+| Indicator | `register_` sizes in bytes | `ram_` sizes |
 | --- | --- | --- |
-| `a64_` | 16, 24, 32 | multiples of 8 bytes above 8 |
-| `x86_64_` | 16 | multiples of 8 bytes above 8 |
-| `thumb2_` | 12 | multiples of 4 bytes above 8 |
-| `xtensa_` | 12 | multiples of 4 bytes above 8 |
+| `a64_` | 16, 24, 32 | every multiple of 8 bytes above 8 |
+| `x64_` | 16 | every multiple of 8 bytes above 8 |
+| `thumb2_` | 12 | every multiple of 4 bytes above 8 |
+| `xtensa_` | 12 | every multiple of 4 bytes above 8 |
+
+A `register_` size is accepted only if two operands, a result and the working registers a multiply needs all fit in the chip's registers at once. The `register_` figures are to be confirmed against each emitter's register use when implemented, and may move by one word.
+
+A `ram_` size has no upper limit. A value too large for the actor's stack fails at run time, as any stack growth that cannot be had does (§15.1.2.2): the actor ends with `(:explicit, :out_of_memory)` when no chunk can be had, or `(:explicit, :reservation_exceeded)` when the growth would pass a lowered reserve. In `main`, exhausting the stack is a fatal fault with exit status 70.
+
+**Getting values in and out.** There are no type conversions in Silica. A sized integer value comes from a literal, typed by context (§7.3), or is read from a buffer. It leaves by being written to a buffer, or by being printed. There is no construction from machine words, no operation that mixes a sized integer with an ordinary integer to get a value in, no widening function, and no conversion between a `register_` type and a `ram_` type of the same size. The route between any two types is a buffer. In a buffer the value is `n` bytes, least significant first.
+
+**Operations.** There are no operators on sized integers. Every operation is a named function:
+
+```
+<instruction set>_<placement>_<operation>_<int or uint>[n]
+```
+
+This is the order the direct vector functions use (§21.2.1). The pattern is decided; the complete list of operation words is not yet fixed. Examples of names:
+
+```
+a64_ram_add_uint[16](x, y)
+a64_ram_saturating_add_uint[16](x, y)
+a64_ram_down_on_overflow_multiply_uint[16](x, y)
+a64_ram_less_uint[16](x, y)
+a64_ram_print_uint[16](x)
+```
+
+The operations are:
+
+- add, subtract, multiply, and negate for signed types, each in the three overflow forms;
+- integral divide and remainder, in the three overflow forms. There is no floating-point result;
+- the six comparisons;
+- bitwise and, or, exclusive or and not;
+- shifts. The shift count is an ordinary integer and is treated as public: constant time protects only the value shifted;
+- reading from and writing to a buffer;
+- printing in hexadecimal and in decimal.
+
+**Overflow.** There are three forms, as for the existing integer types (§7.3, §7.3.3):
+
+| Form | A result that does not fit `n` bytes |
+| --- | --- |
+| plain | wraps at `n` bytes |
+| saturating | stops at the type's lowest or highest value |
+| down on overflow | takes the actor down with `(:explicit, :arithmetic_overflow)`, so its supervisor can restart it; in `main` the process aborts, as in §7.3.3 |
+
+**Divide and remainder.** Signed division follows the rule of the existing integer types: it truncates toward zero (§7.3). Divide or remainder by zero takes the actor down in every form, including plain and saturating. The signed division of the lowest value by minus one wraps in the plain form, stops at the highest value in the saturating form and takes the actor down in the down-on-overflow form.
+
+**Constant time.** Every sized-integer operation is constant time (its running time does not depend on the values) and is legal in a `con_time_fn` (§3.4.1.3), with exactly two exceptions:
+
+- the `down_on_overflow` forms;
+- divide and remainder, which therefore need not be constant time.
+
+Each exception is rejected in a `con_time_fn`. The saturating forms of sized integers are constant time and legal there. This differs from the `saturating_` built-ins of §7.3.3, which are rejected in a `con_time_fn` (**E4058**). The sized-integer rejections are errors in the manner of E4058; their numbers are not yet assigned. A `con_time_fn` still cannot hold a `sequence proc[...]` block (**E4056**).
+
+**Where a value may be held.**
+
+| Placement | May be held in |
+| --- | --- |
+| `ram_` | bindings, parameters, results, tuples, records, actor state, and messages to an actor built for the same instruction set |
+| `register_` | bindings, parameters and results only; never a field of a tuple, record, actor state or message |
+
+A value moves between stored state and registers through a buffer. Code that needs more live `register_` values than the chip has registers for is a compile error, not a silent spill to memory; its error number is not yet assigned. Neither kind may be a list element, be held in atomic memory, or sit behind `ref` or `buf`.
 
 **One declaration, one lowering.** The compiler makes no per-chip choice of layout, placement or step size for a sized integer. The developer, who knows the chip, makes the trade in the source and so controls it. Every legal declaration is fast on its chip, with no padding, masking or fallback loop. As a consequence, source that uses sized integers is not portable across instruction sets, by design.
 
-**Distinct types.** Each sized integer type is distinct. There is no implicit widening, and types of different instruction sets are different types even when their bytes in memory have the same layout (`n` bytes, least significant first). A sized integer therefore cannot be a message field shared between different instruction sets; the value crosses as bytes in a buffer. Apple silicon and Linux AArch64 share `a64_`; Linux x86-64 and UEFI share `x86_64_`.
+**Distinct types.** Each sized integer type is distinct. There is no implicit widening, and types of different instruction sets are different types even when their bytes in memory have the same layout (`n` bytes, least significant first). A sized integer therefore cannot be a message field shared between different instruction sets; the value crosses as bytes in a buffer. Apple silicon and Linux AArch64 share `a64_`; Linux x86-64 and UEFI share `x64_`.
 
 **Not yet decided.**
 
-- The accepted sizes and the upper limit for each chip.
-- How a value gets in: literals larger than 64 bits, and building one from an `int64` or from buffer bytes, given that the language has no type conversions.
-- Which operations exist and under what names, including divide, remainder and printing.
-- Overflow behaviour, and whether the `saturating_` and `down_on_overflow_` families (§7.3.3) extend to these types.
-- Whether the operations are allowed in a `con_time_fn` (§3.4.1.3).
-- Where a value may be held: tuples, records, actor state, messages within one instruction set, list elements and atomic memory.
-- Whether `x86_64_` is shortened to `x64_`.
+- Confirmation of the `register_` sizes against the emitters.
+- The complete list of operation words.
+- The error numbers.
+- The form of literals larger than 64 bits.
 
 #### 4.1.4 Floating-Point Types
 Silica provides multiple floating-point types with different precisions:

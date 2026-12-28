@@ -470,10 +470,11 @@ no implicit widening.
 
 A sized integer has a size the program declares. The types are `<instruction set>_<placement>_int[n]` and
 `<instruction set>_<placement>_uint[n]`, where `n` is a compile-time constant number of bytes larger than 8, the
-placement is `register_` or `ram_`, and the instruction set is `a64_`, `x86_64_`, `thumb2_` or `xtensa_` (for example
+placement is `register_` or `ram_`, and the instruction set is `a64_`, `x64_`, `thumb2_` or `xtensa_` (for example
 `a64_register_uint[32]` or `xtensa_ram_uint[32]`). Each chip's compiler accepts only its own instruction set's types,
-and only the sizes that chip handles in one natural way, so one declaration lowers one way. The full model is in
-specification §4.1.3.1.
+and only the sizes that chip handles in one natural way, so one declaration lowers one way. Sized integers have no
+operators: every operation is a named function. Values come in from literals and buffers, and leave through buffers and
+printing. The full model is in specification §4.1.3.1.
 
 **Status.** Not started (2026-12-28). Sized integers are designed (specification §4.1.3.1) and not implemented. No trial
 for sized integers, big integers or rationals exists.
@@ -487,22 +488,34 @@ for sized integers, big integers or rationals exists.
 - Rationals.
 - Big rationals.
 
+**Decided (2026-12-28).** Detail is in specification §4.1.3.1.
+- Values: from a literal or a buffer in, to a buffer or printing out. No conversions of any kind, including between
+  `register_` and `ram_`.
+- Constant time: every operation is constant time and legal in a `con_time_fn`, including the saturating forms, except
+  the `down_on_overflow` forms and divide and remainder, which are rejected there.
+- Overflow: plain (wraps), saturating and down-on-overflow forms. Divide or remainder by zero takes the actor down in
+  every form.
+- Operations: add, subtract, multiply, signed negate, integral divide and remainder, the six comparisons, bitwise
+  operations, shifts with a public count, buffer read and write, and hexadecimal and decimal printing.
+- Spelling: no operators; named functions `<instruction set>_<placement>_<operation>_<int or uint>[n]`.
+- Holding: `ram_` values in bindings, parameters, results, tuples, records, actor state and messages within one
+  instruction set; `register_` values in bindings, parameters and results only, with no silent spill to memory. Neither
+  in lists, atomic memory, `ref` or `buf`.
+- Sizes: whole machine words above 8 bytes. `register_`: `a64_` 16, 24, 32; `x64_` 16; `thumb2_` 12; `xtensa_` 12.
+  `ram_`: no upper limit.
+- The x86-64 indicator is `x64_`.
+
 **Not yet decided for sized integers.**
-- The accepted sizes and the upper limit for each chip.
-- How a value gets in: literals larger than 64 bits, and building one from an `int64` or from buffer bytes, given that
-  the language has no type conversions.
-- Which operations exist and under what names, including divide, remainder and printing.
-- Overflow behaviour, and whether the `saturating_` and `down_on_overflow_` families extend to these types.
-- Whether the operations are allowed in a `con_time_fn`.
-- Where a value may be held: tuples, records, actor state, messages within one instruction set, list elements and atomic
-  memory.
-- Whether `x86_64_` is shortened to `x64_`.
+- Confirmation of the `register_` sizes against the emitters.
+- The complete list of operation words.
+- The error numbers.
+- The form of literals larger than 64 bits.
 
 **Decided against (2026-12-28).** A 128-bit integer type. Sized integers, whose size the program declares, take its
 place.
 
-**Done when.** Each numeric type has literals, arithmetic, comparison, conversion rules and printing, with trials; no
-implicit widening anywhere.
+**Done when.** Each numeric type has literals, arithmetic, comparison, reading from and writing to buffers, and
+printing, with trials. There are no conversions between types and no implicit widening anywhere.
 
 **Documents.** Spec §4.1.3.1; Phase 3 of the previous roadmap; [history](compiler/design_documents/roadmap_history.md#chunk-7).
 
