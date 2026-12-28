@@ -67,7 +67,7 @@ plus the items under "Open work". It is a count of listed items, not a measure o
 | [4](#chunk-4) | Region memory safety | Compile-time and run-time checks that memory is never used after release or out of bounds. | Done |
 | [5](#chunk-5) | Variants and advanced control | Variant types and patterns, behaviour switching, advanced effects. | 4 of 6 done |
 | [6](#chunk-6) | Atomic operations | Atomic operations audited against the specification and completed. | 2 of 6 done |
-| [7](#chunk-7) | Extended numerics | Big integers, big floats, rationals and 128-bit integers. | Not started |
+| [7](#chunk-7) | Extended numerics | Big integers, big floats, rationals and sized integers. | Not started |
 | [8](#chunk-8) | Tooling and proof | Formal verification tooling, the Silica CLI, editor support, tighter code. | 4 of 7 done |
 | [9](#chunk-9) | Networking through Fifi | Sockets, TCP and UDP through a foreign-function wrapper library. | 4 of 6 done |
 | [10](#chunk-10) | Actor identity and lifecycle | Actor identities, ways for actors to end, monitors, links and a name registry. | 14 of 20 done |
@@ -465,20 +465,46 @@ effects.
 
 ### Chunk 7: Extended numerics
 
-**Goal.** Big integers, big floats, rationals, big rationals and 128-bit integers, all as distinct explicit types with
+**Goal.** Big integers, big floats, rationals, big rationals and sized integers, all as distinct explicit types with
 no implicit widening.
 
-**Status.** Not started (2026-12-25). No trial for 128-bit integers, big integers or rationals exists.
+A sized integer has a size the program declares. The types are `<instruction set>_<placement>_int[n]` and
+`<instruction set>_<placement>_uint[n]`, where `n` is a compile-time constant number of bytes larger than 8, the
+placement is `register_` or `ram_`, and the instruction set is `a64_`, `x86_64_`, `thumb2_` or `xtensa_` (for example
+`a64_register_uint[32]` or `xtensa_ram_uint[32]`). Each chip's compiler accepts only its own instruction set's types,
+and only the sizes that chip handles in one natural way, so one declaration lowers one way. The full model is in
+specification §4.1.3.1.
+
+**Status.** Not started (2026-12-28). Sized integers are designed (specification §4.1.3.1) and not implemented. No trial
+for sized integers, big integers or rationals exists.
 
 **Delivered.** Nothing.
 
 **Open work.**
-- All of the goal.
+- Sized integers, as specification §4.1.3.1 describes them.
+- Big integers.
+- Big floats.
+- Rationals.
+- Big rationals.
+
+**Not yet decided for sized integers.**
+- The accepted sizes and the upper limit for each chip.
+- How a value gets in: literals larger than 64 bits, and building one from an `int64` or from buffer bytes, given that
+  the language has no type conversions.
+- Which operations exist and under what names, including divide, remainder and printing.
+- Overflow behaviour, and whether the `saturating_` and `down_on_overflow_` families extend to these types.
+- Whether the operations are allowed in a `con_time_fn`.
+- Where a value may be held: tuples, records, actor state, messages within one instruction set, list elements and atomic
+  memory.
+- Whether `x86_64_` is shortened to `x64_`.
+
+**Decided against (2026-12-28).** A 128-bit integer type. Sized integers, whose size the program declares, take its
+place.
 
 **Done when.** Each numeric type has literals, arithmetic, comparison, conversion rules and printing, with trials; no
 implicit widening anywhere.
 
-**Documents.** Spec §30; Phase 3 of the previous roadmap; [history](compiler/design_documents/roadmap_history.md#chunk-7).
+**Documents.** Spec §4.1.3.1; Phase 3 of the previous roadmap; [history](compiler/design_documents/roadmap_history.md#chunk-7).
 
 <a id="chunk-8"></a>
 

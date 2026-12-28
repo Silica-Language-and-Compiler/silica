@@ -3269,6 +3269,59 @@ type uint64  // 64-bit unsigned integer (0 to 18,446,744,073,709,551,615)
 
 For 8-bit unsigned buffer elements (e.g. raw octets), use `uint8` (e.g. `buf(L, Space, uint8, N)`).
 
+Integers larger than 8 bytes are the sized integers of §4.1.3.1 (designed, not implemented).
+
+#### 4.1.3.1 Sized Integers
+
+**Implementation status (2026-12-28).** Designed, not implemented. Nothing for sized integers exists in any compiler, and there are no trials. Silica has no 128-bit integer type; a sized integer, whose size the program declares, takes its place.
+
+**Naming.** A sized integer type names its instruction set, where the value is held and its size:
+
+```
+<instruction set>_<placement>_int[n]      signed
+<instruction set>_<placement>_uint[n]     unsigned
+```
+
+- `n` is the size in **bytes**. It is a compile-time constant and is larger than 8. Sizes of 8 bytes and fewer are `int8` to `int64` and `uint8` to `uint64` (§4.1.3), so no size has two names.
+- `<placement>` is `register_` (the value is held in the chip's registers) or `ram_` (the value is held in memory). These are the two words the direct vector functions use (§21.2.1). The program names the placement; the compiler never chooses it.
+- `<instruction set>` is an instruction-set name, in the manner of `neon_`, `sse2_` and `pie_`:
+
+| Indicator | Instruction set | Targets |
+| --- | --- | --- |
+| `a64_` | A64, the 64-bit ARM instruction set | `apple_silicon_mac`, `linux_aarch64` |
+| `x86_64_` | x86-64 | `linux_x86_64`, `x86_64-pc_uefi` |
+| `thumb2_` | Thumb-2 (Cortex-M4) | `STM32-L476RG_raw` (the STM32 Nucleo) |
+| `xtensa_` | Xtensa | `ESP32-S3_raw` |
+
+A later chip group gets its own indicator, named for its instruction-set extension, as AVX2 will for vectors. An example is `adx_`, for x86-64 with the two-carry-chain multiply instructions.
+
+Examples: `a64_register_uint[32]`, `a64_ram_int[48]`, `x86_64_register_uint[16]`, `x86_64_ram_uint[64]`, `thumb2_register_uint[12]`, `thumb2_ram_int[20]`, `xtensa_register_uint[12]`, `xtensa_ram_uint[32]`.
+
+**Accepted sizes.** Each chip's compiler accepts only the types of its own instruction set, and for each placement only the sizes that chip handles in one natural way: whole numbers of the chip's machine words (64-bit words on `a64_` and `x86_64_`, 32-bit words on `thumb2_` and `xtensa_`), with the `register_` form limited to the sizes that fit the chip's registers. A type of another instruction set, or a size outside the accepted set, is a compile error, in the manner of **E2220** for the direct vector functions (§21.2.6). Its error number is not yet assigned.
+
+The following sizes are **illustrative only and are not settled**:
+
+| Indicator | `register_` sizes in bytes (illustrative) | `ram_` sizes (illustrative) |
+| --- | --- | --- |
+| `a64_` | 16, 24, 32 | multiples of 8 bytes above 8 |
+| `x86_64_` | 16 | multiples of 8 bytes above 8 |
+| `thumb2_` | 12 | multiples of 4 bytes above 8 |
+| `xtensa_` | 12 | multiples of 4 bytes above 8 |
+
+**One declaration, one lowering.** The compiler makes no per-chip choice of layout, placement or step size for a sized integer. The developer, who knows the chip, makes the trade in the source and so controls it. Every legal declaration is fast on its chip, with no padding, masking or fallback loop. As a consequence, source that uses sized integers is not portable across instruction sets, by design.
+
+**Distinct types.** Each sized integer type is distinct. There is no implicit widening, and types of different instruction sets are different types even when their bytes in memory have the same layout (`n` bytes, least significant first). A sized integer therefore cannot be a message field shared between different instruction sets; the value crosses as bytes in a buffer. Apple silicon and Linux AArch64 share `a64_`; Linux x86-64 and UEFI share `x86_64_`.
+
+**Not yet decided.**
+
+- The accepted sizes and the upper limit for each chip.
+- How a value gets in: literals larger than 64 bits, and building one from an `int64` or from buffer bytes, given that the language has no type conversions.
+- Which operations exist and under what names, including divide, remainder and printing.
+- Overflow behaviour, and whether the `saturating_` and `down_on_overflow_` families (§7.3.3) extend to these types.
+- Whether the operations are allowed in a `con_time_fn` (§3.4.1.3).
+- Where a value may be held: tuples, records, actor state, messages within one instruction set, list elements and atomic memory.
+- Whether `x86_64_` is shortened to `x64_`.
+
 #### 4.1.4 Floating-Point Types
 Silica provides multiple floating-point types with different precisions:
 
