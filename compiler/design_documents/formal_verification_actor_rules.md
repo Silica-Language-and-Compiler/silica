@@ -27,7 +27,7 @@ A role rule is the rule of an actor behaviour. It has:
 
 **The accepted set is a definition.** `≜` ("is defined as") introduces the name `⟦account⟧`. A premise is assumed; a definition introduces a name and assumes nothing. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
 
-**The reply is an output on the reply channel.** A call carries a private reply channel `ρ` with the request. The behaviour's reply `r` is the output `ρ⟨r⟩` on the channel that came with the request. The role rule's `(:reply, r, t)` conclusion states the value `r` and is unchanged.
+**In a role rule, `ρ` names the reply channel and `t` names the new state.** A call carries a private reply channel with the request. In the rule of a call behaviour, `ρ` is that channel: the one that arrived with `msg`. `t` is the new state. Each arm states the reply as the output `ρ⟨r⟩` on that channel, for example `msg = :balance ⇒ ρ⟨s.balance⟩`. This matches the call site rule `ν ρ . a⟨m, ρ⟩ ∧ ρ(r)`: what the behaviour outputs on `ρ` is what the caller receives as `r`. A cast behaviour has no `ρ` and no reply. Its arms state only `t`.
 
 **The accepted set is a set.** It has no order. The behaviour must **cover** it: it has an arm for every message in the set. A catch-all arm is allowed. Cover, not equal: the behaviour may accept more than the set.
 
@@ -184,18 +184,19 @@ rule
   Γ ⊢ msg = (:deposit, amount) ⇒ amount > 0
   Γ ⊢ msg = (:withdraw, amount) ⇒ amount > 0
 ───────────────────────────────────────────────────── account
-  Γ ⊢ account(msg, s) = (:reply, r, t)    Γ ⊢ t.balance ≥ 0
-  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∈ int64 ⇒ r = :ok ∧ t.balance = s.balance + amount
-  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∉ int64 ⇒ r = :refused ∧ t.balance = s.balance
-  Γ ⊢ msg = (:withdraw, amount) ∧ amount ≤ s.balance ⇒ r = :ok ∧ t.balance = s.balance − amount
-  Γ ⊢ msg = (:withdraw, amount) ∧ amount > s.balance ⇒ r = :refused ∧ t.balance = s.balance
-  Γ ⊢ msg = :balance ⇒ r = s.balance ∧ t.balance = s.balance
+  Γ ⊢ t.balance ≥ 0
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∈ int64 ⇒ ρ⟨:ok⟩ ∧ t.balance = s.balance + amount
+  Γ ⊢ msg = (:deposit, amount) ∧ s.balance + amount ∉ int64 ⇒ ρ⟨:refused⟩ ∧ t.balance = s.balance
+  Γ ⊢ msg = (:withdraw, amount) ∧ amount ≤ s.balance ⇒ ρ⟨:ok⟩ ∧ t.balance = s.balance − amount
+  Γ ⊢ msg = (:withdraw, amount) ∧ amount > s.balance ⇒ ρ⟨:refused⟩ ∧ t.balance = s.balance
+  Γ ⊢ msg = :balance ⇒ ρ⟨s.balance⟩ ∧ t.balance = s.balance
 end
 ```
 
 - The invariant `s.balance ≥ 0` mentions only the state.
 - The message premises `amount > 0` mention only the message.
 - The arms cover the accepted set. The deposit arm for a sum outside `int64` is the explicit refusal arm that keeps `+` from wrapping: the code's `+` is proved not to wrap from the guard.
+- `ρ` is the reply channel that came with `msg`, and `t` is the new state. Each arm states its reply as `ρ⟨…⟩` and its new state as a fact about `t`.
 - By the frame rule, no field other than `balance` can change.
 
 **A cast site rule:**

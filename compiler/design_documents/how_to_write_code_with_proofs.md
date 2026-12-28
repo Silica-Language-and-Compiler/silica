@@ -247,7 +247,7 @@ An `:increment` arm that adds 1 without the `s.count < s.limit` test fails to co
 
 The engineer's request is: "a bank-balance actor. A withdrawal is answered `:ok` or `:refused`, and the balance never goes negative. A client may only withdraw a positive amount."
 
-Messages are tuples whose first element is an atom, marked as messages with `impl ActorMessage`. A call-only behaviour returns `(:reply, Reply, State)`. Two rules cover the exchange. The **message rule** is the receiver's premise on the message: it says what any sender must establish. In the design for actors, it is discharged at each site that delivers the message (every `cast`, `call` and `send_after`), by that site's own rule. The **behaviour rule** covers the state and the reply. The behaviour may assume the message rule of the message it accepts. (How a message type is named for its rule is an open detail; the tag atom is used here.)
+Messages are tuples whose first element is an atom, marked as messages with `impl ActorMessage`. A call-only behaviour returns `(:reply, Reply, State)`. Two rules cover the exchange. The **message rule** is the receiver's premise on the message: it says what any sender must establish. In the design for actors, it is discharged at each site that delivers the message (every `cast`, `call` and `send_after`), by that site's own rule. The **behaviour rule** covers the state and the reply: `ρ` names the reply channel that came with the message, `t` names the new state, and each arm states its reply as `ρ⟨…⟩`. The behaviour may assume the message rule of the message it accepts. (How a message type is named for its rule is an open detail; the tag atom is used here.)
 
 **The rules:**
 
@@ -261,8 +261,9 @@ end
 rule
   Γ ⊢ msg = (:withdraw, amount)    Γ ⊢ s : { balance: int64 }    Γ ⊢ s.balance ≥ 0
 ─────────────────────────────────────────────────────────────────────────────────── account
-  Γ ⊢ account(msg, s) = (:reply, r, t)    Γ ⊢ r ∈ { :ok, :refused }    Γ ⊢ t.balance ≥ 0
-  Γ ⊢ r = :ok ⇒ t.balance = s.balance − amount    Γ ⊢ r = :refused ⇒ t.balance = s.balance
+  Γ ⊢ t.balance ≥ 0
+  Γ ⊢ amount ≤ s.balance ⇒ ρ⟨:ok⟩ ∧ t.balance = s.balance − amount
+  Γ ⊢ amount > s.balance ⇒ ρ⟨:refused⟩ ∧ t.balance = s.balance
 end
 ```
 
