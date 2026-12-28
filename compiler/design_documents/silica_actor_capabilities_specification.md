@@ -136,7 +136,7 @@ A reference may be given a smaller set than the actor accepts. A holder that sho
 Today's `actor_ref` has no set. How it is treated while existing code is converted is an open detail (§8).
 
 ### 4.4 Self
-Inside an actor, `self()` is a reference whose mode and accepted set come from the current actor's behaviour. `self()` inside an FFI worker behavior is not a path for fabricating ordinary authority over that worker; FFI workers expose dangerous cast capabilities through `spawn_dangerous(...)` or `spawn_dangerous_registered(...)`.
+Inside an actor, `self()` is a reference whose mode comes from the current actor's behaviour. A send made directly through `self()` is checked against the behaviour's **private set** `⟦b⟧ₛ`: the public set `⟦b⟧` plus the messages the actor sends only to itself (a behaviour with no private set has `⟦b⟧ₛ = ⟦b⟧`). References created by `spawn` carry only `⟦b⟧`, so no client can send an internal message. `self()` is often passed to others as a reply address; when it is passed in a message or stored, the value has the type `accepts ⟦b⟧` (the public set), so the private set never leaves the actor. An actor's own reference may carry more capability than the references it hands out, as in Gordon's actor capabilities. See [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 4.1. `self()` inside an FFI worker behavior is not a path for fabricating ordinary authority over that worker; FFI workers expose dangerous cast capabilities through `spawn_dangerous(...)` or `spawn_dangerous_registered(...)`.
 
 ---
 

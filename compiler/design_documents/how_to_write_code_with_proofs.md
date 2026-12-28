@@ -59,6 +59,7 @@ Silica is functional: there are no objects, methods or mutable fields. A rule ta
 | `:` | "has type", with the type written in Silica syntax | `Γ ⊢ xs : List[int64, mem(normal)]` | ASCII | ASCII |
 | `,` (in Γ) | Extends the context with one more binding or fact | `Γ, x : int64 ⊢ x + 1 : int64` | ASCII | ASCII |
 | `₁ ₂ … ₙ` | Subscripts number similar items | `Γ ⊢ e₁ : T₁    Γ ⊢ e₂ : T₂` | `\_1` `\_2` `\_n` | AltGr/Option+1, 2, 3 |
+| `ₛ` | Subscript s on an accepted set: the private set `⟦b⟧ₛ` (see below) | `⟦store⟧ₛ ≜ ⟦store⟧ ∪ {:drain}` | `\_s` | Editor input only |
 
 ### Named definitions
 
@@ -81,7 +82,9 @@ An application defines its registered actor names once, as a set, and each name'
 ⟦:account⟧ ≜ ({:deposit} × int64) ∪ ({:withdraw} × int64) ∪ {:balance}
 ```
 
-Both are application-wide and may be written in any module, exactly once. They are pure logic like the named definitions above. A name defined twice, a member of `ℛ` with no `⟦:n⟧`, a `⟦:n⟧` for a name not in `ℛ`, and a spawn or send by a name not in `ℛ` are compile errors. The one registered spawn has a nested rule, matched by its conclusion `ν a . a : actor_ref … accepts ⟦:account⟧ end`, with the premise `⟦:account⟧ ⊆ ⟦account⟧`. A send by name has the premise `m ∈ ⟦:account⟧`, for example `(:deposit, n) ∈ ⟦:account⟧`. The accepted set holds the messages themselves: a message with a payload is a tuple, so its set is a product (`{:deposit} × int64`), and a bare atom is a one-element set (`{:balance}`). See [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 4.6.
+Both are application-wide and may be written in any module, exactly once. They are pure logic like the named definitions above. A name defined twice, a member of `ℛ` with no `⟦:n⟧`, a `⟦:n⟧` for a name not in `ℛ`, and a spawn or send by a name not in `ℛ` are compile errors. A behaviour whose actor sends itself internal messages defines a private set on the second line of its rule: `⟦store⟧ₛ ≜ ⟦store⟧ ∪ {:drain} ∪ {:step}`. References from `spawn` carry only `⟦store⟧`, so no client can send `:drain`. A send through `self()` owes `m ∈ ⟦store⟧ₛ`, and the cover check runs over `⟦store⟧ₛ`. A `self()` passed to another actor as a reply address has the public type. With no `ₛ` line, `⟦b⟧ₛ = ⟦b⟧`.
+
+The one registered spawn has a nested rule, matched by its conclusion `ν a . a : actor_ref … accepts ⟦:account⟧ end`, with the premise `⟦:account⟧ ⊆ ⟦account⟧`. A send by name has the premise `m ∈ ⟦:account⟧`, for example `(:deposit, n) ∈ ⟦:account⟧`. The accepted set holds the messages themselves: a message with a payload is a tuple, so its set is a product (`{:deposit} × int64`), and a bare atom is a one-element set (`{:balance}`). See [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 4.6.
 
 ### Comparison
 

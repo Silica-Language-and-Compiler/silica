@@ -15,7 +15,7 @@ Files:
 
 ## Symbols
 
-Symbols (39, the set listed in the how-to):
+Symbols (40, the set listed in the how-to):
 
 | Symbol | Code point | Abbreviations | Meaning |
 |---|---|---|---|
@@ -25,6 +25,7 @@ Symbols (39, the set listed in the how-to):
 | ₁ | U+2081 | `\_1` | Subscript one: numbers similar items |
 | ₂ | U+2082 | `\_2` | Subscript two: numbers similar items |
 | ₙ | U+2099 | `\_n` | Subscript n: numbers similar items |
+| ₛ | U+209B | `\_s` | Subscript s: marks the private set of a behaviour, as in ⟦b⟧ₛ |
 | ≠ | U+2260 | `\ne`, `\neq` | Not equal |
 | ≤ | U+2264 | `\le` | Less than or equal; may be chained |
 | ≥ | U+2265 | `\ge` | Greater than or equal |
@@ -113,4 +114,4 @@ Install:
 
 Only for `*.silica` files: put `let g:silica_proof_symbols_scope = 'silica'` in your vimrc before the file is loaded. The mappings are then made buffer-local on `FileType silica`. If your setup does not set that filetype, add `autocmd BufRead,BufNewFile *.silica set filetype=silica`.
 
-Digraphs: type `CTRL-K` and two characters, for example `CTRL-K |-` gives `⊢`, `CTRL-K FA` gives `∀`, `CTRL-K TE` gives `∃`, `CTRL-K OS` gives `□` (Vim's standard digraph). The full list is at the end of `vim/silica_proof_symbols.vim`; `:digraphs` shows them in Vim.
+Digraphs: type `CTRL-K` and two characters, for example `CTRL-K |-` gives `⊢`, `CTRL-K FA` gives `∀`, `CTRL-K TE` gives `∃`, `CTRL-K OS` gives `□` (Vim's standard digraph). The full list is at the end of `vim/silica_proof_symbols.vim`; `:digraphs` shows them in Vim. The subscripts ₁, ₂, ₙ and ₛ have no digraph (Vim has none for subscript letters); type `\_1`, `\_2`, `\_n` or `\_s` instead.

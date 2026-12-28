@@ -11614,22 +11614,22 @@ exclusive: it names the first record not covered. `:sync`, `:read_stop` and `:cl
 
 | Direction | Message | Meaning |
 | --- | --- | --- |
-| to the carrier | `(:open, owner, "")` | claim the region; answered by `:link_up`, `:log` and `(:tx_credit, n)` |
-| to the carrier | `(:tx, record, from)` | append one record; it is numbered when accepted and waits in the write-behind buffer |
+| to the carrier | `(:open, owner: actor_ref, address: string)` | claim the region; answered by `:link_up`, `:log` and `(:tx_credit, n)` |
+| to the carrier | `(:tx, record: string, from: actor_ref)` | append one record; it is numbered when accepted and waits in the write-behind buffer |
 | to the carrier | `:sync` | make every accepted record durable; answered by `(:synced, next)` |
-| to the carrier | `(:read, from)` | replay the records from `from` to the `next` of this moment, one per receive credit |
+| to the carrier | `(:read, from: int64)` | replay the records from `from` to the `next` of this moment, one per receive credit |
 | to the carrier | `:read_stop` | end the replay in progress; answered by `(:rx_end, next)` |
-| to the carrier | `(:credit, n)` | the owner accepts n more `:rx`; credit left when a replay ends is good for the next |
-| to the carrier | `(:trim, upto)` | release the blocks that lie wholly below `upto`; answered by `:log` |
+| to the carrier | `(:credit, n: int64)` | the owner accepts n more `:rx`; credit left when a replay ends is good for the next |
+| to the carrier | `(:trim, upto: int64)` | release the blocks that lie wholly below `upto`; answered by `:log` |
 | to the carrier | `:close` | drain, then `(:link_down, :closed)`; the carrier ends and its reference is dead |
-| to the owner | `(:link_up, info)` | the region is claimed and its log recovered |
-| to the owner | `(:log, oldest, next, capacity)` | the oldest record held, the number the next accepted record gets, the region's size |
-| to the owner | `(:tx_credit, n)` | n records left the buffer for the medium (written, not necessarily durable) |
-| to the owner | `(:synced, next)` | every record below `next` is durable |
-| to the owner | `(:rx, record)`, `(:rx_end, next)` | one replayed record; the replay is over |
-| to the owner | `(:tx_failed, why)` | the record was refused and took no number: `:too_long`, `:empty`, `:no_credit`, `:full`, `:link_down` |
-| to the owner | `(:read_failed, why)` | `:trimmed` (below `oldest`; a `:log` follows), `:beyond_tail`, `:busy`, `:corrupt` |
-| to the owner | `(:link_down, why)` | `:closed`; `:in_use` (a second `:open`, or a backing locked by another carrier); `:mismatch` (a backing of another size); `:medium` (the backing could not be opened, read, written or flushed: the carrier stays, not open, until `:close`) |
+| to the owner | `(:link_up, info: string)` | the region is claimed and its log recovered |
+| to the owner | `(:log, oldest: int64, next: int64, capacity: int64)` | the oldest record held, the number the next accepted record gets, the region's size |
+| to the owner | `(:tx_credit, n: int64)` | n records left the buffer for the medium (written, not necessarily durable) |
+| to the owner | `(:synced, next: int64)` | every record below `next` is durable |
+| to the owner | `(:rx, record: string)`, `(:rx_end, next: int64)` | one replayed record; the replay is over |
+| to the owner | `(:tx_failed, why: atom)` | the record was refused and took no number: `:too_long`, `:empty`, `:no_credit`, `:full`, `:link_down` |
+| to the owner | `(:read_failed, why: atom)` | `:trimmed` (below `oldest`; a `:log` follows), `:beyond_tail`, `:busy`, `:corrupt` |
+| to the owner | `(:link_down, why: atom)` | `:closed`; `:in_use` (a second `:open`, or a backing locked by another carrier); `:mismatch` (a backing of another size); `:medium` (the backing could not be opened, read, written or flushed: the carrier stays, not open, until `:close`) |
 
 **What ends a storage carrier.** Only its owner's `:close`: the carrier drains, answers `(:link_down, :closed)` and ends
 with `stop_self(:normal)`, and its reference is dead afterwards. A refused open (`:in_use`, `:mismatch`) and a medium

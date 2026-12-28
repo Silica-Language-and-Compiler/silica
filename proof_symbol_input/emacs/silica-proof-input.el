@@ -21,6 +21,7 @@ Type a backslash abbreviation, for example \\vdash gives ⊢."
  ("\\_1" ?₁)
  ("\\_2" ?₂)
  ("\\_n" ?ₙ)
+ ("\\_s" ?ₛ)
  ("\\ne" ?≠)
  ("\\neq" ?≠)
  ("\\le" ?≤)

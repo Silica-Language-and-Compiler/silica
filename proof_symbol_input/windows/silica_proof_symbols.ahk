@@ -10,6 +10,7 @@
 :COT:\_1::₁
 :COT:\_2::₂
 :COT:\_n::ₙ
+:COT:\_s::ₛ
 :COT:\ne::≠
 :COT:\neq::≠
 :COT:\le::≤

@@ -1,6 +1,6 @@
 # Remapping the keyboard to type the proof symbols
 
-This lets you type the 39 proof symbols in any application, not only in an editor with an input method. The symbols and their meanings are in [README.md](README.md). Nothing here changes ASCII typing: the symbols sit on extra layers (AltGr on Windows and Linux, Option on macOS), so Silica code is typed as before.
+This lets you type the 40 proof symbols in any application, not only in an editor with an input method. The symbols and their meanings are in [README.md](README.md). Nothing here changes ASCII typing: the symbols sit on extra layers (AltGr on Windows and Linux, Option on macOS), so Silica code is typed as before.
 
 ## Key assignment
 
@@ -101,7 +101,7 @@ I did not generate a `.klc` file: it must list every key of the layout and I cou
 2. Copy `linux/XCompose` to `%USERPROFILE%\.XCompose` (the same format as on Linux).
 3. Restart WinCompose. Press the Compose key (right Alt by default; set it in WinCompose settings), then a backslash, then the two letters from the table below. For example Compose, `\`, `v`, `d` gives `⊢`.
 
-The sequences are two letters after the backslash (all 39 are different, and none is the start of another):
+The sequences are two letters after the backslash (all 40 are different, and none is the start of another):
 
 | Symbol | Letters after Compose and backslash |
 |---|---|
@@ -111,6 +111,7 @@ The sequences are two letters after the backslash (all 39 are different, and non
 | ₁ | `\s1` |
 | ₂ | `\s2` |
 | ₙ | `\sn` |
+| ₛ | `\sb` |
 | ≠ | `\ne` |
 | ≤ | `\le` |
 | ≥ | `\ge` |

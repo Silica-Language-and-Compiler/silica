@@ -450,3 +450,5 @@ These are left for the owner and are marked in the text. Decision (l) closed one
 - The numeric compile-time and memory targets per layer (section 4.3).
 
 The open details of the rules for actors are in [formal_verification_actor_rules.md](formal_verification_actor_rules.md), section 11.
+
+**Amendment (Lee, 2026-12-28, private sets).** `ₛ` (subscript s) added: `⟦b⟧ₛ` is the private set of a behaviour, `⟦b⟧` plus the messages its actor sends only to itself, defined on the second line of the rule, as `⟦store⟧ₛ ≜ ⟦store⟧ ∪ {:drain} ∪ {:step}`. References created by spawn carry `⟦b⟧`; sends made directly through `self()` owe `m ∈ ⟦b⟧ₛ`; `self()` passed in a message or stored has the public type. The cover check runs over `⟦b⟧ₛ`. With no `ₛ` definition, `⟦b⟧ₛ = ⟦b⟧`. See [formal_verification_actor_rules.md](formal_verification_actor_rules.md), sections 2 and 4.1.

@@ -33,6 +33,15 @@ A role rule is the rule of an actor behaviour. It has:
 
 So `(:deposit, 50) ∈ ⟦account⟧` is literally true. Membership `m ∈ ⟦a⟧`, `⊆` and the cover check are plain set facts, and the payload types are part of the set. It is the same `≜` as the module-level definitions of named predicates and constants (`positive(n) ≜ n > 0`, written outside any rule; the design document, section 3.3). A premise is assumed; a definition introduces a name and assumes nothing. The cover check is that the arms' guards are exhaustive over `msg ∈ ⟦account⟧`.
 
+**The private set.** A behaviour may define, on the second line of its rule (after the public `⟦b⟧ ≜ …`), a **private set** `⟦b⟧ₛ`: the public set plus the messages the actor sends only to itself. It is built with `∪` and products like any accepted set:
+
+```
+⟦store⟧  ≜ ⟦carrier⟧ ∪ {:sync} ∪ ({:read} × int64) ∪ {:read_stop} ∪ ({:trim} × int64)
+⟦store⟧ₛ ≜ ⟦store⟧ ∪ {:drain} ∪ {:step}
+```
+
+`⟦b⟧ ⊆ ⟦b⟧ₛ` always holds. A behaviour with no `ₛ` definition has `⟦b⟧ₛ = ⟦b⟧`. The cover check runs over the private set: the arms' guards are exhaustive over `msg ∈ ⟦b⟧ₛ`. Section 4.1 says which references carry which set.
+
 **In a role rule, `ρ` names the reply channel and `t` names the new state.** A call carries a private reply channel with the request. In the rule of a call behaviour, `ρ` is that channel: the one that arrived with `msg`. `t` is the new state. Each arm states the reply as the output `ρ⟨r⟩` on that channel, for example `msg = :balance ⇒ ρ⟨s.balance⟩`. This matches the call site rule `ν ρ . a⟨m, ρ⟩ ∧ ρ(r)`: what the behaviour outputs on `ρ` is what the caller receives as `r`. A cast behaviour has no `ρ` and no reply. Its arms state only `t`.
 
 **The accepted set is a set.** It has no order. The behaviour must **cover** it: it has an arm for every message in the set. A catch-all arm is allowed. Cover, not equal: the behaviour may accept more than the set.
@@ -69,6 +78,12 @@ The compiler follows the reference, with its mode and set, through bindings, par
 
 A reference passed in a message, for a reply or for a sink, has a typed field. A send through it is checked in the same way.
 
+**Public and private sets.** A reference created by `spawn` (`ν a . a : actor_ref … accepts ⟦store⟧ end`) carries only the public set `⟦b⟧`. No client holds a reference with the private set, so no client can send an internal message: `:drain ∉ ⟦store⟧`. Inside the actor, `self()` carries the private set `⟦b⟧ₛ`. A send made directly through `self()` owes `m ∈ ⟦b⟧ₛ`.
+
+`self()` is also commonly passed on as a reply address, for example `cast(car, (:tx, s, self()))`. When `self()` is passed in a message, bound into a field, or stored, the value passed has the type `actor_ref … accepts ⟦b⟧ end` (the public set). Only sends made directly through `self()` in the actor's own code use `⟦b⟧ₛ`. The private set therefore never leaves the actor.
+
+This follows Colin Gordon's work on actor capabilities: an actor's own reference may carry more capability than the references it hands out.
+
 This is inspired by Colin Gordon's work on actor capabilities. Only the idea of a typed reference is taken: a reference says which messages may be sent through it. There is no message order. The reference type is in [silica_actor_capabilities_specification.md](silica_actor_capabilities_specification.md).
 
 ### 4.2 Sites
@@ -91,6 +106,18 @@ A site rule has these premises:
 1. `m ∈ ⟦a⟧`. This is a type fact, taken from the type of the reference `a`.
 2. The receiver's message premise for `m`, **discharged at the site**. The sender must establish it.
 
+A send through `self()` has the premise `m ∈ ⟦b⟧ₛ`, where `b` is the sending behaviour. For the store carrier's own `:drain`:
+
+```
+rule
+  Γ ⊢ :drain ∈ ⟦store⟧ₛ
+──────────────────────────
+  Γ ⊢ self⟨:drain⟩
+end
+```
+
+A `send_after` to `self()` likewise has the premise `m ∈ ⟦b⟧ₛ`, and concludes `□<d ¬ self⟨m⟩`. With the public set the same premise fails: `Γ ⊢ :drain ∈ ⟦store⟧` is false, which is why a client cannot send it.
+
 A call's site rule also gets the receiver's **reply conclusion**. After the call, the sender may rely on it.
 
 A call is an output plus an input on a fresh private reply channel (the π-calculus encoding). Its conclusion is `ν ρ . a⟨m, ρ⟩ ∧ ρ(r) ∧ …`. The input `ρ(r)` receives `r` on `ρ` and binds `r`; the reply conclusion then speaks about `r`.
@@ -107,6 +134,7 @@ A nested rule has no key. It is written `rule` … `end` with nothing after `rul
 |---|---|
 | cast | `a⟨m⟩` (no reply channel) |
 | call | `ν ρ . a⟨m, ρ⟩ ∧ ρ(r)` |
+| send through `self()` | `self⟨m⟩` |
 | send_after | `□<d ¬ self⟨m⟩` |
 | spawn | `ν a . a : actor_ref … accepts ⟦beh⟧ end` |
 | send by registered name | `:n⟨m⟩`, or the call form with `ν ρ` |
@@ -127,6 +155,8 @@ The language provides the carriers and the supervisor. Their accepted sets are w
 ⟦carrier⟧    ≜ ({:open} × actor_ref × string) ∪ ({:tx} × string × actor_ref)
                ∪ ({:credit} × int64) ∪ {:close}
 ⟦store⟧      ≜ ⟦carrier⟧ ∪ {:sync} ∪ ({:read} × int64) ∪ {:read_stop} ∪ ({:trim} × int64)
+⟦store⟧ₛ     ≜ ⟦store⟧ ∪ {:drain} ∪ {:step}
+⟦store_backing⟧ₛ ≜ ⟦store⟧ₛ ∪ {:recover}
 ⟦supervisor⟧ ≜ ({:add_child} × child_spec) ∪ ({:remove_child} × atom)
                ∪ ({:restart_child} × atom) ∪ ({:terminate_child} × atom)
                ∪ ({:terminate_actor} × actor_ref) ∪ {:which_children}
@@ -136,6 +166,8 @@ The language provides the carriers and the supervisor. Their accepted sets are w
 
 - `⟦carrier⟧` is the set of program-to-carrier messages of the specification, §16.4.8, with the payload types the specification gives: `(:open, owner, address)`, `(:tx, segment, from)`, `(:credit, n)` and the bare `:close`. The `:tcp`, `:udp`, `:serial` and `:ble_gatt` kinds all use it. A `:tcp` listener gets no extra message from the program. Its `:accepted` goes to the owner, so a listener follows the same set. A kind that later gets extra messages adds one `≜` line in the same way as `⟦store⟧`.
 - `⟦store⟧` adds the storage messages of §16.4.11: `:sync` and `:read_stop` are bare atoms, and `(:read, from)` and `(:trim, upto)` carry a sequence number, which is an `int64`. `∪` is union (Lee, 2026-12-27).
+- `⟦store⟧ₛ` is the private set of the memory store carrier (`store_memory_carrier`). The carrier sends itself `:drain` (a `send_after` timer that flushes pending output) and `:step` (the next step of a replay or read). Neither is in §16.4.11, and no client sends them, so they are not in `⟦store⟧`. The message type of the behaviour lists exactly these two beyond `⟦store⟧`.
+- `⟦store_backing⟧ₛ` is the private set of the file-backed store carrier (`dangerous_store_backing_carrier`). Both kinds share the public `⟦store⟧`. The backing carrier adds `:recover`, which it sends itself to read the block headers when it opens. Its message type lists `:drain`, `:step` and `:recover` beyond `⟦store⟧`.
 - `⟦supervisor⟧` is the set of `call_supervisor` messages, §15.4.8.3. A message is a record `{ op: :add_child, child: child_spec }`; its fields have the types of the product `{:add_child} × child_spec`, so it is a member of that set. `:which_children` and `:count_children` have no payload. `child_spec`, `actor_ref` and `atom` are the specification's type names, each read as the set of its values.
 
 The message premises are written once, next to the set, and every site that sends to a carrier or supervisor must discharge them. The specification states no constraint on any of these messages, so no premise is written today. A constraint on a credit count would be written as:
@@ -145,6 +177,8 @@ msg = (:credit, n) ⇒ n > 0
 ```
 
 This line is a form, not a rule of the specification. Credit counts, read positions and trim positions have no stated constraint. The carrier answers a bad request with a message (`:tx_failed`, `:read_failed`), so these are not premises. No constraint is invented here.
+
+A send by a store carrier to itself uses premise 1 with the private set: `m ∈ ⟦store⟧ₛ` (memory store) or `m ∈ ⟦store_backing⟧ₛ` (backing store). The carrier and supervisor rules for the carriers' own code are matched by `self⟨m⟩` and `□<d ¬ self⟨m⟩`.
 
 A cast to a carrier and a `call_supervisor` site use these sets for premise 1 of section 4.3: `m ∈ ⟦carrier⟧`, `m ∈ ⟦store⟧` or `m ∈ ⟦supervisor⟧`.
 
@@ -379,6 +413,7 @@ These parts of the earlier design stand, and are stated here only once:
 - **Decision (p), B4** (effectful builtins get no rules) is **reversed** for `call`, `cast`, `send_after`, `call_supervisor`, casts to carriers and to registered names, and for `spawn`. These now have site rules and spawn rules. Other effectful builtins, such as `wait_for_exit`, still have none.
 - **Decision (c)** (the invariant at dispatch boundaries) is kept and folded into the spawn rule (section 5).
 - **Decision (m)** (integers) is kept and restated as N4 (section 6).
+- **Private sets** (Lee, 2026-12-28). A behaviour may define a private set `⟦b⟧ₛ` for the messages its actor sends only to itself (section 2). Spawn references carry `⟦b⟧`; `self()` carries `⟦b⟧ₛ` for sends made directly through it; the value of `self()` passed in a message or stored has the public type (section 4.1). The cover check runs over `⟦b⟧ₛ`. A behaviour with no `ₛ` definition has `⟦b⟧ₛ = ⟦b⟧`.
 - **Decision S3** (a site rule keyed by function, operation, target and label) is replaced by matching each nested rule to its site by the term its conclusion states (section 4.4). Nested rules have no key (Lee, 2026-12-27).
 
 ## 10. Limits
